@@ -1,0 +1,204 @@
+//! `grep` — search file contents, honoring .gitignore.
+
+use super::{object_schema, resolve_path, Tool, ToolContext, ToolOutput};
+use crate::error::{Error, Result};
+use crate::util::GlobOptions;
+use futures_util::future::BoxFuture;
+use ignore::WalkBuilder;
+use regex::RegexBuilder;
+use serde_json::{json, Value};
+
+pub struct GrepTool;
+
+impl Tool for GrepTool {
+    fn name(&self) -> &'static str {
+        "grep"
+    }
+
+    fn description(&self) -> &'static str {
+        "Search file contents with a regular expression. Ignores binary files and .gitignore entries."
+    }
+
+    fn guidance(&self) -> &'static str {
+        "Search file contents with a regex. Combine with `include` (e.g. `*.rs`) to narrow the search."
+    }
+
+    fn schema(&self) -> Value {
+        object_schema(
+            json!({
+                "pattern": {"type": "string", "description": "Regular expression to search for."},
+                "path": {"type": "string", "description": "Directory or file to search. Defaults to the working directory."},
+                "include": {"type": "string", "description": "Glob limiting which files are searched, e.g. *.ts."},
+                "literal": {"type": "boolean", "description": "Treat the pattern as a literal string.", "default": false},
+                "caseSensitive": {"type": "boolean", "default": true},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}
+            }),
+            &["pattern"],
+        )
+    }
+
+    fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            let pattern = super::required_param("grep", &input, "pattern")?;
+            let root = match input.get("path").and_then(Value::as_str) {
+                Some(path) => resolve_path(&ctx.cwd, path),
+                None => ctx.cwd.clone(),
+            };
+            if !root.exists() {
+                return Err(Error::tool("grep", format!("{} does not exist", super::display_path(&ctx.workspace_root, &root))));
+            }
+
+            let literal = input.get("literal").and_then(Value::as_bool).unwrap_or(false);
+            let case_sensitive = input.get("caseSensitive").and_then(Value::as_bool).unwrap_or(true);
+            let expression = if literal { regex::escape(&pattern) } else { pattern.clone() };
+            let regex = RegexBuilder::new(&expression)
+                .case_insensitive(!case_sensitive)
+                .build()
+                .map_err(|err| Error::tool("grep", format!("invalid pattern: {err}")))?;
+
+            let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000) as usize;
+            let include = input.get("include").and_then(Value::as_str).map(str::to_string);
+            let include_regex = include
+                .as_deref()
+                .map(|pattern| crate::util::glob::build_matcher(pattern).ok_or(()))
+                .transpose()
+                .map_err(|_| Error::tool("grep", format!("invalid include pattern: {}", include.clone().unwrap_or_default())))?;
+
+            let options = GlobOptions { include_hidden: false, respect_gitignore: true, follow_symlinks: false, max_depth: Some(20) };
+            let mut out = String::new();
+            let mut matches = Vec::new();
+            let mut truncated = false;
+
+            let files: Vec<std::path::PathBuf> = if root.is_file() {
+                vec![root.clone()]
+            } else {
+                WalkBuilder::new(&root)
+                    .hidden(true)
+                    .git_ignore(true)
+                    .require_git(false)
+                    .max_depth(Some(20))
+                    .build()
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+                    .map(|entry| entry.path().to_path_buf())
+                    .filter(|path| include_regex.as_ref().map(|matcher| matcher.is_match(&super::display_path(&root, path))).unwrap_or(true))
+                    .collect()
+            };
+
+            'outer: for path in files {
+                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let display = super::display_path(&root, &path);
+                for (index, line) in text.lines().enumerate() {
+                    if let Some(found) = regex.find(line) {
+                        matches.push(json!({
+                            "file": display,
+                            "line": index + 1,
+                            "column": found.start() + 1,
+                            "text": line.trim(),
+                        }));
+                        out.push_str(&format!("{}:{}:{}\n", display, index + 1, line.trim()));
+                        if matches.len() >= limit {
+                            truncated = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+
+            let _ = options;
+            if matches.is_empty() {
+                out.push_str("No matches\n");
+            }
+            if truncated {
+                out.push_str(&format!("... [stopped at {limit} matches]\n"));
+            }
+
+            Ok(ToolOutput {
+                text: out,
+                attachments: Vec::new(),
+                metadata: json!({"count": matches.len(), "truncated": truncated, "matches": matches}),
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool::ToolContext;
+    use std::fs;
+
+    fn ctx(cwd: &std::path::Path) -> ToolContext {
+        ToolContext {
+            session_id: "ses_1".to_string(),
+            message_id: "msg_1".to_string(),
+            call_id: "call_1".to_string(),
+            agent: crate::agent::builtins().into_iter().next().unwrap(),
+            cwd: cwd.to_path_buf(),
+            workspace_root: cwd.to_path_buf(),
+            bus: crate::bus::Bus::new(8),
+            permissions: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn finds_matches_with_line_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "fn a() {}\nfn target() {}\n").unwrap();
+        let context = ctx(dir.path());
+        let output = GrepTool.execute(&context, json!({"pattern": "target"})).await.unwrap();
+        assert!(output.text.contains("src/lib.rs:2:fn target() {}"));
+        assert_eq!(output.metadata["count"], 1);
+    }
+
+    #[tokio::test]
+    async fn supports_regex_and_case_insensitivity() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "Hello World\n").unwrap();
+        let context = ctx(dir.path());
+        let output = GrepTool.execute(&context, json!({"pattern": "hello", "caseSensitive": false})).await.unwrap();
+        assert_eq!(output.metadata["count"], 1);
+        assert_eq!(GrepTool.execute(&context, json!({"pattern": "hello"})).await.unwrap().metadata["count"], 0);
+    }
+
+    #[tokio::test]
+    async fn include_globs_limit_the_search() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "needle").unwrap();
+        fs::write(dir.path().join("a.md"), "needle").unwrap();
+        let context = ctx(dir.path());
+        let output = GrepTool.execute(&context, json!({"pattern": "needle", "include": "*.rs"})).await.unwrap();
+        assert_eq!(output.metadata["count"], 1);
+        assert!(output.text.contains("a.rs"));
+    }
+
+    #[tokio::test]
+    async fn literal_mode_escapes_regex() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "fn a() {}").unwrap();
+        let context = ctx(dir.path());
+        let output = GrepTool.execute(&context, json!({"pattern": "fn a() {}", "literal": true})).await.unwrap();
+        assert_eq!(output.metadata["count"], 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_patterns_are_tool_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = ctx(dir.path());
+        assert!(GrepTool.execute(&context, json!({"pattern": "["})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn gitignored_files_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".gitignore"), "ignored/\n").unwrap();
+        fs::create_dir_all(dir.path().join("ignored")).unwrap();
+        fs::write(dir.path().join("ignored/junk.txt"), "needle").unwrap();
+        fs::write(dir.path().join("keep.txt"), "needle").unwrap();
+        let context = ctx(dir.path());
+        let output = GrepTool.execute(&context, json!({"pattern": "needle"})).await.unwrap();
+        assert_eq!(output.metadata["count"], 1);
+        assert!(output.text.contains("keep.txt"));
+    }
+}

@@ -1,0 +1,250 @@
+//! Streaming state for one assistant step.
+
+use crate::bus::{kind, Bus};
+use picogent_store::{Part, PartKind, Store, ToolStatus};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Parsed input; empty when the model streamed invalid JSON.
+    pub input: Value,
+    pub raw_input: String,
+}
+
+/// Accumulates text, reasoning and tool-call fragments as they stream, keeping
+/// the durable parts in step. Deltas are published as ephemeral events; the
+/// parts themselves are written once per step and on every tool completion.
+#[derive(Clone)]
+pub struct StreamCollector {
+    pub message_id: String,
+    pub session_id: String,
+    store: Arc<Store>,
+    bus: Bus,
+    text: String,
+    text_part_id: Option<String>,
+    reasoning: String,
+    reasoning_part_id: Option<String>,
+    ordinal: u32,
+    tools: Vec<ToolCall>,
+    deltas: HashMap<usize, String>,
+    last_publish: std::time::Instant,
+}
+
+impl StreamCollector {
+    pub fn new(message_id: String, session_id: String, store: Arc<Store>, bus: Bus) -> Self {
+        StreamCollector {
+            message_id,
+            session_id,
+            store,
+            bus,
+            text: String::new(),
+            text_part_id: None,
+            reasoning: String::new(),
+            reasoning_part_id: None,
+            ordinal: 0,
+            tools: Vec::new(),
+            deltas: HashMap::new(),
+            last_publish: std::time::Instant::now(),
+        }
+    }
+
+    pub fn text_delta(&mut self, text: &str) {
+        self.text.push_str(text);
+        if self.text_part_id.is_none() {
+            self.text_part_id = Some(crate::id::part());
+            let part = self.text_part();
+            self.store.upsert_part(&part).ok();
+            self.publish_part(&part);
+        }
+        self.throttled_publish(kind::TEXT_DELTA, json!({"messageID": self.message_id, "partID": self.text_part_id, "delta": text, "text": self.text}));
+    }
+
+    pub fn reasoning_delta(&mut self, text: &str) {
+        self.reasoning.push_str(text);
+        if self.reasoning_part_id.is_none() {
+            self.reasoning_part_id = Some(crate::id::part());
+            let part = self.reasoning_part();
+            self.store.upsert_part(&part).ok();
+            self.publish_part(&part);
+        }
+        self.throttled_publish(
+            kind::REASONING_DELTA,
+            json!({"messageID": self.message_id, "partID": self.reasoning_part_id, "delta": text, "text": self.reasoning}),
+        );
+    }
+
+    pub fn tool_start(&mut self, index: usize, id: String, name: String) {
+        self.deltas.entry(index).or_default();
+        if self.tools.iter().any(|tool| tool.id == id) {
+            return;
+        }
+        self.tools.push(ToolCall { id, name, input: Value::Null, raw_input: String::new() });
+        // Tool ordinals follow the order they were announced.
+        let part = self.tool_part(&self.tools[self.tools.len() - 1], self.ordinal, ToolStatus::Pending, None, None, None);
+        self.ordinal += 1;
+        self.store.upsert_part(&part).ok();
+        self.publish_part(&part);
+    }
+
+    pub fn tool_delta(&mut self, index: usize, json: &str) {
+        if let Some(existing) = self.tools.get_mut(index) {
+            existing.raw_input.push_str(json);
+        } else {
+            self.deltas.entry(index).or_default().push_str(json);
+        }
+    }
+
+    pub fn tool_end(&mut self, _index: usize) {}
+
+    /// Tool calls in announcement order, with their inputs parsed.
+    pub fn tool_calls(&self) -> Vec<ToolCall> {
+        self.tools
+            .iter()
+            .map(|tool| {
+                let input = serde_json::from_str(&tool.raw_input)
+                    .unwrap_or_else(|_| {
+                        // Some providers stream arguments piecemeal; recover what we can.
+                        let mut raw = tool.raw_input.trim().to_string();
+                        if !raw.starts_with('{') {
+                            raw = format!("{{{}", raw);
+                        }
+                        serde_json::from_str(&raw).unwrap_or(Value::Object(Default::default()))
+                    });
+                ToolCall { input, ..tool.clone() }
+            })
+            .collect()
+    }
+
+    /// Writes the final text and reasoning parts.
+    pub fn flush(&self) {
+        if self.text_part_id.is_some() {
+            let part = self.text_part();
+            self.store.upsert_part(&part).ok();
+            self.publish_part(&part);
+        }
+        if self.reasoning_part_id.is_some() {
+            let part = self.reasoning_part();
+            self.store.upsert_part(&part).ok();
+            self.publish_part(&part);
+        }
+    }
+
+    fn text_part(&self) -> Part {
+        Part {
+            id: self.text_part_id.clone().unwrap_or_else(crate::id::part),
+            message_id: self.message_id.clone(),
+            session_id: self.session_id.clone(),
+            ordinal: 0,
+            kind: PartKind::Text,
+            text: Some(self.text.clone()),
+            tool_call_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            tool_error: None,
+            tool_status: None,
+            tool_metadata: None,
+            created_at: picogent_store::store::now_ms(),
+            completed_at: Some(picogent_store::store::now_ms()),
+        }
+    }
+
+    fn reasoning_part(&self) -> Part {
+        Part {
+            id: self.reasoning_part_id.clone().unwrap_or_else(crate::id::part),
+            message_id: self.message_id.clone(),
+            session_id: self.session_id.clone(),
+            ordinal: 1,
+            kind: PartKind::Reasoning,
+            text: Some(self.reasoning.clone()),
+            tool_call_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            tool_error: None,
+            tool_status: None,
+            tool_metadata: None,
+            created_at: picogent_store::store::now_ms(),
+            completed_at: None,
+        }
+    }
+
+    pub fn tool_part(
+        &self,
+        call: &ToolCall,
+        ordinal: u32,
+        status: ToolStatus,
+        output: Option<String>,
+        error: Option<String>,
+        metadata: Option<Value>,
+    ) -> Part {
+        let now = picogent_store::store::now_ms();
+        Part {
+            id: format!("prt_{}", crate::id::bare(&call.id)),
+            message_id: self.message_id.clone(),
+            session_id: self.session_id.clone(),
+            ordinal: 2 + ordinal,
+            kind: PartKind::Tool,
+            text: None,
+            tool_call_id: Some(call.id.clone()),
+            tool_name: Some(call.name.clone()),
+            tool_input: if call.raw_input.is_empty() { None } else { Some(call.raw_input.clone()) },
+            tool_output: output,
+            tool_error: error,
+            tool_status: Some(status),
+            tool_metadata: metadata,
+            created_at: now,
+            completed_at: Some(now),
+        }
+    }
+
+    fn throttled_publish(&mut self, event: &str, data: Value) {
+        if self.last_publish.elapsed() < std::time::Duration::from_millis(40) {
+            return;
+        }
+        self.last_publish = std::time::Instant::now();
+        self.bus.publish(event, Some(&self.session_id), data);
+    }
+
+    /// Announces that a tool is running, before any output exists.
+    pub fn tool_started(&self, call: &ToolCall, ordinal: u32) {
+        self.bus.publish(
+            kind::TOOL_CALLED,
+            Some(&self.session_id),
+            json!({
+                "messageID": self.message_id,
+                "id": call.id,
+                "name": call.name,
+                "input": call.input,
+                "state": "running",
+            }),
+        );
+        let part = self.tool_part(call, ordinal, ToolStatus::Running, None, None, None);
+        self.store.upsert_part(&part).ok();
+        self.publish_part(&part);
+    }
+
+    /// Persists the final tool part and publishes the update.
+    pub fn finish_tool(
+        &self,
+        call: &ToolCall,
+        ordinal: u32,
+        status: ToolStatus,
+        output: Option<String>,
+        error: Option<String>,
+        metadata: Option<Value>,
+    ) -> crate::Result<()> {
+        let part = self.tool_part(call, ordinal, status, output, error, metadata);
+        self.store.upsert_part(&part)?;
+        self.publish_part(&part);
+        Ok(())
+    }
+
+    fn publish_part(&self, part: &Part) {
+        self.bus.publish(kind::MESSAGE_PART_UPDATED, Some(&self.session_id), part);
+    }
+}

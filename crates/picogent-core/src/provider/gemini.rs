@@ -1,0 +1,399 @@
+//! Google Gemini dialect (`generateContent` / `streamGenerateContent`).
+
+use crate::error::Result;
+use crate::provider::{
+    build_request, error_from_status, sse_events, ChatRequest, FinishReason, ProviderStream, StreamEvent, SseEvent,
+    ToolChoice, Usage, WireContent, WireMessage,
+};
+use futures_util::stream::Stream;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+pub const BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+
+pub struct Request {
+    pub client: reqwest::Client,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub headers: HashMap<String, String>,
+    pub timeout: std::time::Duration,
+}
+
+impl Request {
+    pub fn url(&self, model: &str) -> String {
+        format!("{}/models/{}:streamGenerateContent?alt=sse", self.base_url.trim_end_matches('/'), model)
+    }
+
+    pub fn body(&self, request: &ChatRequest) -> Value {
+        let mut body = Map::new();
+
+        if !request.system.is_empty() {
+            let parts: Vec<Value> = request
+                .system
+                .iter()
+                .map(|block| json!({"text": block.text}))
+                .collect();
+            body.insert("systemInstruction".into(), json!({"parts": parts}));
+        }
+
+        let contents: Vec<Value> = request
+            .messages
+            .iter()
+            .filter_map(|message| contents_entry(message))
+            .collect();
+        body.insert("contents".into(), Value::Array(contents));
+
+        if !request.tools.is_empty() {
+            let declarations: Vec<Value> = request
+                .tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.schema,
+                    })
+                })
+                .collect();
+            body.insert("tools".into(), json!([{"functionDeclarations": declarations}]));
+            let mode = match request.tool_choice {
+                ToolChoice::None => "NONE",
+                ToolChoice::Required => "ANY",
+                ToolChoice::Tool(_) => "ANY",
+                ToolChoice::Auto => "AUTO",
+            };
+            body.insert("toolConfig".into(), json!({"functionCallingConfig": {"mode": mode}}));
+        }
+
+        let mut config = Map::new();
+        config.insert("maxOutputTokens".into(), json!(request.max_tokens.max(1024)));
+        if let Some(temperature) = request.temperature {
+            config.insert("temperature".into(), json!(temperature));
+        }
+        if let Some(top_p) = request.top_p {
+            config.insert("topP".into(), json!(top_p));
+        }
+        if let Some(reasoning) = &request.reasoning {
+            use crate::provider::ReasoningOptions;
+            let budget = match reasoning {
+                ReasoningOptions::BudgetTokens(budget) => *budget,
+                ReasoningOptions::Effort(effort) => match effort.as_str() {
+                    "low" => 1024,
+                    "high" | "max" => 16384,
+                    _ => 4096,
+                },
+                ReasoningOptions::Toggle(true) => 4096,
+                ReasoningOptions::Toggle(false) => 0,
+            };
+            if budget > 0 {
+                config.insert(
+                    "thinkingConfig".into(),
+                    json!({"thinkingBudget": budget, "includeThoughts": true}),
+                );
+            }
+        }
+        body.insert("generationConfig".into(), Value::Object(config));
+
+        for (key, value) in &request.extra_body {
+            body.insert(key.clone(), value.clone());
+        }
+        Value::Object(body)
+    }
+
+    pub async fn stream(&self, request: &ChatRequest) -> Result<ProviderStream> {
+        let url = self.url(&request.model);
+        let mut builder = build_request(
+            &self.client,
+            &url,
+            &self.headers,
+            &self.body(request),
+            request.session_id.as_deref(),
+        )?;
+        if let Some(key) = &self.api_key {
+            builder = builder.header("x-goog-api-key", key);
+        }
+        let response = builder.timeout(self.timeout).send().await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(error_from_status(status, &body));
+        }
+        Ok(Translator::new(sse_events(response)).boxed())
+    }
+}
+
+fn contents_entry(message: &WireMessage) -> Option<Value> {
+    let role = match message.role {
+        crate::provider::Role::User => "user",
+        crate::provider::Role::Assistant => "model",
+    };
+    let mut parts = Vec::new();
+    for content in &message.content {
+        match content {
+            WireContent::Text(text) => parts.push(json!({"text": text})),
+            WireContent::Image { media_type, data } => {
+                parts.push(json!({"inlineData": {"mimeType": media_type, "data": data}}));
+            }
+            WireContent::ToolUse { id: _, name, input } => {
+                parts.push(json!({"functionCall": {"name": name, "args": input}}));
+            }
+            WireContent::ToolResult { tool_use_id: _, content, is_error } => {
+                // Gemini function responses carry a structured response object.
+                let response = if *is_error {
+                    json!({"error": content})
+                } else {
+                    json!({"result": content})
+                };
+                parts.push(json!({"functionResponse": {"response": response}}));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let tool_name = message
+        .content
+        .iter()
+        .find_map(|content| match content {
+            WireContent::ToolUse { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut entry = Map::new();
+    entry.insert("role".into(), json!(role));
+    entry.insert("parts".into(), Value::Array(parts));
+    if !tool_name.is_empty() {
+        entry.insert("toolName".into(), json!(tool_name));
+    }
+    Some(Value::Object(entry))
+}
+
+pub fn map_finish(reason: &str) -> FinishReason {
+    match reason {
+        "STOP" => FinishReason::Stop,
+        "MAX_TOKENS" => FinishReason::Length,
+        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => FinishReason::ContentFilter,
+        "MALFORMED_FUNCTION_CALL" => FinishReason::Error,
+        _ => FinishReason::Other,
+    }
+}
+
+pub struct Translator<S> {
+    inner: S,
+    pending: Vec<Result<StreamEvent>>,
+    usage: Option<Usage>,
+    finish: Option<FinishReason>,
+    started: bool,
+    active_calls: HashMap<String, usize>,
+    next_index: usize,
+    done: bool,
+}
+
+impl<S> Translator<S> {
+    pub fn new(inner: S) -> Self {
+        Translator {
+            inner,
+            pending: Vec::new(),
+            usage: None,
+            finish: None,
+            started: false,
+            active_calls: HashMap::new(),
+            next_index: 0,
+            done: false,
+        }
+    }
+
+    fn translate(&mut self, event: Result<SseEvent>) {
+        let event = match event {
+            Ok(event) => event,
+            Err(err) => {
+                self.pending.push(Err(err));
+                return;
+            }
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&event.data) else { return };
+
+        if let Some(error) = value.get("error") {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| "gemini stream error".to_string());
+            self.pending.push(Err(crate::Error::provider("google", message)));
+            return;
+        }
+
+        if let Some(usage) = value.get("usageMetadata").and_then(gemini_usage) {
+            self.usage = Some(usage);
+        }
+
+        for candidate in value.get("candidates").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+                if !reason.is_empty() {
+                    self.finish = Some(map_finish(reason));
+                }
+            }
+            for part in candidate
+                .pointer("/content/parts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if !self.started {
+                    self.started = true;
+                    self.pending.push(Ok(StreamEvent::StepStart));
+                }
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    let thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
+                    if thought {
+                        self.pending.push(Ok(StreamEvent::ReasoningDelta(text.to_string())));
+                    } else {
+                        self.pending.push(Ok(StreamEvent::TextDelta(text.to_string())));
+                    }
+                }
+                if let Some(call) = part.get("functionCall") {
+                    let name = call.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let args = call.get("args").cloned().unwrap_or(Value::Null);
+                    let key = format!("{name}:{}", serde_json::to_string(&args).unwrap_or_default());
+                    let index = match self.active_calls.get(&key) {
+                        Some(index) => *index,
+                        None => {
+                            let index = self.next_index;
+                            self.next_index += 1;
+                            self.active_calls.insert(key, index);
+                            self.pending.push(Ok(StreamEvent::ToolCallStart {
+                                index,
+                                id: format!("gemini_{index}"),
+                                name,
+                            }));
+                            index
+                        }
+                    };
+                    let json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+                    self.pending.push(Ok(StreamEvent::ToolCallDelta { index, json }));
+                    self.pending.push(Ok(StreamEvent::ToolCallEnd { index }));
+                }
+            }
+        }
+        if self.finish.is_some() {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        self.pending.push(Ok(StreamEvent::StepFinish { usage: self.usage, finish: self.finish }));
+    }
+}
+
+impl<S> Stream for Translator<S>
+where
+    S: Stream<Item = Result<SseEvent>> + Unpin + Send,
+{
+    type Item = Result<StreamEvent>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            if !self.pending.is_empty() {
+                return Poll::Ready(Some(self.pending.remove(0)));
+            }
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(event)) => self.translate(event),
+                Poll::Ready(None) => {
+                    self.flush();
+                    if self.pending.is_empty() {
+                        return Poll::Ready(None);
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+pub fn gemini_usage(value: &Value) -> Option<Usage> {
+    Some(Usage {
+        input: value.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0),
+        output: value.get("candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0),
+        reasoning: value.get("thoughtsTokenCount").and_then(Value::as_u64).unwrap_or(0),
+        cache_read: value.get("cachedContentTokenCount").and_then(Value::as_u64).unwrap_or(0),
+        cache_write: 0,
+    })
+}
+
+use futures_util::StreamExt;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::parse_fixture;
+
+    fn events(fixture: &str) -> Vec<Result<StreamEvent>> {
+        let translator =
+            Translator::new(futures_util::stream::iter(parse_fixture(fixture).into_iter().map(Ok)));
+        crate::provider::drain_translator(translator)
+    }
+
+    fn ok(event: Result<StreamEvent>) -> StreamEvent {
+        event.expect("stream event")
+    }
+
+    #[test]
+    fn translates_text_and_usage() {
+        let fixture = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":1}}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" there\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":3}}\n\n",
+        );
+        let events: Vec<StreamEvent> = events(fixture).into_iter().map(ok).collect();
+        assert_eq!(events[0], StreamEvent::StepStart);
+        assert_eq!(events[1], StreamEvent::TextDelta("Hi".into()));
+        assert_eq!(events[2], StreamEvent::TextDelta(" there".into()));
+        match events.last().unwrap() {
+            StreamEvent::StepFinish { usage, finish } => {
+                assert_eq!(usage.map(|u| u.input), Some(7));
+                assert_eq!(usage.map(|u| u.output), Some(3));
+                assert_eq!(*finish, Some(FinishReason::Stop));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn translates_function_calls() {
+        let fixture = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"a.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+        );
+        let events: Vec<StreamEvent> = events(fixture)
+            .into_iter()
+            .map(ok)
+            .filter(|event| !matches!(event, StreamEvent::StepStart))
+            .collect();
+        assert_eq!(
+            events[0],
+            StreamEvent::ToolCallStart { index: 0, id: "gemini_0".into(), name: "read".into() }
+        );
+        assert_eq!(events[1], StreamEvent::ToolCallDelta { index: 0, json: "{\"path\":\"a.rs\"}".into() });
+        assert_eq!(events[2], StreamEvent::ToolCallEnd { index: 0 });
+    }
+
+    #[test]
+    fn translates_thoughts_as_reasoning() {
+        let fixture = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"considering\",\"thought\":true}]}}]}\n\n",
+        );
+        let events: Vec<StreamEvent> = events(fixture).into_iter().map(ok).collect();
+        assert_eq!(events[1], StreamEvent::ReasoningDelta("considering".into()));
+    }
+
+    #[test]
+    fn maps_finish_reasons() {
+        assert_eq!(map_finish("STOP"), FinishReason::Stop);
+        assert_eq!(map_finish("MAX_TOKENS"), FinishReason::Length);
+        assert_eq!(map_finish("SAFETY"), FinishReason::ContentFilter);
+    }
+}

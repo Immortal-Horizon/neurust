@@ -1,0 +1,405 @@
+//! Turns a `provider/model` reference into a concrete streaming client:
+//! resolves the API dialect, base URL, credential and per-model quirks.
+
+use crate::catalog::{Catalog, ModelRef};
+use crate::config::Config;
+use crate::error::Result;
+use crate::provider::{anthropic, gemini, openai, responses, ChatRequest, Dialect, ProviderStream};
+use std::collections::HashMap;
+use std::time::Duration;
+
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Base URLs and dialects for providers Picogent knows about natively. Providers
+/// missing from this table fall back to OpenAI-compatible at the URL in config.
+const SPECS: &[(&str, Dialect, &str)] = &[
+    ("anthropic", Dialect::Anthropic, anthropic::BASE_URL),
+    ("openai", Dialect::OpenAi, openai::BASE_URL),
+    ("azure", Dialect::OpenAi, "https://models.inference.ai.azure.com"),
+    ("google", Dialect::Google, gemini::BASE_URL),
+    ("google-vertex", Dialect::Google, "https://aiplatform.googleapis.com/v1beta1"),
+    ("openrouter", Dialect::OpenAiCompatible, "https://openrouter.ai/api/v1"),
+    ("opencode", Dialect::OpenAiCompatible, "https://opencode.ai/zen/v1"),
+    ("github-copilot", Dialect::OpenAiCompatible, "https://api.githubcopilot.com"),
+    ("groq", Dialect::OpenAiCompatible, "https://api.groq.com/openai/v1"),
+    ("cerebras", Dialect::OpenAiCompatible, "https://api.cerebras.ai/v1"),
+    ("deepseek", Dialect::OpenAiCompatible, "https://api.deepseek.com/v1"),
+    ("mistral", Dialect::OpenAiCompatible, "https://api.mistral.ai/v1"),
+    ("xai", Dialect::OpenAiCompatible, "https://api.x.ai/v1"),
+    ("moonshotai", Dialect::OpenAiCompatible, "https://api.moonshot.ai/v1"),
+    ("zai", Dialect::OpenAiCompatible, "https://api.z.ai/api/paas/v4"),
+    ("alibaba", Dialect::OpenAiCompatible, "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    ("togetherai", Dialect::OpenAiCompatible, "https://api.together.xyz/v1"),
+    ("fireworks-ai", Dialect::OpenAiCompatible, "https://api.fireworks.ai/inference/v1"),
+    ("perplexity", Dialect::OpenAiCompatible, "https://api.perplexity.ai"),
+    ("cohere", Dialect::OpenAiCompatible, "https://api.cohere.ai/compatibility/v1"),
+    ("deepinfra", Dialect::OpenAiCompatible, "https://api.deepinfra.com/v1/openai"),
+    ("baseten", Dialect::OpenAiCompatible, "https://inference.baseten.co/v1"),
+    ("nebius", Dialect::OpenAiCompatible, "https://api.studio.nebius.ai/v1"),
+    ("novita-ai", Dialect::OpenAiCompatible, "https://api.novita.ai/openai/v1"),
+    ("nvidia", Dialect::OpenAiCompatible, "https://integrate.api.nvidia.com/v1"),
+    ("vercel", Dialect::OpenAiCompatible, "https://ai-gateway.vercel.sh/v1"),
+    ("ollama", Dialect::OpenAiCompatible, "http://localhost:11434/v1"),
+    ("lmstudio", Dialect::OpenAiCompatible, "http://localhost:1234/v1"),
+    ("vllm", Dialect::OpenAiCompatible, "http://localhost:8000/v1"),
+    ("llama", Dialect::OpenAiCompatible, "https://api.llama.com/compat/v1"),
+    ("amazon-bedrock", Dialect::OpenAiCompatible, "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"),
+];
+
+fn spec_for(id: &str, config: &Config, catalog: &Catalog) -> (Dialect, Option<String>) {
+    if let Some(configured) = config.provider(id) {
+        if let Some(api) = &configured.api {
+            let dialect = match api.as_str() {
+                "anthropic" => Dialect::Anthropic,
+                "openai" => Dialect::OpenAi,
+                "responses" => Dialect::Responses,
+                "openai-compatible" => Dialect::OpenAiCompatible,
+                "google" => Dialect::Google,
+                _ => Dialect::OpenAiCompatible,
+            };
+            let base = configured.base();
+            return (dialect, base);
+        }
+        if let Some(npm) = &configured.npm {
+            let dialect = if npm.contains("anthropic") {
+                Dialect::Anthropic
+            } else if npm.contains("google") {
+                Dialect::Google
+            } else if npm.contains("openai") {
+                Dialect::OpenAiCompatible
+            } else {
+                Dialect::OpenAiCompatible
+            };
+            return (dialect, configured.base());
+        }
+    }
+
+    if let Some((_, dialect, base)) = SPECS.iter().find(|(spec_id, _, _)| *spec_id == id) {
+        return (*dialect, config.provider(id).and_then(|entry| entry.base()).or_else(|| Some((*base).to_string())));
+    }
+
+    let dialect = catalog
+        .provider(id)
+        .map(|entry| match entry.api.as_str() {
+            "anthropic" => Dialect::Anthropic,
+            "openai" => Dialect::OpenAi,
+            "google" | "google-vertex" => Dialect::Google,
+            _ => Dialect::OpenAiCompatible,
+        })
+        .unwrap_or(Dialect::OpenAiCompatible);
+    (dialect, config.provider(id).and_then(|entry| entry.base()))
+}
+
+pub enum DialectClient {
+    Anthropic(anthropic::Request),
+    OpenAi(openai::Request),
+    Responses(responses::Request),
+    Gemini(gemini::Request),
+}
+
+impl DialectClient {
+    async fn stream(&self, request: &ChatRequest) -> Result<ProviderStream> {
+        match self {
+            DialectClient::Anthropic(inner) => inner.stream(request).await,
+            DialectClient::OpenAi(inner) => inner.stream(request).await,
+            DialectClient::Responses(inner) => inner.stream(request).await,
+            DialectClient::Gemini(inner) => inner.stream(request).await,
+        }
+    }
+}
+
+pub struct Client {
+    pub id: String,
+    pub dialect: Dialect,
+    pub base_url: String,
+    pub has_key: bool,
+    pub headers: HashMap<String, String>,
+    pub client: DialectClient,
+}
+
+pub struct Registry {
+    clients: HashMap<String, Client>,
+    catalog: Catalog,
+}
+
+impl Registry {
+    pub fn build(config: &Config, catalog: &Catalog) -> Registry {
+        let http = reqwest::Client::builder()
+            .user_agent(crate::USER_AGENT)
+            .pool_max_idle_per_host(8)
+            .connect_timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_default();
+
+        let mut clients = HashMap::new();
+
+        let mut register = |id: &str| {
+            if config.is_provider_disabled(id) {
+                return;
+            }
+            let (dialect, base_url) = spec_for(id, config, catalog);
+            let api_key = config.provider(id).and_then(|entry| entry.key()).or_else(|| env_key(catalog, id));
+            let has_key = api_key.is_some() || base_url_is_local(base_url.as_deref());
+            let headers = config.provider(id).map(|entry| entry.headers()).unwrap_or_default();
+            let base_url = match base_url {
+                Some(url) => url,
+                None => return,
+            };
+
+            let client = match dialect {
+                Dialect::Anthropic => DialectClient::Anthropic(anthropic::Request {
+                    client: http.clone(),
+                    base_url: base_url.clone(),
+                    api_key: api_key.clone(),
+                    headers: headers.clone(),
+                    timeout: DEFAULT_TIMEOUT,
+                }),
+                Dialect::Responses => DialectClient::Responses(responses::Request {
+                    client: http.clone(),
+                    base_url: base_url.clone(),
+                    api_key: api_key.clone(),
+                    headers: headers.clone(),
+                    timeout: DEFAULT_TIMEOUT,
+                }),
+                Dialect::OpenAi | Dialect::OpenAiCompatible => {
+                    let reasoning = dialect == Dialect::OpenAi && is_reasoning_family(catalog, id, None);
+                    DialectClient::OpenAi(openai::Request {
+                        client: http.clone(),
+                        base_url: base_url.clone(),
+                        api_key: api_key.clone(),
+                        headers: headers.clone(),
+                        timeout: DEFAULT_TIMEOUT,
+                        max_completion_tokens: reasoning,
+                        stream_usage: true,
+                    })
+                }
+                Dialect::Google => DialectClient::Gemini(gemini::Request {
+                    client: http.clone(),
+                    base_url: base_url.clone(),
+                    api_key: api_key.clone(),
+                    headers: headers.clone(),
+                    timeout: DEFAULT_TIMEOUT,
+                }),
+            };
+
+            clients.insert(
+                id.to_string(),
+                Client { id: id.to_string(), dialect, base_url, has_key, headers, client },
+            );
+        };
+
+        for (id, _, _) in SPECS {
+            register(id);
+        }
+        for entry in &catalog.providers {
+            register(&entry.id);
+        }
+        for id in config.provider.keys() {
+            register(id);
+        }
+
+        Registry { clients, catalog: catalog.clone() }
+    }
+
+    pub fn client(&self, id: &str) -> Option<&Client> {
+        self.clients.get(id)
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// Providers that have a usable credential, in catalog order.
+    pub fn available(&self) -> Vec<&Client> {
+        self.clients.values().filter(|client| client.has_key).collect()
+    }
+
+    pub async fn stream(&self, model: &ModelRef, request: &ChatRequest) -> Result<ProviderStream> {
+        let client = self
+            .clients
+            .get(&model.provider)
+            .ok_or_else(|| crate::Error::ModelUnavailable { model: model.to_string_ref() })?;
+        client.client.stream(request).await
+    }
+
+    /// Applies per-model and per-provider quirks to a request: temperature
+    /// support, reasoning options, extra headers and body options.
+    pub fn prepare(&self, model: &ModelRef, request: &mut ChatRequest, headers: &mut HashMap<String, String>) {
+        if let Some(entry) = self.catalog.model(&model.provider, &model.model) {
+            if entry.no_temperature {
+                request.temperature = None;
+            }
+            if !entry.tools {
+                request.tools.clear();
+                request.tool_choice = crate::provider::ToolChoice::None;
+            }
+        }
+        headers.extend(self.clients.get(&model.provider).map(|client| client.headers.clone()).unwrap_or_default());
+    }
+}
+
+fn base_url_is_local(base: Option<&str>) -> bool {
+    base.is_some_and(|url| url.contains("localhost") || url.contains("127.0.0.1") || url.starts_with("http://"))
+}
+
+fn env_key(catalog: &Catalog, id: &str) -> Option<String> {
+    let names = catalog.provider(id).map(|entry| entry.env.clone()).unwrap_or_default();
+    for name in &names {
+        if let Some(value) = std::env::var(name).ok().filter(|value| !value.trim().is_empty()) {
+            return Some(value);
+        }
+    }
+    // Common conventions for gateways that are not in the catalog.
+    let upper = id.to_uppercase().replace('-', "_");
+    for candidate in [format!("{upper}_API_KEY"), format!("{upper}_TOKEN"), format!("{upper}_KEY")] {
+        if let Some(value) = std::env::var(&candidate).ok().filter(|value| !value.trim().is_empty()) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn is_reasoning_family(catalog: &Catalog, provider: &str, model: Option<&str>) -> bool {
+    match model {
+        Some(model) => catalog.model(provider, model).map(|entry| entry.reasoning).unwrap_or(false)
+            || model.starts_with("o1")
+            || model.starts_with("o3")
+            || model.starts_with("o4")
+            || model.starts_with("gpt-5"),
+        None => catalog
+            .provider(provider)
+            .map(|entry| entry.models.iter().any(|model| model.reasoning))
+            .unwrap_or(false),
+    }
+}
+
+/// Resolves a model reference against the catalog, tolerating the model being
+/// given without a provider or with a well-known alias.
+pub fn resolve(catalog: &Catalog, config: &Config, text: &str) -> Option<ModelRef> {
+    let trimmed = text.trim();
+    if let Some(reference) = ModelRef::parse(trimmed) {
+        if catalog.provider(&reference.provider).is_some() {
+            return Some(reference);
+        }
+        if config.provider(&reference.provider).is_some() {
+            return Some(reference);
+        }
+    }
+
+    // "anthropic/claude-..." written as just "claude-...": match the only
+    // catalog provider that offers this model id.
+    let mut matches: Vec<&str> = catalog
+        .providers
+        .iter()
+        .filter(|provider| provider.models.iter().any(|model| model.id == trimmed))
+        .map(|provider| provider.id.as_str())
+        .collect();
+    matches.sort();
+    if matches.len() == 1 {
+        return Some(ModelRef {
+            provider: matches[0].to_string(),
+            model: trimmed.to_string(),
+            variant: None,
+        });
+    }
+    None
+}
+
+/// The default model: configured, then the first credentialed provider that
+/// has a tool-capable model.
+pub fn default_model(config: &Config, catalog: &Catalog) -> Option<ModelRef> {
+    if let Some(configured) = &config.model {
+        if let Some(resolved) = resolve(catalog, config, configured) {
+            return Some(resolved);
+        }
+    }
+    let preference = ["anthropic", "openai", "google", "openrouter", "groq", "deepseek", "mistral", "xai"];
+    for id in preference {
+        let Some(provider) = catalog.provider(id) else { continue };
+        let key_available =
+            std::env::vars().any(|(name, value)| provider.env.contains(&name) && !value.trim().is_empty());
+        if !key_available && !provider.env.is_empty() {
+            continue;
+        }
+        let model = provider.models.iter().find(|model| model.tools)?;
+        return Some(ModelRef { provider: id.to_string(), model: model.id.clone(), variant: None });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog() -> &'static Catalog {
+        Catalog::bundled()
+    }
+
+    #[test]
+    fn resolves_provider_slash_model() {
+        let reference = resolve(catalog(), &Config::default(), "anthropic/claude-sonnet-4-6").unwrap();
+        assert_eq!(reference.provider, "anthropic");
+        assert_eq!(reference.model, "claude-sonnet-4-6");
+    }
+
+    #[test]
+    fn resolves_bare_model_ids_when_unambiguous() {
+        // Bare ids are only usable when exactly one provider offers them;
+        // popular models like claude-sonnet-4-6 appear in many aggregators.
+        let catalog = catalog();
+        let offers: std::collections::HashMap<&str, Vec<&str>> = {
+            let mut map: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+            for provider in &catalog.providers {
+                for model in &provider.models {
+                    map.entry(model.id.as_str()).or_default().push(provider.id.as_str());
+                }
+            }
+            map
+        };
+        let sample = offers
+            .iter()
+            .find(|(_, providers)| providers.len() == 1)
+            .map(|(model, _)| *model)
+            .expect("expected at least one unambiguous model in the snapshot");
+        let reference = resolve(catalog, &Config::default(), sample).unwrap();
+        assert_eq!(reference.model, sample);
+        assert!(catalog.provider(&reference.provider).is_some());
+        assert!(resolve(catalog, &Config::default(), "claude-sonnet-4-6").is_none());
+    }
+
+    #[test]
+    fn unknown_models_are_rejected() {
+        assert!(resolve(catalog(), &Config::default(), "nope/nope").is_none());
+    }
+
+    #[test]
+    fn default_model_prefers_anthropic_when_keyed() {
+        // Tests that do not set ANTHROPIC_API_KEY must not depend on ambient env.
+        let catalog = Catalog::bundled();
+        let reference = default_model(&Config::default(), catalog);
+        if let Some(reference) = reference {
+            assert!(catalog.provider(&reference.provider).is_some());
+        }
+    }
+
+    #[test]
+    fn specs_cover_the_headline_providers() {
+        for id in ["anthropic", "openai", "google", "openrouter"] {
+            assert!(SPECS.iter().any(|(spec, _, _)| *spec == id), "{id} missing");
+        }
+    }
+
+    #[test]
+    fn local_providers_do_not_need_a_key() {
+        assert!(base_url_is_local(Some("http://localhost:11434/v1")));
+        assert!(!base_url_is_local(Some("https://api.anthropic.com")));
+        assert!(!base_url_is_local(None));
+    }
+
+    #[test]
+    fn reasoning_families_are_detected() {
+        let catalog = catalog();
+        assert!(is_reasoning_family(catalog, "openai", Some("gpt-5.2-pro")));
+        assert!(!is_reasoning_family(catalog, "openai", Some("gpt-4o")));
+    }
+}

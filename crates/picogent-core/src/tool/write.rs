@@ -1,0 +1,145 @@
+//! `write` — create or overwrite a file.
+
+use super::{object_schema, resolve_path, Tool, ToolContext, ToolOutput};
+use crate::error::{Error, Result};
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+pub struct WriteTool;
+
+impl Tool for WriteTool {
+    fn name(&self) -> &'static str {
+        "write"
+    }
+
+    fn description(&self) -> &'static str {
+        "Create a new file or overwrite an existing one. Parent directories are created automatically."
+    }
+
+    fn guidance(&self) -> &'static str {
+        "Create or overwrite a file. Prefer `edit` for changing part of an existing file."
+    }
+
+    fn schema(&self) -> Value {
+        object_schema(
+            json!({
+                "path": {"type": "string", "description": "Absolute path, or a path relative to the working directory."},
+                "content": {"type": "string", "description": "Full file content."}
+            }),
+            &["path", "content"],
+        )
+    }
+
+    fn permission_resources(&self, input: &Value) -> Vec<String> {
+        input.get("path").and_then(Value::as_str).map(|path| vec![path.to_string()]).unwrap_or_default()
+    }
+
+    fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            let path = super::required_param("write", &input, "path")?;
+            let content = super::required_param("write", &input, "content")?;
+            let resolved = resolve_path(&ctx.cwd, &path);
+            let existed = resolved.exists();
+            let before = if existed {
+                std::fs::read_to_string(&resolved).unwrap_or_default()
+            } else {
+                String::new()
+            };
+
+            if let Some(parent) = resolved.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| {
+                    Error::tool("write", format!("{}: {err}", super::display_path(&ctx.workspace_root, parent)))
+                })?;
+            }
+            std::fs::write(&resolved, content.as_bytes())
+                .map_err(|err| Error::tool("write", format!("{}: {err}", super::display_path(&ctx.workspace_root, &resolved))))?;
+
+            Ok(ToolOutput {
+                text: format!(
+                    "{} {} ({} bytes)",
+                    if existed { "Updated" } else { "Created" },
+                    super::display_path(&ctx.workspace_root, &resolved),
+                    content.len()
+                ),
+                attachments: Vec::new(),
+                metadata: json!({
+                    "path": super::display_path(&ctx.workspace_root, &resolved),
+                    "absolutePath": resolved.to_string_lossy(),
+                    "exists": existed,
+                    "added": content.lines().count(),
+                    "removed": before.lines().count(),
+                    "before": before,
+                    "after": content,
+                }),
+            })
+        })
+    }
+}
+
+pub fn parent_directories(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut current = path.parent().map(Path::to_path_buf);
+    while let Some(dir) = current {
+        out.push(dir.clone());
+        current = dir.parent().map(Path::to_path_buf);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool::ToolContext;
+    use std::fs;
+
+    fn ctx(cwd: &Path) -> ToolContext {
+        ToolContext {
+            session_id: "ses_1".to_string(),
+            message_id: "msg_1".to_string(),
+            call_id: "call_1".to_string(),
+            agent: crate::agent::builtins().into_iter().next().unwrap(),
+            cwd: cwd.to_path_buf(),
+            workspace_root: cwd.to_path_buf(),
+            bus: crate::bus::Bus::new(8),
+            permissions: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn creates_files_and_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = ctx(dir.path());
+        let output = WriteTool
+            .execute(&context, json!({"path": "src/app/main.rs", "content": "fn main() {}"}))
+            .await
+            .unwrap();
+        assert!(output.text.contains("Created"));
+        assert_eq!(fs::read_to_string(dir.path().join("src/app/main.rs")).unwrap(), "fn main() {}");
+        assert_eq!(output.metadata["added"], 1);
+        assert_eq!(output.metadata["removed"], 0);
+    }
+
+    #[tokio::test]
+    async fn overwrites_are_reported_as_updates_with_a_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "old").unwrap();
+        let context = ctx(dir.path());
+        let output = WriteTool
+            .execute(&context, json!({"path": "a.txt", "content": "new\nlines"}))
+            .await
+            .unwrap();
+        assert!(output.text.contains("Updated"));
+        assert_eq!(output.metadata["before"], "old");
+        assert_eq!(output.metadata["after"], "new\nlines");
+        assert_eq!(output.metadata["exists"], true);
+    }
+
+    #[test]
+    fn parent_directories_walk_up() {
+        let path = Path::new("/a/b/c/file.rs");
+        let parents = parent_directories(path);
+        assert_eq!(parents[0], PathBuf::from("/a/b/c"));
+        assert_eq!(*parents.last().unwrap(), PathBuf::from("/"));
+    }
+}

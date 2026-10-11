@@ -1,0 +1,459 @@
+//! OpenAI Responses dialect. Select it with `provider.openai.api = "responses"`.
+
+use crate::error::Result;
+use crate::provider::{
+    build_request, error_from_status, sse_events, ChatRequest, FinishReason, ProviderStream, Role, StreamEvent,
+    SseEvent, ToolChoice, Usage, WireContent, WireMessage,
+};
+use futures_util::stream::Stream;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+pub struct Request {
+    pub client: reqwest::Client,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub headers: HashMap<String, String>,
+    pub timeout: std::time::Duration,
+}
+
+impl Request {
+    pub fn url(&self) -> String {
+        format!("{}/responses", self.base_url.trim_end_matches('/'))
+    }
+
+    pub fn body(&self, request: &ChatRequest) -> Value {
+        let mut body = Map::new();
+        body.insert("model".into(), json!(request.model));
+        body.insert("stream".into(), json!(true));
+
+        let instructions: String = request
+            .system
+            .iter()
+            .map(|block| block.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !instructions.is_empty() {
+            body.insert("instructions".into(), json!(instructions));
+        }
+
+        let mut input: Vec<Value> = Vec::new();
+        for message in &request.messages {
+            for (kind, payload) in input_items(message) {
+                let mut item = Map::new();
+                item.insert("type".into(), json!(kind));
+                for (key, value) in payload {
+                    item.insert(key, value);
+                }
+                input.push(Value::Object(item));
+            }
+        }
+        body.insert("input".into(), Value::Array(input));
+
+        if !request.tools.is_empty() {
+            let tools: Vec<Value> = request
+                .tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "type": "function",
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.schema,
+                    })
+                })
+                .collect();
+            body.insert("tools".into(), Value::Array(tools));
+            body.insert("tool_choice".into(), tool_choice(&request.tool_choice));
+        }
+
+        body.insert("max_output_tokens".into(), json!(request.max_tokens.max(1024)));
+        if let Some(temperature) = request.temperature {
+            body.insert("temperature".into(), json!(temperature));
+        }
+        if let Some(top_p) = request.top_p {
+            body.insert("top_p".into(), json!(top_p));
+        }
+        if let Some(reasoning) = &request.reasoning {
+            if let Some(effort) = reasoning_effort(reasoning) {
+                body.insert("reasoning".into(), json!({"effort": effort, "summary": "auto"}));
+            }
+        }
+        for (key, value) in &request.extra_body {
+            body.insert(key.clone(), value.clone());
+        }
+        Value::Object(body)
+    }
+
+    pub async fn stream(&self, request: &ChatRequest) -> Result<ProviderStream> {
+        let mut builder = build_request(
+            &self.client,
+            &self.url(),
+            &self.headers,
+            &self.body(request),
+            request.session_id.as_deref(),
+        )?;
+        if let Some(key) = &self.api_key {
+            builder = builder.header("authorization", format!("Bearer {key}"));
+        }
+        let response = builder.timeout(self.timeout).send().await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(error_from_status(status, &body));
+        }
+        Ok(Translator::new(sse_events(response)).boxed())
+    }
+}
+
+fn input_items(message: &WireMessage) -> Vec<(&'static str, Vec<(String, Value)>)> {
+    let mut items = Vec::new();
+    for content in &message.content {
+        match content {
+            WireContent::Text(text) => items.push((
+                if message.role == Role::Assistant { "message" } else { "message" },
+                vec![
+                    ("role".to_string(), json!(if message.role == Role::User { "user" } else { "assistant" })),
+                    (
+                        "content".to_string(),
+                        Value::Array(vec![json!({
+                            "type": if message.role == Role::User { "input_text" } else { "output_text" },
+                            "text": text,
+                        })]),
+                    ),
+                ],
+            )),
+            WireContent::Image { media_type, data } => {
+                items.push((
+                    "message",
+                    vec![
+                        ("role".to_string(), json!("user")),
+                        (
+                            "content".to_string(),
+                            Value::Array(vec![json!({
+                                "type": "input_image",
+                                "image_url": format!("data:{media_type};base64,{data}"),
+                            })]),
+                        ),
+                    ],
+                ));
+            }
+            WireContent::ToolUse { id, name, input } => items.push((
+                "function_call",
+                vec![
+                    ("call_id".to_string(), json!(id)),
+                    ("name".to_string(), json!(name)),
+                    ("arguments".to_string(), json!(input.to_string())),
+                ],
+            )),
+            WireContent::ToolResult { tool_use_id, content, is_error } => items.push((
+                "function_call_output",
+                vec![
+                    ("call_id".to_string(), json!(tool_use_id)),
+                    (
+                        "output".to_string(),
+                        json!(if *is_error { format!("Error: {content}") } else { content.clone() }),
+                    ),
+                ],
+            )),
+        }
+    }
+    items
+}
+
+pub fn tool_choice(choice: &ToolChoice) -> Value {
+    match choice {
+        ToolChoice::Auto => json!("auto"),
+        ToolChoice::None => json!("none"),
+        ToolChoice::Required => json!("required"),
+        ToolChoice::Tool(name) => json!({"type": "function", "name": name}),
+    }
+}
+
+fn reasoning_effort(reasoning: &crate::provider::ReasoningOptions) -> Option<String> {
+    match reasoning {
+        crate::provider::ReasoningOptions::Effort(effort) => Some(effort.clone()),
+        crate::provider::ReasoningOptions::Toggle(true) => Some("medium".to_string()),
+        crate::provider::ReasoningOptions::BudgetTokens(budget) => Some(
+            match *budget {
+                0..=2048 => "low",
+                2049..=16384 => "medium",
+                _ => "high",
+            }
+            .to_string(),
+        ),
+        crate::provider::ReasoningOptions::Toggle(false) => None,
+    }
+}
+
+pub struct Translator<S> {
+    inner: S,
+    pending: Vec<Result<StreamEvent>>,
+    usage: Option<Usage>,
+    finish: Option<FinishReason>,
+    by_call_id: HashMap<String, usize>,
+    by_output_index: HashMap<u64, usize>,
+    next_index: usize,
+    done: bool,
+    started: bool,
+}
+
+impl<S> Translator<S> {
+    pub fn new(inner: S) -> Self {
+        Translator {
+            inner,
+            pending: Vec::new(),
+            usage: None,
+            finish: None,
+            by_call_id: HashMap::new(),
+            by_output_index: HashMap::new(),
+            next_index: 0,
+            done: false,
+            started: false,
+        }
+    }
+
+    fn tool_index(&mut self, call_id: &str, output_index: Option<u64>) -> usize {
+        if let Some(index) = self.by_call_id.get(call_id) {
+            return *index;
+        }
+        if let Some(output_index) = output_index {
+            if let Some(index) = self.by_output_index.get(&output_index) {
+                return *index;
+            }
+        }
+        let index = self.next_index;
+        self.next_index += 1;
+        if !call_id.is_empty() {
+            self.by_call_id.insert(call_id.to_string(), index);
+        }
+        if let Some(output_index) = output_index {
+            self.by_output_index.insert(output_index, index);
+        }
+        index
+    }
+
+    fn translate(&mut self, event: Result<SseEvent>) {
+        let event = match event {
+            Ok(event) => event,
+            Err(err) => {
+                self.pending.push(Err(err));
+                return;
+            }
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&event.data) else { return };
+        let kind = event.name.as_deref().unwrap_or("");
+
+        if kind == "error" || value.get("type").and_then(Value::as_str) == Some("error") {
+            let message = value
+                .pointer("/message")
+                .or_else(|| value.pointer("/error/message"))
+                .and_then(Value::as_str)
+                .unwrap_or("responses stream error");
+            self.pending.push(Err(crate::Error::provider("openai", message.to_string())));
+            return;
+        }
+
+        match kind {
+            "response.output_text.delta" => {
+                if let Some(text) = value.pointer("/delta").and_then(Value::as_str) {
+                    self.ensure_started();
+                    self.pending.push(Ok(StreamEvent::TextDelta(text.to_string())));
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(text) = value.pointer("/delta").and_then(Value::as_str) {
+                    self.ensure_started();
+                    self.pending.push(Ok(StreamEvent::ReasoningDelta(text.to_string())));
+                }
+            }
+            "response.output_item.added" => {
+                let Some(item) = value.pointer("/item") else { return };
+                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    self.ensure_started();
+                    let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default();
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let output_index = value.get("output_index").and_then(Value::as_u64);
+                    let index = self.tool_index(call_id, output_index);
+                    self.pending.push(Ok(StreamEvent::ToolCallStart {
+                        index,
+                        id: if call_id.is_empty() { format!("resp_{index}") } else { call_id.to_string() },
+                        name,
+                    }));
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                if let Some(json) = value.pointer("/delta").and_then(Value::as_str) {
+                    let call_id = value.get("item_id").and_then(Value::as_str).unwrap_or_default();
+                    let output_index = value.get("output_index").and_then(Value::as_u64);
+                    let index = self.tool_index(call_id, output_index);
+                    self.pending.push(Ok(StreamEvent::ToolCallDelta { index, json: json.to_string() }));
+                }
+            }
+            "response.output_item.done" => {
+                let Some(item) = value.pointer("/item") else { return };
+                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default();
+                    let output_index = value.get("output_index").and_then(Value::as_u64);
+                    let index = self.tool_index(call_id, output_index);
+                    self.pending.push(Ok(StreamEvent::ToolCallEnd { index }));
+                }
+            }
+            "response.completed" | "response.incomplete" | "response.failed" => {
+                if let Some(usage) = value.pointer("/response/usage").and_then(responses_usage) {
+                    self.usage = Some(usage);
+                }
+                let status = value.pointer("/response/status").and_then(Value::as_str).unwrap_or("");
+                self.finish = match status {
+                    "completed" => Some(FinishReason::Stop),
+                    "incomplete" => Some(FinishReason::Length),
+                    "failed" => Some(FinishReason::Error),
+                    _ => self.finish,
+                };
+                self.flush();
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_started(&mut self) {
+        if !self.started {
+            self.started = true;
+            self.pending.push(Ok(StreamEvent::StepStart));
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        self.ensure_started();
+        self.pending.push(Ok(StreamEvent::StepFinish { usage: self.usage, finish: self.finish }));
+    }
+}
+
+impl<S> Stream for Translator<S>
+where
+    S: Stream<Item = Result<SseEvent>> + Unpin + Send,
+{
+    type Item = Result<StreamEvent>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            if !self.pending.is_empty() {
+                return Poll::Ready(Some(self.pending.remove(0)));
+            }
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(event)) => self.translate(event),
+                Poll::Ready(None) => {
+                    self.flush();
+                    if self.pending.is_empty() {
+                        return Poll::Ready(None);
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+pub fn responses_usage(value: &Value) -> Option<Usage> {
+    Some(Usage {
+        input: value.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+        output: value.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+        reasoning: value
+            .pointer("/output_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cache_read: value
+            .pointer("/input_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cache_write: 0,
+    })
+}
+
+use futures_util::StreamExt;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::parse_fixture;
+
+    fn events(fixture: &str) -> Vec<Result<StreamEvent>> {
+        let translator =
+            Translator::new(futures_util::stream::iter(parse_fixture(fixture).into_iter().map(Ok)));
+        crate::provider::drain_translator(translator)
+    }
+
+    fn ok(event: Result<StreamEvent>) -> StreamEvent {
+        event.expect("stream event")
+    }
+
+    #[test]
+    fn translates_function_calls() {
+        let fixture = concat!(
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read\"}}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"{\\\"path\\\"\"}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\":\\\"a.rs\\\"}\"}\n\n",
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\"}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":9,\"output_tokens\":4}}}\n\n",
+        );
+        let events: Vec<StreamEvent> = events(fixture)
+            .into_iter()
+            .map(ok)
+            .filter(|event| !matches!(event, StreamEvent::StepStart))
+            .collect();
+        assert_eq!(
+            events[0],
+            StreamEvent::ToolCallStart { index: 0, id: "call_1".into(), name: "read".into() }
+        );
+        assert_eq!(events[1], StreamEvent::ToolCallDelta { index: 0, json: "{\"path\"".into() });
+        assert_eq!(events[2], StreamEvent::ToolCallDelta { index: 0, json: ":\"a.rs\"}".into() });
+        assert_eq!(events[3], StreamEvent::ToolCallEnd { index: 0 });
+        match events.last().unwrap() {
+            StreamEvent::StepFinish { usage, finish } => {
+                assert_eq!(usage.map(|u| u.input), Some(9));
+                assert_eq!(*finish, Some(FinishReason::Stop));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn translates_text_deltas() {
+        let fixture = concat!(
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+        );
+        let events: Vec<StreamEvent> = events(fixture).into_iter().map(ok).collect();
+        assert_eq!(events[0], StreamEvent::StepStart);
+        assert_eq!(events[1], StreamEvent::TextDelta("Hello".into()));
+    }
+
+    #[test]
+    fn parallel_tool_calls_get_distinct_indices() {
+        let fixture = concat!(
+            "event: response.output_item.added\ndata: {\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"a\",\"name\":\"read\"}}\n\n",
+            "event: response.output_item.added\ndata: {\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"b\",\"name\":\"write\"}}\n\n",
+            "event: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n",
+        );
+        let events: Vec<StreamEvent> = events(fixture).into_iter().map(ok).collect();
+        let names: Vec<&String> = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ToolCallStart { index, name, .. } => Some((index, name)),
+                _ => None,
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&&"read".to_string()));
+        assert!(names.contains(&&"write".to_string()));
+    }
+}

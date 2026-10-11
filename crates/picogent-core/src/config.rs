@@ -1,0 +1,622 @@
+//! Configuration. Picogent reads `picogent.json(c)` files (and `opencode.json`
+//! as a compatibility alias) from a global directory and from project
+//! directories, merging them from lowest to highest precedence.
+
+pub mod markdown;
+
+use crate::paths;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_AGENT: &str = "build";
+
+// ---------------------------------------------------------------------------
+// Permissions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effect {
+    Allow,
+    Deny,
+    #[default]
+    Ask,
+}
+
+impl Effect {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Effect::Allow => "allow",
+            Effect::Deny => "deny",
+            Effect::Ask => "ask",
+        }
+    }
+}
+
+impl std::str::FromStr for Effect {
+    type Err = ();
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "allow" | "always" => Ok(Effect::Allow),
+            "deny" | "reject" => Ok(Effect::Deny),
+            "ask" | "prompt" => Ok(Effect::Ask),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionRule {
+    pub action: String,
+    pub resource: String,
+    pub effect: Effect,
+}
+
+/// Accepts both the compact map form (`{"edit": "ask", "shell": {"*": "allow"}}`)
+/// and the explicit list form (`[{"action": "edit", "resource": "*", "effect": "deny"}]`).
+#[derive(Clone, Debug, Default)]
+pub struct PermissionSpec(pub Vec<PermissionRule>);
+
+impl PermissionSpec {
+    pub fn rules(&self) -> &[PermissionRule] {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for PermissionSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let mut rules = Vec::new();
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    let action = item.get("action").and_then(Value::as_str).unwrap_or("*").to_string();
+                    let resource = item.get("resource").and_then(Value::as_str).unwrap_or("*").to_string();
+                    let effect = item
+                        .get("effect")
+                        .and_then(Value::as_str)
+                        .and_then(|text| text.parse().ok())
+                        .unwrap_or_default();
+                    rules.push(PermissionRule { action, resource, effect });
+                }
+            }
+            Value::Object(map) => {
+                for (action, value) in map {
+                    match value {
+                        Value::String(text) => rules.push(PermissionRule {
+                            action,
+                            resource: "*".to_string(),
+                            effect: text.parse().unwrap_or_default(),
+                        }),
+                        Value::Object(resources) => {
+                            for (resource, effect) in resources {
+                                rules.push(PermissionRule {
+                                    action: action.clone(),
+                                    resource,
+                                    effect: effect.as_str().and_then(|text| text.parse().ok()).unwrap_or_default(),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(PermissionSpec(rules))
+    }
+}
+
+impl Serialize for PermissionSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for rule in &self.0 {
+            seq.serialize_element(&RuleSpec {
+                action: &rule.action,
+                resource: &rule.resource,
+                effect: rule.effect.as_str(),
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct RuleSpec<'a> {
+    action: &'a str,
+    resource: &'a str,
+    effect: &'a str,
+}
+
+// ---------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProviderConfig {
+    pub name: Option<String>,
+    /// Provider API dialect. When absent it is inferred from the provider id.
+    pub api: Option<String>,
+    /// Accepted for OpenCode config compatibility; used to infer `api`.
+    pub npm: Option<String>,
+    #[serde(alias = "apiKey")]
+    pub api_key: Option<String>,
+    #[serde(alias = "baseURL")]
+    pub base_url: Option<String>,
+    pub headers: HashMap<String, String>,
+    /// Extra provider settings, following the OpenCode `options` shape.
+    pub options: HashMap<String, Value>,
+    pub models: HashMap<String, ModelOverride>,
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelOverride {
+    pub name: Option<String>,
+    #[serde(alias = "modelID")]
+    pub model_id: Option<String>,
+    pub family: Option<String>,
+    pub limit: Option<LimitOverride>,
+    pub cost: Option<Value>,
+    pub options: HashMap<String, Value>,
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LimitOverride {
+    pub context: Option<u64>,
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+}
+
+impl ProviderConfig {
+    pub fn option(&self, key: &str) -> Option<&Value> {
+        self.options.get(key)
+    }
+
+    /// API key from either the flat field or the OpenCode `options` shape.
+    pub fn key(&self) -> Option<String> {
+        if let Some(key) = &self.api_key {
+            return Some(key.clone());
+        }
+        for name in ["apiKey", "api_key", "key", "token"] {
+            if let Some(value) = self.options.get(name).and_then(Value::as_str) {
+                return Some(value.to_string());
+            }
+        }
+        None
+    }
+
+    pub fn base(&self) -> Option<String> {
+        if let Some(url) = &self.base_url {
+            return Some(url.clone());
+        }
+        for name in ["baseURL", "base_url", "endpoint", "baseUrl"] {
+            if let Some(value) = self.options.get(name).and_then(Value::as_str) {
+                return Some(value.to_string());
+            }
+        }
+        None
+    }
+
+    pub fn headers(&self) -> HashMap<String, String> {
+        let mut headers = self.headers.clone();
+        if let Some(Value::Object(map)) = self.option("headers") {
+            for (key, value) in map {
+                if let Some(value) = value.as_str() {
+                    headers.insert(key.clone(), value.to_string());
+                }
+            }
+        }
+        headers
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agents
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentMode {
+    #[default]
+    Primary,
+    Subagent,
+    All,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentConfig {
+    pub model: Option<String>,
+    pub description: Option<String>,
+    pub mode: Option<AgentMode>,
+    pub hidden: bool,
+    pub color: Option<String>,
+    pub steps: Option<u32>,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub reasoning_effort: Option<String>,
+    pub disabled: bool,
+    pub permissions: Option<PermissionSpec>,
+    pub system: Option<String>,
+    pub tools: HashMap<String, bool>,
+    pub source: Option<PathBuf>,
+}
+
+// ---------------------------------------------------------------------------
+// MCP
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct McpServerConfig {
+    #[serde(alias = "url")]
+    pub server_url: Option<String>,
+    pub command: Option<Vec<String>>,
+    pub cwd: Option<String>,
+    pub environment: HashMap<String, String>,
+    pub headers: HashMap<String, String>,
+    pub disabled: bool,
+    pub enabled: Option<bool>,
+    pub timeout_ms: Option<u64>,
+    pub r#type: Option<String>,
+}
+
+impl McpServerConfig {
+    pub fn is_enabled(&self) -> bool {
+        if let Some(enabled) = self.enabled {
+            return enabled && !self.disabled;
+        }
+        !self.disabled
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TUI
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TuiConfig {
+    pub theme: Option<String>,
+    pub theme_mode: Option<String>,
+    pub mouse: bool,
+    pub sidebar: String,
+    pub diff_view: String,
+    pub show_thinking: bool,
+    pub animations: bool,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        TuiConfig {
+            theme: None,
+            theme_mode: None,
+            mouse: true,
+            sidebar: "auto".to_string(),
+            diff_view: "auto".to_string(),
+            show_thinking: true,
+            animations: true,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Config {
+    #[serde(rename = "$schema")]
+    pub schema: Option<String>,
+    pub model: Option<String>,
+    pub small_model: Option<String>,
+    pub default_agent: Option<String>,
+    pub theme: Option<String>,
+    pub username: Option<String>,
+    pub autoupdate: bool,
+    pub share: bool,
+    pub instructions: Vec<String>,
+    pub disabled_providers: Vec<String>,
+    pub shell: ShellConfig,
+    pub provider: HashMap<String, ProviderConfig>,
+    pub agent: HashMap<String, AgentConfig>,
+    pub permissions: PermissionSpec,
+    pub mcp: HashMap<String, McpServerConfig>,
+    pub tui: TuiConfig,
+    pub experimental: HashMap<String, Value>,
+
+    #[serde(skip)]
+    pub document: Value,
+    #[serde(skip)]
+    pub sources: Vec<PathBuf>,
+    /// Directories searched for markdown agents, commands, skills and themes.
+    #[serde(skip)]
+    pub dirs: Vec<PathBuf>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            schema: None,
+            model: None,
+            small_model: None,
+            default_agent: None,
+            theme: None,
+            username: None,
+            autoupdate: true,
+            share: false,
+            instructions: Vec::new(),
+            disabled_providers: Vec::new(),
+            shell: ShellConfig::default(),
+            provider: HashMap::new(),
+            agent: HashMap::new(),
+            permissions: PermissionSpec::default(),
+            mcp: HashMap::new(),
+            tui: TuiConfig::default(),
+            experimental: HashMap::new(),
+            document: Value::Object(Map::new()),
+            sources: Vec::new(),
+            dirs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShellConfig {
+    pub path: Option<String>,
+    pub args: Vec<String>,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        ShellConfig { path: None, args: Vec::new() }
+    }
+}
+
+impl Config {
+    /// Loads and merges every configuration document that applies to `cwd`.
+    pub fn load(cwd: &Path) -> Result<Self, String> {
+        Self::load_with_global(paths::config_dir().as_path(), cwd)
+    }
+
+    pub fn load_with_global(global_dir: &Path, cwd: &Path) -> Result<Self, String> {
+        let mut document = Map::new();
+        let mut sources = Vec::new();
+        let mut dirs = vec![global_dir.to_path_buf()];
+
+        for file in global_candidates(global_dir) {
+            if let Some(value) = read_document(&file)? {
+                merge_into(&mut document, value);
+                sources.push(file);
+                break;
+            }
+        }
+
+        let project_dirs = project_dirs(cwd);
+        for dir in &project_dirs {
+            for candidate in project_candidates(dir) {
+                if let Some(value) = read_document(&candidate)? {
+                    merge_into(&mut document, value);
+                    sources.push(candidate);
+                    break;
+                }
+            }
+            let nested = dir.join(".opencode");
+            if nested.is_dir() {
+                dirs.push(nested);
+            } else {
+                dirs.push(dir.clone());
+            }
+        }
+
+        let mut config: Config = serde_json::from_value(Value::Object(document.clone()))
+            .map_err(|err| format!("invalid configuration: {err}"))?;
+        config.document = Value::Object(document);
+        config.sources = sources;
+
+        if config.default_agent.as_deref() == Some("") {
+            config.default_agent = None;
+        }
+        Ok(config)
+    }
+
+    /// Rule list for a session: global rules plus per-agent rules.
+    pub fn permission_rules(&self, agent: Option<&crate::agent::Agent>) -> Vec<PermissionRule> {
+        let mut rules = self.permissions.rules().to_vec();
+        if let Some(agent) = agent {
+            if let Some(spec) = &agent.permissions {
+                rules.extend(spec.rules().iter().cloned());
+            }
+        }
+        rules
+    }
+
+    pub fn is_provider_disabled(&self, id: &str) -> bool {
+        self.disabled_providers.iter().any(|entry| entry == id)
+    }
+
+    pub fn provider(&self, id: &str) -> Option<&ProviderConfig> {
+        self.provider.get(id).filter(|config| !config.disabled)
+    }
+}
+
+fn global_candidates(global_dir: &Path) -> Vec<PathBuf> {
+    ["picogent.json", "picogent.jsonc", "opencode.json", "opencode.jsonc"]
+        .iter()
+        .map(|name| global_dir.join(name))
+        .collect()
+}
+
+/// `<dir>/.opencode/*` takes precedence over `<dir>/*` inside a project.
+fn project_candidates(dir: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for name in ["picogent.json", "picogent.jsonc", "opencode.json", "opencode.jsonc"] {
+        candidates.push(dir.join(".opencode").join(name));
+    }
+    for name in ["picogent.json", "picogent.jsonc", "opencode.json", "opencode.jsonc"] {
+        candidates.push(dir.join(name));
+    }
+    candidates
+}
+
+pub fn project_dirs(cwd: &Path) -> Vec<PathBuf> {
+    let mut ancestors = Vec::new();
+    let mut current = Some(cwd.to_path_buf());
+    while let Some(dir) = current {
+        ancestors.push(dir.clone());
+        current = dir.parent().map(Path::to_path_buf);
+    }
+    ancestors.reverse();
+
+    // Project scope stops at the repository root when there is one.
+    let root = ancestors
+        .iter()
+        .rev()
+        .find(|dir| dir.join(".git").exists())
+        .cloned()
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let start = ancestors
+        .iter()
+        .position(|dir| dir == &root)
+        .unwrap_or(ancestors.len() - 1);
+    ancestors[start.min(ancestors.len() - 1)..].to_vec()
+}
+
+fn read_document(path: &Path) -> Result<Option<Value>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let value = crate::jsonc::from_str::<Value>(&text).map_err(|err| format!("{}: {err}", path.display()))?;
+    if !value.is_object() {
+        return Err(format!("{}: configuration must be a JSON object", path.display()));
+    }
+    Ok(Some(value))
+}
+
+pub fn merge_into(base: &mut Map<String, Value>, overlay: Value) {
+    let Value::Object(overlay) = overlay else { return };
+    for (key, value) in overlay {
+        match (base.get_mut(&key), value) {
+            (Some(Value::Object(target)), Value::Object(source)) => merge_into(target, Value::Object(source)),
+            (Some(Value::Array(target)), Value::Array(source)) => *target = source,
+            (Some(slot), value) => *slot = value,
+            (None, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn config_from(text: &str) -> Config {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn parses_the_documented_shape() {
+        let config = config_from(
+            r#"{
+                "model": "anthropic/claude-sonnet-4-6",
+                "default_agent": "plan",
+                "permissions": { "edit": "ask", "shell": { "*": "ask", "git *": "allow" } },
+                "provider": { "anthropic": { "apiKey": "test-key", "headers": { "X-Test": "1" } } },
+                "agent": { "review": { "model": "openai/gpt-5", "mode": "subagent" } }
+            }"#,
+        );
+        assert_eq!(config.model.as_deref(), Some("anthropic/claude-sonnet-4-6"));
+        assert_eq!(config.provider("anthropic").unwrap().key().as_deref(), Some("test-key"));
+        assert_eq!(config.provider("anthropic").unwrap().headers().get("X-Test").map(String::as_str), Some("1"));
+        assert_eq!(config.agent["review"].model.as_deref(), Some("openai/gpt-5"));
+        assert_eq!(config.agent["review"].mode, Some(AgentMode::Subagent));
+        assert_eq!(config.permissions.rules().len(), 3);
+    }
+
+    #[test]
+    fn accepts_opencode_style_nested_options() {
+        let config = config_from(
+            r#"{"provider": {"openrouter": {"options": {"apiKey": "sk-or", "baseURL": "https://x/v1"}}}}"#,
+        );
+        let provider = config.provider("openrouter").unwrap();
+        assert_eq!(provider.key().as_deref(), Some("sk-or"));
+        assert_eq!(provider.base().as_deref(), Some("https://x/v1"));
+    }
+
+    #[test]
+    fn parses_explicit_permission_lists() {
+        let config = config_from(r#"{"permissions": [{"action": "edit", "resource": "*.env", "effect": "deny"}]}"#);
+        assert_eq!(
+            config.permissions.rules(),
+            &[PermissionRule {
+                action: "edit".to_string(),
+                resource: "*.env".to_string(),
+                effect: Effect::Deny
+            }]
+        );
+    }
+
+    #[test]
+    fn deep_merges_objects_and_replaces_arrays() {
+        let mut base = serde_json::from_str::<Map<String, Value>>(r#"{"a": {"x": 1, "y": 2}, "l": [1, 2]}"#).unwrap();
+        merge_into(&mut base, serde_json::from_str(r#"{"a": {"y": 3}, "l": [9]}"#).unwrap());
+        assert_eq!(base["a"], serde_json::json!({"x": 1, "y": 3}));
+        assert_eq!(base["l"], serde_json::json!([9]));
+    }
+
+    #[test]
+    fn loads_global_and_project_documents_in_order() {
+        let dir = tempdir().unwrap();
+        let global = dir.path().join("global");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(global.join(".opencode")).unwrap();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(project.join(".opencode")).unwrap();
+
+        std::fs::write(global.join("picogent.json"), r#"{"model": "a/b", "theme": "nord"}"#).unwrap();
+        std::fs::write(project.join(".opencode").join("picogent.jsonc"), r#"{"model": "c/d"} // comment"#).unwrap();
+
+        let config = Config::load_with_global(&global, &project).unwrap();
+        assert_eq!(config.model.as_deref(), Some("c/d"));
+        assert_eq!(config.theme.as_deref(), Some("nord"));
+        assert_eq!(config.sources.len(), 2);
+    }
+
+    #[test]
+    fn project_scope_stops_at_the_repo_root() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let nested = root.join("packages").join("app");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert_eq!(
+            project_dirs(nested.as_path()),
+            vec![root.clone(), root.join("packages"), nested.clone()]
+        );
+        assert_eq!(project_dirs(&outside), vec![outside]);
+    }
+
+    #[test]
+    fn reports_invalid_json() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("picogent.json"), "{ not json ").unwrap();
+        let err = Config::load_with_global(dir.path(), dir.path()).unwrap_err();
+        assert!(err.contains("picogent.json"));
+    }
+}

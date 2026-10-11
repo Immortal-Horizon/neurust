@@ -12,6 +12,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub mod edit;
+pub mod browser;
+pub mod mcp;
 pub mod glob;
 pub mod grep;
 pub mod read;
@@ -99,6 +101,8 @@ impl ToolRegistry {
                 Arc::new(grep::GrepTool),
                 Arc::new(shell::ShellTool),
                 Arc::new(webfetch::WebFetchTool),
+                Arc::new(browser::BrowserTool),
+                Arc::new(mcp::McpTool),
             ],
         }
     }

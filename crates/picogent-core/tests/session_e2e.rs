@@ -255,7 +255,7 @@ async fn runs_a_tool_and_reports_the_result() {
     manager
         .prompt(
             &session.id,
-            PromptInput { text: "read it".to_string(), attachments: vec![], agent: None },
+            PromptInput { id: None, text: "read it".to_string(), attachments: vec![], agent: None },
         )
         .await
         .unwrap();
@@ -309,7 +309,7 @@ async fn denied_permissions_surface_as_tool_errors() {
     let manager = manager(config, bus.clone(), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
-        .prompt(&session.id, PromptInput { text: "run it".to_string(), attachments: vec![], agent: None })
+        .prompt(&session.id, PromptInput { id: None, text: "run it".to_string(), attachments: vec![], agent: None })
         .await
         .unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
@@ -344,7 +344,7 @@ async fn unknown_tools_are_reported_to_the_model() {
     let manager = manager(config_for(&server.url), bus.clone(), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
-        .prompt(&session.id, PromptInput { text: "go".to_string(), attachments: vec![], agent: None })
+        .prompt(&session.id, PromptInput { id: None, text: "go".to_string(), attachments: vec![], agent: None })
         .await
         .unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
@@ -367,7 +367,7 @@ async fn provider_failures_fail_the_turn() {
     let manager = manager(config_for(&server.url), bus.clone(), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
-        .prompt(&session.id, PromptInput { text: "go".to_string(), attachments: vec![], agent: None })
+        .prompt(&session.id, PromptInput { id: None, text: "go".to_string(), attachments: vec![], agent: None })
         .await
         .unwrap();
     let data = wait_for_event(&bus, &session.id, "session.execution.failed").await;
@@ -387,7 +387,7 @@ async fn interrupts_stop_the_loop() {
     let manager = manager(config_for(&server.url), bus.clone(), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
-        .prompt(&session.id, PromptInput { text: "loop".to_string(), attachments: vec![], agent: None })
+        .prompt(&session.id, PromptInput { id: None, text: "loop".to_string(), attachments: vec![], agent: None })
         .await
         .unwrap();
 

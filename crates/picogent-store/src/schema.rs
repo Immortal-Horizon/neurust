@@ -2,7 +2,7 @@
 
 use rusqlite::Connection;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 const MIGRATIONS: &[&str] = &[r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -149,6 +149,16 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 "#];
 
+const MIGRATIONS_V2: &str = r##"
+CREATE TABLE IF NOT EXISTS execution_claim (
+    session_id TEXT PRIMARY KEY,
+    claimed_at INTEGER NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (session_id) REFERENCES session(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS execution_claim_session ON execution_claim(session_id);
+"##;
+
 /// Applies every migration that has not run yet.
 pub fn migrate(connection: &Connection) -> rusqlite::Result<u32> {
     let current: u32 = connection
@@ -167,6 +177,15 @@ pub fn migrate(connection: &Connection) -> rusqlite::Result<u32> {
             "INSERT INTO meta (key, value) VALUES ('version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [version.to_string()],
+        )?;
+    }
+    // V2 migration (execution claim) applied separately if needed.
+    if current < 2 {
+        connection.execute_batch(MIGRATIONS_V2)?;
+        connection.execute(
+            "INSERT INTO meta (key, value) VALUES ('version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ["2"],
         )?;
     }
     Ok(current.max(VERSION))

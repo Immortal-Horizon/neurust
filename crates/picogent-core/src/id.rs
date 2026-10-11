@@ -50,6 +50,10 @@ pub fn descending() -> String {
     create(true)
 }
 
+pub fn inbox() -> String {
+    ascending()
+}
+
 pub fn session() -> String {
     format!("ses_{}", descending())
 }

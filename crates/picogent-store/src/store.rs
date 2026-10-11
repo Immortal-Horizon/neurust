@@ -2,7 +2,7 @@
 //! runtime never blocks on a commit; callers just wait on a reply channel.
 
 use crate::schema;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
@@ -173,11 +173,12 @@ impl Store {
     }
 
     /// Mark an inbox item delivered.
-    pub fn deliver_inbox(&self, id: &str, delivered_at: i64) -> Result<()> {
+    pub fn deliver_inbox(&self, id: &str, session_id: &str, delivered_at: i64) -> Result<()> {
         let id = id.to_string();
+        let session_id = session_id.to_string();
         let delivered_at = delivered_at.to_string();
         self.exec(move |conn| {
-            conn.execute("UPDATE session_inbox SET delivered_at = ?1 WHERE id = ?2", [&delivered_at, &id])?;
+            conn.execute("UPDATE session_inbox SET delivered_at = ?1 WHERE id = ?2 AND session_id = ?3", [&delivered_at, &id, &session_id])?;
             Ok(())
         })
     }
@@ -243,6 +244,7 @@ impl Store {
     }
 }
 
+impl Store {
     /// Provider config persistence.
     pub fn get_provider_config(&self, provider_id: &str) -> Result<Option<(String, Option<String>, Option<String>, bool)>> {
         let id = provider_id.to_string();
@@ -280,6 +282,7 @@ impl Store {
             Ok(())
         })
     }
+}
 
 #[cfg(test)]
 mod tests {
@@ -324,5 +327,83 @@ mod tests {
         assert!(path.exists());
         drop(store);
         Store::open(&path).unwrap();
+    }
+}
+
+impl Store {
+    /// Fetch a single inbox item by id and session.
+    pub fn get_inbox_item(&self, id: &str, session_id: &str) -> Result<Option<(String, String, String, Option<i64>, Option<i64>)>> {
+        let id = id.to_string();
+        let session_id = session_id.to_string();
+        self.exec(move |connection| {
+            connection
+                .query_row(
+                    "SELECT id, type, payload, delivered_at, cancelled_at FROM session_inbox WHERE id = ?1 AND session_id = ?2",
+                    rusqlite::params![id, session_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<i64>>(3)?, row.get::<_, Option<i64>>(4)?)),
+                )
+                .optional()
+                .map_err(Into::into)
+        })
+    }
+
+    /// List all undelivered inbox items for session.
+    pub fn list_inbox_undelivered(&self, session_id: &str) -> Result<Vec<(String, String, String)>> {
+        self.pending_inbox(session_id)
+    }
+
+    /// Update durable instruction state (epoch, blob references).
+    pub fn update_instruction_state(&self, session_id: &str, epoch_id: &str, initial_blob_ids: &str, updated_blob_ids: &str, frozen_text: Option<&str>, now: i64) -> Result<()> {
+        let session_id = session_id.to_string();
+        let epoch_id = epoch_id.to_string();
+        let initial_ids = initial_blob_ids.to_string();
+        let updated_ids = updated_blob_ids.to_string();
+        let frozen = frozen_text.map(|s| s.to_string());
+        self.exec(move |connection| {
+            connection.execute(
+                "INSERT INTO instruction_state (session_id, epoch_id, initial_blob_ids, updated_blob_ids, frozen_update_text, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(session_id) DO UPDATE SET epoch_id = excluded.epoch_id, initial_blob_ids = excluded.initial_blob_ids, updated_blob_ids = excluded.updated_blob_ids, frozen_update_text = excluded.frozen_update_text, updated_at = excluded.updated_at",
+                rusqlite::params![session_id, epoch_id, initial_ids, updated_ids, frozen, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Find existing instruction blob id by session/key/hash.
+    pub fn get_instruction_blob_id(&self, session_id: &str, source_key: &str, content_hash: &str) -> Result<Option<String>> {
+        let session_id = session_id.to_string();
+        let source_key = source_key.to_string();
+        let content_hash = content_hash.to_string();
+        self.exec(move |connection| {
+            connection
+                .query_row(
+                    "SELECT id FROM instruction_blob WHERE session_id = ?1 AND source_key = ?2 AND content_hash = ?3 LIMIT 1",
+                    rusqlite::params![session_id, source_key, content_hash],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(Into::into)
+        })
+    }
+
+    /// Replay durable inbox events for a session (after optional timestamp).
+    pub fn replay_inbox(&self, session_id: &str, after: Option<i64>) -> Result<Vec<(String, String, String, Option<i64>, Option<i64>, i64)>> {
+        let session_id = session_id.to_string();
+        self.exec(move |connection| {
+            if let Some(t) = after {
+                let sql = "SELECT id, type, payload, delivered_at, cancelled_at, enqueued_at FROM session_inbox WHERE session_id = ?1 AND enqueued_at > ?2 ORDER BY enqueued_at ASC";
+                let mut stmt = connection.prepare(sql)?;
+                let rows = stmt.query_map(rusqlite::params![session_id, t], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+            } else {
+                let sql = "SELECT id, type, payload, delivered_at, cancelled_at, enqueued_at FROM session_inbox WHERE session_id = ?1 ORDER BY enqueued_at ASC";
+                let mut stmt = connection.prepare(sql)?;
+                let rows = stmt.query_map([session_id.clone()], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+            }
+        })
     }
 }

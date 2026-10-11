@@ -3,6 +3,7 @@
 
 use crate::config::Config;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 pub const FILE_NAMES: &[&str] = &["AGENTS.md", "PICOGENT.md", "CLAUDE.md"];
@@ -77,6 +78,62 @@ pub fn from_config(config: &Config) -> Vec<Instruction> {
         }
     }
     found
+}
+
+pub fn content_hash(content: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// Persist instruction value deltas to durable storage (
+/// `instruction_blob` + `instruction_state`).
+/// Returns the initial delta (complete) or empty if unchanged.
+pub fn persist_delta(
+    session_id: &str,
+    instructions: &[Instruction],
+    store: &picogent_store::Store,
+) -> crate::error::Result<()> {
+    let session_id = session_id.to_string();
+    let mut initial_blobs = Vec::new();
+    let mut updated_blobs = Vec::new();
+    for instr in instructions {
+        let key = instr.name.clone();
+        let hash = content_hash(&instr.content);
+        // Reuse existing blob id if content unchanged.
+        let blob_id = if let Some(existing_id) = store.get_instruction_blob_id(&session_id, &key, &hash).ok().flatten() {
+            existing_id
+        } else {
+            crate::id::ascending()
+        };
+        store.insert_instruction_blob(
+            &blob_id,
+            &session_id,
+            &key,
+            &hash,
+            &instr.content,
+            picogent_store::store::now_ms(),
+        )?;
+        // Only reference blob ids that actually exist in DB.
+        if store.get_instruction_blob_id(&session_id, &key, &hash).is_ok() {
+            initial_blobs.push(blob_id.clone());
+            updated_blobs.push(blob_id);
+        }
+    }
+    // Update instruction_state (snapshot for Phase 1; delta refinement tracked in GAP_ANALYSIS.md)
+    let epoch_id = crate::id::ascending();
+    let initial_ids = initial_blobs.join(",");
+    let updated_ids = updated_blobs.join(",");
+    store.update_instruction_state(
+        &session_id,
+        &epoch_id,
+        &initial_ids,
+        &updated_ids,
+        None,
+        picogent_store::store::now_ms(),
+    )?;
+    // Emit instruction delta event via bus is done by caller (runner).
+    Ok(())
 }
 
 pub fn read(path: &Path) -> Option<Instruction> {

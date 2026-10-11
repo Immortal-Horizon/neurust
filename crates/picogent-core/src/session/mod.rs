@@ -26,6 +26,9 @@ pub const DEFAULT_MAX_STEPS: u32 = 100;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PromptInput {
+    /// Optional durable inbox id for idempotent admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub text: String,
     /// File attachments as `data:<mime>;base64,...` URIs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -211,6 +214,23 @@ impl SessionManager {
         Ok(())
     }
 
+    pub async fn replay(&self, session_id: &str, after: Option<i64>) -> Result<Vec<serde_json::Value>> {
+        let items = self.store.replay_inbox(session_id, after)?;
+        let events = items.into_iter().map(|(id, item_type, payload, delivered, cancelled, enqueued)| {
+            serde_json::json!({
+                "id": id,
+                "session_id": session_id,
+                "type": item_type,
+                "payload": payload,
+                "enqueued_at": enqueued,
+                "delivered_at": delivered,
+                "cancelled_at": cancelled,
+                "kind": format!("session.inbox.{}", if delivered.is_some() { "delivered" } else if cancelled.is_some() { "cancelled" } else { "enqueued" }),
+            })
+        }).collect();
+        Ok(events)
+    }
+
     pub async fn shutdown(&self) {
         let handles: Vec<SessionHandle> = self.live.lock().unwrap().values().cloned().collect();
         for handle in handles {
@@ -237,6 +257,7 @@ impl SessionManager {
         // A std mutex is fine here: the lock is held only for a hash insert.
         self.live.lock().unwrap().insert(session.id.clone(), handle.clone());
 
+        let plugins = Arc::new(crate::plugin::PluginRegistry::new());
         let runtime = SessionRuntime {
             config: Arc::clone(&self.config),
             store: Arc::clone(&self.store),
@@ -244,6 +265,7 @@ impl SessionManager {
             providers: Arc::clone(&self.providers),
             tools: Arc::clone(&self.tools),
             permissions: Arc::clone(&self.permissions),
+            plugins: Arc::clone(&plugins),
             cwd: self.cwd.clone(),
             workspace_root: self.workspace_root.clone(),
         };
@@ -263,6 +285,7 @@ pub struct SessionRuntime {
     pub providers: Arc<crate::provider::registry::Registry>,
     pub tools: Arc<ToolRegistry>,
     pub permissions: Arc<Permissions>,
+    pub plugins: Arc<crate::plugin::PluginRegistry>,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,
 }
@@ -317,13 +340,55 @@ pub struct SessionActor<'a> {
 }
 
 impl SessionActor<'_> {
+    /// Admits a prompt to the durable inbox. Returns true if the session
+    /// should proceed (new or undelivered retry), false if already delivered.
+    pub async fn admit_inbox(&mut self, input: &mut PromptInput) -> Result<bool> {
+        let item_id = input.id.as_ref().cloned().unwrap_or_else(|| crate::id::inbox());
+        // Check idempotency / existing item
+        let existing = self.runtime.store.get_inbox_item(&item_id, &self.session.id)?;
+        if let Some((_, _, _, delivered_at, cancelled_at)) = existing {
+            if delivered_at.is_some() || cancelled_at.is_some() {
+                return Ok(false); // already delivered or cancelled; skip entirely
+            }
+            // Existing undelivered retry — propagate id back so delivery matches
+            input.id = Some(item_id);
+            return Ok(true);
+        }
+        // Insert new durable inbox item
+        let payload = serde_json::to_string(&json!({
+            "text": input.text,
+            "attachments": input.attachments,
+            "agent": input.agent
+        }))?;
+        self.runtime.store.insert_inbox(
+            &item_id,
+            &self.session.id,
+            "prompt",
+            &payload,
+            None,
+            picogent_store::store::now_ms(),
+        )?;
+        input.id = Some(item_id);
+        Ok(true)
+    }
+
     pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Command>) {
         while let Some(command) = rx.recv().await {
             match command {
-                Command::Prompt(input) => {
+                Command::Prompt(mut input) => {
+                    match self.admit_inbox(&mut input).await {
+                        Ok(true) => {},
+                        Ok(false) => { continue; },
+                        Err(err) => {
+                            tracing::error!("admit_inbox failed: {err}");
+                            continue;
+                        }
+                    }
                     if self.running {
                         // Steering: delivered at the next step boundary.
                         self.queue.push_back(input);
+                        // Ensure queued item is linked to durable inbox for later delivery tracking.
+                        // (The inbox row was already inserted by admit_inbox above.)
                         self.runtime.bus.publish(
                             kind::SESSION_QUEUED,
                             Some(&self.session.id),

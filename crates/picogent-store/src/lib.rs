@@ -1,6 +1,7 @@
 //! Picogent storage layer: a SQLite database owning sessions, messages, parts,
 //! saved permissions and small key/value state.
 
+pub mod execution;
 pub mod messages;
 pub mod model;
 pub mod permissions;

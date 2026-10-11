@@ -40,6 +40,22 @@ impl SessionRuntime {
     pub async fn run_prompt(actor: &mut SessionActor<'_>, input: PromptInput) {
         actor.running = true;
         actor.interrupted.store(false, Ordering::SeqCst);
+        // Claim execution for recovery.
+        if let Some(attempt) = actor.runtime.store.get_execution_claim_attempt(&actor.session.id).ok().flatten() {
+            actor.runtime.store.update_execution_claim_attempt(&actor.session.id, attempt + 1).ok();
+        } else {
+            actor.runtime.store.insert_execution_claim(&actor.session.id, 0).ok();
+        }
+        // Mark durable delivery for the initial prompt (already admitted).
+        if let Some(ref id) = input.id {
+            actor.runtime.store.deliver_inbox(id, &actor.session.id, picogent_store::store::now_ms()).ok();
+        } else {
+            if let Ok(items) = actor.runtime.store.pending_inbox(&actor.session.id) {
+                if let Some((first_id, _, _)) = items.first() {
+                    actor.runtime.store.deliver_inbox(first_id, &actor.session.id, picogent_store::store::now_ms()).ok();
+                }
+            }
+        }
         let session_id = actor.session.id.clone();
         actor
             .runtime
@@ -63,6 +79,16 @@ impl SessionRuntime {
                 break;
             }
             if let Some(queued) = actor.queue.pop_front() {
+                // Mark durable inbox delivered for this queued prompt.
+                if let Some(ref id) = queued.id {
+                    actor.runtime.store.deliver_inbox(id, &actor.session.id, picogent_store::store::now_ms()).ok();
+                } else {
+                    if let Ok(items) = actor.runtime.store.pending_inbox(&actor.session.id) {
+                        if let Some((first_id, _, _)) = items.first() {
+                            actor.runtime.store.deliver_inbox(first_id, &actor.session.id, picogent_store::store::now_ms()).ok();
+                        }
+                    }
+                }
                 if queued.text.is_empty() {
                     if let Err(err) = actor.compact().await {
                         failure = Some(err.to_string());
@@ -112,6 +138,8 @@ impl SessionRuntime {
             .runtime
             .bus
             .publish(event, Some(&session_id), json!({"outcome": outcome, "error": failure}));
+        // Release execution claim on terminal completion.
+        actor.runtime.store.delete_execution_claim(&actor.session.id).ok();
     }
 }
 
@@ -370,6 +398,10 @@ impl SessionActor<'_> {
         force_no_tools: bool,
     ) -> Result<ChatRequest> {
         let instructions = instructions::discover(&self.runtime.cwd);
+        // Phase 1: durable instruction delta
+        if let Err(err) = instructions::persist_delta(&self.session.id, &instructions, &self.runtime.store) {
+            tracing::warn!("instruction delta persistence failed: {err}");
+        }
         let mut request = ChatRequest {
             model: self.model.model.clone(),
             system: Vec::new(),

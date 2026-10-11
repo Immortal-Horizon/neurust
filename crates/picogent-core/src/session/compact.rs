@@ -47,6 +47,10 @@ pub fn should_compact(history: &[picogent_store::MessageWithParts], context_limi
 impl SessionActor<'_> {
     /// Summarizes the older history into a system message and returns Continue.
     pub(super) async fn compact(&mut self) -> Result<Outcome> {
+        // Plugin native compaction hook (Phase 2)
+        for strategy in self.runtime.plugins.native_strategies(&self.session.id) {
+            strategy.apply(&self.session.id)?;
+        }
         let session_id = self.session.id.clone();
         self.runtime.bus.publish(kind::COMPACTION_STARTED, Some(&session_id), json!({"reason": "auto"}));
 

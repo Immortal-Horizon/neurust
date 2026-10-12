@@ -67,7 +67,7 @@ impl Store {
                     },
                 )
                 .optional()
-                .map_err(Into::into)
+                
         })
     }
 
@@ -130,7 +130,7 @@ impl Store {
             connection
                 .query_row(&sql, [&id], row_to_session)
                 .optional()
-                .map_err(Into::into)
+                
         })
     }
 
@@ -144,7 +144,7 @@ impl Store {
         self.exec(move |connection| {
             let mut statement = connection.prepare(&sql)?;
             let rows = statement.query_map(rusqlite::params![project_id, limit as i64], row_to_session)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+            rows.collect::<rusqlite::Result<Vec<_>>>()
         })
     }
 
@@ -156,7 +156,7 @@ impl Store {
         self.exec(move |connection| {
             let mut statement = connection.prepare(&sql)?;
             let rows = statement.query_map(rusqlite::params![limit as i64], row_to_session)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+            rows.collect::<rusqlite::Result<Vec<_>>>()
         })
     }
 

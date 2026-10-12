@@ -14,6 +14,7 @@ use crate::provider::{
     WireContent,
 };
 use crate::tool::{Tool, ToolContext};
+use picogent_store::inbox::InboxItem;
 use picogent_store::{Message, Part, PartKind, Role as StoreRole, Session, TokenUsage, ToolStatus};
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -36,101 +37,101 @@ const TOOL_HISTORY_LIMIT: usize = 30_000;
 const MAX_ATTEMPTS: u32 = 3;
 
 impl SessionRuntime {
-    /// Persists the prompt, then drives the step loop.
+    /// Drives one turn: deliver what is waiting, step, repeat until the model
+    /// stops asking for tools.
     ///
     /// `token` is the shared interrupt flag. It is cleared here rather than in
     /// the caller so a flag raised between turns cannot leak into the next one.
-    pub async fn run_prompt(actor: &mut SessionActor<'_>, input: PromptInput, token: Arc<AtomicBool>) {
+    ///
+    /// ## Delivery order
+    ///
+    /// Before the first step of a turn, anything waiting is fair game — a
+    /// session resumed from idle would otherwise spend a model call on an empty
+    /// history before reaching its queue. After that only a **steer** may cut
+    /// in, and it lands at the step boundary. A **queued** item is delivered when
+    /// the model says it is finished, one item per step, so a backlog drains a
+    /// turn at a time instead of all at once.
+    pub async fn run_prompt(actor: &mut SessionActor<'_>, token: Arc<AtomicBool>) {
         actor.running = true;
         actor.interrupted = Arc::clone(&token);
         token.store(false, Ordering::SeqCst);
-        // Claim execution for recovery.
-        if let Some(attempt) = actor.runtime.store.get_execution_claim_attempt(&actor.session.id).ok().flatten() {
-            actor.runtime.store.update_execution_claim_attempt(&actor.session.id, attempt + 1).ok();
-        } else {
-            actor.runtime.store.insert_execution_claim(&actor.session.id, 0).ok();
-        }
-        // Mark durable delivery for the initial prompt (already admitted).
-        if let Some(ref id) = input.id {
-            actor.runtime.store.deliver_inbox(id, &actor.session.id, picogent_store::store::now_ms()).ok();
-            actor.runtime.bus.publish(kind::SESSION_INBOX_DELIVERED, Some(&actor.session.id), json!({"inbox_id": id}));
-        } else {
-            if let Ok(items) = actor.runtime.store.pending_inbox(&actor.session.id) {
-                if let Some((first_id, _, _)) = items.first() {
-                    actor.runtime.store.deliver_inbox(first_id, &actor.session.id, picogent_store::store::now_ms()).ok();
-                    actor.runtime.bus.publish(kind::SESSION_INBOX_DELIVERED, Some(&actor.session.id), json!({"inbox_id": first_id}));
-                }
-            }
-        }
+        // The step budget belongs to this turn, not to the session's lifetime.
+        actor.step = 0;
+        actor.runtime.idle.set_running(true);
         let session_id = actor.session.id.clone();
-        // The bus appends this to the durable log before broadcasting it.
+
+        // The claim is projected from this event in the same transaction, so an
+        // execution can never be recorded without one.
         actor
             .runtime
             .bus
             .publish(kind::SESSION_EXECUTION_STARTED, Some(&session_id), json!({}));
 
-        if let Some(agent) = input.agent.clone() {
-            actor.switch_agent(&agent).await;
-        }
-
-        let (user, user_parts) = user_message(&actor.session, &input);
-        actor.runtime.bus.publish(
-            kind::MESSAGE_UPDATED,
-            Some(&session_id),
-            json!({"info": user}),
-        );
-        for part in &user_parts {
-            actor
-                .runtime
-                .bus
-                .publish(kind::MESSAGE_PART_UPDATED, Some(&session_id), part);
-        }
-
         let mut failure: Option<String> = None;
+        let mut interrupted = false;
+        let mut stepped = false;
         loop {
             if actor.interrupted.load(Ordering::SeqCst) {
+                interrupted = true;
                 break;
             }
-            if let Some(queued) = actor.queue.pop_front() {
-                // Mark durable inbox delivered for this queued prompt.
-                if let Some(ref id) = queued.id {
-                    actor.runtime.store.deliver_inbox(id, &actor.session.id, picogent_store::store::now_ms()).ok();
-                    actor.runtime.bus.publish(kind::SESSION_INBOX_DELIVERED, Some(&actor.session.id), json!({"inbox_id": id}));
-                } else {
-                    if let Ok(items) = actor.runtime.store.pending_inbox(&actor.session.id) {
-                        if let Some((first_id, _, _)) = items.first() {
-                            actor.runtime.store.deliver_inbox(first_id, &actor.session.id, picogent_store::store::now_ms()).ok();
-                            actor.runtime.bus.publish(kind::SESSION_INBOX_DELIVERED, Some(&actor.session.id), json!({"inbox_id": first_id}));
-                        }
-                    }
+
+            let mut batch: Vec<InboxItem> = Vec::new();
+            let mut drain_error = None;
+            while let Some(item) = match actor.deliver_next(stepped) {
+                Ok(Some(item)) => Some(item),
+                Ok(None) => None,
+                Err(err) => {
+                    drain_error = Some(err.to_string());
+                    None
                 }
-                if queued.text.is_empty() {
-                    if let Err(err) = actor.compact().await {
-                        failure = Some(err.to_string());
-                        break;
-                    }
-                    continue;
+            } {
+                batch.push(item);
+            }
+            if let Some(err) = drain_error {
+                failure = Some(err);
+                break;
+            }
+            // Nothing was admitted and nothing has run: there is no turn to do.
+            if batch.is_empty() && !stepped {
+                break;
+            }
+            for item in &batch {
+                if let Err(err) = actor.apply_inbox_item(item).await {
+                    failure = Some(err.to_string());
+                    break;
                 }
-                if let Some(agent) = queued.agent.clone() {
-                    actor.switch_agent(&agent).await;
-                }
-                let (message, message_parts) = user_message(&actor.session, &queued);
-                actor.runtime.bus.publish(
-                    kind::MESSAGE_UPDATED,
-                    Some(&session_id),
-                    json!({"info": message}),
-                );
-                for part in &message_parts {
-                    actor
-                        .runtime
-                        .bus
-                        .publish(kind::MESSAGE_PART_UPDATED, Some(&session_id), part);
-                }
+            }
+            if failure.is_some() {
+                break;
             }
 
             match actor.run_step().await {
-                Ok(Outcome::Continue) => continue,
-                Ok(Outcome::Done) | Ok(Outcome::Interrupted) => break,
+                Ok(Outcome::Continue) => {
+                    stepped = true;
+                }
+                Ok(Outcome::Interrupted) => {
+                    interrupted = true;
+                    break;
+                }
+                Ok(Outcome::Done) => {
+                    // The model has finished. Anything still waiting asked to
+                    // wait, so this is where it gets the turn it was promised.
+                    match actor.deliver_next(false) {
+                        Ok(Some(item)) => {
+                            if let Err(err) = actor.apply_inbox_item(&item).await {
+                                failure = Some(err.to_string());
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            failure = Some(err.to_string());
+                            break;
+                        }
+                    }
+                    stepped = true;
+                }
                 Err(err) => {
                     failure = Some(err.to_string());
                     break;
@@ -138,32 +139,39 @@ impl SessionRuntime {
             }
         }
 
-        let outcome = if actor.interrupted.load(Ordering::SeqCst) {
+        // A shutdown is not the same as finishing: the execution claim stays so
+        // recovery can find what was in flight.
+        let shutdown = actor.runtime.shutting_down.load(Ordering::SeqCst);
+        actor.running = false;
+        actor.interrupted.store(false, Ordering::SeqCst);
+        actor.session.updated_at = picogent_store::store::now_ms();
+        actor.runtime.store.update_session(&actor.session).ok();
+
+        let event = if interrupted {
+            kind::SESSION_EXECUTION_INTERRUPTED
+        } else if failure.is_some() {
+            kind::SESSION_EXECUTION_FAILED
+        } else {
+            kind::SESSION_EXECUTION_SUCCEEDED
+        };
+        let outcome = if interrupted {
             "interrupted"
         } else if failure.is_some() {
             "failed"
         } else {
             "succeeded"
         };
-        actor.running = false;
-        actor.interrupted.store(false, Ordering::SeqCst);
-        actor.session.updated_at = picogent_store::store::now_ms();
-        actor.runtime.store.update_session(&actor.session).ok();
-
-        let event = match outcome {
-            "interrupted" => kind::SESSION_EXECUTION_INTERRUPTED,
-            "failed" => kind::SESSION_EXECUTION_FAILED,
-            _ => kind::SESSION_EXECUTION_SUCCEEDED,
-        };
-        actor
-            .runtime
-            .bus
-            .publish(event, Some(&session_id), json!({"outcome": outcome, "error": failure}));
-        // Release execution claim on terminal completion, unless shutdown interrupted.
-        // Shutdown interruption preserves the claim for restart continuity.
-        if !actor.shutdown_requested {
-            actor.runtime.store.delete_execution_claim(&actor.session.id).ok();
-        }
+        actor.runtime.bus.publish(
+            event,
+            Some(&session_id),
+            json!({
+                "outcome": outcome,
+                "error": failure,
+                "cause": if shutdown { "shutdown" } else { "user" },
+                "steps": actor.step,
+            }),
+        );
+        actor.runtime.idle.set_running(false);
     }
 }
 
@@ -235,6 +243,37 @@ fn user_message(session: &Session, input: &PromptInput) -> (Message, Vec<Part>) 
 }
 
 impl SessionActor<'_> {
+    /// Turns a delivered inbox item into work for the turn.
+    ///
+    /// The payload crossed a process boundary — it was serialised by an earlier
+    /// process and read from the database — so a malformed one is a real error
+    /// to report, not something to skip past silently.
+    pub(super) async fn apply_inbox_item(&mut self, item: &InboxItem) -> Result<()> {
+        let session_id = self.session.id.clone();
+        if item.kind == "compaction" {
+            self.compact().await?;
+            return Ok(());
+        }
+        let input: PromptInput = serde_json::from_str(&item.payload).map_err(|err| {
+            Error::msg(format!("inbox item {} has an unreadable payload: {err}", item.id))
+        })?;
+        if let Some(agent) = input.agent.clone() {
+            self.switch_agent(&agent).await;
+        }
+        let (message, parts) = user_message(&self.session, &input);
+        self.runtime.bus.publish(
+            kind::MESSAGE_UPDATED,
+            Some(&session_id),
+            json!({"info": message}),
+        );
+        for part in &parts {
+            self.runtime
+                .bus
+                .publish(kind::MESSAGE_PART_UPDATED, Some(&session_id), part);
+        }
+        Ok(())
+    }
+
     /// One logical model call plus the tools it requested.
     pub async fn run_step(&mut self) -> Result<Outcome> {
         self.step += 1;

@@ -88,7 +88,7 @@ impl Store {
         project: F,
     ) -> Result<EventRow>
     where
-        F: FnOnce(&rusqlite::Connection, &str, &str) -> rusqlite::Result<()> + Send + 'static,
+        F: FnOnce(&rusqlite::Connection, &str, &str, &str) -> rusqlite::Result<()> + Send + 'static,
     {
         let aggregate_id = aggregate_id.to_string();
         let kind = kind.to_string();
@@ -110,7 +110,7 @@ impl Store {
                 rusqlite::params![id, aggregate_id, seq, kind, payload, created_at],
             )?;
             // Projection failure rolls the whole thing back.
-            project(connection, &kind, &payload)?;
+            project(connection, &aggregate_id, &kind, &payload)?;
             Ok(EventRow { id, aggregate_id, seq, kind, payload, created_at })
         })
     }
@@ -134,10 +134,26 @@ impl Store {
             let mut applied = 0usize;
             for row in rows {
                 let (kind, payload) = row?;
-                crate::project::project(connection, &kind, &payload)?;
+                crate::project::project(connection, &aggregate_id, &kind, &payload)?;
                 applied += 1;
             }
             Ok(applied)
+        })
+    }
+
+    /// How many times `kind` was published for one session.
+    ///
+    /// Recovery uses this to bound its own retries: the counter lives in the log
+    /// rather than in the claim row, so it survives the claim being discharged.
+    pub fn count_events_of_kind(&self, aggregate_id: &str, kind: &str) -> Result<i64> {
+        let aggregate_id = aggregate_id.to_string();
+        let kind = kind.to_string();
+        self.exec(move |connection| {
+            connection.query_row(
+                "SELECT count(*) FROM event WHERE aggregate_id = ?1 AND type = ?2",
+                rusqlite::params![aggregate_id, kind],
+                |row| row.get(0),
+            )
         })
     }
 

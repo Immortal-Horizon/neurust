@@ -142,15 +142,23 @@ impl Bus {
         // The event insert and its projection share one transaction, so the
         // read model can never drift from the log.
         let seq = match (durable, &self.store, session_id) {
-            (true, Some(store), Some(session)) => store
-                .append_event_and_project(
-                    session,
-                    kind,
-                    &payload.to_string(),
-                    picogent_store::project::project,
-                )
-                .ok()
-                .map(|row| row.seq),
+            (true, Some(store), Some(session)) => match store.append_event_and_project(
+                session,
+                kind,
+                &payload.to_string(),
+                picogent_store::project::project,
+            ) {
+                Ok(row) => Some(row.seq),
+                Err(err) => {
+                    // The event and its projection are one transaction, so a
+                    // failure loses both. Say so loudly: a durable fact that
+                    // was never recorded must not pass as one.
+                    tracing::error!(
+                        "could not record `{kind}` for {session}; it is broadcast unlogged: {err}"
+                    );
+                    None
+                }
+            },
             _ => None,
         };
 
@@ -208,10 +216,32 @@ mod tests {
         (Bus::with_store(64, Arc::clone(&store)), store)
     }
 
+    /// A store with one real session in it. Execution events project an
+    /// execution claim, which is foreign-keyed to the session — publishing one
+    /// for a session that does not exist rolls the whole event back.
+    fn bus_with_session() -> (Bus, Arc<Store>) {
+        let (bus, store) = bus();
+        store
+            .exec(|connection| {
+                connection.execute(
+                    "INSERT INTO project (id, directory, created_at) VALUES ('prj_1', '/w', 0)",
+                    [],
+                )?;
+                connection.execute(
+                    "INSERT INTO session (id, project_id, created_at, updated_at)
+                     VALUES ('ses_1', 'prj_1', 0, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        (bus, store)
+    }
+
     /// A durable fact must reach the log with a sequence number.
     #[test]
     fn durable_events_are_logged_with_a_sequence() {
-        let (bus, store) = bus();
+        let (bus, store) = bus_with_session();
         let mut rx = bus.subscribe();
         bus.publish(kind::SESSION_EXECUTION_STARTED, Some("ses_1"), serde_json::json!({}));
 

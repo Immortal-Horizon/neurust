@@ -65,8 +65,14 @@ impl Store {
     }
 
     /// In-memory database, for tests.
+    ///
+    /// Foreign keys are enabled deliberately. The default in SQLite is off, so
+    /// without this a test would happily write a dangling row that production —
+    /// which does enforce them — would reject. A test that passes only because
+    /// the constraints are missing is not testing the thing.
     pub fn memory() -> Result<Store> {
         let connection = Connection::open_in_memory()?;
+        connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
         schema::migrate(&connection)?;
         let (tx, rx): (Sender<Job>, Receiver<Job>) = channel();
         std::thread::spawn(move || {
@@ -155,64 +161,6 @@ pub fn bool_int(value: bool) -> i64 {
 }
 
 impl Store {
-    /// Insert a session inbox item (durable admission). Default delivery is 'steer'.
-    pub fn insert_inbox(&self, id: &str, session_id: &str, typ: &str, payload: &str, meta: Option<&str>, enqueued_at: i64) -> Result<()> {
-        let id = id.to_string();
-        let session_id = session_id.to_string();
-        let typ = typ.to_string();
-        let payload = payload.to_string();
-        let meta = meta.map(|m| m.to_string()).unwrap_or_else(|| "{}".to_string());
-        let enqueued_at = enqueued_at.to_string();
-        self.exec(move |conn| {
-            conn.execute(
-                "INSERT INTO session_inbox (id, session_id, type, payload, metadata, delivery, enqueued_at) VALUES (?1, ?2, ?3, ?4, ?5, 'steer', ?6)",
-                [&id, &session_id, &typ, &payload, &meta, &enqueued_at],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Mark an inbox item delivered.
-    pub fn deliver_inbox(&self, id: &str, session_id: &str, delivered_at: i64) -> Result<()> {
-        let id = id.to_string();
-        let session_id = session_id.to_string();
-        let delivered_at = delivered_at.to_string();
-        self.exec(move |conn| {
-            conn.execute("UPDATE session_inbox SET delivered_at = ?1 WHERE id = ?2 AND session_id = ?3", [&delivered_at, &id, &session_id])?;
-            Ok(())
-        })
-    }
-
-    /// Update the delivery mode (steer / queue) for a pending inbox item.
-    pub fn update_inbox_delivery(&self, id: &str, session_id: &str, delivery: &str) -> Result<()> {
-        let id = id.to_string();
-        let session_id = session_id.to_string();
-        let delivery = delivery.to_string();
-        self.exec(move |conn| {
-            conn.execute(
-                "UPDATE session_inbox SET delivery = ?1 WHERE id = ?2 AND session_id = ?3 AND delivered_at IS NULL AND cancelled_at IS NULL",
-                [&delivery, &id, &session_id],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Pending inbox for session.
-    pub fn pending_inbox(&self, session_id: &str) -> Result<Vec<(String, String, String)>> {
-        let session_id = session_id.to_string();
-        self.exec(move |conn| {
-            let mut stmt = conn.prepare("SELECT id, type, payload FROM session_inbox WHERE session_id = ?1 AND delivered_at IS NULL AND cancelled_at IS NULL ORDER BY enqueued_at ASC")?;
-            let mut result = Vec::new();
-            let rows = stmt.query_map([&session_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-            })?;
-            for row in rows {
-                result.push(row?);
-            }
-            Ok(result)
-        })
-    }
-
     /// Instruction blob insert.
     pub fn insert_instruction_blob(&self, id: &str, session_id: &str, source_key: &str, content_hash: &str, content: &str, created_at: i64) -> Result<()> {
         let id = id.to_string();
@@ -345,27 +293,6 @@ mod tests {
 }
 
 impl Store {
-    /// Fetch a single inbox item by id and session.
-    pub fn get_inbox_item(&self, id: &str, session_id: &str) -> Result<Option<(String, String, String, Option<i64>, Option<i64>)>> {
-        let id = id.to_string();
-        let session_id = session_id.to_string();
-        self.exec(move |connection| {
-            connection
-                .query_row(
-                    "SELECT id, type, payload, delivered_at, cancelled_at FROM session_inbox WHERE id = ?1 AND session_id = ?2",
-                    rusqlite::params![id, session_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<i64>>(3)?, row.get::<_, Option<i64>>(4)?)),
-                )
-                .optional()
-                .map_err(Into::into)
-        })
-    }
-
-    /// List all undelivered inbox items for session.
-    pub fn list_inbox_undelivered(&self, session_id: &str) -> Result<Vec<(String, String, String)>> {
-        self.pending_inbox(session_id)
-    }
-
     /// Update durable instruction state (epoch, blob references).
     pub fn update_instruction_state(&self, session_id: &str, epoch_id: &str, initial_blob_ids: &str, updated_blob_ids: &str, frozen_text: Option<&str>, now: i64) -> Result<()> {
         let session_id = session_id.to_string();

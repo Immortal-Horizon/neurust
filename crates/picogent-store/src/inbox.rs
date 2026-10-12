@@ -1,0 +1,407 @@
+//! Durable prompt admission.
+//!
+//! The inbox is the **only** queue. A prompt submitted while a turn is running
+//! is admitted here rather than pushed onto an in-memory deque, so it survives a
+//! crash and is delivered in the order it was accepted. An in-memory queue is a
+//! second source of truth that disagrees with this one exactly when it matters.
+//!
+//! ## Delivery order
+//!
+//! At a step boundary the runner asks for the next deliverable item:
+//!
+//! 1. Every undelivered **steer**, oldest first. A steer interrupts the loop,
+//!    so it lands as soon as the current step finishes.
+//! 2. Only when the step loop would otherwise end, the oldest undelivered
+//!    **queue** item — one per turn.
+//!
+//! Steers always overtake queued items. That difference is the entire point of
+//! having two modes; an item that waits for the session to go idle must not be
+//! delivered while a turn is still running.
+
+use crate::store::{Result, Store};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+
+/// When an admitted item is delivered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Delivery {
+    /// Delivered at the next step boundary of a running turn.
+    #[default]
+    Steer,
+    /// Delivered only when the turn would otherwise end, one item per turn.
+    Queue,
+}
+
+impl Delivery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Delivery::Steer => "steer",
+            Delivery::Queue => "queue",
+        }
+    }
+
+    /// Parses a stored value. An unrecognised mode is a `steer` rather than an
+    /// error: it is the mode that delivers soonest, so falling back to it can
+    /// only make a prompt land earlier than asked, never later.
+    pub fn parse(text: &str) -> Delivery {
+        match text {
+            "queue" => Delivery::Queue,
+            _ => Delivery::Steer,
+        }
+    }
+}
+
+/// One row of the durable inbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InboxItem {
+    pub id: String,
+    /// `prompt`, `compaction`, or anything a future caller admits.
+    pub kind: String,
+    pub payload: String,
+    pub delivery: Delivery,
+    pub enqueued_at: i64,
+    pub delivered_at: Option<i64>,
+    pub cancelled_at: Option<i64>,
+}
+
+impl InboxItem {
+    pub fn is_pending(&self) -> bool {
+        self.delivered_at.is_none() && self.cancelled_at.is_none()
+    }
+
+    /// Terminal state, for display and for assertions.
+    pub fn state(&self) -> &'static str {
+        if self.cancelled_at.is_some() {
+            "cancelled"
+        } else if self.delivered_at.is_some() {
+            "delivered"
+        } else {
+            "pending"
+        }
+    }
+}
+
+const COLUMNS: &str =
+    "id, type, payload, delivery, enqueued_at, delivered_at, cancelled_at";
+
+fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxItem> {
+    Ok(InboxItem {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        payload: row.get(2)?,
+        delivery: Delivery::parse(&row.get::<_, String>(3)?),
+        enqueued_at: row.get(4)?,
+        delivered_at: row.get(5)?,
+        cancelled_at: row.get(6)?,
+    })
+}
+
+impl Store {
+    /// Admits an item. **Idempotent**: re-submitting an id that already exists
+    /// is a no-op that returns `false`, so a retried submission cannot turn one
+    /// prompt into two.
+    ///
+    /// Ordering is `rowid`, which SQLite assigns monotonically on insert.
+    /// `enqueued_at` is millisecond-resolution, so three prompts admitted inside
+    /// the same millisecond would otherwise have no defined order — and
+    /// "delivered in the documented order" has to mean something.
+    #[allow(clippy::too_many_arguments)] // one parameter per inbox column
+    pub fn admit_inbox(
+        &self,
+        id: &str,
+        session_id: &str,
+        kind: &str,
+        payload: &str,
+        meta: Option<&str>,
+        delivery: Delivery,
+        enqueued_at: i64,
+    ) -> Result<bool> {
+        let id = id.to_string();
+        let session_id = session_id.to_string();
+        let kind = kind.to_string();
+        let payload = payload.to_string();
+        let meta = meta.unwrap_or("{}").to_string();
+        let delivery = delivery.as_str().to_string();
+        self.exec(move |connection| {
+            connection.execute(
+                "INSERT INTO session_inbox (id, session_id, type, payload, metadata, delivery, enqueued_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO NOTHING",
+                rusqlite::params![id, session_id, kind, payload, meta, delivery, enqueued_at],
+            )
+        })
+        .map(|inserted| inserted > 0)
+    }
+
+    /// Every item for a session, in admission order.
+    pub fn inbox_items(&self, session_id: &str) -> Result<Vec<InboxItem>> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM session_inbox WHERE session_id = ?1 ORDER BY rowid ASC"
+        );
+        let session_id = session_id.to_string();
+        self.exec(move |connection| {
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map([&session_id], row_to_item)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+    }
+
+    pub fn inbox_item(&self, id: &str, session_id: &str) -> Result<Option<InboxItem>> {
+        let sql = format!("SELECT {COLUMNS} FROM session_inbox WHERE id = ?1 AND session_id = ?2");
+        let id = id.to_string();
+        let session_id = session_id.to_string();
+        self.exec(move |connection| {
+            connection
+                .query_row(&sql, rusqlite::params![id, session_id], row_to_item)
+                .optional()
+                
+        })
+    }
+
+    /// The next item to deliver, or `None` when nothing is waiting.
+    ///
+    /// `steers_only` restricts the search to steer items; passing `false`
+    /// considers steers first and then queued items.
+    pub fn next_inbox(&self, session_id: &str, steers_only: bool) -> Result<Option<InboxItem>> {
+        let mode = if steers_only { "steer" } else { "%" };
+        let sql = format!(
+            "SELECT {COLUMNS} FROM session_inbox
+             WHERE session_id = ?1 AND delivered_at IS NULL AND cancelled_at IS NULL
+               AND (?2 = '%' OR delivery = 'steer')
+             ORDER BY CASE delivery WHEN 'steer' THEN 0 ELSE 1 END, rowid ASC
+             LIMIT 1"
+        );
+        let session_id = session_id.to_string();
+        self.exec(move |connection| {
+            connection
+                .query_row(&sql, rusqlite::params![session_id, mode], row_to_item)
+                .optional()
+                
+        })
+    }
+
+    /// Marks an item delivered. Returns `false` when it was already delivered or
+    /// cancelled, so delivery cannot be double-counted.
+    pub fn deliver_inbox(&self, id: &str, session_id: &str, delivered_at: i64) -> Result<bool> {
+        self.finish_inbox(id, session_id, "delivered_at", delivered_at)
+    }
+
+    /// Cancels a pending item. Delivered or cancelled items are untouched.
+    pub fn cancel_inbox(&self, id: &str, session_id: &str, cancelled_at: i64) -> Result<bool> {
+        self.finish_inbox(id, session_id, "cancelled_at", cancelled_at)
+    }
+
+    fn finish_inbox(
+        &self,
+        id: &str,
+        session_id: &str,
+        column: &str,
+        at: i64,
+    ) -> Result<bool> {
+        // `column` is a literal from this module, never caller input.
+        let sql = format!(
+            "UPDATE session_inbox SET {column} = ?1
+             WHERE id = ?2 AND session_id = ?3 AND delivered_at IS NULL AND cancelled_at IS NULL"
+        );
+        let id = id.to_string();
+        let session_id = session_id.to_string();
+        self.exec(move |connection| {
+            connection.execute(&sql, rusqlite::params![at, id, session_id])
+        })
+        .map(|updated| updated > 0)
+    }
+
+    /// Changes a pending item's delivery mode.
+    pub fn set_inbox_delivery(
+        &self,
+        id: &str,
+        session_id: &str,
+        delivery: Delivery,
+    ) -> Result<bool> {
+        let sql = "UPDATE session_inbox SET delivery = ?1
+                   WHERE id = ?2 AND session_id = ?3 AND delivered_at IS NULL AND cancelled_at IS NULL";
+        let id = id.to_string();
+        let session_id = session_id.to_string();
+        let delivery = delivery.as_str().to_string();
+        self.exec(move |connection| {
+            connection.execute(sql, rusqlite::params![delivery, id, session_id])
+        })
+        .map(|updated| updated > 0)
+    }
+
+    /// Number of items still waiting to be delivered.
+    pub fn pending_inbox_count(&self, session_id: &str) -> Result<usize> {
+        let session_id = session_id.to_string();
+        self.exec(move |connection| {
+            connection.query_row(
+                "SELECT count(*) FROM session_inbox
+                 WHERE session_id = ?1 AND delivered_at IS NULL AND cancelled_at IS NULL",
+                [&session_id],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .map(|count| count as usize)
+    }
+}
+
+/// Admit, deliver and cancel in the order [`Store::next_inbox`] defines.
+///
+/// This is the contract the runner depends on, exercised directly so a change
+/// to the SQL cannot quietly reorder delivery.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::now_ms;
+
+    fn session(store: &Store) -> String {
+        store
+            .exec(|connection| {
+                connection.execute(
+                    "INSERT INTO project (id, directory, created_at) VALUES ('prj_1', '/w', 0)",
+                    [],
+                )?;
+                connection.execute(
+                    "INSERT INTO session (id, project_id, created_at, updated_at)
+                     VALUES ('ses_1', 'prj_1', 0, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        "ses_1".to_string()
+    }
+
+    fn admit(store: &Store, session_id: &str, id: &str, delivery: Delivery) {
+        store
+            .admit_inbox(id, session_id, "prompt", "{}", None, delivery, now_ms())
+            .unwrap();
+    }
+
+    /// The documented order: steers first, then queued items, each oldest
+    /// first. Two items admitted in the same millisecond must still order by
+    /// admission, which is the whole reason the query sorts on `rowid`.
+    #[test]
+    fn steers_are_delivered_before_queued_items() {
+        let store = Store::memory().unwrap();
+        let session_id = session(&store);
+        // Same millisecond on purpose: only admission order can break the tie.
+        let at = now_ms();
+        for (id, delivery) in [
+            ("q1", Delivery::Queue),
+            ("s1", Delivery::Steer),
+            ("q2", Delivery::Queue),
+            ("s2", Delivery::Steer),
+        ] {
+            store
+                .admit_inbox(id, &session_id, "prompt", "{}", None, delivery, at)
+                .unwrap();
+        }
+
+        let mut delivered = Vec::new();
+        while let Some(item) = store.next_inbox(&session_id, false).unwrap() {
+            store.deliver_inbox(&item.id, &session_id, at).unwrap();
+            delivered.push(item.id);
+        }
+        assert_eq!(delivered, vec!["s1", "s2", "q1", "q2"]);
+    }
+
+    /// `steers_only` is what makes a steer interrupt a running turn.
+    #[test]
+    fn a_steer_is_visible_before_a_queued_item() {
+        let store = Store::memory().unwrap();
+        let session_id = session(&store);
+        admit(&store, &session_id, "q1", Delivery::Queue);
+        admit(&store, &session_id, "s1", Delivery::Steer);
+
+        assert_eq!(
+            store.next_inbox(&session_id, true).unwrap().unwrap().id,
+            "s1",
+            "a steer must be offered while queued items wait"
+        );
+        store.deliver_inbox("s1", &session_id, now_ms()).unwrap();
+        assert!(
+            store.next_inbox(&session_id, true).unwrap().is_none(),
+            "a queued item must not be delivered mid-turn"
+        );
+    }
+
+    /// Admission is idempotent: the same id submitted twice is one prompt.
+    #[test]
+    fn readmitting_the_same_id_is_a_no_op() {
+        let store = Store::memory().unwrap();
+        let session_id = session(&store);
+        assert!(store
+            .admit_inbox("ib_1", &session_id, "prompt", "{\"text\":\"a\"}", None, Delivery::Steer, now_ms())
+            .unwrap());
+        assert!(!store
+            .admit_inbox("ib_1", &session_id, "prompt", "{\"text\":\"b\"}", None, Delivery::Queue, now_ms())
+            .unwrap());
+
+        let items = store.inbox_items(&session_id).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].payload, "{\"text\":\"a\"}", "the original payload must win");
+        assert_eq!(items[0].delivery, Delivery::Steer, "a re-submission must not re-route");
+    }
+
+    #[test]
+    fn delivery_is_recorded_once() {
+        let store = Store::memory().unwrap();
+        let session_id = session(&store);
+        admit(&store, &session_id, "s1", Delivery::Steer);
+
+        assert!(store.deliver_inbox("s1", &session_id, 10).unwrap());
+        assert!(!store.deliver_inbox("s1", &session_id, 20).unwrap());
+        assert_eq!(store.inbox_item("s1", &session_id).unwrap().unwrap().state(), "delivered");
+        assert!(store.next_inbox(&session_id, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn cancelling_keeps_a_prompt_from_ever_running() {
+        let store = Store::memory().unwrap();
+        let session_id = session(&store);
+        admit(&store, &session_id, "s1", Delivery::Steer);
+
+        assert!(store.cancel_inbox("s1", &session_id, 10).unwrap());
+        assert!(store.next_inbox(&session_id, false).unwrap().is_none());
+        assert!(!store.deliver_inbox("s1", &session_id, 20).unwrap());
+        assert_eq!(store.inbox_item("s1", &session_id).unwrap().unwrap().state(), "cancelled");
+    }
+
+    #[test]
+    fn the_delivery_mode_of_a_pending_item_can_be_changed() {
+        let store = Store::memory().unwrap();
+        let session_id = session(&store);
+        admit(&store, &session_id, "s1", Delivery::Queue);
+        assert!(store.next_inbox(&session_id, true).unwrap().is_none());
+
+        assert!(store
+            .set_inbox_delivery("s1", &session_id, Delivery::Steer)
+            .unwrap());
+        assert_eq!(
+            store.next_inbox(&session_id, true).unwrap().unwrap().id,
+            "s1"
+        );
+    }
+
+    /// A delivered item's mode is settled; changing it would rewrite history.
+    #[test]
+    fn a_delivered_items_mode_is_settled() {
+        let store = Store::memory().unwrap();
+        let session_id = session(&store);
+        admit(&store, &session_id, "s1", Delivery::Steer);
+        store.deliver_inbox("s1", &session_id, 10).unwrap();
+
+        assert!(!store
+            .set_inbox_delivery("s1", &session_id, Delivery::Queue)
+            .unwrap());
+        assert_eq!(store.inbox_item("s1", &session_id).unwrap().unwrap().delivery, Delivery::Steer);
+    }
+
+    /// An unrecognised stored mode must not strand a prompt forever.
+    #[test]
+    fn an_unknown_stored_mode_still_delivers() {
+        assert_eq!(Delivery::parse("nonsense"), Delivery::Steer);
+        assert_eq!(Delivery::parse("queue"), Delivery::Queue);
+    }
+}

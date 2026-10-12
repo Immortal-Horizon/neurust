@@ -86,7 +86,7 @@ impl crate::store::Store {
             connection
                 .query_row(&sql, [&id], row_to_message)
                 .optional()
-                .map_err(Into::into)
+                
         })
     }
 
@@ -102,7 +102,7 @@ impl crate::store::Store {
         self.exec(move |connection| {
             let mut statement = connection.prepare(&sql)?;
             let rows = statement.query_map(rusqlite::params![session_id, limit as i64], row_to_message)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+            rows.collect::<rusqlite::Result<Vec<_>>>()
         })
     }
 
@@ -118,7 +118,7 @@ impl crate::store::Store {
         self.exec(move |connection| {
             let mut statement = connection.prepare(&sql)?;
             let rows = statement.query_map([&message_id], row_to_part)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+            rows.collect::<rusqlite::Result<Vec<_>>>()
         })
     }
 
@@ -129,7 +129,7 @@ impl crate::store::Store {
             connection
                 .query_row(&sql, [&id], row_to_part)
                 .optional()
-                .map_err(Into::into)
+                
         })
     }
 

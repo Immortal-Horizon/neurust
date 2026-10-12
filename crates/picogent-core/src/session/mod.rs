@@ -13,18 +13,30 @@ use crate::error::{Error, Result};
 use crate::permission::{Permissions, SessionPermissions};
 use crate::tool::ToolRegistry;
 use crate::Config;
+use picogent_store::inbox::{Delivery, InboxItem};
 use picogent_store::{EventPage, Session, Store, TokenUsage};
-use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 
 pub const DEFAULT_MAX_STEPS: u32 = 100;
 
-#[derive(Clone, Debug, Default, Serialize)]
+/// How many times recovery will pick one session back up before giving up.
+///
+/// A session that dies mid-turn every time it is touched would otherwise be
+/// reopened forever, each startup adding another doomed execution. The counter
+/// is counted from the log rather than kept in memory, so the bound survives
+/// the restart that is supposed to reset it.
+pub const MAX_RECOVERIES: i64 = 3;
+
+/// How long `await_idle` waits before reporting a session stuck.
+const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PromptInput {
     /// Optional durable inbox id for idempotent admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,9 +48,23 @@ pub struct PromptInput {
     /// Agent to switch to before running the prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// When to deliver this prompt. `steer` interrupts the running turn at the
+    /// next step boundary; `queue` waits for the turn to end.
+    #[serde(default)]
+    pub delivery: Delivery,
 }
 
-#[derive(Clone, Debug, Serialize)]
+impl PromptInput {
+    pub fn new(text: impl Into<String>) -> Self {
+        PromptInput { text: text.into(), ..Default::default() }
+    }
+
+    pub fn queued(text: impl Into<String>) -> Self {
+        PromptInput { text: text.into(), delivery: Delivery::Queue, ..Default::default() }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Attachment {
     #[serde(rename = "type")]
     pub kind: AttachmentKind,
@@ -48,7 +74,7 @@ pub struct Attachment {
     pub name: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AttachmentKind {
     Image,
@@ -64,9 +90,9 @@ pub struct CreateOptions {
 }
 
 pub enum Command {
-    Prompt(PromptInput),
+    /// Make sure a turn is running to deliver anything waiting in the inbox.
+    Run,
     Interrupt,
-    Compact,
     SwitchAgent(String),
     SwitchModel(String),
     Shutdown,
@@ -84,6 +110,42 @@ pub struct SessionHandle {
 
 pub type LiveSessions = Arc<std::sync::Mutex<HashMap<String, SessionHandle>>>;
 
+/// Tells a waiter that a session has gone idle.
+///
+/// The previous implementation polled the database every 500 ms for up to 30 s
+/// and then failed, which made a legitimate long turn indistinguishable from a
+/// hung one. This is signalled by the turn itself, at the moment it ends.
+#[derive(Debug, Default)]
+pub struct IdleSignal {
+    running: AtomicBool,
+    notify: Notify,
+}
+
+impl IdleSignal {
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    fn set_running(&self, running: bool) {
+        self.running.store(running, Ordering::Release);
+        if !running {
+            self.notify.notify_waiters();
+        }
+    }
+
+    async fn wait_idle(&self) {
+        loop {
+            // Arm before checking: a transition between the check and the await
+            // would otherwise be missed and the waiter would sleep forever.
+            let notified = self.notify.notified();
+            if !self.is_running() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 pub struct SessionManager {
     pub config: Arc<Config>,
     pub store: Arc<Store>,
@@ -94,6 +156,11 @@ pub struct SessionManager {
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,
     live: LiveSessions,
+    idle: Arc<std::sync::Mutex<HashMap<String, Arc<IdleSignal>>>>,
+    /// Raised before shutdown commands are sent. The actor only drains commands
+    /// between turns, so this — not a command — is what a turn in flight can
+    /// observe.
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl SessionManager {
@@ -118,6 +185,8 @@ impl SessionManager {
             cwd,
             workspace_root,
             live: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            idle: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -171,24 +240,137 @@ impl SessionManager {
         Ok(self.store.sessions(&project, limit)?)
     }
 
-    /// Enqueues a prompt; it is admitted immediately when the session is idle
-    /// and otherwise delivered at the next step boundary.
+    /// Admits a prompt to the durable inbox and makes sure a turn is running.
     ///
-    /// Persistence happens by projection, so the bus must be durable. Without
-    /// a store a turn would run, stream, and leave nothing behind — which is
-    /// the silent data loss this refuses to allow.
+    /// The inbox *is* the queue: admitting while a turn is in flight needs no
+    /// in-memory bookkeeping, because the running turn picks the item up at its
+    /// next step boundary. That is what makes a mid-turn prompt survive a crash.
+    ///
+    /// Persistence happens by projection, so the bus must be durable. Without a
+    /// store a turn would run, stream, and leave nothing behind — which is the
+    /// silent data loss this refuses to allow.
     pub async fn prompt(&self, session_id: &str, input: PromptInput) -> Result<()> {
+        let delivery = input.delivery;
+        self.submit(session_id, &input, delivery).await
+    }
+
+    /// Admits a prompt that waits for the current turn to end.
+    pub async fn queue(&self, session_id: &str, input: PromptInput) -> Result<()> {
+        self.submit(session_id, &input, Delivery::Queue).await
+    }
+
+    async fn submit(&self, session_id: &str, input: &PromptInput, delivery: Delivery) -> Result<()> {
         if !self.bus.is_durable() {
             return Err(Error::msg(
-                "the session bus has no store: the turn would not be persisted",
+                "the session bus has no store: the prompt would not be persisted",
             ));
         }
+        self.admit(session_id, input, delivery)?;
+        self.resume(session_id).await
+    }
+
+    /// Admits a prompt without starting a turn. Useful for batch submission.
+    ///
+    /// Returns the durable inbox id, or `None` when this id was already
+    /// admitted — re-submitting is a no-op, not a duplicate.
+    pub fn admit(&self, session_id: &str, input: &PromptInput, delivery: Delivery) -> Result<Option<String>> {
+        let id = input.id.clone().unwrap_or_else(crate::id::inbox);
+        let mut record = input.clone();
+        record.id = Some(id.clone());
+        let payload = serde_json::to_string(&record)?;
+        let inserted = self.store.admit_inbox(
+            &id,
+            session_id,
+            "prompt",
+            &payload,
+            None,
+            delivery,
+            picogent_store::store::now_ms(),
+        )?;
+        if !inserted {
+            return Ok(None);
+        }
+        self.bus.publish(
+            kind::SESSION_INBOX_ENQUEUED,
+            Some(session_id),
+            json!({"inbox_id": id, "type": "prompt", "delivery": delivery.as_str()}),
+        );
+        Ok(Some(id))
+    }
+
+    /// Admits a compaction request. Like a prompt, it waits in the durable inbox
+    /// when a turn is running rather than in a field the actor has to remember.
+    pub fn admit_compaction(&self, session_id: &str) -> Result<Option<String>> {
+        let id = crate::id::inbox();
+        let inserted = self.store.admit_inbox(
+            &id,
+            session_id,
+            "compaction",
+            "{}",
+            None,
+            Delivery::Steer,
+            picogent_store::store::now_ms(),
+        )?;
+        if inserted {
+            self.bus.publish(
+                kind::SESSION_INBOX_ENQUEUED,
+                Some(session_id),
+                json!({"inbox_id": id, "type": "compaction", "delivery": "steer"}),
+            );
+        }
+        Ok(inserted.then_some(id))
+    }
+
+    /// Cancels a prompt that has not been delivered yet.
+    ///
+    /// Returns `false` when the item was already delivered: a prompt the model
+    /// has seen cannot be un-sent, and reporting otherwise would be a lie.
+    pub fn cancel_inbox_item(&self, session_id: &str, inbox_id: &str) -> Result<bool> {
+        let cancelled =
+            self.store.cancel_inbox(inbox_id, session_id, picogent_store::store::now_ms())?;
+        if cancelled {
+            self.bus.publish(
+                kind::SESSION_INBOX_CANCELLED,
+                Some(session_id),
+                json!({"inbox_id": inbox_id}),
+            );
+        }
+        Ok(cancelled)
+    }
+
+    /// Re-routes a pending prompt between `steer` and `queue`.
+    pub fn set_inbox_delivery(
+        &self,
+        session_id: &str,
+        inbox_id: &str,
+        delivery: Delivery,
+    ) -> Result<bool> {
+        let changed = self.store.set_inbox_delivery(inbox_id, session_id, delivery)?;
+        if changed {
+            self.bus.publish(
+                kind::SESSION_INBOX_DELIVERY_CHANGED,
+                Some(session_id),
+                json!({"inbox_id": inbox_id, "delivery": delivery.as_str()}),
+            );
+        }
+        Ok(changed)
+    }
+
+    /// Prompts still waiting to be delivered, in the order they will be.
+    pub fn inbox(&self, session_id: &str) -> Result<Vec<InboxItem>> {
+        Ok(self.store.inbox_items(session_id)?)
+    }
+
+    /// Nudges the actor so anything waiting gets a turn.
+    ///
+    /// Public because admitting without starting is legitimate — batch
+    /// submission, recovery, tests that need to line the session up first.
+    pub async fn resume(&self, session_id: &str) -> Result<()> {
         let handle = self.actor(session_id).await?;
         handle
             .tx
-            .send(Command::Prompt(input))
-            .map_err(|_| Error::msg("session is no longer running"))?;
-        Ok(())
+            .send(Command::Run)
+            .map_err(|_| Error::msg("session is no longer running"))
     }
 
     pub async fn interrupt(&self, session_id: &str) -> Result<()> {
@@ -204,12 +386,13 @@ impl SessionManager {
     }
 
     pub async fn compact(&self, session_id: &str) -> Result<()> {
-        let handle = self.actor(session_id).await?;
-        handle
-            .tx
-            .send(Command::Compact)
-            .map_err(|_| Error::msg("session is no longer running"))?;
-        Ok(())
+        if !self.bus.is_durable() {
+            return Err(Error::msg(
+                "the session bus has no store: the compaction would not be persisted",
+            ));
+        }
+        self.admit_compaction(session_id)?;
+        self.resume(session_id).await
     }
 
     pub async fn switch_agent(&self, session_id: &str, agent_id: &str) -> Result<()> {
@@ -259,7 +442,15 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
     self.store.rebuild_projection(session_id).map_err(Error::from)
 }
 
+    /// Stops every session.
+    ///
+    /// The shutdown flag goes up *before* the commands are sent, because the
+    /// actor only drains its command queue between turns. A turn that is
+    /// streaming right now cannot see a command, but it can see the flag — and
+    /// whether it does is the difference between preserving its execution claim
+    /// for recovery and discharging it as finished.
     pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let handles: Vec<SessionHandle> = self.live.lock().unwrap().values().cloned().collect();
         for handle in handles {
             handle.tx.send(Command::Shutdown).ok();
@@ -267,57 +458,93 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
         self.live.lock().unwrap().clear();
     }
 
-    /// Check if a session has an active execution claim or running actor.
-    pub async fn is_active(&self, session_id: &str) -> bool {
-        let claim_exists = self.store.get_execution_claim_attempt(session_id).ok().flatten().is_some();
-        let handle_active = {
-            let live = self.live.lock().unwrap();
-            live.contains_key(session_id)
-        };
-        claim_exists || handle_active
+    /// True when a turn is executing for this session right now.
+    ///
+    /// Deliberately not "a claim exists or an actor is attached": an actor waits
+    /// for commands indefinitely, so treating its presence as activity made every
+    /// open session look permanently busy.
+    pub fn is_running(&self, session_id: &str) -> bool {
+        self.idle_signal(session_id).is_some_and(|signal| signal.is_running())
     }
 
-    /// Wait (polling) until the session is idle (no claim, no active handle).
-    /// This is a basic analog to the reference `awaitIdle()`.
+    fn idle_signal(&self, session_id: &str) -> Option<Arc<IdleSignal>> {
+        self.idle.lock().unwrap().get(session_id).cloned()
+    }
+
+    /// Resolves once the session has no turn in flight.
+    ///
+    /// Signalled by the turn itself rather than polled. The timeout is a backstop
+    /// for a genuinely stuck turn, not the mechanism.
     pub async fn await_idle(&self, session_id: &str) -> Result<()> {
-        for _ in 0..60 {
-            if !self.is_active(session_id).await {
-                return Ok(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
-        Err(Error::msg(format!("session {} did not become idle", session_id)))
+        let Some(signal) = self.idle_signal(session_id) else {
+            return Ok(());
+        };
+        tokio::time::timeout(IDLE_TIMEOUT, signal.wait_idle())
+            .await
+            .map_err(|_| Error::msg(format!("session {session_id} did not become idle")))
     }
 
-    pub async fn recover(&self) -> Result<Vec<Session>> {
-        let claims = self.store.list_execution_claims()?;
-        let mut recovered = Vec::new();
-        for session_id in claims {
-            // Only recover if the session exists and has no active handle.
-            let session = match self.get(&session_id).await {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let active = {
-                let live = self.live.lock().unwrap();
-                live.contains_key(&session_id)
-            };
-            if active {
-                continue; // Already running; skip recovery.
+    /// Picks up sessions whose execution was cut off by a shutdown or crash.
+    ///
+    /// What recovery can and cannot do is worth being precise about. It **can**
+    /// resolve the indeterminate state: the claim is discharged, the session is
+    /// reopened, and the log records that the turn was lost. It **cannot**
+    /// re-issue the interrupted model call — the request was never recorded, so
+    /// there is nothing to replay. Prompts still waiting in the inbox are
+    /// delivered by the next turn, which is the one part of the work that does
+    /// survive.
+    ///
+    /// A session that dies mid-turn repeatedly is given up on after
+    /// [`MAX_RECOVERIES`], because reopening it forever would just produce a
+    /// fresh doomed execution on every startup.
+    pub async fn recover(&self) -> Result<Vec<Recovery>> {
+        let mut out = Vec::new();
+        for claim in self.store.execution_claims()? {
+            // A deleted session takes its claim with it; nothing to reopen.
+            let Ok(session) = self.get(&claim.session_id).await else { continue };
+            if self.is_running(&session.id) {
+                continue;
             }
-            let sid = session.id.clone();
-            // Recover by starting a new actor for the interrupted session.
-            // The execution claim remains so the next terminal event can release it.
+            let recoveries =
+                self.store.count_events_of_kind(&session.id, kind::SESSION_EXECUTION_RECOVERED)?;
+
+            if recoveries >= MAX_RECOVERIES {
+                let reason = format!(
+                    "interrupted {recoveries} times without finishing; giving up so the session is not reopened forever"
+                );
+                // Close the indeterminate state durably rather than leaving a
+                // claim that nothing will ever release.
+                self.bus.publish(
+                    kind::SESSION_EXECUTION_FAILED,
+                    Some(&session.id),
+                    json!({"outcome": "failed", "error": reason, "recovered": false}),
+                );
+                out.push(Recovery { session: session.id, attempt: claim.attempt, resumed: false, reason });
+                continue;
+            }
+
             self.start_actor(session.clone());
-            recovered.push(session);
             self.bus.publish(
                 kind::SESSION_EXECUTION_RECOVERED,
-                Some(&sid),
-                json!({"recovered": true, "claim_attempt": self.store.get_execution_claim_attempt(&sid).ok().flatten()}),
+                Some(&session.id),
+                json!({
+                    "attempt": claim.attempt,
+                    "resumed": true,
+                    "recoveries": recoveries + 1,
+                    "pending": self.store.pending_inbox_count(&session.id)?,
+                }),
             );
-            tracing::info!("recovered interrupted session: {}", session_id);
+            out.push(Recovery {
+                session: session.id,
+                attempt: claim.attempt,
+                resumed: true,
+                reason: format!(
+                    "execution was interrupted {} time(s) and is not replayed; the session is open again",
+                    claim.attempt
+                ),
+            });
         }
-        Ok(recovered)
+        Ok(out)
     }
 
     pub fn agents(&self) -> Vec<Agent> {
@@ -335,6 +562,13 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
     fn start_actor(&self, session: Session) -> SessionHandle {
         let (tx, rx) = mpsc::unbounded_channel();
         let interrupted = Arc::new(AtomicBool::new(false));
+        let idle = self
+            .idle
+            .lock()
+            .unwrap()
+            .entry(session.id.clone())
+            .or_insert_with(|| Arc::new(IdleSignal::default()))
+            .clone();
         let handle = SessionHandle {
             id: session.id.clone(),
             tx,
@@ -361,6 +595,8 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
             plugins: Arc::clone(&plugins),
             cwd: self.cwd.clone(),
             workspace_root: self.workspace_root.clone(),
+            idle,
+            shutting_down: Arc::clone(&self.shutting_down),
         };
         tokio::spawn(async move {
             let actor = runtime.actor(session);
@@ -368,6 +604,18 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
         });
         handle
     }
+}
+
+/// What recovery did with one session whose execution never finished.
+#[derive(Clone, Debug, Serialize)]
+pub struct Recovery {
+    pub session: String,
+    /// How many executions the session had entered when it was found.
+    pub attempt: i32,
+    /// False once recovery has given up on the session.
+    pub resumed: bool,
+    /// Plain-language account, shown to whoever starts the app next.
+    pub reason: String,
 }
 
 /// Per-session runtime, shared immutably by the actor task.
@@ -381,6 +629,10 @@ pub struct SessionRuntime {
     pub plugins: Arc<crate::plugin::PluginRegistry>,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,
+    /// Raised and lowered by the turn, so waiters learn the turn ended without
+    /// polling for it.
+    pub idle: Arc<IdleSignal>,
+    pub shutting_down: Arc<AtomicBool>,
 }
 
 impl SessionRuntime {
@@ -414,10 +666,8 @@ impl SessionRuntime {
             agent_id,
             model,
             step: 0,
-            queue: VecDeque::new(),
             interrupted: Arc::new(AtomicBool::new(false)),
             running: false,
-            shutdown_requested: false,
         }
     }
 }
@@ -427,182 +677,78 @@ pub struct SessionActor<'a> {
     pub session: Session,
     pub agent_id: String,
     pub model: ModelRef,
+    /// Logical steps taken **in the current turn**. Reset when a turn starts:
+    /// this is the agent's step budget for one request, not a lifetime total.
     pub step: u32,
-    pub queue: VecDeque<PromptInput>,
     pub interrupted: Arc<AtomicBool>,
     pub running: bool,
-    pub shutdown_requested: bool,
 }
 
 impl SessionActor<'_> {
-    /// Admits a prompt to the durable inbox. Returns true if the session
-    /// should proceed (new or undelivered retry), false if already delivered.
-    pub async fn admit_inbox(&mut self, input: &mut PromptInput) -> Result<bool> {
-        let item_id = input.id.as_ref().cloned().unwrap_or_else(|| crate::id::inbox());
-        // Check idempotency / existing item
-        let existing = self.runtime.store.get_inbox_item(&item_id, &self.session.id)?;
-        if let Some((_, _, _, delivered_at, cancelled_at)) = existing {
-            if delivered_at.is_some() || cancelled_at.is_some() {
-                return Ok(false); // already delivered or cancelled; skip entirely
-            }
-            // Existing undelivered retry — propagate id back so delivery matches
-            input.id = Some(item_id);
-            return Ok(true);
-        }
-        // Insert new durable inbox item
-        let payload = serde_json::to_string(&json!({
-            "text": input.text,
-            "attachments": input.attachments,
-            "agent": input.agent
-        }))?;
-        self.runtime.store.insert_inbox(
-            &item_id,
-            &self.session.id,
-            "prompt",
-            &payload,
-            None,
-            picogent_store::store::now_ms(),
-        )?;
-        input.id = Some(item_id.clone());
-        // Emit durable admission event.
-        self.runtime.bus.publish(
-            kind::SESSION_INBOX_ENQUEUED,
-            Some(&self.session.id),
-            json!({"inbox_id": item_id, "type": "prompt", "delivery": "steer"}),
-        );
-        Ok(true)
+    /// True when something is waiting in the durable inbox.
+    pub fn has_pending_work(&self) -> bool {
+        self.runtime
+            .store
+            .pending_inbox_count(&self.session.id)
+            .map(|count| count > 0)
+            .unwrap_or(false)
     }
 
-    /// Admits durable synthetic input, the analog of reference synthetic admission.
-    pub async fn admit_synthetic(&mut self, text: &str, description: Option<&str>, delivery: &str) -> Result<bool> {
-        let item_id = crate::id::inbox();
-        let payload = serde_json::to_string(&json!({
-            "text": text,
-            "description": description,
-            "delivery": delivery,
-        }))?;
-        self.runtime.store.insert_inbox(
-            &item_id,
-            &self.session.id,
-            "synthetic",
-            &payload,
-            None,
-            picogent_store::store::now_ms(),
-        )?;
-        self.runtime.bus.publish(
-            kind::SESSION_INBOX_ENQUEUED,
-            Some(&self.session.id),
-            json!({"inbox_id": item_id, "type": "synthetic", "delivery": delivery}),
-        );
-        Ok(true)
-    }
-
-    /// Basic promotion service: promotes pending steers before queued inputs.
-    /// This is a minimal analog to the reference `SessionInbox.promote()`.
-    pub async fn promote(&mut self, scope: &str) -> Result<usize> {
-        let session_id = self.session.id.clone();
-        // Read pending steers (delivery = 'steer')
-        let pending = self.runtime.store.pending_inbox(&session_id)?;
-        // Note: pending_inbox only returns undelivered items; for basic promotion,
-        // we treat the first pending item as promotable based on scope.
-        // A full promotion service requires delivery-mode-aware queries.
-        if pending.is_empty() {
-            return Ok(0);
-        }
-        let promoted = if scope == "steer" {
-            // For basic steer promotion, deliver the first pending item.
-            let (first_id, _, _) = &pending[0];
-            self.runtime.store.deliver_inbox(first_id, &session_id, picogent_store::store::now_ms()).ok();
-            self.runtime.bus.publish(
-                kind::SESSION_INBOX_DELIVERED,
-                Some(&session_id),
-                json!({"inbox_id": first_id, "scope": "steer"}),
-            );
-            1
-        } else {
-            // For input scope, also deliver the first pending item.
-            let (first_id, _, _) = &pending[0];
-            self.runtime.store.deliver_inbox(first_id, &session_id, picogent_store::store::now_ms()).ok();
-            self.runtime.bus.publish(
-                kind::SESSION_INBOX_DELIVERED,
-                Some(&session_id),
-                json!({"inbox_id": first_id, "scope": "input"}),
-            );
-            1
+    /// Delivers the next item to the model and records the delivery.
+    ///
+    /// `steers_only` skips queued items, which is what keeps an item that asked
+    /// to wait until the turn would otherwise end.
+    fn deliver_next(&mut self, steers_only: bool) -> Result<Option<InboxItem>> {
+        let Some(item) = self.runtime.store.next_inbox(&self.session.id, steers_only)? else {
+            return Ok(None);
         };
-        Ok(promoted)
+        // Claiming the row is what makes the delivery real; if it was taken in
+        // between the read and the write, another writer got there first and
+        // running the prompt now would run it twice.
+        if !self.runtime.store.deliver_inbox(
+            &item.id,
+            &self.session.id,
+            picogent_store::store::now_ms(),
+        )? {
+            return Ok(None);
+        }
+        self.runtime.bus.publish(
+            kind::SESSION_INBOX_DELIVERED,
+            Some(&self.session.id),
+            json!({
+                "inbox_id": item.id,
+                "kind": item.kind,
+                "delivery": item.delivery.as_str(),
+            }),
+        );
+        Ok(Some(item))
     }
 
     pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Command>, interrupted: Arc<AtomicBool>) {
         while let Some(command) = rx.recv().await {
             match command {
-                Command::Prompt(mut input) => {
-                    match self.admit_inbox(&mut input).await {
-                        Ok(true) => {},
-                        Ok(false) => { continue; },
-                        Err(err) => {
-                            tracing::error!("admit_inbox failed: {err}");
-                            continue;
-                        }
-                    }
-                    if self.running {
-                        // Steering: delivered at the next step boundary.
-                        self.queue.push_back(input);
-                        // Ensure queued item is linked to durable inbox for later delivery tracking.
-                        // (The inbox row was already inserted by admit_inbox above.)
-                        self.runtime.bus.publish(
-                            kind::SESSION_QUEUED,
-                            Some(&self.session.id),
-                            json!({"queued": self.queue.len()}),
-                        );
+                // `run_prompt` is awaited here, so the actor never reaches the
+                // next command while a turn is in flight. An item admitted
+                // meanwhile is simply waiting in the inbox for that turn.
+                Command::Run => {
+                    if !self.has_pending_work() {
                         continue;
                     }
-                    // `run_prompt` awaits to completion, so the command queue is
-                    // blocked for the whole turn. The shared flag is how an
-                    // interrupt reaches an in-flight step.
                     let mut turn = self;
                     let token = Arc::clone(&interrupted);
-                    SessionRuntime::run_prompt(&mut turn, input, token).await;
+                    SessionRuntime::run_prompt(&mut turn, token).await;
                     self = turn;
-                    continue;
                 }
                 Command::Interrupt => {
                     self.interrupted.store(true, Ordering::SeqCst);
                 }
-                Command::Compact => {
-                    if self.running {
-                        // Queue compaction control item; also admit durable compaction.
-                        self.queue.push_back(PromptInput::default());
-                        // Durable admission for compaction control.
-                        let compaction_id = crate::id::inbox();
-                        let payload = serde_json::to_string(&json!({"delivery": "steer"})).unwrap_or_else(|_| "{}".to_string());
-                        self.runtime.store.insert_inbox(
-                            &compaction_id,
-                            &self.session.id,
-                            "compaction",
-                            &payload,
-                            None,
-                            picogent_store::store::now_ms(),
-                        ).ok();
-                        self.runtime.bus.publish(
-                            kind::SESSION_INBOX_ENQUEUED,
-                            Some(&self.session.id),
-                            json!({"inbox_id": compaction_id, "type": "compaction", "delivery": "steer"}),
-                        );
-                        continue;
-                    }
-                    if let Err(err) = self.compact().await {
-                        tracing::error!("compaction failed: {err}");
-                    }
-                }
                 Command::SwitchAgent(agent_id) => self.switch_agent(&agent_id).await,
                 Command::SwitchModel(model) => self.switch_model(&model).await,
-                Command::Shutdown => {
-                    self.shutdown_requested = true;
-                    break;
-                }
+                Command::Shutdown => break,
             }
         }
+        // Whatever happens, nothing is running under this actor any more.
+        self.runtime.idle.set_running(false);
     }
 }
 
@@ -656,7 +802,7 @@ mod tests {
         let error = manager
             .prompt(
                 &session.id,
-                PromptInput { id: None, text: "hi".into(), attachments: vec![], agent: None },
+                PromptInput::new("hi"),
             )
             .await
             .expect_err("a non-durable bus must refuse");

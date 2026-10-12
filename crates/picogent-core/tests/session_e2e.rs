@@ -8,17 +8,45 @@ use picogent_core::permission::{Mode, Permissions};
 use picogent_core::provider::registry::Registry;
 use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
 use picogent_core::tool::ToolRegistry;
+use picogent_store::inbox::Delivery;
 use picogent_core::Bus;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Holds one response until the test releases it, so a turn can be made
+/// provably mid-flight instead of relying on a sleep.
+struct RequestGate {
+    index: usize,
+    release: Arc<tokio::sync::Notify>,
+}
+
 struct MockServer {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
+    gate: Arc<Mutex<Option<RequestGate>>>,
 }
 
 impl MockServer {
+    /// Holds the response to request `index` until the returned notify fires.
+    fn hold(&self, index: usize) -> Arc<tokio::sync::Notify> {
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self.gate.lock().unwrap() =
+            Some(RequestGate { index, release: Arc::clone(&release) });
+        release
+    }
+
+    /// Waits until request `index` has actually arrived.
+    async fn wait_for_request(&self, index: usize) {
+        for _ in 0..600 {
+            if self.request_count() > index {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for request {index}");
+    }
+
     /// Starts a server that answers each request with `handler(request, index)`.
     async fn start<F>(handler: F) -> MockServer
     where
@@ -29,15 +57,18 @@ impl MockServer {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let gate: Arc<Mutex<Option<RequestGate>>> = Arc::new(Mutex::new(None));
         let handler = Arc::new(handler);
         let requests_for_task = Arc::clone(&requests);
         let handler_for_task = Arc::clone(&handler);
+        let gate_for_task = Arc::clone(&gate);
 
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else { continue };
                 let requests = Arc::clone(&requests_for_task);
                 let handler = Arc::clone(&handler_for_task);
+                let gate = Arc::clone(&gate_for_task);
                 tokio::spawn(async move {
                     let mut buffer = Vec::new();
                     let mut chunk = [0u8; 8192];
@@ -80,6 +111,19 @@ impl MockServer {
                             guard.len() - 1
                         };
                         let (status, body) = handler(&request, index);
+                        // Hold the response if this request was gated. `notify_one`
+                        // stores a permit, so a release that lands before we get
+                        // here is not lost.
+                        let held = {
+                            let guard = gate.lock().unwrap();
+                            match guard.as_ref() {
+                                Some(gate) if gate.index == index => Some(Arc::clone(&gate.release)),
+                                _ => None,
+                            }
+                        };
+                        if let Some(release) = held {
+                            release.notified().await;
+                        }
                         write_response(&mut stream, status, &body).await;
                         return;
                     }
@@ -87,7 +131,7 @@ impl MockServer {
             }
         });
 
-        MockServer { url: format!("http://127.0.0.1:{port}/v1"), requests }
+        MockServer { url: format!("http://127.0.0.1:{port}/v1"), requests, gate }
     }
 
     fn request(&self, index: usize) -> Value {
@@ -261,7 +305,7 @@ async fn runs_a_tool_and_reports_the_result() {
     manager
         .prompt(
             &session.id,
-            PromptInput { id: None, text: "read it".to_string(), attachments: vec![], agent: None },
+            PromptInput::new("read it".to_string()),
         )
         .await
         .unwrap();
@@ -317,7 +361,7 @@ async fn denied_permissions_surface_as_tool_errors() {
     let (manager, bus, _store) = manager(config, dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
-        .prompt(&session.id, PromptInput { id: None, text: "run it".to_string(), attachments: vec![], agent: None })
+        .prompt(&session.id, PromptInput::new("run it".to_string()))
         .await
         .unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
@@ -346,7 +390,7 @@ async fn unknown_tools_are_reported_to_the_model() {
     let (manager, bus, _store) = manager(config_for(&server.url), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
-        .prompt(&session.id, PromptInput { id: None, text: "go".to_string(), attachments: vec![], agent: None })
+        .prompt(&session.id, PromptInput::new("go".to_string()))
         .await
         .unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
@@ -368,7 +412,7 @@ async fn provider_failures_fail_the_turn() {
     let (manager, bus, _store) = manager(config_for(&server.url), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
-        .prompt(&session.id, PromptInput { id: None, text: "go".to_string(), attachments: vec![], agent: None })
+        .prompt(&session.id, PromptInput::new("go".to_string()))
         .await
         .unwrap();
     let data = wait_for_event(&bus, &session.id, "session.execution.failed").await;
@@ -387,7 +431,7 @@ async fn interrupts_stop_the_loop() {
     let (manager, bus, _store) = manager(config_for(&server.url), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
-        .prompt(&session.id, PromptInput { id: None, text: "loop".to_string(), attachments: vec![], agent: None })
+        .prompt(&session.id, PromptInput::new("loop".to_string()))
         .await
         .unwrap();
 
@@ -467,7 +511,7 @@ async fn a_turn_is_recorded_in_the_durable_log() {
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
-        .prompt(&session.id, PromptInput { id: None, text: "read it".into(), attachments: vec![], agent: None })
+        .prompt(&session.id, PromptInput::new("read it"))
         .await
         .unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
@@ -481,7 +525,11 @@ async fn a_turn_is_recorded_in_the_durable_log() {
         "the log must begin with session creation: {kinds:?}"
     );
 
-    // Admission must be recorded before delivery, which must precede execution.
+    // Admission must be recorded first, and the execution must be opened before
+    // its first delivery. That order is the safe one: a crash between the two
+    // would leave a delivered prompt with no execution claim and no evidence,
+    // while the reverse leaves the prompt merely pending, for the next turn to
+    // pick up.
     let position = |needle: &str| kinds.iter().position(|kind| kind == needle);
     let (Some(enqueued), Some(delivered), Some(started), Some(ended)) = (
         position("session.inbox.enqueued"),
@@ -492,8 +540,8 @@ async fn a_turn_is_recorded_in_the_durable_log() {
         panic!("the turn is missing admission or execution facts: {kinds:?}");
     };
     assert!(
-        enqueued < delivered && delivered < started && started < ended,
-        "admission must precede delivery, which must precede execution: {kinds:?}"
+        enqueued < started && started < delivered && delivered < ended,
+        "admission must precede the execution, which must precede delivery: {kinds:?}"
     );
 
     // Both steps are recorded, in order, and the turn ends last.
@@ -524,7 +572,7 @@ async fn streaming_deltas_never_reach_the_log() {
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
-        .prompt(&session.id, PromptInput { id: None, text: "hi".into(), attachments: vec![], agent: None })
+        .prompt(&session.id, PromptInput::new("hi"))
         .await
         .unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
@@ -554,7 +602,7 @@ async fn the_log_survives_reopening_the_database() {
         let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
         let session = manager.create(CreateOptions::default()).await.unwrap();
         manager
-            .prompt(&session.id, PromptInput { id: None, text: "hi".into(), attachments: vec![], agent: None })
+            .prompt(&session.id, PromptInput::new("hi"))
             .await
             .unwrap();
         wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
@@ -585,7 +633,7 @@ async fn replay_resumes_from_a_cursor() {
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
-        .prompt(&session.id, PromptInput { id: None, text: "read it".into(), attachments: vec![], agent: None })
+        .prompt(&session.id, PromptInput::new("read it"))
         .await
         .unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
@@ -624,7 +672,7 @@ async fn the_transcript_rebuilds_from_the_log_alone() {
     manager
         .prompt(
             &session.id,
-            PromptInput { id: None, text: "read it".into(), attachments: vec![], agent: None },
+            PromptInput::new("read it"),
         )
         .await
         .unwrap();
@@ -694,7 +742,7 @@ async fn rebuilding_twice_is_idempotent() {
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
-        .prompt(&session.id, PromptInput { id: None, text: "hi".into(), attachments: vec![], agent: None })
+        .prompt(&session.id, PromptInput::new("hi"))
         .await
         .unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
@@ -712,6 +760,210 @@ async fn rebuilding_twice_is_idempotent() {
     );
 }
 
+/// The Phase 3 exit criterion.
+///
+/// Three prompts are admitted *while a turn is provably in flight* — the mock
+/// server holds its first response until they are all in — and must arrive in
+/// the documented order: steers in admission order, then the queued item.
+#[tokio::test]
+async fn prompts_admitted_during_a_turn_arrive_in_the_documented_order() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "hello").unwrap();
+    let server = MockServer::start(|_, index| match index {
+        0 => (200, stream_with_tool_call("read", &json!({"path": "notes.txt"}))),
+        _ => (200, stream_with_text("understood")),
+    })
+    .await;
+    let release = server.hold(0);
+
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+
+    let prompt = |id: &str, text: &str, queued: bool| PromptInput {
+        id: Some(id.to_string()),
+        text: text.to_string(),
+        delivery: if queued { Delivery::Queue } else { Delivery::Steer },
+        ..Default::default()
+    };
+
+    manager.prompt(&session.id, prompt("ib_first", "first", false)).await.unwrap();
+    server.wait_for_request(0).await;
+
+    // The turn is now blocked mid-flight, so these land during it.
+    manager.prompt(&session.id, prompt("ib_steer1", "steer one", false)).await.unwrap();
+    manager.prompt(&session.id, prompt("ib_queue", "queued one", true)).await.unwrap();
+    manager.prompt(&session.id, prompt("ib_steer2", "steer two", false)).await.unwrap();
+    release.notify_one();
+
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+
+    // The transcript is the contract: steers first in admission order, queued last.
+    let history = store.messages_with_parts(&session.id, 100).unwrap();
+    let seen: Vec<String> = history
+        .iter()
+        .filter(|entry| entry.message.role == picogent_store::Role::User)
+        .flat_map(|entry| entry.parts.iter())
+        .filter_map(|part| part.text.clone())
+        .collect();
+    assert_eq!(
+        seen,
+        vec!["first", "steer one", "steer two", "queued one"],
+        "prompts must arrive steers-first, queued item last"
+    );
+
+    // The inbox table must match exactly: admitted in order, every mode kept.
+    let items = store.inbox_items(&session.id).unwrap();
+    let recorded: Vec<(String, &str, String)> = items
+        .iter()
+        .map(|item| (item.id.clone(), item.delivery.as_str(), item.state().to_string()))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            ("ib_first".to_string(), "steer", "delivered".to_string()),
+            ("ib_steer1".to_string(), "steer", "delivered".to_string()),
+            ("ib_queue".to_string(), "queue", "delivered".to_string()),
+            ("ib_steer2".to_string(), "steer", "delivered".to_string()),
+        ],
+        "the inbox table must show admission order and preserved modes"
+    );
+}
+
+/// A queued item waits: it must not be delivered while a turn is mid-step.
+#[tokio::test]
+async fn a_queued_prompt_waits_for_the_turn_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "hello").unwrap();
+    let server = MockServer::start(|_, index| match index {
+        0 => (200, stream_with_tool_call("read", &json!({"path": "notes.txt"}))),
+        _ => (200, stream_with_text("ok")),
+    })
+    .await;
+    let release = server.hold(0);
+
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+
+    manager.prompt(&session.id, PromptInput::new("first")).await.unwrap();
+    server.wait_for_request(0).await;
+    manager.queue(&session.id, PromptInput::queued("later")).await.unwrap();
+
+    // While step 1 is still in flight the queued item must be untouched.
+    assert_eq!(
+        store.inbox_items(&session.id).unwrap()[1].state(),
+        "pending",
+        "a queued prompt must not be delivered mid-turn"
+    );
+    release.notify_one();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+
+    let seen: Vec<String> = store
+        .messages_with_parts(&session.id, 100)
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.message.role == picogent_store::Role::User)
+        .flat_map(|entry| entry.parts.iter())
+        .filter_map(|part| part.text.clone())
+        .collect();
+    assert_eq!(seen, vec!["first", "later"]);
+    assert!(store.inbox_items(&session.id).unwrap().iter().all(|item| item.state() == "delivered"));
+}
+
+/// Cancelling before delivery means the prompt is never sent to the model.
+#[tokio::test]
+async fn a_cancelled_prompt_is_never_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _| (200, stream_with_text("hello"))).await;
+    let release = server.hold(0);
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager.prompt(&session.id, PromptInput::new("keep")).await.unwrap();
+    server.wait_for_request(0).await;
+    let cancelled = manager.queue(&session.id, PromptInput::queued("drop me")).await;
+    assert!(cancelled.is_ok());
+
+    let pending = store.inbox_items(&session.id).unwrap();
+    let drop_id = pending.iter().find(|item| item.payload.contains("drop me")).unwrap().id.clone();
+    assert!(manager.cancel_inbox_item(&session.id, &drop_id).unwrap());
+    // A second attempt must report honestly rather than pretend it worked.
+    assert!(!manager.cancel_inbox_item(&session.id, &drop_id).unwrap());
+
+    release.notify_one();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+
+    let seen: Vec<String> = store
+        .messages_with_parts(&session.id, 100)
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.message.role == picogent_store::Role::User)
+        .flat_map(|entry| entry.parts.iter())
+        .filter_map(|part| part.text.clone())
+        .collect();
+    assert_eq!(seen, vec!["keep"], "a cancelled prompt must not reach the transcript");
+    assert_eq!(store.inbox_item(&drop_id, &session.id).unwrap().unwrap().state(), "cancelled");
+}
+
+/// Re-routing a pending prompt is recorded, and takes effect immediately.
+#[tokio::test]
+async fn a_pending_prompt_can_be_re_routed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _| (200, stream_with_text("hello"))).await;
+    let release = server.hold(0);
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager.prompt(&session.id, PromptInput::new("first")).await.unwrap();
+    server.wait_for_request(0).await;
+    manager.queue(&session.id, PromptInput::queued("promote me")).await.unwrap();
+
+    let item = store.inbox_items(&session.id).unwrap().into_iter().find(|item| item.payload.contains("promote me")).unwrap();
+    assert_eq!(item.delivery, Delivery::Queue);
+    assert!(manager.set_inbox_delivery(&session.id, &item.id, Delivery::Steer).unwrap());
+
+    release.notify_one();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+    assert_eq!(store.inbox_item(&item.id, &session.id).unwrap().unwrap().delivery, Delivery::Steer);
+}
+
+/// Admission is idempotent at the public API too: the same id is one prompt.
+#[tokio::test]
+async fn resubmitting_a_prompt_id_does_not_duplicate_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _| (200, stream_with_text("hello"))).await;
+    let release = server.hold(0);
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    let input = PromptInput { id: Some("ib_once".into()), text: "only once".into(), ..Default::default() };
+    assert!(manager.admit(&session.id, &input, Delivery::Steer).unwrap().is_some());
+    assert!(
+        manager.admit(&session.id, &input, Delivery::Steer).unwrap().is_none(),
+        "re-admitting the same id must be a no-op"
+    );
+    release.notify_one();
+
+    manager.resume(&session.id).await.unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+
+    let items = store.inbox_items(&session.id).unwrap();
+    assert_eq!(items.len(), 1);
+    let seen: Vec<String> = store
+        .messages_with_parts(&session.id, 100)
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.message.role == picogent_store::Role::User)
+        .flat_map(|entry| entry.parts.iter())
+        .filter_map(|part| part.text.clone())
+        .collect();
+    assert_eq!(seen, vec!["only once"]);
+}
+
 /// Sequences must be dense: a gap means a lost or double-counted fact.
 #[tokio::test]
 async fn log_sequences_are_dense() {
@@ -722,7 +974,7 @@ async fn log_sequences_are_dense() {
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
-        .prompt(&session.id, PromptInput { id: None, text: "hi".into(), attachments: vec![], agent: None })
+        .prompt(&session.id, PromptInput::new("hi"))
         .await
         .unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;

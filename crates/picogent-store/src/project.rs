@@ -16,10 +16,19 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 /// Applies one event to the read model.
 ///
+/// `aggregate_id` is the session the event belongs to. Several projections need
+/// it — a message carries its own `session_id`, but an execution claim does
+/// not — and threading it through beats re-deriving it from a payload.
+///
 /// Unknown kinds are ignored on purpose: an event the projector does not
 /// understand yet must not roll back a transaction, and the log stays
 /// authoritative regardless.
-pub fn project(connection: &Connection, kind: &str, payload: &str) -> rusqlite::Result<()> {
+pub fn project(
+    connection: &Connection,
+    aggregate_id: &str,
+    kind: &str,
+    payload: &str,
+) -> rusqlite::Result<()> {
     let value: serde_json::Value = match serde_json::from_str(payload) {
         Ok(value) => value,
         // A malformed payload means the producer is broken; refusing to
@@ -51,8 +60,46 @@ pub fn project(connection: &Connection, kind: &str, payload: &str) -> rusqlite::
         }
         "session.step.ended" => project_step_ended(connection, &value),
         "session.step.failed" => project_step_failed(connection, &value),
+        "session.execution.started" => project_execution_started(connection, aggregate_id),
+        "session.execution.succeeded" | "session.execution.failed" => {
+            release_execution_claim(connection, aggregate_id)
+        }
+        // An interrupted execution is normally finished, so its claim is
+        // released — except when the process was shut down mid-turn, where the
+        // claim is the only evidence that something was in flight.
+        "session.execution.interrupted" => {
+            let shutdown = value.get("cause").and_then(|cause| cause.as_str()) == Some("shutdown");
+            if shutdown {
+                Ok(())
+            } else {
+                release_execution_claim(connection, aggregate_id)
+            }
+        }
+        // Recovery has accounted for the interrupted execution; the claim has
+        // done its job and would otherwise wedge the session forever.
+        "session.execution.recovered" => release_execution_claim(connection, aggregate_id),
         _ => Ok(()),
     }
+}
+
+/// Claims the session for this execution.
+///
+/// The claim and the `execution.started` event share a transaction, so a crash
+/// can never leave an event with no claim or a claim with no event. `attempt`
+/// counts how many executions the session has entered, which is what bounds
+/// recovery: a session that dies repeatedly eventually gets given up on.
+fn project_execution_started(connection: &Connection, session_id: &str) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO execution_claim (session_id, claimed_at, attempt) VALUES (?1, ?2, 1)
+         ON CONFLICT(session_id) DO UPDATE SET claimed_at = ?2, attempt = attempt + 1",
+        params![session_id, now_ms()],
+    )?;
+    Ok(())
+}
+
+fn release_execution_claim(connection: &Connection, session_id: &str) -> rusqlite::Result<()> {
+    connection.execute("DELETE FROM execution_claim WHERE session_id = ?1", [session_id])?;
+    Ok(())
 }
 
 fn json_err(err: serde_json::Error) -> rusqlite::Error {

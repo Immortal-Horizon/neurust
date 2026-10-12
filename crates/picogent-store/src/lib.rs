@@ -3,6 +3,7 @@
 
 pub mod events;
 pub mod execution;
+pub mod inbox;
 pub mod messages;
 pub mod model;
 pub mod permissions;

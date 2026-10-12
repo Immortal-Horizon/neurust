@@ -1,0 +1,638 @@
+//! MCP client: connects to configured servers, discovers their tools, and
+//! exposes each one to the model.
+//!
+//! Scope is deliberately the client side. Picogent does **not** serve MCP —
+//! there is no external consumer, and §2 of the roadmap rules that out. What is
+//! here is the part a local harness genuinely needs: let the user's own tools
+//! join the agent's toolbox.
+
+pub mod protocol;
+pub mod transport;
+
+use crate::config::McpServerConfig;
+use crate::error::{Error, Result};
+use crate::tool::{Attachment, AttachmentKind, Tool, ToolContext, ToolOutput};
+use futures_util::future::BoxFuture;
+use protocol::{CallResult, Content, ToolSpec};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use transport::Transport;
+
+/// How long a server gets to start up before it is written off.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Longest a tool call may take before the server is considered stuck.
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// One connected MCP server.
+pub struct McpClient {
+    /// Kept for diagnostics — which server a failure came from.
+    #[allow(dead_code)]
+    name: String,
+    transport: Box<dyn Transport>,
+    next_id: AtomicU64,
+    call_timeout: Duration,
+}
+
+impl McpClient {
+    /// Runs the initialize handshake and reports the server's protocol version.
+    pub async fn connect(
+        name: impl Into<String>,
+        transport: Box<dyn Transport>,
+        call_timeout: Duration,
+    ) -> std::result::Result<Self, String> {
+        let name = name.into();
+        let client = McpClient { name, transport, next_id: AtomicU64::new(1), call_timeout };
+
+        let result = client
+            .request("initialize", Some(protocol::initialize_params(crate::USER_AGENT.trim_start_matches("picogent/"), env!("CARGO_PKG_VERSION"))))
+            .await?;
+        client.notify("notifications/initialized", None).await;
+
+        // A server speaking a different revision may not have the methods we
+        // are about to call. Say so rather than failing later on a missing one.
+        if let Some(version) = result.get("protocolVersion").and_then(Value::as_str) {
+            if version != protocol::PROTOCOL_VERSION {
+                return Err(format!(
+                    "server speaks protocol {version}, this client speaks {}",
+                    protocol::PROTOCOL_VERSION
+                ));
+            }
+        }
+        Ok(client)
+    }
+
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    async fn request(&self, method: &str, params: Option<Value>) -> std::result::Result<Value, String> {
+        let id = self.next_id();
+        let call = self.transport.request(id, method, params);
+        match tokio::time::timeout(self.call_timeout, call).await {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "`{method}` did not answer within {}s",
+                self.call_timeout.as_secs()
+            )),
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Option<Value>) {
+        self.transport.notify(method, params).await;
+    }
+
+    /// Every tool the server offers.
+    pub async fn list_tools(&self) -> std::result::Result<Vec<ToolSpec>, String> {
+        let result = self.request("tools/list", Some(json!({}))).await?;
+        result
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| "the server listed no tools array".to_string())
+            .and_then(|tools| {
+                tools
+                    .into_iter()
+                    .map(|tool| serde_json::from_value::<ToolSpec>(tool).map_err(|err| err.to_string()))
+                    .collect()
+            })
+    }
+
+    /// Calls one tool.
+    ///
+    /// A server-reported failure is returned as an error, not as text. The
+    /// model has to be able to tell "the tool failed" from "the tool said this".
+    pub async fn call_tool(&self, name: &str, arguments: Value) -> std::result::Result<CallResult, String> {
+        let result = self
+            .request("tools/call", Some(json!({"name": name, "arguments": arguments})))
+            .await?;
+        // MCP servers wrap the payload in `content`, but the spec allows a bare
+        // result with structuredContent. Accept both rather than failing on a
+        // shape a server is allowed to send.
+        if result.get("content").is_some() {
+            return serde_json::from_value::<CallResult>(result).map_err(|err| err.to_string());
+        }
+        Ok(CallResult {
+            content: vec![Content::Text {
+                text: serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?,
+            }],
+            is_error: false,
+        })
+    }
+}
+
+/// A configured server that never came up.
+#[derive(Clone, Debug)]
+pub struct McpFailure {
+    pub server: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for McpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "`{}`: {}", self.server, self.reason)
+    }
+}
+
+/// Live MCP servers and the tools they offer.
+#[derive(Default)]
+pub struct McpRegistry {
+    clients: Vec<Arc<McpClient>>,
+    tools: Vec<Arc<dyn Tool>>,
+    failures: Vec<McpFailure>,
+}
+
+impl McpRegistry {
+    pub fn new() -> Self {
+        McpRegistry::default()
+    }
+
+    pub fn tools(&self) -> &[Arc<dyn Tool>] {
+        &self.tools
+    }
+
+    /// Servers that failed to connect, and why.
+    ///
+    /// A server that cannot start must not take the harness down with it, but
+    /// it must not disappear silently either — the model would otherwise offer
+    /// the user a capability that quietly does nothing.
+    pub fn failures(&self) -> &[McpFailure] {
+        &self.failures
+    }
+
+    pub fn server_count(&self) -> usize {
+        self.clients.len()
+    }
+
+    /// Connects to every enabled server, concurrently.
+    ///
+    /// Concurrent because one unreachable server must not delay the rest past
+    /// their own usefulness; each is bounded by its own timeout.
+    pub async fn connect_all(config: &HashMap<String, McpServerConfig>) -> Self {
+        let mut registry = McpRegistry::new();
+        let mut pending = Vec::new();
+
+        // Sorted so startup order — and therefore the order tools are offered
+        // to the model — is stable across runs.
+        let mut names: Vec<&String> = config.keys().collect();
+        names.sort();
+
+        for name in names {
+            let entry = &config[name];
+            if !entry.is_enabled() {
+                continue;
+            }
+            let name = name.clone();
+            let entry = entry.clone();
+            pending.push(async move {
+                let reason = match transport::transport_for(&entry, DEFAULT_CONNECT_TIMEOUT) {
+                    Ok(transport) => match transport.await {
+                        Err(err) => Some(err),
+                        Ok(transport) => {
+                            let timeout = entry
+                                .timeout_ms
+                                .map(Duration::from_millis)
+                                .unwrap_or(DEFAULT_CALL_TIMEOUT);
+                            match tokio::time::timeout(
+                                DEFAULT_CONNECT_TIMEOUT,
+                                McpClient::connect(name.clone(), transport, timeout),
+                            )
+                            .await
+                            {
+                                Err(_) => Some("did not complete the handshake in time".to_string()),
+                                Ok(Err(err)) => Some(err),
+                                Ok(Ok(client)) => return Ok((name, Arc::new(client))),
+                            }
+                        }
+                    },
+                    Err(err) => Some(err),
+                };
+                Err(McpFailure { server: name, reason: reason.unwrap_or_default() })
+            });
+        }
+
+        for outcome in futures_util::future::join_all(pending).await {
+            match outcome {
+                Ok((name, client)) => {
+                    let specs = match client.list_tools().await {
+                        Ok(specs) => specs,
+                        Err(err) => {
+                            registry.failures.push(McpFailure { server: name, reason: err });
+                            continue;
+                        }
+                    };
+                    for spec in specs {
+                        registry.tools.push(Arc::new(McpTool::new(name.clone(), client.clone(), spec)));
+                    }
+                    registry.clients.push(client);
+                }
+                Err(failure) => {
+                    tracing::warn!(target: "picogent::mcp", "MCP server unavailable: {failure}");
+                    registry.failures.push(failure);
+                }
+            }
+        }
+        registry
+    }
+
+    /// Stops every connected server.
+    pub async fn shutdown(&self) {
+        for client in &self.clients {
+            client.transport.close().await;
+        }
+    }
+}
+
+/// One MCP tool, exposed through the ordinary `Tool` trait.
+///
+/// The name is namespaced `mcp__<server>__<tool>`: two servers may both offer
+/// `search`, and the model has to be able to tell which one it is calling.
+pub struct McpTool {
+    /// Interned so the trait's `&'static str` contract holds. Names are created
+    /// once at startup for a bounded set of tools, so this is a fixed, tiny
+    /// amount of memory rather than a leak that grows.
+    name: &'static str,
+    description: &'static str,
+    server: String,
+    remote_name: String,
+    schema: Value,
+    client: Arc<McpClient>,
+}
+
+impl McpTool {
+    pub fn new(server: String, client: Arc<McpClient>, spec: ToolSpec) -> Self {
+        McpTool {
+            name: intern(format!("mcp__{server}__{}", spec.name)),
+            description: intern(spec.description),
+            server,
+            remote_name: spec.name,
+            schema: spec.input_schema,
+            client,
+        }
+    }
+
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+}
+
+fn intern(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+impl Tool for McpTool {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn description(&self) -> &'static str {
+        self.description
+    }
+
+    /// The server's own schema, passed through. Inventing our own would
+    /// disagree with what the server actually accepts.
+    fn schema(&self) -> Value {
+        if self.schema.is_null() {
+            return crate::tool::object_schema(json!({}), &[]);
+        }
+        self.schema.clone()
+    }
+
+    fn guidance(&self) -> &'static str {
+        ""
+    }
+
+    fn execute<'a>(&'a self, _ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            let result = self
+                .client
+                .call_tool(&self.remote_name, input)
+                .await
+                .map_err(|err| transport::transport_error(&self.server, err))?;
+
+            let mut text = String::new();
+            let mut attachments = Vec::new();
+            for block in &result.content {
+                match block {
+                    Content::Text { text: part } => {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(part);
+                    }
+                    Content::Image { data, mime_type } => {
+                        if !data.is_empty() {
+                            attachments.push(Attachment {
+                                kind: AttachmentKind::Image,
+                                uri: format!("data:{mime_type};base64,{data}"),
+                                media_type: if mime_type.is_empty() {
+                                    "image/png".to_string()
+                                } else {
+                                    mime_type.clone()
+                                },
+                                name: None,
+                            });
+                        }
+                    }
+                    Content::Resource { resource } => {
+                        // An embedded resource is real content. Serialising it is
+                        // better than dropping it, and better than pretending the
+                        // block was text.
+                        if let Ok(rendered) = serde_json::to_string_pretty(resource) {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&rendered);
+                        }
+                    }
+                    Content::Other => {
+                        tracing::debug!(target: "picogent::mcp", "skipping an unrecognised content block");
+                    }
+                }
+            }
+            let (text, truncated) = crate::util::truncate_bytes(&text, MAX_TOOL_TEXT_BYTES);
+
+            // The server said it failed. Reporting that as output would hand the
+            // model a failure wearing the costume of an answer.
+            if result.is_error {
+                return Err(Error::tool(
+                    "mcp",
+                    format!("`{}` on server `{}` failed: {}", self.remote_name, self.server, text.trim()),
+                ));
+            }
+
+            Ok(ToolOutput {
+                text,
+                attachments,
+                metadata: json!({"server": self.server, "tool": self.remote_name, "truncated": truncated}),
+            })
+        })
+    }
+}
+
+const MAX_TOOL_TEXT_BYTES: usize = 256 * 1024;
+
+#[cfg(test)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::future::BoxFuture;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Mutex;
+
+    /// An in-process transport. Lets the client and the tool wrapper be tested
+    /// without spawning anything; `tests/mcp_servers.rs` covers the subprocess.
+    #[derive(Default)]
+    struct FakeTransport {
+        tools: Mutex<Vec<ToolSpec>>,
+        /// Every call this fake received, so a test can read back what the
+        /// *server* was sent rather than what the client believes it sent.
+        calls: Mutex<Vec<(String, Value)>>,
+        fail: AtomicBool,
+        protocol: Mutex<String>,
+    }
+
+    impl FakeTransport {
+        fn new(tools: &[&str]) -> Self {
+            FakeTransport {
+                protocol: Mutex::new(protocol::PROTOCOL_VERSION.to_string()),
+                tools: Mutex::new(
+                    tools
+                        .iter()
+                        .map(|name| spec(name))
+                        .collect(),
+                ),
+                ..Default::default()
+            }
+        }
+
+        async fn set_protocol(&self, version: &str) {
+            *self.protocol.lock().await = version.to_string();
+        }
+
+
+    }
+
+    fn spec(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.to_string(),
+            description: format!("{name} from the fake server"),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    async fn connect(transport: Arc<FakeTransport>) -> std::result::Result<Arc<McpClient>, String> {
+        Ok(Arc::new(
+            McpClient::connect("fake", Box::new(transport), Duration::from_secs(5)).await?,
+        ))
+    }
+
+    fn context() -> ToolContext {
+        ToolContext {
+            session_id: "ses_1".into(),
+            message_id: "msg_1".into(),
+            call_id: "call_1".into(),
+            agent: crate::agent::Agent::fallback(),
+            cwd: std::path::PathBuf::from("."),
+            workspace_root: std::path::PathBuf::from("."),
+            bus: crate::bus::Bus::new(8),
+            permissions: None,
+        }
+    }
+
+    impl Transport for FakeTransport {
+        fn request<'a>(
+            &'a self,
+            id: u64,
+            method: &'a str,
+            params: Option<Value>,
+        ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+            Box::pin(async move {
+                match method {
+                    "initialize" => Ok(json!({
+                        "protocolVersion": self.protocol.lock().await.clone(),
+                    })),
+                    "tools/list" => {
+                        let tools = self.tools.lock().await.clone();
+                        Ok(json!({"tools": tools
+                            .into_iter()
+                            .map(|spec| json!({
+                                "name": spec.name,
+                                "description": spec.description,
+                                "inputSchema": spec.input_schema,
+                            }))
+                            .collect::<Vec<_>>()}))
+                    }
+                    "tools/call" => {
+                        let params = params.unwrap_or(json!({}));
+                        let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                        let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+                        self.calls.lock().await.push((name.clone(), arguments));
+                        if self.fail.load(Ordering::SeqCst) {
+                            return Ok(json!({
+                                "content": [{"type": "text", "text": "the server refused"}],
+                                "isError": true,
+                            }));
+                        }
+                        Ok(json!({
+                            "content": [{"type": "text", "text": format!("ran {name}")}],
+                            "isError": false,
+                        }))
+                    }
+                    other => Err(format!("unexpected method {other} (id {id})")),
+                }
+            })
+        }
+
+        fn notify<'a>(&'a self, _method: &'a str, _params: Option<Value>) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn close<'a>(&'a self) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn describe(&self) -> String {
+            "fake".to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_handshake_completes_and_lists_tools() {
+        let client = connect(Arc::new(FakeTransport::new(&["search", "fetch"]))).await.unwrap();
+        let tools = client.list_tools().await.unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].name, "search");
+        assert_eq!(tools[1].name, "fetch");
+    }
+
+    /// A server on another protocol revision may not have the methods we call.
+    /// Failing at the handshake says so; failing later looks like a bug.
+    #[tokio::test]
+    async fn a_protocol_mismatch_is_refused_at_the_handshake() {
+        let transport = FakeTransport::new(&[]);
+        transport.set_protocol("1999-01-01").await;
+        let err = match McpClient::connect("fake", Box::new(transport), Duration::from_secs(5)).await {
+            Ok(_) => panic!("a protocol mismatch must be refused"),
+            Err(err) => err,
+        };
+        assert!(err.contains("1999-01-01"), "unhelpful error: {err}");
+        assert!(err.contains(protocol::PROTOCOL_VERSION), "unhelpful error: {err}");
+    }
+
+    /// The whole point: a discovered tool reaches its server with the arguments
+    /// the model supplied — not a reinterpreted version of them.
+    #[tokio::test]
+    async fn a_discovered_tool_reaches_the_server() {
+        let transport = Arc::new(FakeTransport::new(&["search"]));
+        let client = connect(Arc::clone(&transport)).await.unwrap();
+        let tool = McpTool::new("docs".into(), Arc::clone(&client), spec("search"));
+
+        assert_eq!(tool.name(), "mcp__docs__search");
+        let output = tool
+            .execute(&context(), json!({"q": "rust"}))
+            .await
+            .expect("the call should succeed");
+        assert_eq!(output.text, "ran search");
+
+        // Read back from the fake's own record of what it was sent, so the
+        // assertion cannot pass by inspecting what the client believes it sent.
+        let transcript = transport.calls.lock().await.clone();
+        assert_eq!(transcript, vec![("search".to_string(), json!({"q": "rust"}))]);
+    }
+
+    /// A failure the server reported is an error, not output. Handing the model a
+    /// failure dressed as an answer is the worst thing this layer could do.
+    #[tokio::test]
+    async fn a_server_reported_failure_is_an_error_not_output() {
+        let transport = FakeTransport::new(&["search"]);
+        transport.fail.store(true, Ordering::SeqCst);
+        let client = connect(Arc::new(transport)).await.unwrap();
+        let tool = McpTool::new("docs".into(), Arc::clone(&client), spec("search"));
+
+        let err = tool.execute(&context(), json!({})).await.expect_err("must not look like success");
+        assert!(err.to_string().contains("the server refused"), "{err}");
+        assert!(err.to_string().contains("mcp"), "the error must name the tool: {err}");
+    }
+
+    /// Two servers may both offer `search`; the names must not collide.
+    #[tokio::test]
+    async fn tools_from_different_servers_are_distinguishable() {
+        let one = McpTool::new(
+            "docs".into(),
+            connect(Arc::new(FakeTransport::new(&["search"]))).await.unwrap(),
+            spec("search"),
+        );
+        let two = McpTool::new(
+            "db".into(),
+            connect(Arc::new(FakeTransport::new(&["search"]))).await.unwrap(),
+            spec("search"),
+        );
+        assert_ne!(one.name(), two.name());
+        assert_eq!(one.name(), "mcp__docs__search");
+        assert_eq!(two.name(), "mcp__db__search");
+    }
+
+    /// A server's schema is passed through rather than reinterpreted — inventing
+    /// our own would disagree with what the server actually accepts.
+    #[tokio::test]
+    async fn the_servers_schema_is_passed_through() {
+        let client = connect(Arc::new(FakeTransport::new(&[]))).await.unwrap();
+        let mut remote = spec("search");
+        remote.input_schema = json!({"type": "object", "required": ["q"]});
+        let tool = McpTool::new("docs".into(), client, remote);
+        assert_eq!(tool.schema()["required"], json!(["q"]));
+    }
+
+    /// A server with no schema must still produce a usable object schema.
+    #[tokio::test]
+    async fn a_missing_schema_becomes_an_empty_object_schema() {
+        let client = connect(Arc::new(FakeTransport::new(&[]))).await.unwrap();
+        let mut remote = spec("ping");
+        remote.input_schema = Value::Null;
+        let tool = McpTool::new("docs".into(), client, remote);
+        assert_eq!(tool.schema()["type"], "object");
+    }
+
+    /// A server that cannot start must not take the harness down, and must not
+    /// vanish either — the model would offer a capability that does nothing.
+    #[tokio::test]
+    async fn a_server_that_will_not_start_is_reported_not_hidden() {
+        let mut config = HashMap::new();
+        config.insert(
+            "broken".to_string(),
+            McpServerConfig {
+                command: Some(vec!["picogent-no-such-binary-xyz".into()]),
+                ..Default::default()
+            },
+        );
+        let registry = McpRegistry::connect_all(&config).await;
+
+        assert!(registry.tools().is_empty());
+        assert_eq!(registry.failures().len(), 1);
+        let reported = registry.failures()[0].to_string();
+        assert!(reported.contains("broken"), "{reported}");
+        assert!(reported.contains("could not start"), "{reported}");
+    }
+
+    /// A disabled server is not started, and so is not reported as broken.
+    #[tokio::test]
+    async fn a_disabled_server_is_not_contacted() {
+        let mut config = HashMap::new();
+        config.insert(
+            "off".to_string(),
+            McpServerConfig {
+                command: Some(vec!["picogent-no-such-binary-xyz".into()]),
+                disabled: true,
+                ..Default::default()
+            },
+        );
+        let registry = McpRegistry::connect_all(&config).await;
+        assert!(registry.failures().is_empty());
+        assert_eq!(registry.server_count(), 0);
+    }
+}

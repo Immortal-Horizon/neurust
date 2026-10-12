@@ -11,6 +11,7 @@ pub mod error;
 pub mod id;
 pub mod instructions;
 pub mod jsonc;
+pub mod mcp;
 pub mod mime;
 pub mod paths;
 pub mod permission;

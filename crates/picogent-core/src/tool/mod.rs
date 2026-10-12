@@ -108,6 +108,19 @@ impl ToolRegistry {
         self
     }
 
+    /// Adds every tool a connected MCP server offers.
+    ///
+    /// MCP tools are registered rather than built in, so they are the one
+    /// family `every_registered_tool_rejects_empty_input` does not cover: a
+    /// remote tool may legitimately take no arguments. What they must satisfy
+    /// is that they reach their server, which the mcp tests check directly.
+    pub fn with_mcp(mut self, registry: &crate::mcp::McpRegistry) -> Self {
+        for tool in registry.tools() {
+            self.tools.push(Arc::clone(tool));
+        }
+        self
+    }
+
     pub fn list(&self) -> &[Arc<dyn Tool>] {
         &self.tools
     }

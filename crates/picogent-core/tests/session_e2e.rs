@@ -14,6 +14,41 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// What the mock server should answer with.
+///
+/// `truncate` is the interesting one: it declares a longer `content-length`
+/// than it sends and then hangs up, which is what a connection dying mid-stream
+/// looks like to the client. That is the only way to make a failure land
+/// *after* some text has streamed, which is exactly the case a retry has to get
+/// right.
+struct Stub {
+    status: u16,
+    body: String,
+    headers: Vec<(&'static str, String)>,
+    truncate: bool,
+}
+
+impl From<(u16, String)> for Stub {
+    fn from((status, body): (u16, String)) -> Self {
+        Stub { status, body, headers: Vec::new(), truncate: false }
+    }
+}
+
+impl Stub {
+    fn ok(body: impl Into<String>) -> Self {
+        Stub { status: 200, body: body.into(), headers: Vec::new(), truncate: false }
+    }
+
+    fn dropped(body: impl Into<String>) -> Self {
+        Stub { status: 200, body: body.into(), headers: Vec::new(), truncate: true }
+    }
+
+    fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name, value.into()));
+        self
+    }
+}
+
 /// Holds one response until the test releases it, so a turn can be made
 /// provably mid-flight instead of relying on a sleep.
 struct RequestGate {
@@ -48,9 +83,10 @@ impl MockServer {
     }
 
     /// Starts a server that answers each request with `handler(request, index)`.
-    async fn start<F>(handler: F) -> MockServer
+    async fn start<F, R>(handler: F) -> MockServer
     where
-        F: Fn(&Value, usize) -> (u16, String) + Send + Sync + 'static,
+        F: Fn(&Value, usize) -> R + Send + Sync + 'static,
+        R: Into<Stub> + 'static,
     {
         use tokio::io::AsyncReadExt;
 
@@ -101,7 +137,7 @@ impl MockServer {
                             .and_then(|line| line.split_whitespace().nth(1).map(str::to_string))
                             .unwrap_or_default();
                         if path != "/v1/messages" {
-                            write_response(&mut stream, 404, "not found").await;
+                            write_stub(&mut stream, &Stub::from((404, "not found".to_string()))).await;
                             return;
                         }
                         let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
@@ -110,10 +146,10 @@ impl MockServer {
                             guard.push(request.clone());
                             guard.len() - 1
                         };
-                        let (status, body) = handler(&request, index);
-                        // Hold the response if this request was gated. `notify_one`
-                        // stores a permit, so a release that lands before we get
-                        // here is not lost.
+                        let stub: Stub = handler(&request, index).into();
+                        // Hold the response if this request was gated.
+                        // `notify_one` stores a permit, so a release that lands
+                        // before we get here is not lost.
                         let held = {
                             let guard = gate.lock().unwrap();
                             match guard.as_ref() {
@@ -124,7 +160,7 @@ impl MockServer {
                         if let Some(release) = held {
                             release.notified().await;
                         }
-                        write_response(&mut stream, status, &body).await;
+                        write_stub(&mut stream, &stub).await;
                         return;
                     }
                 });
@@ -132,10 +168,6 @@ impl MockServer {
         });
 
         MockServer { url: format!("http://127.0.0.1:{port}/v1"), requests, gate }
-    }
-
-    fn request(&self, index: usize) -> Value {
-        self.requests.lock().unwrap()[index].clone()
     }
 
     fn request_count(&self) -> usize {
@@ -161,14 +193,22 @@ fn content_length(head: &str) -> usize {
         .unwrap_or(0)
 }
 
-async fn write_response(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
+async fn write_stub(stream: &mut tokio::net::TcpStream, stub: &Stub) {
     use tokio::io::AsyncWriteExt;
 
-    let reason = if status == 200 { "OK" } else { "ERROR" };
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
+    let reason = if stub.status == 200 { "OK" } else { "ERROR" };
+    // A truncated stub promises more than it sends, so the client sees a
+    // connection that dies part-way through the body.
+    let declared = stub.body.len() + if stub.truncate { 4096 } else { 0 };
+    let mut response = format!(
+        "HTTP/1.1 {} {}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n",
+        stub.status, reason, declared
     );
+    for (name, value) in &stub.headers {
+        response.push_str(&format!("{name}: {value}\r\n"));
+    }
+    response.push_str("\r\n");
+    response.push_str(&stub.body);
     stream.write_all(response.as_bytes()).await.ok();
     stream.flush().await.ok();
 }
@@ -962,6 +1002,350 @@ async fn resubmitting_a_prompt_id_does_not_duplicate_it() {
         .filter_map(|part| part.text.clone())
         .collect();
     assert_eq!(seen, vec!["only once"]);
+}
+
+/// A wrong API key cannot improve on a second identical attempt. The old
+/// policy retried it twice first, costing two extra requests and a second of
+/// waiting for news the user already had.
+#[tokio::test]
+async fn an_unauthorized_provider_is_not_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _| {
+        (401, r#"{"error":{"message":"invalid api key"}}"#.to_string())
+    })
+    .await;
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager.prompt(&session.id, PromptInput::new("hello")).await.unwrap();
+    let failed = wait_for_event(&bus, &session.id, "session.execution.failed").await;
+
+    assert_eq!(
+        server.request_count(),
+        1,
+        "a 401 must be reported immediately, not retried"
+    );
+    assert_eq!(
+        store.count_events_of_kind(&session.id, "session.retry.scheduled").unwrap(),
+        0,
+        "a terminal failure must not schedule a retry"
+    );
+    assert!(
+        failed["error"].as_str().unwrap_or_default().contains("invalid api key"),
+        "the user must be told what was actually wrong: {failed}"
+    );
+}
+
+/// A rate limit is worth waiting out, and the wait is recorded.
+#[tokio::test]
+async fn a_rate_limited_provider_is_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, index| match index {
+        0 => Stub::from((429, "slow down".to_string())).with_header("retry-after", "1"),
+        _ => Stub::ok(stream_with_text("recovered")),
+    })
+    .await;
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager.prompt(&session.id, PromptInput::new("hello")).await.unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+
+    assert_eq!(server.request_count(), 2, "a 429 must be retried once");
+    assert_eq!(
+        store.count_events_of_kind(&session.id, "session.retry.scheduled").unwrap(),
+        1
+    );
+    let page = store.events_after(&session.id, 0, 1000).unwrap();
+    let retry = page
+        .events
+        .iter()
+        .find(|event| event.kind == "session.retry.scheduled")
+        .expect("a retry was scheduled");
+    let payload: Value = serde_json::from_str(&retry.payload).unwrap();
+    assert_eq!(payload["status"], 429);
+    assert_eq!(
+        payload["delayMs"], 1000,
+        "the server's Retry-After must be honoured over local backoff"
+    );
+}
+
+/// A retry is a second HTTP request for the *same* logical step. It must not
+/// consume the agent's step budget, or a flaky provider silently shortens
+/// every turn.
+#[tokio::test]
+async fn a_retry_is_not_a_second_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, index| match index {
+        0 => Stub::from((503, "overloaded".to_string())),
+        _ => Stub::ok(stream_with_text("recovered")),
+    })
+    .await;
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager.prompt(&session.id, PromptInput::new("hello")).await.unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+
+    assert_eq!(server.request_count(), 2, "two physical attempts");
+    assert_eq!(
+        step_numbers(&store, &session.id),
+        vec![1],
+        "two attempts are one logical step, not two"
+    );
+}
+
+/// The step budget belongs to a turn. A second turn in the same session must
+/// start again at step 1 — otherwise a long-lived session dies at the step
+/// limit and can never be used again.
+#[tokio::test]
+async fn the_step_budget_resets_between_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "hello").unwrap();
+    let server = MockServer::start(|_, index| {
+        // Every odd-numbered step of every turn asks for a tool, so each turn is
+        // two steps long and a shared budget would run out on the third.
+        if index % 2 == 0 {
+            (200, stream_with_tool_call("read", &json!({"path": "notes.txt"})))
+        } else {
+            (200, stream_with_text("done"))
+        }
+    })
+    .await;
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    for text in ["one", "two", "three"] {
+        manager.prompt(&session.id, PromptInput::new(text)).await.unwrap();
+        wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+    }
+
+    assert_eq!(
+        step_numbers(&store, &session.id),
+        vec![1, 2, 1, 2, 1, 2],
+        "each turn must get a fresh step budget"
+    );
+}
+
+/// A step that fails mid-stream is retried into the *same* assistant message.
+/// The transcript must show one answer, not the failed attempt's half-streamed
+/// text followed by the successful attempt's copy of it.
+#[tokio::test]
+async fn a_retried_step_does_not_double_the_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = "the model will say this twice if the retry is careless";
+    let server = MockServer::start(|_, index| match index {
+        0 => Stub::dropped(stream_with_text(answer)),
+        _ => Stub::ok(stream_with_text(answer)),
+    })
+    .await;
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager.prompt(&session.id, PromptInput::new("hello")).await.unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+
+    let texts: Vec<String> = store
+        .messages_with_parts(&session.id, 100)
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.message.role == picogent_store::Role::Assistant)
+        .flat_map(|entry| entry.parts.iter())
+        .filter_map(|part| part.text.clone())
+        .collect();
+    assert_eq!(
+        texts,
+        vec![answer.to_string()],
+        "a retry must replace the failed attempt, not append to it"
+    );
+}
+
+/// Step numbers in the order they were logged.
+fn step_numbers(store: &picogent_store::Store, session_id: &str) -> Vec<i64> {
+    store
+        .events_after(session_id, 0, 1000)
+        .unwrap()
+        .events
+        .iter()
+        .filter(|event| event.kind == "session.step.started")
+        .filter_map(|event| {
+            serde_json::from_str::<Value>(&event.payload)
+                .ok()
+                .and_then(|payload| payload.get("step").and_then(|step| step.as_i64()))
+        })
+        .collect()
+}
+
+/// A shutdown is not a completion. The claim must survive so recovery has
+/// something to find.
+#[tokio::test]
+async fn a_shutdown_preserves_the_execution_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _| (200, stream_with_text("hi"))).await;
+    let release = server.hold(0);
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager.prompt(&session.id, PromptInput::new("hello")).await.unwrap();
+    server.wait_for_request(0).await;
+    assert!(store.has_execution_claim(&session.id).unwrap());
+
+    // The actor only drains commands between turns, so this has to reach the
+    // running turn through a shared flag rather than the command queue.
+    manager.shutdown().await;
+    release.notify_one();
+    wait_for_event(&bus, &session.id, "session.execution.interrupted").await;
+
+    assert!(
+        store.has_execution_claim(&session.id).unwrap(),
+        "a shutdown must leave the claim for recovery"
+    );
+    let page = store.events_after(&session.id, 0, 1000).unwrap();
+    let interrupted = page
+        .events
+        .iter()
+        .find(|event| event.kind == "session.execution.interrupted")
+        .unwrap();
+    let payload: Value = serde_json::from_str(&interrupted.payload).unwrap();
+    assert_eq!(payload["cause"], "shutdown");
+}
+
+/// An open session with nothing running is idle. The old check treated "an
+/// actor exists" as busy, and an actor waits for commands forever — so every
+/// open session looked permanently busy and `await_idle` could never succeed.
+#[tokio::test]
+async fn an_idle_session_reports_itself_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _| (200, stream_with_text("hi"))).await;
+    let db = dir.path().join("picogent.db");
+    let (manager, _bus, _store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    assert!(!manager.is_running(&session.id), "a fresh session is not running");
+
+    tokio::time::timeout(Duration::from_secs(5), manager.await_idle(&session.id))
+        .await
+        .expect("await_idle must resolve for an idle session")
+        .unwrap();
+}
+
+/// And it must block while a turn runs, then resolve when it ends — without
+/// polling for it.
+#[tokio::test]
+async fn awaiting_idle_blocks_for_the_turn_then_resolves() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _| (200, stream_with_text("done"))).await;
+    let release = server.hold(0);
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, _store) = durable_manager(config_for(&server.url), &db, dir.path());
+    let manager = Arc::new(manager);
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager.prompt(&session.id, PromptInput::new("hello")).await.unwrap();
+    server.wait_for_request(0).await;
+
+    let waiter = {
+        let manager = Arc::clone(&manager);
+        let id = session.id.clone();
+        tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(10), manager.await_idle(&id))
+                .await
+                .expect("await_idle must resolve once the turn ends")
+        })
+    };
+
+    // The turn is genuinely in flight; the signal must not claim otherwise,
+    // and a waiter must not be told the session is idle while it is busy.
+    assert!(manager.is_running(&session.id), "the turn is mid-flight");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiter.is_finished(), "await_idle must not return mid-turn");
+
+    release.notify_one();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+    waiter.await.unwrap().unwrap();
+    assert!(!manager.is_running(&session.id));
+}
+
+/// A process that died mid-turn leaves a claim behind. Recovery must find it,
+/// reopen the session, and discharge the claim.
+#[tokio::test]
+async fn an_interrupted_session_is_reopened() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _| (200, stream_with_text("hi"))).await;
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    // Exactly what a crash mid-turn leaves: the execution opened, nothing
+    // closed it.
+    bus.publish(picogent_core::bus::kind::SESSION_EXECUTION_STARTED, Some(&session.id), json!({}));
+    assert!(store.has_execution_claim(&session.id).unwrap());
+
+    let recovered = manager.recover().await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert!(recovered[0].resumed, "a single interruption is recoverable");
+    assert!(
+        recovered[0].reason.contains("not replayed"),
+        "recovery must not claim to have redone the interrupted call: {}",
+        recovered[0].reason
+    );
+    assert!(
+        !store.has_execution_claim(&session.id).unwrap(),
+        "recovery must discharge the claim, or every later startup re-recovers it"
+    );
+    assert_eq!(
+        store
+            .count_events_of_kind(&session.id, picogent_core::bus::kind::SESSION_EXECUTION_RECOVERED)
+            .unwrap(),
+        1
+    );
+}
+
+/// A session that dies mid-turn every time it is touched must eventually be
+/// given up on, or it is reopened forever — one doomed execution per startup.
+#[tokio::test]
+async fn recovery_eventually_gives_up_on_a_poisoned_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _| (200, stream_with_text("hi"))).await;
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    let kind = picogent_core::bus::kind::SESSION_EXECUTION_STARTED;
+    let recovered_kind = picogent_core::bus::kind::SESSION_EXECUTION_RECOVERED;
+
+    for _ in 0..picogent_core::session::MAX_RECOVERIES {
+        bus.publish(kind, Some(&session.id), json!({}));
+        let outcome = manager.recover().await.unwrap();
+        assert!(outcome[0].resumed);
+    }
+
+    // One more interruption, and recovery has spent its budget.
+    bus.publish(kind, Some(&session.id), json!({}));
+    let outcome = manager.recover().await.unwrap();
+    assert!(!outcome[0].resumed, "recovery must stop after its bound");
+    assert!(
+        !store.has_execution_claim(&session.id).unwrap(),
+        "a session given up on must not stay wedged with a claim"
+    );
+    assert_eq!(
+        store.count_events_of_kind(&session.id, recovered_kind).unwrap(),
+        picogent_core::session::MAX_RECOVERIES,
+        "recovery must not keep reopening it"
+    );
+    // The decision is on the record, not just in memory.
+    assert_eq!(
+        store
+            .count_events_of_kind(&session.id, picogent_core::bus::kind::SESSION_EXECUTION_FAILED)
+            .unwrap(),
+        1
+    );
 }
 
 /// Sequences must be dense: a gap means a lost or double-counted fact.

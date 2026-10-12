@@ -26,8 +26,11 @@ pub struct StreamCollector {
     bus: Bus,
     text: String,
     text_part_id: Option<String>,
+    /// Whether the text part has been announced for the current attempt.
+    text_announced: bool,
     reasoning: String,
     reasoning_part_id: Option<String>,
+    reasoning_announced: bool,
     ordinal: u32,
     tools: Vec<ToolCall>,
     /// Maps a provider block index to the position of that tool in `tools`.
@@ -47,8 +50,10 @@ impl StreamCollector {
             bus,
             text: String::new(),
             text_part_id: None,
+            text_announced: false,
             reasoning: String::new(),
             reasoning_part_id: None,
+            reasoning_announced: false,
             ordinal: 0,
             tools: Vec::new(),
             positions: HashMap::new(),
@@ -58,9 +63,13 @@ impl StreamCollector {
     }
 
     pub fn text_delta(&mut self, text: &str) {
+        let first_of_attempt = !self.text_announced;
         self.text.push_str(text);
         if self.text_part_id.is_none() {
             self.text_part_id = Some(crate::id::part());
+        }
+        if first_of_attempt {
+            self.text_announced = true;
             let part = self.text_part();
             self.publish_part(&part);
         }
@@ -68,9 +77,13 @@ impl StreamCollector {
     }
 
     pub fn reasoning_delta(&mut self, text: &str) {
+        let first_of_attempt = !self.reasoning_announced;
         self.reasoning.push_str(text);
         if self.reasoning_part_id.is_none() {
             self.reasoning_part_id = Some(crate::id::part());
+        }
+        if first_of_attempt {
+            self.reasoning_announced = true;
             let part = self.reasoning_part();
             self.publish_part(&part);
         }
@@ -117,6 +130,28 @@ impl StreamCollector {
     }
 
     pub fn tool_end(&mut self, _index: usize) {}
+
+    /// Discards everything accumulated so far, for a fresh physical attempt.
+    ///
+    /// A retry re-streams the same logical step into the same parts. Without
+    /// this the second attempt's text is appended to the first attempt's
+    /// half-finished text, and the transcript records the model saying every
+    /// word twice.
+    ///
+    /// Part ids deliberately survive, so the retry **replaces** the partial row
+    /// instead of leaving a second text part behind. Re-announcing is driven by
+    /// `text_announced` / `reasoning_announced`, which is cleared here.
+    pub fn reset_attempt(&mut self) {
+        self.text.clear();
+        self.reasoning.clear();
+        self.text_announced = false;
+        self.reasoning_announced = false;
+        self.tools.clear();
+        self.positions.clear();
+        self.buffered.clear();
+        self.ordinal = 0;
+        self.last_publish = std::time::Instant::now();
+    }
 
     /// Tool calls in announcement order, with their inputs parsed.
     pub fn tool_calls(&self) -> Vec<ToolCall> {

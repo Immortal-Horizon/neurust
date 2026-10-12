@@ -103,8 +103,9 @@ impl Request {
         let response = builder.timeout(self.timeout).send().await?;
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
             let body = response.text().await.unwrap_or_default();
-            return Err(error_from_status(status, &body));
+            return Err(error_from_status(status, retry_after.as_ref(), &body));
         }
         Ok(Translator::new(sse_events(response)).boxed())
     }

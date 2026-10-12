@@ -326,7 +326,17 @@ pub fn build_request(
     Ok(request.json(body))
 }
 
-pub fn error_from_status(status: reqwest::StatusCode, body: &str) -> crate::Error {
+/// Builds a typed provider failure from a non-2xx response.
+///
+/// The status used to be smuggled into the `provider` field as a string, which
+/// left the retry policy nothing to classify on. `retry_after` is the server's
+/// own instruction about when to come back, which is worth more than any local
+/// backoff guess.
+pub fn error_from_status(
+    status: reqwest::StatusCode,
+    retry_after: Option<&reqwest::header::HeaderValue>,
+    body: &str,
+) -> crate::Error {
     let detail = extract_error_message(body).unwrap_or_else(|| body.chars().take(200).collect());
     let hint = match status.as_u16() {
         401 | 403 => " (check your API key)",
@@ -335,7 +345,23 @@ pub fn error_from_status(status: reqwest::StatusCode, body: &str) -> crate::Erro
         529 | 500..=599 => " (provider error)",
         _ => "",
     };
-    crate::Error::provider(status.as_u16().to_string(), format!("{detail}{hint}"))
+    crate::Error::provider_status(
+        status.as_u16().to_string(),
+        status.as_u16(),
+        format!("{detail}{hint}"),
+        parse_retry_after(retry_after),
+    )
+}
+
+/// Reads a `Retry-After` header in delta-seconds form.
+///
+/// The HTTP-date form is deliberately ignored: acting on a date needs clock
+/// agreement between us and the server, and falling back to local backoff is
+/// safer than trusting a skew. Only the unambiguous form is honoured.
+pub fn parse_retry_after(header: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+    let text = header?.to_str().ok()?.trim();
+    let seconds: u64 = text.parse().ok()?;
+    seconds.checked_mul(1_000)
 }
 
 pub fn extract_error_message(body: &str) -> Option<String> {

@@ -13,6 +13,7 @@ use crate::provider::{
     ChatRequest, FinishReason, ReasoningOptions, StreamEvent, SystemBlock, ToolChoice, Usage,
     WireContent,
 };
+use crate::retry::MAX_ATTEMPTS;
 use crate::tool::{Tool, ToolContext};
 use picogent_store::inbox::InboxItem;
 use picogent_store::{Message, Part, PartKind, Role as StoreRole, Session, TokenUsage, ToolStatus};
@@ -33,8 +34,6 @@ pub enum Outcome {
 }
 /// Tool result budget inside a request, in characters.
 const TOOL_HISTORY_LIMIT: usize = 30_000;
-/// Provider attempts per step before failing.
-const MAX_ATTEMPTS: u32 = 3;
 
 impl SessionRuntime {
     /// Drives one turn: deliver what is waiting, step, repeat until the model
@@ -309,7 +308,6 @@ impl SessionActor<'_> {
         );
 
         let force_no_tools = step >= limit;
-        let request = self.build_request(&agent, &history, force_no_tools).await?;
 
         let assistant_id = crate::id::message();
         let now = picogent_store::store::now_ms();
@@ -326,7 +324,8 @@ impl SessionActor<'_> {
             tokens: TokenUsage::default(),
             cost: 0.0,
         };
-        // Publishing projects the message; nothing writes it directly.
+        // One logical step, however many physical attempts it takes. The
+        // message is published once and the attempts fold into its parts.
         self.runtime.bus.publish(
             kind::STEP_STARTED,
             Some(&session_id),
@@ -335,6 +334,7 @@ impl SessionActor<'_> {
                 "agent": self.agent_id,
                 "model": self.model.to_string_ref(),
                 "step": step,
+                "maxAttempts": MAX_ATTEMPTS,
             }),
         );
         self.runtime
@@ -352,6 +352,18 @@ impl SessionActor<'_> {
         let mut stream_error = None;
 
         for attempt in 0..MAX_ATTEMPTS {
+            if self.interrupted.load(Ordering::SeqCst) {
+                stream_error = Some("interrupted before the attempt completed".to_string());
+                break;
+            }
+            // Each physical attempt starts from a clean slate and a freshly read
+            // history. Re-reading matters because a steer may have been delivered
+            // during a backoff wait, and the model must see it on this attempt
+            // rather than one that already failed.
+            collector.reset_attempt();
+            let attempt_history = self.runtime.store.messages_with_parts(&session_id, 400)?;
+            let request = self.build_request(&agent, &attempt_history, force_no_tools).await?;
+
             match self.stream_step(&request, &mut collector).await {
                 Ok((streamed, streamed_finish)) => {
                     usage = streamed;
@@ -359,23 +371,33 @@ impl SessionActor<'_> {
                     break;
                 }
                 Err(err) => {
-                    let retryable = matches!(err, Error::Provider { .. } | Error::Http(_));
-                    if !retryable || attempt + 1 == MAX_ATTEMPTS {
-                        stream_error = Some(err.to_string());
+                    let last = attempt + 1 == MAX_ATTEMPTS;
+                    if !crate::retry::is_retryable(&err) || last {
+                        // A terminal failure is reported as it arrived. A 401
+                        // that has already been retried three times looks like
+                        // a network problem and sends the user hunting for one.
+                        stream_error = Some(if crate::retry::is_retryable(&err) {
+                            format!("{err} (after {MAX_ATTEMPTS} attempts)")
+                        } else {
+                            err.to_string()
+                        });
                         break;
                     }
-                    let delay_ms = 400u64 << attempt;
+                    let delay = crate::retry::retry_delay(&err, attempt);
                     self.runtime.bus.publish(
                         kind::RETRY_SCHEDULED,
                         Some(&session_id),
                         json!({
                             "assistantMessageID": assistant_id,
+                            "step": step,
                             "attempt": attempt + 1,
-                            "delayMs": delay_ms,
+                            "of": MAX_ATTEMPTS,
+                            "delayMs": delay.as_millis(),
+                            "status": err.status(),
                             "error": err.to_string(),
                         }),
                     );
-                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    tokio::time::sleep(delay).await;
                 }
             }
         }

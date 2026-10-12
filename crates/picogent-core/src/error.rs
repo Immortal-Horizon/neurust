@@ -30,8 +30,20 @@ pub enum Error {
     Tool { tool: String, message: String },
 
     /// The provider returned a non-2xx response or a malformed stream.
+    ///
+    /// `status` and `retry_after` are what let the retry policy tell a rate
+    /// limit from a bad API key. Without them every provider failure looked
+    /// identical, and the runner retried a 401 twice before reporting it — the
+    /// response to a permanently wrong credential can never improve.
     #[error("provider {provider} failed: {message}")]
-    Provider { provider: String, message: String },
+    Provider {
+        provider: String,
+        message: String,
+        /// HTTP status, when the failure came from a non-2xx response.
+        status: Option<u16>,
+        /// Server-requested wait, parsed from `Retry-After`.
+        retry_after_ms: Option<u64>,
+    },
 
     #[error("model {model} is not available")]
     ModelUnavailable { model: String },
@@ -54,8 +66,47 @@ impl Error {
         Error::Tool { tool: tool.into(), message: message.into() }
     }
 
+    /// A provider failure with no HTTP status — a stream that died mid-flight or
+    /// a payload that would not decode.
     pub fn provider(provider: impl Into<String>, message: impl Into<String>) -> Self {
-        Error::Provider { provider: provider.into(), message: message.into() }
+        Error::Provider {
+            provider: provider.into(),
+            message: message.into(),
+            status: None,
+            retry_after_ms: None,
+        }
+    }
+
+    /// A non-2xx provider response.
+    pub fn provider_status(
+        provider: impl Into<String>,
+        status: u16,
+        message: impl Into<String>,
+        retry_after_ms: Option<u64>,
+    ) -> Self {
+        Error::Provider {
+            provider: provider.into(),
+            message: message.into(),
+            status: Some(status),
+            retry_after_ms,
+        }
+    }
+
+    /// The HTTP status behind this failure, when there is one.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Error::Provider { status, .. } => *status,
+            Error::Http(err) => err.status().map(|status| status.as_u16()),
+            _ => None,
+        }
+    }
+
+    /// A server-requested wait before retrying.
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        match self {
+            Error::Provider { retry_after_ms, .. } => *retry_after_ms,
+            _ => None,
+        }
     }
 
     pub fn msg(message: impl Into<String>) -> Self {

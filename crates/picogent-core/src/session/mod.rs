@@ -444,15 +444,25 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
 
     /// Stops every session.
     ///
+    /// In-flight turns are interrupted, not waited out. Two reasons, and both
+    /// matter:
+    ///
+    /// * A person who quit does not expect the process to hang until the model
+    ///   finishes, and they may be quitting precisely because it is stuck.
+    /// * An interrupted execution leaves its claim behind — that claim is the
+    ///   only evidence a turn was cut off, and it is what the next startup
+    ///   recovers from.
+    ///
     /// The shutdown flag goes up *before* the commands are sent, because the
     /// actor only drains its command queue between turns. A turn that is
-    /// streaming right now cannot see a command, but it can see the flag — and
-    /// whether it does is the difference between preserving its execution claim
-    /// for recovery and discharging it as finished.
+    /// streaming right now cannot see a command, but it can see the flag.
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         let handles: Vec<SessionHandle> = self.live.lock().unwrap().values().cloned().collect();
         for handle in handles {
+            // Raise the interrupt before sending: the actor is mid-turn and will
+            // not reach its queue until the turn ends.
+            handle.interrupted.store(true, Ordering::SeqCst);
             handle.tx.send(Command::Shutdown).ok();
         }
         self.live.lock().unwrap().clear();

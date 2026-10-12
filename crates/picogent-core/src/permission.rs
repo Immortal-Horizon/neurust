@@ -48,6 +48,8 @@ pub enum Mode {
     AutoAccept,
     /// Answer every request with `reject`.
     DenyAll,
+    /// Skip permission handling entirely (used by `--yolo`).
+    Bypass,
 }
 
 #[allow(dead_code)]
@@ -219,6 +221,9 @@ impl SessionPermissions {
 
     /// Gate one action. Returns an error when denied, waits when asked.
     pub async fn check(&self, action: &str, resources: &[String], session_id: &str) -> Result<()> {
+        if self.inner.mode == Mode::Bypass {
+            return Ok(());
+        }
         let resources: Vec<String> = if resources.is_empty() {
             vec!["*".to_string()]
         } else {

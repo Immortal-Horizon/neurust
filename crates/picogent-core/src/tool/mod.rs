@@ -12,8 +12,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub mod edit;
-pub mod browser;
-pub mod mcp;
 pub mod glob;
 pub mod grep;
 pub mod read;
@@ -101,8 +99,6 @@ impl ToolRegistry {
                 Arc::new(grep::GrepTool),
                 Arc::new(shell::ShellTool),
                 Arc::new(webfetch::WebFetchTool),
-                Arc::new(browser::BrowserTool),
-                Arc::new(mcp::McpTool),
             ],
         }
     }
@@ -234,6 +230,61 @@ pub fn object_schema(properties: Value, required: &[&str]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::Agent;
+
+    fn context(dir: &std::path::Path) -> ToolContext {
+        ToolContext {
+            session_id: "ses_test".into(),
+            message_id: "msg_test".into(),
+            call_id: "call_1".into(),
+            agent: Agent::fallback(),
+            cwd: dir.to_path_buf(),
+            workspace_root: dir.to_path_buf(),
+            bus: crate::bus::Bus::new(8),
+            permissions: None,
+        }
+    }
+
+    /// Every registered tool must reject empty input.
+    ///
+    /// A tool that has no required parameter has nothing to validate, which is
+    /// how a placeholder ends up reporting success for work it never did. This
+    /// is the regression guard for that whole failure mode: if someone re-adds a
+    /// stub, it either fails here or has to declare why it is acceptable.
+    #[tokio::test]
+    async fn every_registered_tool_rejects_empty_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ToolRegistry::builtin();
+        assert!(!registry.list().is_empty(), "registry is empty");
+        for tool in registry.list() {
+            let ctx = context(dir.path());
+            let result = tool.execute(&ctx, serde_json::json!({})).await;
+            assert!(
+                result.is_err(),
+                "tool `{}` succeeded on empty input; it is not doing real work",
+                tool.name()
+            );
+        }
+    }
+
+    /// Every tool must report a required parameter rather than silently doing
+    /// nothing, so the model gets an actionable message.
+    #[tokio::test]
+    async fn missing_parameters_name_the_tool_and_the_field() {
+        let dir = tempfile::tempdir().unwrap();
+        for tool in ToolRegistry::builtin().list() {
+            let ctx = context(dir.path());
+            let Err(err) = tool.execute(&ctx, serde_json::json!({})).await else {
+                continue; // covered by the test above
+            };
+            let message = err.to_string();
+            assert!(
+                message.contains(tool.name()),
+                "tool `{}` error does not name it: {message}",
+                tool.name()
+            );
+        }
+    }
 
     #[test]
     fn resolves_relative_and_absolute_paths() {

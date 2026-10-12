@@ -10,6 +10,7 @@ pub fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
         id: row.get("id")?,
         parent_id: row.get("parent_id")?,
+        forked_from: read_forked_from(row)?,
         project_id: row.get("project_id")?,
         title: row.get("title")?,
         agent_id: row.get("agent_id")?,
@@ -26,6 +27,16 @@ pub fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         },
         cost: row.get("cost")?,
     })
+}
+
+/// `forked_from` arrived in v7, so a caller may be reading a row through a
+/// column list that predates it. Looking the name up by index rather than by
+/// name keeps those callers working; a missing column is `None`, not a failure.
+fn read_forked_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<String>> {
+    match row.as_ref().column_index("forked_from") {
+        Ok(index) => row.get(index),
+        Err(_) => Ok(None),
+    }
 }
 
 impl Store {
@@ -75,11 +86,12 @@ impl Store {
         let session = session.clone();
         self.exec(move |connection| {
             connection.execute(
-                "INSERT INTO session (id, parent_id, project_id, title, agent_id, model_ref, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                "INSERT INTO session (id, parent_id, forked_from, project_id, title, agent_id, model_ref, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 rusqlite::params![
                     session.id,
                     session.parent_id,
+                    session.forked_from,
                     session.project_id,
                     session.title,
                     session.agent_id,
@@ -98,6 +110,12 @@ impl Store {
         })
     }
 
+    /// Writes the mutable attributes of a session.
+    ///
+    /// `forked_from` and the token counters are deliberately absent: provenance
+    /// is fixed at creation and usage belongs to the step that spent it. A
+    /// rename carrying a stale copy of the counters would overwrite the running
+    /// totals.
     pub fn update_session(&self, session: &Session) -> Result<()> {
         let session = session.clone();
         self.exec(move |connection| {
@@ -120,6 +138,37 @@ impl Store {
                 ],
             )?;
             Ok(())
+        })
+    }
+
+    /// Sessions forked from one session, newest first.
+    pub fn forks_of(&self, session_id: &str) -> Result<Vec<Session>> {
+        let sql = format!(
+            "SELECT {SESSION_COLUMNS} FROM session WHERE forked_from = ?1 ORDER BY created_at DESC"
+        );
+        let session_id = session_id.to_string();
+        self.exec(move |connection| {
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map([&session_id], row_to_session)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+    }
+
+    /// True when a message belongs to this session.
+    ///
+    /// Used to validate a fork or revert boundary before anything is written: a
+    /// projection that declines to delete is the right defence against a bad id,
+    /// but a caller that reports "reverted" while nothing changed is lying.
+    pub fn message_exists(&self, session_id: &str, message_id: &str) -> Result<bool> {
+        let session_id = session_id.to_string();
+        let message_id = message_id.to_string();
+        self.exec(move |connection| {
+            let found: i64 = connection.query_row(
+                "SELECT count(*) FROM message WHERE session_id = ?1 AND id = ?2",
+                rusqlite::params![session_id, message_id],
+                |row| row.get(0),
+            )?;
+            Ok(found > 0)
         })
     }
 

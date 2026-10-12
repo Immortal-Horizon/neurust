@@ -136,6 +136,101 @@ impl crate::store::Store {
     /// Messages of a session with their parts, oldest first.
     pub fn messages_with_parts(&self, session_id: &str, limit: usize) -> Result<Vec<MessageWithParts>> {
         let messages = self.messages(session_id, limit)?;
+        Ok(self.with_parts(messages)?)
+    }
+
+    /// A session's transcript from the very beginning, optionally stopping after
+    /// `upto` (inclusive).
+    ///
+    /// `messages_with_parts` keeps the *most recent* `limit` messages, which is
+    /// what building a request wants. A fork wants the opposite — the prefix, so
+    /// a fork that copies the last 400 messages of a 10,000-message session is
+    /// not a fork of the session but of its tail.
+    ///
+    /// A boundary that is not in this session is an error rather than a shorter
+    /// or longer transcript. Returning the whole session would fork the wrong
+    /// thing; returning nothing would quietly throw the conversation away, and
+    /// the difference between those two is the user's history.
+    pub fn transcript(
+        &self,
+        session_id: &str,
+        upto: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MessageWithParts>> {
+        let sql = format!(
+            "SELECT * FROM (
+                 SELECT {MESSAGE_COLUMNS} FROM message WHERE session_id = ?1
+                 ORDER BY created_at DESC, id DESC LIMIT ?2
+             ) ORDER BY created_at ASC, id ASC"
+        );
+        let session_id = session_id.to_string();
+        let upto = upto.map(str::to_string);
+        let query_for = session_id.clone();
+        let mut messages: Vec<Message> = self.exec(move |connection| {
+            let mut statement = connection.prepare(&sql)?;
+            let rows =
+                statement.query_map(rusqlite::params![query_for, limit as i64], row_to_message)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        if let Some(boundary) = &upto {
+            let at = messages.iter().position(|message| &message.id == boundary).ok_or_else(|| {
+                crate::store::Error::NotInTranscript {
+                    session: session_id.clone(),
+                    message: boundary.clone(),
+                }
+            })?;
+            messages.truncate(at + 1);
+        }
+        Ok(self.with_parts(messages)?)
+    }
+
+    /// Counts what a revert at `at` would remove, as `(messages, parts)`.
+    ///
+    /// Ordered exactly as [`Store::project::project`]'s revert orders its
+    /// deletion — `(created_at, id)`, a total order — so the number a caller
+    /// reports before acting is the number the projection actually removes. Both
+    /// sides deriving the boundary independently is a disagreement waiting to
+    /// happen.
+    pub fn count_after(&self, session_id: &str, at: Option<&str>) -> Result<(usize, usize)> {
+        let session_id = session_id.to_string();
+        let at = at.map(str::to_string);
+        self.exec(move |connection| {
+            let (created_at, id) = match &at {
+                None => (-1i64, String::new()),
+                Some(at) => {
+                    let found = connection
+                        .query_row(
+                            "SELECT created_at FROM message WHERE session_id = ?1 AND id = ?2",
+                            rusqlite::params![session_id, at],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .optional()?;
+                    match found {
+                        Some(created_at) => (created_at, at.clone()),
+                        // Not there: nothing follows it that can be named.
+                        None => return Ok((0, 0)),
+                    }
+                }
+            };
+            let messages: i64 = connection.query_row(
+                "SELECT count(*) FROM message WHERE session_id = ?1
+                   AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))",
+                rusqlite::params![session_id, created_at, id],
+                |row| row.get(0),
+            )?;
+            let parts: i64 = connection.query_row(
+                "SELECT count(*) FROM part WHERE session_id = ?1 AND message_id IN (
+                     SELECT id FROM message WHERE session_id = ?2
+                       AND (created_at > ?3 OR (created_at = ?3 AND id > ?4))
+                 )",
+                rusqlite::params![session_id, session_id, created_at, id],
+                |row| row.get(0),
+            )?;
+            Ok((messages.max(0) as usize, parts.max(0) as usize))
+        })
+    }
+
+    fn with_parts(&self, messages: Vec<Message>) -> Result<Vec<MessageWithParts>> {
         let mut out = Vec::with_capacity(messages.len());
         for message in messages {
             let parts = self.parts(&message.id)?;

@@ -10,7 +10,7 @@
 //! own. Keeping it here rather than in `picogent-core` is deliberate: it has to
 //! run inside the store's transaction, and it writes only tables the store owns.
 
-use crate::model::{Message, Part, TokenUsage};
+use crate::model::{Message, Part, PartKind, TokenUsage};
 use crate::store::now_ms;
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -50,14 +50,18 @@ pub fn project(
                 for part in parts {
                     let part: Part = serde_json::from_value(part.clone()).map_err(json_err)?;
                     upsert_part(connection, &part)?;
+                    title_from_first_prompt(connection, aggregate_id, &part)?;
                 }
             }
             Ok(())
         }
         "message.part.updated" => {
             let part: Part = serde_json::from_value(value).map_err(json_err)?;
-            upsert_part(connection, &part)
+            upsert_part(connection, &part)?;
+            title_from_first_prompt(connection, aggregate_id, &part)
         }
+        "session.updated" => project_session_updated(connection, &value),
+        "session.reverted" => project_reverted(connection, aggregate_id, &value),
         "session.step.ended" => project_step_ended(connection, &value),
         "session.step.failed" => project_step_failed(connection, &value),
         "session.execution.started" => project_execution_started(connection, aggregate_id),
@@ -82,12 +86,224 @@ pub fn project(
     }
 }
 
-/// Claims the session for this execution.
+/// Renames and re-attributes a session: title, agent, model, archived state.
 ///
-/// The claim and the `execution.started` event share a transaction, so a crash
-/// can never leave an event with no claim or a claim with no event. `attempt`
-/// counts how many executions the session has entered, which is what bounds
-/// recovery: a session that dies repeatedly eventually gets given up on.
+/// Only the session's *attributes* are touched. Never the usage counters —
+/// those are owned by `session.step.ended`, and a rename that carried them
+/// would overwrite the running totals with whatever the caller happened to be
+/// holding.
+///
+/// Both key spellings are accepted because the payloads come from two places:
+/// the runner publishes `{"agent": …}` / `{"model": …}` for a switch, and a
+/// rename publishes the field the user typed.
+fn project_session_updated(
+    connection: &Connection,
+    value: &serde_json::Value,
+) -> rusqlite::Result<()> {
+    let Some(id) = value
+        .get("id")
+        .or_else(|| value.get("sessionID"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Ok(());
+    };
+    let title = value.get("title").and_then(serde_json::Value::as_str);
+    let agent = value
+        .get("agent")
+        .or_else(|| value.get("agent_id"))
+        .and_then(serde_json::Value::as_str);
+    let model = value
+        .get("model")
+        .or_else(|| value.get("model_ref"))
+        .and_then(serde_json::Value::as_str);
+    // `null` for archived means "not archived"; absent means "leave it alone".
+    // Collapsing the two would make every rename un-archive a session.
+    let archived = match value.get("archived_at") {
+        Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::Number(number)) => Some(number.as_i64()),
+        Some(serde_json::Value::Bool(flag)) => Some(if *flag { Some(now_ms()) } else { None }),
+        _ => None,
+    };
+
+    if title.is_none() && agent.is_none() && model.is_none() && archived.is_none() {
+        return Ok(());
+    }
+    connection.execute(
+        "UPDATE session SET
+             title = coalesce(?2, title),
+             agent_id = coalesce(?3, agent_id),
+             model_ref = coalesce(?4, model_ref),
+             archived_at = coalesce(?5, archived_at),
+             updated_at = ?6
+         WHERE id = ?1",
+        params![id, title, agent, model, archived, now_ms()],
+    )?;
+    Ok(())
+}
+
+/// Truncates a session's transcript back to a message boundary.
+///
+/// The boundary is the message to **keep**, not the one to drop: "revert to
+/// this message" should mean this message is still there. Ordering uses
+/// `(created_at, id)` — the same order the transcript is read in — because
+/// messages created in the same millisecond are otherwise ordered arbitrarily,
+/// and a revert that sometimes removes one message too many is worse than one
+/// that never runs.
+///
+/// The session's usage counters are recomputed rather than decremented. The
+/// removed messages carried cost, and a session that reports money it did not
+/// spend is a number nobody can trust; recomputing from what survives makes the
+/// transcript and its bill agree by construction.
+fn project_reverted(
+    connection: &Connection,
+    aggregate_id: &str,
+    value: &serde_json::Value,
+) -> rusqlite::Result<()> {
+    let boundary = value.get("at").and_then(serde_json::Value::as_str);
+    let (created_at, id) = match boundary {
+        None => (-1i64, String::new()),
+        Some(at) => {
+            let found = connection
+                .query_row(
+                    "SELECT created_at FROM message WHERE session_id = ?1 AND id = ?2",
+                    params![aggregate_id, at],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            match found {
+                Some(created_at) => (created_at, at.to_string()),
+                // The named message is not there. Deleting nothing is the only
+                // reading that does not discard a conversation over a typo; the
+                // caller validates the boundary before it gets here.
+                None => return Ok(()),
+            }
+        }
+    };
+
+    // Parts first: the cascade would do it, but `clear_projection` is explicit
+    // too, and correctness here should not depend on a pragma.
+    connection.execute(
+        "DELETE FROM part WHERE session_id = ?1 AND message_id IN (
+             SELECT id FROM message WHERE session_id = ?1
+               AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))
+         )",
+        params![aggregate_id, created_at, id],
+    )?;
+    connection.execute(
+        "DELETE FROM message WHERE session_id = ?1
+           AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))",
+        params![aggregate_id, created_at, id],
+    )?;
+    recompute_session_usage(connection, aggregate_id)?;
+    Ok(())
+}
+
+/// Replaces a session's rolled-up usage with the sum of its surviving
+/// assistant messages.
+///
+/// The two aggregates are written together by `session.step.ended`, so this is
+/// normally a no-op — it exists because a revert is the one operation that
+/// removes the inputs to one of them and not the other.
+fn recompute_session_usage(connection: &Connection, session_id: &str) -> rusqlite::Result<()> {
+    connection.execute(
+        "UPDATE session SET
+             tokens_input = coalesce((SELECT sum(tokens_input)  FROM message WHERE session_id = ?1 AND role = 'assistant'), 0),
+             tokens_output = coalesce((SELECT sum(tokens_output) FROM message WHERE session_id = ?1 AND role = 'assistant'), 0),
+             tokens_reasoning = coalesce((SELECT sum(tokens_reasoning) FROM message WHERE session_id = ?1 AND role = 'assistant'), 0),
+             tokens_cache_read = coalesce((SELECT sum(tokens_cache_read) FROM message WHERE session_id = ?1 AND role = 'assistant'), 0),
+             cost = coalesce((SELECT sum(cost) FROM message WHERE session_id = ?1 AND role = 'assistant'), 0.0),
+             updated_at = ?2
+         WHERE id = ?1",
+        params![session_id, now_ms()],
+    )?;
+    Ok(())
+}
+
+/// Names an untitled session after the first thing the user said.
+///
+/// A projection, not a one-shot write, so replay produces the same title and a
+/// session whose title was cleared gets it back. Two guards make it safe to
+/// derive rather than to assign: it only considers the first user text, and it
+/// only fires while the title is `NULL` — so a title the user chose is never
+/// overwritten by the third message.
+fn title_from_first_prompt(
+    connection: &Connection,
+    session_id: &str,
+    part: &Part,
+) -> rusqlite::Result<()> {
+    if part.kind != PartKind::Text {
+        return Ok(());
+    }
+    let Some(text) = part.text.as_deref() else { return Ok(()) };
+    let Some(title) = derive_title(text) else { return Ok(()) };
+
+    let untitled: i64 = connection.query_row(
+        "SELECT 1 FROM session WHERE id = ?1 AND title IS NULL",
+        [session_id],
+        |row| row.get(0),
+    ).optional()?.map(|_: i64| 1).unwrap_or(0);
+    if untitled == 0 {
+        return Ok(());
+    }
+    let is_user: i64 = connection
+        .query_row(
+            "SELECT 1 FROM message WHERE id = ?1 AND session_id = ?2 AND role = 'user'",
+            params![part.message_id, session_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .map(|_: i64| 1)
+        .unwrap_or(0);
+    if is_user == 0 {
+        return Ok(());
+    }
+
+    connection.execute(
+        "UPDATE session SET title = ?2, updated_at = ?3 WHERE id = ?1 AND title IS NULL",
+        params![session_id, title, now_ms()],
+    )?;
+    Ok(())
+}
+
+/// Longest title kept, in characters. Long enough to identify a request,
+/// short enough to fit a session list column.
+const MAX_TITLE: usize = 60;
+
+/// A one-line title from a prompt.
+///
+/// Returns `None` for text with nothing to say — whitespace only, or only
+/// punctuation. A session called "(untitled)" that stays "(untitled)" is
+/// better than one called "```".
+pub fn derive_title(text: &str) -> Option<String> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        // A pasted snippet starts with its fence, and "```rust" is not a title.
+        // Skipping the fence rather than stripping it also skips the language
+        // tag, which names the syntax rather than the work.
+        .find(|line| !line.is_empty() && !line.starts_with("```"))?;
+    // Strip the markdown decoration that prefixes a quoted line, so the title is
+    // the request rather than its fencing.
+    let cleaned = line.trim_start_matches(['#', '>', '-', '*', '`', ' ']);
+    let mut title = String::new();
+    for word in cleaned.split_whitespace() {
+        if !title.is_empty() && title.chars().count() + 1 + word.chars().count() > MAX_TITLE {
+            break;
+        }
+        if !title.is_empty() {
+            title.push(' ');
+        }
+        title.push_str(word);
+    }
+    let title = title.trim_end_matches(['.', ',', ';', ':']).to_string();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title)
+    }
+}
+
+/// Claims the session for this execution.
 fn project_execution_started(connection: &Connection, session_id: &str) -> rusqlite::Result<()> {
     connection.execute(
         "INSERT INTO execution_claim (session_id, claimed_at, attempt) VALUES (?1, ?2, 1)

@@ -21,6 +21,11 @@ pub enum Error {
     Closed,
     #[error("invalid stored value for {column}")]
     Value { column: &'static str },
+    /// A fork or revert named a message the session does not contain. Its own
+    /// error because the three reasonable fallbacks — whole transcript, nothing,
+    /// or silently the nearest message — are all wrong in a different way.
+    #[error("`{message}` is not in the transcript of session `{session}`")]
+    NotInTranscript { session: String, message: String },
 }
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -179,7 +184,12 @@ impl Store {
     }
 
     /// Instruction state read.
-    pub fn get_instruction_state(&self, session_id: &str) -> Result<Option<String>> {
+    ///
+    /// Returns only the epoch id. Everything about the blobs lives in
+    /// [`crate::instructions::InstructionState`], which reads the blob columns
+    /// as blob columns — this narrower accessor exists so a caller that only
+    /// wants "which epoch is this" does not have to reason about the rest.
+    pub fn get_instruction_epoch(&self, session_id: &str) -> Result<Option<String>> {
         let session_id = session_id.to_string();
         self.exec(move |conn| {
             let result = conn.query_row("SELECT epoch_id FROM instruction_state WHERE session_id = ?1", [&session_id], |row| row.get::<_, String>(0));

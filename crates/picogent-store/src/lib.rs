@@ -4,6 +4,7 @@
 pub mod events;
 pub mod execution;
 pub mod inbox;
+pub mod instructions;
 pub mod messages;
 pub mod model;
 pub mod permissions;
@@ -11,6 +12,7 @@ pub mod project;
 pub mod schema;
 pub mod sessions;
 pub mod store;
+pub mod usage;
 
 pub use events::{EventPage, EventRow};
 pub use model::{
@@ -18,5 +20,6 @@ pub use model::{
     ToolStatus,
 };
 pub use store::{Error, Result, Store};
+pub use usage::{UsageReport, UsageRow};
 
 pub const VERSION: u32 = schema::VERSION;

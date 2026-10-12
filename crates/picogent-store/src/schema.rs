@@ -12,7 +12,20 @@ const MIGRATIONS_V6: &str = r##"
 DROP TABLE IF EXISTS session_event;
 "##;
 
-pub const VERSION: u32 = 6;
+/// Separates "forked from" from `parent_id`.
+///
+/// One column had been doing two jobs, and the session list — which hides
+/// `parent_id IS NULL` children so a subagent's transcript does not clutter the
+/// user's sessions — was hiding the forks too. A fork is a session the user
+/// works in; a subagent is a session that exists only for its parent. Giving
+/// forks their own column is the difference between a fork you can get back to
+/// and one that vanishes from the list the moment it is created.
+const MIGRATIONS_V7: &str = r##"
+ALTER TABLE session ADD COLUMN forked_from TEXT;
+CREATE INDEX IF NOT EXISTS session_forked_from ON session(forked_from);
+"##;
+
+pub const VERSION: u32 = 7;
 
 /// The initial schema. Frozen at version 1: never edit this again.
 const BASE: &str = r#"
@@ -218,6 +231,7 @@ const STEPS: &[&str] = &[
     MIGRATIONS_V4,
     MIGRATIONS_V5,
     MIGRATIONS_V6,
+    MIGRATIONS_V7,
 ];
 
 /// Applies every migration that has not run yet, in order, each in its own
@@ -301,6 +315,10 @@ mod tests {
             assert_eq!(exists, 1, "missing table {table}");
         }
         assert!(columns(&connection, "session_inbox").contains(&"delivery".to_string()));
+        assert!(
+            columns(&connection, "session").contains(&"forked_from".to_string()),
+            "a fork must record its origin somewhere other than parent_id"
+        );
 
         // The superseded write-only table must be gone, not merely unused.
         let dropped: i64 = connection
@@ -338,6 +356,10 @@ mod tests {
             assert!(
                 columns(&connection, "session_inbox").contains(&"delivery".to_string()),
                 "upgrade from v{from} left the inbox without a delivery column"
+            );
+            assert!(
+                columns(&connection, "session").contains(&"forked_from".to_string()),
+                "upgrade from v{from} left session without forked_from"
             );
         }
     }

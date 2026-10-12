@@ -3,6 +3,7 @@
 
 pub mod compact;
 pub mod history;
+pub mod ops;
 pub mod runner;
 pub mod stream;
 
@@ -87,6 +88,28 @@ pub struct CreateOptions {
     pub agent: Option<String>,
     pub model: Option<String>,
     pub parent_id: Option<String>,
+    /// The session this one is a fork of. Distinct from `parent_id`: a fork is
+    /// a session the user works in, a parent is a subagent's owner.
+    pub forked_from: Option<String>,
+}
+
+/// What a revert did.
+///
+/// Returned rather than assumed. A revert that reports "0 messages removed"
+/// because the id was wrong looks exactly like one that did nothing, and the
+/// caller cannot tell which without being told.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RevertReport {
+    pub session: String,
+    /// The message the transcript now ends at. `None` means it is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    pub removed_messages: usize,
+    pub removed_parts: usize,
+    /// Prompts still waiting in the durable inbox. They were admitted against a
+    /// transcript that no longer exists; they are kept rather than silently
+    /// dropped, but the caller has to be able to say so.
+    pub pending_prompts: usize,
 }
 
 pub enum Command {
@@ -213,6 +236,7 @@ impl SessionManager {
         let session = Session {
             id: crate::id::session(),
             parent_id: options.parent_id,
+            forked_from: options.forked_from,
             project_id,
             title: options.title,
             agent_id: Some(agent_id),

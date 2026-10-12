@@ -143,6 +143,15 @@ impl SessionRuntime {
         let shutdown = actor.runtime.shutting_down.load(Ordering::SeqCst);
         actor.running = false;
         actor.interrupted.store(false, Ordering::SeqCst);
+        // The actor's copy is what it held when the turn started. Re-read before
+        // writing: a rename, an agent switch or a model switch made from another
+        // thread during this turn is in the row, not here, and writing the
+        // actor's stale copy back would silently undo it. The usage counters
+        // come back from the same read, which is also where the projector has
+        // been accumulating them.
+        if let Ok(Some(current)) = actor.runtime.store.session(&session_id) {
+            actor.session = current;
+        }
         actor.session.updated_at = picogent_store::store::now_ms();
         actor.runtime.store.update_session(&actor.session).ok();
 

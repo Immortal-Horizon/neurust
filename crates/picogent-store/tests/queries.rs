@@ -16,6 +16,7 @@ fn session(id: &str, project: &str) -> Session {
     Session {
         id: id.to_string(),
         parent_id: None,
+        forked_from: None,
         project_id: project.to_string(),
         title: Some("Fix the build".to_string()),
         agent_id: Some("build".to_string()),

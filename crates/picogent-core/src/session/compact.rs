@@ -47,6 +47,24 @@ pub fn should_compact(history: &[picogent_store::MessageWithParts], context_limi
 impl SessionActor<'_> {
     /// Summarizes the older history into a system message and returns Continue.
     pub(super) async fn compact(&mut self) -> Result<Outcome> {
+        // The transcript is about to be replaced by a summary, so the
+        // instruction text the model was reasoning against leaves its context.
+        // Freezing it now and opening a new epoch keeps "the rules in effect"
+        // from meaning two different things across the boundary.
+        let frozen = crate::instructions::render(
+            &crate::instructions::discover(&self.runtime.cwd),
+        );
+        if !frozen.trim().is_empty() {
+            if let Err(err) =
+                crate::instructions::advance_epoch(&self.session.id, &self.runtime.store, frozen)
+            {
+                // A record that could not be written must not stop the
+                // compaction: the summary is the work that matters, and the
+                // epoch is bookkeeping about it.
+                tracing::warn!("could not advance the instruction epoch: {err}");
+            }
+        }
+
         // Phase 2 full: native plugin compaction hook applied with SessionCompaction editor analog.
         // Native strategies modify the active window before core rebuilds history.
         for strategy in self.runtime.plugins.native_strategies(&self.session.id) {

@@ -338,23 +338,36 @@ impl Tool for SandboxTool {
             let started = std::time::Instant::now();
             let mut child = Command::new(&path)
                 .args(&args)
-                // Docker/CLI noise must not pollute the code's own output.
                 .stdin(std::process::Stdio::null())
+                // Both streams must be piped, or `.take()` hands back `None` and
+                // the tool reports an empty success — which is exactly what it did
+                // the first time this was written.
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
                 .map_err(|err| Error::tool("sandbox", format!("could not start `{runtime}`: {err}")))?;
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
+            // Drain both concurrently. Docker reports progress — and on a first
+            // run an entire image pull — on stderr, so filling that pipe blocks
+            // the daemon, and a blocked daemon looks exactly like a hang.
             let read = async {
-                let out = match stdout {
-                    Some(stream) => collect(stream).await,
-                    None => String::new(),
-                };
-                let err_out = match stderr {
-                    Some(stream) => collect(stream).await,
-                    None => String::new(),
-                };
+                let (out, err_out) = tokio::join!(
+                    async {
+                        match stdout {
+                            Some(stream) => collect(stream).await,
+                            None => String::new(),
+                        }
+                    },
+                    async {
+                        match stderr {
+                            Some(stream) => collect(stream).await,
+                            None => String::new(),
+                        }
+                    }
+                );
                 (out, err_out)
             };
             let (stdout_text, stderr_text) = tokio::select! {

@@ -81,7 +81,7 @@ pub trait Tool: Send + Sync {
 }
 
 pub struct ToolRegistry {
-    tools: Vec<Arc<dyn Tool>>,
+    inner: crate::registry::ToolRegistry,
 }
 
 impl Default for ToolRegistry {
@@ -92,78 +92,40 @@ impl Default for ToolRegistry {
 
 impl ToolRegistry {
     pub fn builtin() -> Self {
-        ToolRegistry {
-            tools: vec![
-                Arc::new(read::ReadTool),
-                Arc::new(write::WriteTool),
-                Arc::new(edit::EditTool),
-                Arc::new(glob::GlobTool),
-                Arc::new(grep::GrepTool),
-                Arc::new(shell::ShellTool),
-                Arc::new(webfetch::WebFetchTool),
-                Arc::new(sandbox::SandboxTool::default()),
-                Arc::new(browser::BrowserTool),
-            ],
-        }
+        ToolRegistry { inner: crate::registry::ToolRegistry::builtin() }
     }
 
-    pub fn with(mut self, tool: Arc<dyn Tool>) -> Self {
-        self.tools.push(tool);
-        self
+    /// Registers a change. Appending is all it does: existing readers are
+    /// unaffected and the next read sees it.
+    pub fn register(&self, edit: crate::registry::ToolEdit) {
+        self.inner.register(edit);
     }
 
-    /// Adds every tool a connected MCP server offers.
-    ///
-    /// MCP tools are registered rather than built in, so they are the one
-    /// family `every_registered_tool_rejects_empty_input` does not cover: a
-    /// remote tool may legitimately take no arguments. What they must satisfy
-    /// is that they reach their server, which the mcp tests check directly.
-    pub fn with_mcp(mut self, registry: &crate::mcp::McpRegistry) -> Self {
-        for tool in registry.tools() {
-            self.tools.push(Arc::clone(tool));
-        }
-        self
-    }
-
-    pub fn list(&self) -> &[Arc<dyn Tool>] {
-        &self.tools
+    /// The current view. A step should take one and read it many times, so the
+    /// tool it looks up cannot differ from the definitions it sent.
+    pub fn scope(&self) -> crate::registry::ToolSet {
+        self.inner.scope()
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        if let Some(tool) = self.tools.iter().find(|tool| tool.name() == name) {
-            return Some(Arc::clone(tool));
-        }
-        // Accept the legacy names the models are trained on.
-        self.tools
-            .iter()
-            .find(|tool| aliases(tool.name()).contains(&name))
-            .map(Arc::clone)
+        self.inner.scope().get(name)
+    }
+
+    pub fn list(&self) -> Vec<Arc<dyn Tool>> {
+        self.inner.scope().list().to_vec()
     }
 
     /// Tool definitions offered to a model, filtered by the agent's tool map.
     pub fn definitions(&self, agent: &Agent) -> Vec<ToolDefinition> {
-        self.tools
-            .iter()
-            .filter(|tool| agent.tools.get(tool.name()).copied().unwrap_or(true))
-            .map(|tool| ToolDefinition {
-                name: tool.name().to_string(),
-                description: tool.description().to_string(),
-                schema: tool.schema(),
-            })
-            .collect()
+        self.inner.scope().definitions(agent)
     }
 
     pub fn guidance(&self, agent: &Agent) -> Vec<ToolGuidance> {
-        self.tools
-            .iter()
-            .filter(|tool| agent.tools.get(tool.name()).copied().unwrap_or(true))
-            .map(|tool| ToolGuidance { name: tool.name(), line: tool.guidance() })
-            .filter(|guidance| !guidance.line.is_empty())
-            .collect()
+        self.inner.scope().guidance(agent)
     }
 
     pub fn tool_map(&self) -> HashMap<&'static str, bool> {
-        self.tools.iter().map(|tool| (tool.name(), true)).collect()
+        self.inner.scope().tool_map()
     }
 }
 

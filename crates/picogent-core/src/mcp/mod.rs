@@ -239,10 +239,21 @@ impl McpRegistry {
     }
 
     /// Stops every connected server.
+    ///
+    /// Only for a runtime that is going away. A reload must keep the new
+    /// connections alive — the tools they exposed still need them to run.
     pub async fn shutdown(&self) {
         for client in &self.clients {
             client.transport.close().await;
         }
+    }
+
+    /// Names of the servers that connected.
+    pub fn server_names(&self) -> Vec<String> {
+        self.clients
+            .iter()
+            .map(|client| client.name.clone())
+            .collect()
     }
 }
 

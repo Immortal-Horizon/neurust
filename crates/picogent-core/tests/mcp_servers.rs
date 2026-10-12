@@ -242,11 +242,13 @@ async fn an_mcp_tool_joins_the_registry_and_works() {
     assert!(registry.failures().is_empty(), "the fixture server should have started: {:?}", registry.failures());
     assert_eq!(registry.server_count(), 1);
 
-    let tools = ToolRegistry::builtin().with_mcp(&registry);
+    let tools = ToolRegistry::builtin();
+    for tool in registry.tools() {
+        tools.register(picogent_core::registry::ToolEdit::add(tool));
+    }
     let discovered = tools
-        .list()
-        .iter()
-        .find(|tool| tool.name() == "mcp__fixture__echo")
+        .scope()
+        .get("mcp__fixture__echo")
         .expect("the discovered tool should be in the registry");
     assert!(
         discovered.description().contains("Return the text"),

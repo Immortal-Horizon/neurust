@@ -18,6 +18,7 @@ pub mod permission;
 pub mod plugin;
 pub mod prompt;
 pub mod provider;
+pub mod registry;
 pub mod retry;
 pub mod session;
 pub mod time;

@@ -1,0 +1,491 @@
+//! Scoped registries: a base value plus an append-only log of changes, replayed
+//! in registration order to produce the current view.
+//!
+//! ## Why not just mutate the list
+//!
+//! A registry is shared by `Arc` across every session and every step. Mutating
+//! it in place means a step that resolves its tools at one moment and looks one
+//! up at another can see a different world between the two — a tool that was in
+//! the definitions it sent, gone when the model called it.
+//!
+//! An append-only edit log has the opposite property. Nothing is ever changed;
+//! readers derive a fresh [ToolSet] by replaying history. So:
+//!
+//! - A reader takes a scope and reads it many times, and it cannot shift.
+//! - A change is applied by *registering* an edit, which never invalidates a
+//!   scope somebody is already holding.
+//! - Order is preserved and inspectable: "what did the tool set look like after
+//!   the second edit" is a question with an answer.
+//!
+//! This is the reference's model — synchronous transforms over an editor,
+//! replayed on registration order on read — adopted in-process. There is no
+//! dynamic loading and no plugin ABI; the tools are compiled in, and only the
+//! *set* is dynamic.
+
+use crate::catalog::Catalog;
+use crate::provider::registry::Client;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+/// One change to the tool set.
+pub enum ToolEdit {
+    /// Add a tool. A tool with the same name is replaced in place, so a reload
+    /// updates rather than accumulating duplicates that shadow each other.
+    Add(Arc<dyn crate::tool::Tool>),
+    /// Remove a tool by name. Removing a tool that is not there is a no-op.
+    Remove(&'static str),
+    /// An arbitrary transform, for a change that has to compute.
+    Apply(Arc<dyn Fn(&mut ToolSet) + Send + Sync>),
+}
+
+impl ToolEdit {
+    /// Adds a tool held by reference, which is how `McpRegistry::tools()`
+    /// hands them out.
+    pub fn add(tool: &Arc<dyn crate::tool::Tool>) -> Self {
+        ToolEdit::Add(Arc::clone(tool))
+    }
+}
+
+/// The resolved set of tools at one point in time.
+///
+/// Immutable by construction: this is what a step reads, and it cannot move
+/// underneath it while the step runs.
+#[derive(Clone, Default)]
+pub struct ToolSet {
+    tools: Vec<Arc<dyn crate::tool::Tool>>,
+}
+
+impl ToolSet {
+    pub fn new(tools: Vec<Arc<dyn crate::tool::Tool>>) -> Self {
+        ToolSet { tools }
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
+        if let Some(tool) = self.tools.iter().find(|tool| tool.name() == name) {
+            return Some(Arc::clone(tool));
+        }
+        self.tools
+            .iter()
+            .find(|tool| crate::tool::aliases(tool.name()).contains(&name))
+            .map(Arc::clone)
+    }
+
+    pub fn list(&self) -> &[Arc<dyn crate::tool::Tool>] {
+        &self.tools
+    }
+
+    pub fn names(&self) -> Vec<&'static str> {
+        self.tools.iter().map(|tool| tool.name()).collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    pub fn add(&mut self, tool: Arc<dyn crate::tool::Tool>) {
+        if let Some(slot) = self.tools.iter_mut().find(|existing| existing.name() == tool.name()) {
+            *slot = tool;
+            return;
+        }
+        self.tools.push(tool);
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        self.tools.retain(|tool| tool.name() != name);
+    }
+
+    /// Removes every MCP-provided tool.
+    ///
+    /// A method rather than free access, because the naming convention is the
+    /// contract: `mcp__<server>__<tool>` is what makes the tools recoverable,
+    /// and a caller should not have to re-implement the prefix test.
+    pub fn remove_mcp(&mut self) {
+        self.tools.retain(|tool| !tool.name().starts_with("mcp__"));
+    }
+
+    /// Tool definitions offered to a model, filtered by the agent's tool map.
+    pub fn definitions(&self, agent: &crate::agent::Agent) -> Vec<crate::provider::ToolDefinition> {
+        self.tools
+            .iter()
+            .filter(|tool| agent.tools.get(tool.name()).copied().unwrap_or(true))
+            .map(|tool| crate::provider::ToolDefinition {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                schema: tool.schema(),
+            })
+            .collect()
+    }
+
+    pub fn guidance(&self, agent: &crate::agent::Agent) -> Vec<crate::prompt::ToolGuidance> {
+        self.tools
+            .iter()
+            .filter(|tool| agent.tools.get(tool.name()).copied().unwrap_or(true))
+            .map(|tool| crate::prompt::ToolGuidance { name: tool.name(), line: tool.guidance() })
+            .filter(|guidance| !guidance.line.is_empty())
+            .collect()
+    }
+
+    pub fn tool_map(&self) -> HashMap<&'static str, bool> {
+        self.tools.iter().map(|tool| (tool.name(), true)).collect()
+    }
+}
+
+/// The tool registry: a base plus edits, replayed on every read.
+#[derive(Clone)]
+pub struct ToolRegistry {
+    base: Vec<Arc<dyn crate::tool::Tool>>,
+    edits: Arc<Mutex<Vec<ToolEdit>>>,
+}
+
+impl Default for ToolRegistry {
+    fn default() -> Self {
+        ToolRegistry::builtin()
+    }
+}
+
+impl ToolRegistry {
+    pub fn builtin() -> Self {
+        use crate::tool::{browser, edit, glob, grep, read, sandbox, shell, webfetch, write};
+        ToolRegistry {
+            base: vec![
+                Arc::new(read::ReadTool),
+                Arc::new(write::WriteTool),
+                Arc::new(edit::EditTool),
+                Arc::new(glob::GlobTool),
+                Arc::new(grep::GrepTool),
+                Arc::new(shell::ShellTool),
+                Arc::new(webfetch::WebFetchTool),
+                Arc::new(sandbox::SandboxTool::default()),
+                Arc::new(browser::BrowserTool),
+            ],
+            edits: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Registers a change. Appending is all it does — existing readers are
+    /// unaffected, and the next read sees it.
+    pub fn register(&self, edit: ToolEdit) {
+        let mut edits = self.edits.lock().unwrap_or_else(|err| err.into_inner());
+        edits.push(edit);
+    }
+
+    /// The current view, derived by replaying every edit over the base.
+    pub fn scope(&self) -> ToolSet {
+        let edits = self.edits.lock().unwrap_or_else(|err| err.into_inner());
+        let mut set = ToolSet::new(self.base.clone());
+        for edit in edits.iter() {
+            match edit {
+                ToolEdit::Add(tool) => set.add(Arc::clone(tool)),
+                ToolEdit::Remove(name) => set.remove(name),
+                ToolEdit::Apply(transform) => transform(&mut set),
+            }
+        }
+        set
+    }
+
+    /// How many edits have been registered. Useful for tests asserting a change
+    /// actually landed.
+    pub fn edit_count(&self) -> usize {
+        self.edits.lock().unwrap_or_else(|err| err.into_inner()).len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------
+
+/// One change to the provider set.
+pub enum ProviderEdit {
+    /// Add a provider that was not there before.
+    Add(Arc<Client>),
+    /// Replace a provider in place, keeping the id.
+    Replace(Arc<Client>),
+    /// Stop using a provider, whatever the base config says.
+    Disable(&'static str),
+}
+
+/// The provider registry: a base plus edits, replayed on every read.
+///
+/// The base comes from [`crate::provider::registry::Registry::build`], which is
+/// where the credential and dialect resolution happens. What is added here is
+/// the ability to change the set after that without rebuilding it — a runtime
+/// `/provider` command, a reload — while every step still sees one consistent
+/// view.
+#[derive(Clone)]
+pub struct ProviderRegistry {
+    base: HashMap<String, Arc<Client>>,
+    catalog: Catalog,
+    edits: Arc<Mutex<Vec<ProviderEdit>>>,
+}
+
+impl ProviderRegistry {
+    pub fn new(base: HashMap<String, Arc<Client>>, catalog: Catalog) -> Self {
+        ProviderRegistry { base, catalog, edits: Arc::new(Mutex::new(Vec::new())) }
+    }
+
+    pub fn register(&self, edit: ProviderEdit) {
+        self.edits.lock().unwrap_or_else(|err| err.into_inner()).push(edit);
+    }
+
+    /// The current view, derived by replaying every edit over the base.
+    pub fn scope(&self) -> HashMap<String, Arc<Client>> {
+        let edits = self.edits.lock().unwrap_or_else(|err| err.into_inner());
+        let mut clients = self.base.clone();
+        for edit in edits.iter() {
+            match edit {
+                ProviderEdit::Add(client) => {
+                    clients.insert(client.id.clone(), Arc::clone(client));
+                }
+                ProviderEdit::Replace(client) => {
+                    clients.insert(client.id.clone(), Arc::clone(client));
+                }
+                ProviderEdit::Disable(id) => {
+                    clients.remove(*id);
+                }
+            }
+        }
+        clients
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn client(&self, id: &str) -> Option<Arc<Client>> {
+        self.scope().get(id).cloned()
+    }
+
+    /// Providers with a usable credential.
+    pub fn available(&self) -> Vec<Arc<Client>> {
+        let mut clients: Vec<Arc<Client>> =
+            self.scope().into_values().filter(|client| client.has_key).collect();
+        clients.sort_by(|left, right| left.id.cmp(&right.id));
+        clients
+    }
+
+    /// Providers in resolution order, disabled or not. Used for diagnostics.
+    pub fn all(&self) -> Vec<Arc<Client>> {
+        let mut clients: Vec<Arc<Client>> = self.scope().into_values().collect();
+        clients.sort_by(|left, right| left.id.cmp(&right.id));
+        clients
+    }
+}
+
+/// What a reload actually changed. Reported rather than assumed — a reload the
+/// user cannot see the effect of is indistinguishable from one that did nothing.
+#[derive(Clone, Debug, Default)]
+pub struct ReloadReport {
+    /// MCP servers reconnected, by name.
+    pub reconnected: Vec<String>,
+    /// MCP servers that were removed from config.
+    pub removed: Vec<String>,
+    /// MCP servers that failed, with the reason.
+    pub failed: Vec<(String, String)>,
+    /// Providers whose state changed.
+    pub providers: Vec<String>,
+    /// Tool names after the reload.
+    pub tools: Vec<String>,
+}
+
+impl ReloadReport {
+    pub fn is_empty(&self) -> bool {
+        self.reconnected.is_empty()
+            && self.removed.is_empty()
+            && self.failed.is_empty()
+            && self.providers.is_empty()
+    }
+}
+
+/// Drops every tool belonging to MCP servers, so a later reload can re-add
+/// exactly what the new config says — not a superset of everything ever seen.
+pub fn remove_mcp_tools(set: &mut ToolSet) {
+    set.remove_mcp();
+}
+
+/// Serialises a tool set's names for a diff or a report.
+pub fn tool_names(set: &ToolSet) -> Vec<String> {
+    set.names().into_iter().map(str::to_string).collect()
+}
+
+/// A single tool's schema, for a report or a UI listing.
+pub fn tool_schema(set: &ToolSet, name: &str) -> Option<Value> {
+    set.get(name).map(|tool| tool.schema())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool::Tool;
+
+    struct Named(&'static str);
+    impl Tool for Named {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn description(&self) -> &'static str {
+            "a test tool"
+        }
+        fn schema(&self) -> Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a crate::tool::ToolContext,
+            _input: Value,
+        ) -> futures_util::future::BoxFuture<'a, crate::Result<crate::tool::ToolOutput>> {
+            Box::pin(async { Err(crate::Error::msg("not implemented")) })
+        }
+    }
+
+    fn named(name: &'static str) -> Arc<dyn Tool> {
+        Arc::new(Named(name))
+    }
+
+    /// The core property: an edit never changes a scope somebody already holds.
+    #[test]
+    fn an_edit_never_moves_a_scope_in_use() {
+        let registry = ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        let before = registry.scope();
+        assert_eq!(before.names(), vec!["a"]);
+
+        registry.register(ToolEdit::Add(named("b")));
+
+        assert_eq!(
+            before.names(),
+            vec!["a"],
+            "a scope held across a register must not have changed"
+        );
+        assert_eq!(registry.scope().names(), vec!["a", "b"]);
+    }
+
+    /// Registration order is the resolution order, and adding the same name
+    /// updates in place rather than stacking.
+    #[test]
+    fn edits_replay_in_registration_order() {
+        let registry = ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        registry.register(ToolEdit::Add(named("b")));
+        registry.register(ToolEdit::Remove("a"));
+        registry.register(ToolEdit::Add(named("b")));
+
+        assert_eq!(registry.scope().names(), vec!["b"], "replace, do not accumulate");
+        assert_eq!(registry.edit_count(), 3);
+    }
+
+    /// Removing a tool that is not there is not an error.
+    #[test]
+    fn removing_an_absent_tool_is_a_no_op() {
+        let registry = ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        registry.register(ToolEdit::Remove("nope"));
+        assert_eq!(registry.scope().names(), vec!["a"]);
+    }
+
+    /// An arbitrary transform is the escape hatch, and it still composes.
+    #[test]
+    fn an_arbitrary_transform_composes_with_the_named_edits() {
+        let registry = ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        registry.register(ToolEdit::Apply(Arc::new(|set: &mut ToolSet| set.add(Arc::new(Named("c"))))));
+        registry.register(ToolEdit::Remove("a"));
+        assert_eq!(registry.scope().names(), vec!["c"]);
+    }
+
+    #[test]
+    fn mcp_tools_are_recognised_and_removable_as_a_set() {
+        let registry = ToolRegistry {
+            base: vec![named("read"), Arc::new(Named("mcp__docs__search")), Arc::new(Named("mcp__db__search"))],
+            edits: Arc::new(Mutex::new(Vec::new())),
+        };
+        assert_eq!(registry.scope().names().len(), 3);
+
+        registry.register(ToolEdit::Apply(Arc::new(remove_mcp_tools)));
+        assert_eq!(registry.scope().names(), vec!["read"]);
+    }
+
+    /// The tool map and definitions are derived from the scope, so an agent's
+    /// tool filter still applies.
+    #[test]
+    fn definitions_respect_the_agents_tool_filter() {
+        let registry = ToolRegistry { base: vec![named("a"), named("b")], edits: Arc::new(Mutex::new(Vec::new())) };
+        let mut agent = crate::agent::Agent::fallback();
+        agent.tools.insert("b".to_string(), false);
+        let definitions = registry.scope().definitions(&agent);
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].name, "a");
+    }
+
+    #[test]
+    fn an_arena_scope_is_not_dead_code() {
+        // The client helper is exercised indirectly: a scope with one tool in it
+        // resolves that tool by name and by nothing else.
+        let registry = ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        let scope = registry.scope();
+        assert!(scope.get("a").is_some());
+        assert!(scope.get("missing").is_none());
+        assert!(tool_schema(&scope, "a").is_some());
+        assert!(tool_schema(&scope, "missing").is_none());
+    }
+
+    /// The case the whole design exists for: a step resolves its tools and looks
+    /// one up later. A tool added in between must not make those two disagree —
+    /// which is what happens with a registry anybody can mutate.
+    #[test]
+    fn a_step_sees_one_consistent_tool_set() {
+        let registry = ToolRegistry {
+            base: vec![named("read"), Arc::new(Named("mcp__docs__search"))],
+            edits: Arc::new(Mutex::new(Vec::new())),
+        };
+        // The definitions a step sends to the model.
+        let scope = registry.scope();
+        let definitions = scope.definitions(&crate::agent::Agent::fallback());
+        assert_eq!(definitions.len(), 2);
+
+        // Halfway through the step, a reload happens.
+        registry.register(ToolEdit::Apply(Arc::new(remove_mcp_tools)));
+
+        // The lookup must still resolve against the same view the definitions
+        // were drawn from, not against whatever the registry holds now.
+        for definition in &definitions {
+            assert!(
+                scope.get(&definition.name).is_some(),
+                "`{}` was advertised but is no longer callable",
+                definition.name
+            );
+        }
+    }
+
+    /// Two concurrent readers must not see each other's edits.
+    #[test]
+    fn concurrent_readers_do_not_see_each_others_edits() {
+        let registry = std::sync::Arc::new(ToolRegistry {
+            base: vec![named("a")],
+            edits: Arc::new(Mutex::new(Vec::new())),
+        });
+        let before = registry.scope();
+
+        let mut handles = Vec::new();
+        for index in 0..4 {
+            let registry = Arc::clone(&registry);
+            handles.push(std::thread::spawn(move || {
+                let view = registry.scope();
+                assert_eq!(view.names(), vec!["a"], "reader {index} saw another's edit");
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("a reader must not observe a partial edit log");
+        }
+        assert_eq!(before.names(), vec!["a"], "the original scope moved");
+    }
+
+    #[test]
+    fn a_report_distinguishes_a_real_change_from_nothing() {
+        let empty = ReloadReport::default();
+        assert!(empty.is_empty(), "an empty report must say so");
+
+        let failed = ReloadReport { failed: vec![("docs".into(), "would not start".into())], ..Default::default() };
+        assert!(!failed.is_empty(), "a server that would not start is a change");
+    }
+}

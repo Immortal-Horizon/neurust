@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub mod browser;
 pub mod edit;
 pub mod glob;
 pub mod grep;
@@ -101,6 +102,7 @@ impl ToolRegistry {
                 Arc::new(shell::ShellTool),
                 Arc::new(webfetch::WebFetchTool),
                 Arc::new(sandbox::SandboxTool::default()),
+                Arc::new(browser::BrowserTool),
             ],
         }
     }
@@ -176,6 +178,7 @@ pub fn aliases(name: &'static str) -> &'static [&'static str] {
         "grep" => &["search", "search_content"],
         "webfetch" => &["fetch", "web_fetch"],
         "sandbox" => &["execute_sandboxed"],
+        "browser" => &["open_browser", "render_page"],
         _ => &[],
     }
 }

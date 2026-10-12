@@ -5,6 +5,14 @@ use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 
+/// Renders a document to readable markdown-ish text.
+///
+/// Shared with `browser`: both tools need the same "HTML in, readable text
+/// out" step, and two implementations of it would drift.
+pub fn render_for_model(body: &str) -> (String, Option<String>) {
+    render_html(body, "markdown")
+}
+
 const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
@@ -108,7 +116,7 @@ impl Tool for WebFetchTool {
 
 /// Strips tags, drops script/style/head content, decodes entities and collapses
 /// whitespace. Block-level elements become blank lines so structure survives.
-fn render_html(body: &str, format: &str) -> (String, Option<String>) {
+pub fn render_html(body: &str, format: &str) -> (String, Option<String>) {
     let title = find_title(body);
     if format == "html" {
         return (body.to_string(), title);
@@ -192,7 +200,7 @@ fn decode_entities(text: &str) -> String {
         .replace("&nbsp;", " ")
 }
 
-fn find_title(body: &str) -> Option<String> {
+pub fn find_title(body: &str) -> Option<String> {
     let lower = body.to_ascii_lowercase();
     let start = lower.find("<title")?;
     let open = body[start..].find('>')? + start + 1;

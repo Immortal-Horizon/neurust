@@ -8,7 +8,7 @@
 use picogent_core::config::McpServerConfig;
 use picogent_core::mcp::transport::{StdioTransport, Transport};
 use picogent_core::mcp::McpRegistry;
-use picogent_core::tool::{Tool, ToolContext, ToolRegistry};
+use picogent_core::tool::{ToolContext, ToolRegistry};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;

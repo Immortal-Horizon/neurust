@@ -233,12 +233,6 @@ fn title_case(id: &str) -> String {
 }
 
 pub fn builtins() -> Vec<Agent> {
-    let base_permissions = PermissionSpec(vec![crate::config::PermissionRule {
-        action: "*".to_string(),
-        resource: "*".to_string(),
-        effect: crate::config::Effect::Allow,
-    }]);
-
     vec![
         Agent {
             id: BUILD.to_string(),
@@ -253,7 +247,9 @@ pub fn builtins() -> Vec<Agent> {
             top_p: None,
             reasoning_effort: None,
             system: None,
-            permissions: Some(base_permissions.clone()),
+            // No rules of its own: the configured ruleset governs, and `ask`
+            // (the default) prompts the user.
+            permissions: None,
             tools: HashMap::new(),
             builtin: true,
             source: None,
@@ -305,11 +301,7 @@ pub fn builtins() -> Vec<Agent> {
             top_p: None,
             reasoning_effort: None,
             system: None,
-            permissions: Some(PermissionSpec(vec![crate::config::PermissionRule {
-                action: "*".to_string(),
-                resource: "*".to_string(),
-                effect: crate::config::Effect::Allow,
-            }])),
+            permissions: None,
             tools: HashMap::new(),
             builtin: true,
             source: None,

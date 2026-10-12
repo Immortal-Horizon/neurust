@@ -188,7 +188,8 @@ impl crate::store::Store {
                 "INSERT INTO part (id, message_id, session_id, ordinal, type, text, tool_call_id, tool_name, tool_input, tool_output, tool_error, tool_status, tool_metadata, created_at, completed_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(id) DO UPDATE SET
-                    text = excluded.text, tool_output = excluded.tool_output, tool_error = excluded.tool_error,
+                    text = excluded.text, tool_input = excluded.tool_input,
+                    tool_output = excluded.tool_output, tool_error = excluded.tool_error,
                     tool_status = excluded.tool_status, tool_metadata = excluded.tool_metadata,
                     completed_at = excluded.completed_at",
                 rusqlite::params![
@@ -251,5 +252,79 @@ impl crate::store::Store {
             connection.execute("DELETE FROM message WHERE id = ?1", [&id])?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    fn part(id: &str, input: Option<&str>, output: Option<&str>) -> Part {
+        Part {
+            id: id.to_string(),
+            message_id: "msg_1".to_string(),
+            session_id: "ses_1".to_string(),
+            ordinal: 2,
+            kind: PartKind::Tool,
+            text: None,
+            tool_call_id: Some("call_1".to_string()),
+            tool_name: Some("read".to_string()),
+            tool_input: input.map(str::to_string),
+            tool_output: output.map(str::to_string),
+            tool_error: None,
+            tool_status: Some(ToolStatus::Completed),
+            tool_metadata: None,
+            created_at: 0,
+            completed_at: Some(0),
+        }
+    }
+
+    /// A tool part is inserted as `pending` before its arguments have finished
+    /// streaming, then upserted with the arguments and the result. Every field
+    /// the later writes carry must survive the conflict update, or the model
+    /// silently loses record of what it asked for.
+    #[test]
+    fn upsert_part_updates_arguments_that_arrive_after_the_insert() {
+        let store = Store::memory().unwrap();
+        store
+            .exec(|connection| {
+                connection.execute("INSERT INTO project (id, directory, created_at) VALUES ('prj_1', '/w', 0)", [])?;
+                connection.execute(
+                    "INSERT INTO session (id, project_id, created_at, updated_at) VALUES ('ses_1', 'prj_1', 0, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let message = Message {
+            id: "msg_1".to_string(),
+            session_id: "ses_1".to_string(),
+            role: Role::Assistant,
+            created_at: 0,
+            completed_at: None,
+            agent_id: None,
+            model_ref: None,
+            finish: None,
+            error: None,
+            tokens: TokenUsage::default(),
+            cost: 0.0,
+        };
+        store.insert_message(&message).unwrap();
+
+        store.upsert_part(&part("prt_1", None, None)).unwrap();
+        assert_eq!(store.part("prt_1").unwrap().unwrap().tool_input, None);
+
+        store
+            .upsert_part(&part("prt_1", Some("{\"path\":\"a.rs\"}"), Some("file contents")))
+            .unwrap();
+
+        let stored = store.part("prt_1").unwrap().unwrap();
+        assert_eq!(
+            stored.tool_input.as_deref(),
+            Some("{\"path\":\"a.rs\"}"),
+            "tool arguments were dropped by the upsert"
+        );
+        assert_eq!(stored.tool_output.as_deref(), Some("file contents"));
     }
 }

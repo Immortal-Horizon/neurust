@@ -30,7 +30,12 @@ pub struct StreamCollector {
     reasoning_part_id: Option<String>,
     ordinal: u32,
     tools: Vec<ToolCall>,
-    deltas: HashMap<usize, String>,
+    /// Maps a provider block index to the position of that tool in `tools`.
+    /// The two differ whenever a step streams text alongside tool calls, which
+    /// is the common case (Anthropic emits `tool_use` at index 1 after text at 0).
+    positions: HashMap<usize, usize>,
+    /// Deltas that arrived before their block was announced.
+    buffered: HashMap<usize, String>,
     last_publish: std::time::Instant,
 }
 
@@ -47,7 +52,8 @@ impl StreamCollector {
             reasoning_part_id: None,
             ordinal: 0,
             tools: Vec::new(),
-            deltas: HashMap::new(),
+            positions: HashMap::new(),
+            buffered: HashMap::new(),
             last_publish: std::time::Instant::now(),
         }
     }
@@ -78,11 +84,17 @@ impl StreamCollector {
     }
 
     pub fn tool_start(&mut self, index: usize, id: String, name: String) {
-        self.deltas.entry(index).or_default();
+        if let Some(existing) = self.positions.get(&index) {
+            // A re-announced block updates the call in place rather than duplicating it.
+            self.tools[*existing].name = name;
+            return;
+        }
         if self.tools.iter().any(|tool| tool.id == id) {
             return;
         }
+        self.positions.insert(index, self.tools.len());
         self.tools.push(ToolCall { id, name, input: Value::Null, raw_input: String::new() });
+        self.drain_buffered(index);
         // Tool ordinals follow the order they were announced.
         let part = self.tool_part(&self.tools[self.tools.len() - 1], self.ordinal, ToolStatus::Pending, None, None, None);
         self.ordinal += 1;
@@ -91,10 +103,20 @@ impl StreamCollector {
     }
 
     pub fn tool_delta(&mut self, index: usize, json: &str) {
-        if let Some(existing) = self.tools.get_mut(index) {
-            existing.raw_input.push_str(json);
-        } else {
-            self.deltas.entry(index).or_default().push_str(json);
+        match self.positions.get(&index) {
+            Some(&position) => self.tools[position].raw_input.push_str(json),
+            // A delta before its `tool_use` block: buffer under the provider index
+            // so it is picked up when the block opens.
+            None => self.buffered.entry(index).or_default().push_str(json),
+        }
+    }
+
+    /// Drains any deltas that arrived before their block was announced.
+    fn drain_buffered(&mut self, index: usize) {
+        if let Some(buffered) = self.buffered.remove(&index) {
+            if let Some(&position) = self.positions.get(&index) {
+                self.tools[position].raw_input.push_str(&buffered);
+            }
         }
     }
 
@@ -246,5 +268,77 @@ impl StreamCollector {
 
     fn publish_part(&self, part: &Part) {
         self.bus.publish(kind::MESSAGE_PART_UPDATED, Some(&self.session_id), part);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collector() -> StreamCollector {
+        StreamCollector::new(
+            "msg_1".into(),
+            "ses_1".into(),
+            Arc::new(picogent_store::Store::memory().unwrap()),
+            Bus::new(16),
+        )
+    }
+
+    /// A step that streams text at block 0 and a tool call at block 1 must still
+    /// recover the tool's arguments. Providers index blocks, not tool calls.
+    #[test]
+    fn tool_arguments_survive_a_nonzero_block_index() {
+        let mut c = collector();
+        c.text_delta("thinking out loud");
+        c.tool_start(1, "toolu_1".into(), "read".into());
+        c.tool_delta(1, "{\"pa");
+        c.tool_delta(1, "th\":\"a.rs\"}");
+        c.tool_end(1);
+
+        let calls = c.tool_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].input["path"], serde_json::json!("a.rs"));
+    }
+
+    /// Several tool calls interleaved with text must each keep their own input.
+    #[test]
+    fn parallel_tool_calls_keep_separate_inputs() {
+        let mut c = collector();
+        c.tool_start(2, "toolu_1".into(), "read".into());
+        c.tool_delta(2, "{\"path\":\"a.rs\"}");
+        c.tool_end(2);
+        c.tool_start(5, "toolu_2".into(), "write".into());
+        c.tool_delta(5, "{\"path\":\"b.rs\"}");
+        c.tool_end(5);
+
+        let calls = c.tool_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "toolu_1");
+        assert_eq!(calls[0].input["path"], serde_json::json!("a.rs"));
+        assert_eq!(calls[1].id, "toolu_2");
+        assert_eq!(calls[1].input["path"], serde_json::json!("b.rs"));
+    }
+
+    /// A delta that arrives before its `tool_use` block is not dropped.
+    #[test]
+    fn out_of_order_deltas_are_recovered() {
+        let mut c = collector();
+        c.tool_delta(3, "{\"pa");
+        c.tool_start(3, "toolu_1".into(), "read".into());
+        c.tool_delta(3, "th\":\"a.rs\"}");
+
+        let calls = c.tool_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].input["path"], serde_json::json!("a.rs"));
+    }
+
+    /// Malformed argument JSON degrades to an empty object instead of panicking.
+    #[test]
+    fn malformed_arguments_degrade_to_an_empty_object() {
+        let mut c = collector();
+        c.tool_start(0, "toolu_1".into(), "read".into());
+        c.tool_delta(0, "{\"path\": ");
+        assert_eq!(c.tool_calls()[0].input, serde_json::json!({}));
     }
 }

@@ -10,11 +10,8 @@ use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
 use picogent_core::tool::ToolRegistry;
 use picogent_core::Bus;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::oneshot;
 
 struct MockServer {
     url: String,
@@ -242,8 +239,12 @@ async fn runs_a_tool_and_reports_the_result() {
         }
         _ => {
             // The second step must carry the tool result back to the model.
-            let text = request["messages"][1]["content"][0]["content"].as_str().unwrap_or_default();
+            // Wire order is: user prompt, assistant tool_use, user tool_result.
+            let text = request["messages"][2]["content"][0]["content"].as_str().unwrap_or_default();
             assert!(text.contains("contents of the file"), "tool result missing: {text}");
+            // The model must also still see the arguments it supplied.
+            let input = &request["messages"][1]["content"][0]["input"];
+            assert_eq!(input["path"], json!("target.txt"), "tool arguments lost between steps");
             (200, stream_with_text("The file contains the expected text."))
         }
     })
@@ -265,11 +266,13 @@ async fn runs_a_tool_and_reports_the_result() {
     assert_eq!(server.request_count(), 2);
 
     let history = manager_history(&manager, &session.id).await;
-    let assistant = history
+    // Two assistant messages: the tool-calling step and the final one.
+    let assistants: Vec<_> = history
         .iter()
-        .find(|entry| entry.message.role == picogent_store::Role::Assistant)
-        .expect("assistant message");
-    let tool_part = assistant
+        .filter(|entry| entry.message.role == picogent_store::Role::Assistant)
+        .collect();
+    let tool_step = assistants.first().expect("assistant message");
+    let tool_part = tool_step
         .parts
         .iter()
         .find(|part| part.tool_name.as_deref() == Some("read"))
@@ -277,14 +280,15 @@ async fn runs_a_tool_and_reports_the_result() {
     assert_eq!(tool_part.tool_status, Some(picogent_store::ToolStatus::Completed));
     assert!(tool_part.tool_output.as_deref().unwrap().contains("contents of the file"));
 
-    let text_part = assistant
+    let final_step = assistants.last().expect("final assistant message");
+    let text_part = final_step
         .parts
         .iter()
         .find(|part| part.kind == picogent_store::PartKind::Text)
         .expect("text part");
     assert_eq!(text_part.text.as_deref(), Some("The file contains the expected text."));
-    assert!(assistant.message.tokens.input >= 20, "usage should be recorded");
-    assert!(assistant.message.finish.is_some());
+    assert!(final_step.message.tokens.input >= 20, "usage should be recorded");
+    assert!(final_step.message.finish.is_some());
 }
 
 #[tokio::test]
@@ -321,11 +325,6 @@ async fn denied_permissions_surface_as_tool_errors() {
         .find(|part| part.tool_name.as_deref() == Some("shell"))
         .expect("shell part");
     assert_eq!(tool_part.tool_status, Some(picogent_store::ToolStatus::Error));
-    for entry in &history {
-        for part in &entry.parts {
-            println!("PART {:?} name={:?} input={:?} status={:?} error={:?}", part.kind, part.tool_name, part.tool_input, part.tool_status, part.tool_error);
-        }
-    }
     let error_text = tool_part.tool_error.clone().unwrap_or_default();
     assert!(error_text.contains("permission denied"), "unexpected error: {error_text}");
     assert_eq!(tool_part.tool_metadata.as_ref().unwrap()["denied"], true);
@@ -404,3 +403,4 @@ async fn manager_history(manager: &SessionManager, session_id: &str) -> Vec<pico
     let store = Arc::clone(&manager.store);
     store.messages_with_parts(session_id, 100).unwrap()
 }
+

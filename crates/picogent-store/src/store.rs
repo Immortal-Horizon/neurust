@@ -406,4 +406,44 @@ impl Store {
             }
         })
     }
+
+    /// Insert a durable session event (replay projection).
+    pub fn insert_session_event(&self, session_id: &str, event_kind: &str, payload: &str, sequence: i32) -> Result<()> {
+        let session_id = session_id.to_string();
+        let event_kind = event_kind.to_string();
+        let payload = payload.to_string();
+        let created_at = now_ms();
+        self.exec(move |connection| {
+            let event_id = format!("evt_{}_{}", session_id, created_at);
+            connection.execute(
+                "INSERT INTO session_event (id, session_id, event_kind, sequence, payload, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                [&event_id, &session_id, &event_kind, &sequence.to_string(), &payload, &created_at.to_string()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Replay projection: durable session events (execution, inbox, instructions, etc.).
+    pub fn replay_project(&self, session_id: &str, after: Option<i64>) -> Result<Vec<(String, String, String, Option<i64>)>> {
+        let session_id = session_id.to_string();
+        self.exec(move |connection| {
+            let sql = if after.is_some() {
+                "SELECT id, event_kind, payload, created_at FROM session_event WHERE session_id = ?1 AND created_at > ?2 ORDER BY created_at ASC"
+            } else {
+                "SELECT id, event_kind, payload, created_at FROM session_event WHERE session_id = ?1 ORDER BY created_at ASC"
+            };
+            let mut stmt = connection.prepare(sql)?;
+            let collect_row = |row: &rusqlite::Row| -> rusqlite::Result<(String, String, String, Option<i64>)> {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<i64>>(3)?))
+            };
+            let result: Vec<_> = if let Some(t) = after {
+                let rows = stmt.query_map(rusqlite::params![session_id, t], collect_row)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                let rows = stmt.query_map([session_id.clone()], collect_row)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            Ok(result)
+        })
+    }
 }

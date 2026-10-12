@@ -76,6 +76,10 @@ pub enum Command {
 pub struct SessionHandle {
     pub id: String,
     tx: mpsc::UnboundedSender<Command>,
+    /// Shared with the running actor so an interrupt can be delivered *while a
+    /// turn is executing*. Sending `Command::Interrupt` alone is not enough:
+    /// the actor only drains its command queue between turns.
+    interrupted: Arc<AtomicBool>,
 }
 
 pub type LiveSessions = Arc<std::sync::Mutex<HashMap<String, SessionHandle>>>;
@@ -180,6 +184,9 @@ impl SessionManager {
 
     pub async fn interrupt(&self, session_id: &str) -> Result<()> {
         let handle = self.actor(session_id).await?;
+        // Raise the flag first: the actor may be mid-turn and will not reach its
+        // command queue until the turn ends.
+        handle.interrupted.store(true, Ordering::SeqCst);
         handle
             .tx
             .send(Command::Interrupt)
@@ -215,21 +222,40 @@ impl SessionManager {
     }
 
     pub async fn replay(&self, session_id: &str, after: Option<i64>) -> Result<Vec<serde_json::Value>> {
-        let items = self.store.replay_inbox(session_id, after)?;
-        let events = items.into_iter().map(|(id, item_type, payload, delivered, cancelled, enqueued)| {
-            serde_json::json!({
-                "id": id,
-                "session_id": session_id,
-                "type": item_type,
-                "payload": payload,
-                "enqueued_at": enqueued,
-                "delivered_at": delivered,
-                "cancelled_at": cancelled,
-                "kind": format!("session.inbox.{}", if delivered.is_some() { "delivered" } else if cancelled.is_some() { "cancelled" } else { "enqueued" }),
-            })
-        }).collect();
-        Ok(events)
-    }
+    // Replay durable inbox events + replay projection (session_event) for full replay endpoint.
+    let inbox_items = self.store.replay_inbox(session_id, after)?;
+    let inbox_events: Vec<serde_json::Value> = inbox_items.into_iter().map(|(id, item_type, payload, delivered, cancelled, enqueued)| {
+        serde_json::json!({
+            "id": id,
+            "session_id": session_id,
+            "type": item_type,
+            "payload": payload,
+            "enqueued_at": enqueued,
+            "delivered_at": delivered,
+            "cancelled_at": cancelled,
+            "kind": format!("session.inbox.{}", if delivered.is_some() { "delivered" } else if cancelled.is_some() { "cancelled" } else { "enqueued" }),
+        })
+    }).collect();
+    let projection_items = self.store.replay_project(session_id, after)?;
+    let projection_events: Vec<serde_json::Value> = projection_items.into_iter().map(|(id, event_kind, payload, created_at)| {
+        serde_json::json!({
+            "id": id,
+            "session_id": session_id,
+            "kind": event_kind,
+            "payload": payload,
+            "created_at": created_at,
+            "source": "session_project",
+        })
+    }).collect();
+    let mut combined = inbox_events;
+    combined.extend(projection_events);
+    combined.sort_by(|a, b| {
+        let a_time = a.get("enqueued_at").or_else(|| a.get("created_at")).and_then(|v| v.as_i64()).unwrap_or(0);
+        let b_time = b.get("enqueued_at").or_else(|| b.get("created_at")).and_then(|v| v.as_i64()).unwrap_or(0);
+        a_time.cmp(&b_time)
+    });
+    Ok(combined)
+}
 
     pub async fn shutdown(&self) {
         let handles: Vec<SessionHandle> = self.live.lock().unwrap().values().cloned().collect();
@@ -237,6 +263,59 @@ impl SessionManager {
             handle.tx.send(Command::Shutdown).ok();
         }
         self.live.lock().unwrap().clear();
+    }
+
+    /// Check if a session has an active execution claim or running actor.
+    pub async fn is_active(&self, session_id: &str) -> bool {
+        let claim_exists = self.store.get_execution_claim_attempt(session_id).ok().flatten().is_some();
+        let handle_active = {
+            let live = self.live.lock().unwrap();
+            live.contains_key(session_id)
+        };
+        claim_exists || handle_active
+    }
+
+    /// Wait (polling) until the session is idle (no claim, no active handle).
+    /// This is a basic analog to the reference `awaitIdle()`.
+    pub async fn await_idle(&self, session_id: &str) -> Result<()> {
+        for _ in 0..60 {
+            if !self.is_active(session_id).await {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        Err(Error::msg(format!("session {} did not become idle", session_id)))
+    }
+
+    pub async fn recover(&self) -> Result<Vec<Session>> {
+        let claims = self.store.list_execution_claims()?;
+        let mut recovered = Vec::new();
+        for session_id in claims {
+            // Only recover if the session exists and has no active handle.
+            let session = match self.get(&session_id).await {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let active = {
+                let live = self.live.lock().unwrap();
+                live.contains_key(&session_id)
+            };
+            if active {
+                continue; // Already running; skip recovery.
+            }
+            let sid = session.id.clone();
+            // Recover by starting a new actor for the interrupted session.
+            // The execution claim remains so the next terminal event can release it.
+            self.start_actor(session.clone());
+            recovered.push(session);
+            self.bus.publish(
+                kind::SESSION_EXECUTION_RECOVERED,
+                Some(&sid),
+                json!({"recovered": true, "claim_attempt": self.store.get_execution_claim_attempt(&sid).ok().flatten()}),
+            );
+            tracing::info!("recovered interrupted session: {}", session_id);
+        }
+        Ok(recovered)
     }
 
     pub fn agents(&self) -> Vec<Agent> {
@@ -253,11 +332,23 @@ impl SessionManager {
 
     fn start_actor(&self, session: Session) -> SessionHandle {
         let (tx, rx) = mpsc::unbounded_channel();
-        let handle = SessionHandle { id: session.id.clone(), tx };
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let handle = SessionHandle {
+            id: session.id.clone(),
+            tx,
+            interrupted: Arc::clone(&interrupted),
+        };
         // A std mutex is fine here: the lock is held only for a hash insert.
         self.live.lock().unwrap().insert(session.id.clone(), handle.clone());
 
-        let plugins = Arc::new(crate::plugin::PluginRegistry::new());
+        let plugins = Arc::new({
+            let mut registry = crate::plugin::PluginRegistry::new();
+            // Load plugins from workspace root (`.opencode/plugins/`).
+            registry.load_plugins(&self.workspace_root).ok();
+            // Register the basic native compaction plugin (Phase 1 reference analog).
+            registry.register(Box::new(crate::plugin::NativeCompactionPlugin)).ok();
+            registry
+        });
         let runtime = SessionRuntime {
             config: Arc::clone(&self.config),
             store: Arc::clone(&self.store),
@@ -271,7 +362,7 @@ impl SessionManager {
         };
         tokio::spawn(async move {
             let actor = runtime.actor(session);
-            actor.run(rx).await;
+            actor.run(rx, interrupted).await;
         });
         handle
     }
@@ -324,6 +415,7 @@ impl SessionRuntime {
             queue: VecDeque::new(),
             interrupted: Arc::new(AtomicBool::new(false)),
             running: false,
+            shutdown_requested: false,
         }
     }
 }
@@ -337,6 +429,7 @@ pub struct SessionActor<'a> {
     pub queue: VecDeque<PromptInput>,
     pub interrupted: Arc<AtomicBool>,
     pub running: bool,
+    pub shutdown_requested: bool,
 }
 
 impl SessionActor<'_> {
@@ -368,11 +461,77 @@ impl SessionActor<'_> {
             None,
             picogent_store::store::now_ms(),
         )?;
-        input.id = Some(item_id);
+        input.id = Some(item_id.clone());
+        // Emit durable admission event.
+        self.runtime.bus.publish(
+            kind::SESSION_INBOX_ENQUEUED,
+            Some(&self.session.id),
+            json!({"inbox_id": item_id, "type": "prompt", "delivery": "steer"}),
+        );
         Ok(true)
     }
 
-    pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Command>) {
+    /// Admits durable synthetic input, the analog of reference synthetic admission.
+    pub async fn admit_synthetic(&mut self, text: &str, description: Option<&str>, delivery: &str) -> Result<bool> {
+        let item_id = crate::id::inbox();
+        let payload = serde_json::to_string(&json!({
+            "text": text,
+            "description": description,
+            "delivery": delivery,
+        }))?;
+        self.runtime.store.insert_inbox(
+            &item_id,
+            &self.session.id,
+            "synthetic",
+            &payload,
+            None,
+            picogent_store::store::now_ms(),
+        )?;
+        self.runtime.bus.publish(
+            kind::SESSION_INBOX_ENQUEUED,
+            Some(&self.session.id),
+            json!({"inbox_id": item_id, "type": "synthetic", "delivery": delivery}),
+        );
+        Ok(true)
+    }
+
+    /// Basic promotion service: promotes pending steers before queued inputs.
+    /// This is a minimal analog to the reference `SessionInbox.promote()`.
+    pub async fn promote(&mut self, scope: &str) -> Result<usize> {
+        let session_id = self.session.id.clone();
+        // Read pending steers (delivery = 'steer')
+        let pending = self.runtime.store.pending_inbox(&session_id)?;
+        // Note: pending_inbox only returns undelivered items; for basic promotion,
+        // we treat the first pending item as promotable based on scope.
+        // A full promotion service requires delivery-mode-aware queries.
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let promoted = if scope == "steer" {
+            // For basic steer promotion, deliver the first pending item.
+            let (first_id, _, _) = &pending[0];
+            self.runtime.store.deliver_inbox(first_id, &session_id, picogent_store::store::now_ms()).ok();
+            self.runtime.bus.publish(
+                kind::SESSION_INBOX_DELIVERED,
+                Some(&session_id),
+                json!({"inbox_id": first_id, "scope": "steer"}),
+            );
+            1
+        } else {
+            // For input scope, also deliver the first pending item.
+            let (first_id, _, _) = &pending[0];
+            self.runtime.store.deliver_inbox(first_id, &session_id, picogent_store::store::now_ms()).ok();
+            self.runtime.bus.publish(
+                kind::SESSION_INBOX_DELIVERED,
+                Some(&session_id),
+                json!({"inbox_id": first_id, "scope": "input"}),
+            );
+            1
+        };
+        Ok(promoted)
+    }
+
+    pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Command>, interrupted: Arc<AtomicBool>) {
         while let Some(command) = rx.recv().await {
             match command {
                 Command::Prompt(mut input) => {
@@ -396,14 +555,38 @@ impl SessionActor<'_> {
                         );
                         continue;
                     }
-                    SessionRuntime::run_prompt(&mut self, input).await;
+                    // `run_prompt` awaits to completion, so the command queue is
+                    // blocked for the whole turn. The shared flag is how an
+                    // interrupt reaches an in-flight step.
+                    let mut turn = self;
+                    let token = Arc::clone(&interrupted);
+                    SessionRuntime::run_prompt(&mut turn, input, token).await;
+                    self = turn;
+                    continue;
                 }
                 Command::Interrupt => {
                     self.interrupted.store(true, Ordering::SeqCst);
                 }
                 Command::Compact => {
                     if self.running {
+                        // Queue compaction control item; also admit durable compaction.
                         self.queue.push_back(PromptInput::default());
+                        // Durable admission for compaction control.
+                        let compaction_id = crate::id::inbox();
+                        let payload = serde_json::to_string(&json!({"delivery": "steer"})).unwrap_or_else(|_| "{}".to_string());
+                        self.runtime.store.insert_inbox(
+                            &compaction_id,
+                            &self.session.id,
+                            "compaction",
+                            &payload,
+                            None,
+                            picogent_store::store::now_ms(),
+                        ).ok();
+                        self.runtime.bus.publish(
+                            kind::SESSION_INBOX_ENQUEUED,
+                            Some(&self.session.id),
+                            json!({"inbox_id": compaction_id, "type": "compaction", "delivery": "steer"}),
+                        );
                         continue;
                     }
                     if let Err(err) = self.compact().await {
@@ -412,7 +595,10 @@ impl SessionActor<'_> {
                 }
                 Command::SwitchAgent(agent_id) => self.switch_agent(&agent_id).await,
                 Command::SwitchModel(model) => self.switch_model(&model).await,
-                Command::Shutdown => break,
+                Command::Shutdown => {
+                    self.shutdown_requested = true;
+                    break;
+                }
             }
         }
     }

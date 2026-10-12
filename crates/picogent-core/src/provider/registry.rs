@@ -347,23 +347,42 @@ mod tests {
         // Bare ids are only usable when exactly one provider offers them;
         // popular models like claude-sonnet-4-6 appear in many aggregators.
         let catalog = catalog();
-        let offers: std::collections::HashMap<&str, Vec<&str>> = {
-            let mut map: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
-            for provider in &catalog.providers {
-                for model in &provider.models {
-                    map.entry(model.id.as_str()).or_default().push(provider.id.as_str());
-                }
+        let mut offers: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+        for provider in &catalog.providers {
+            for model in &provider.models {
+                offers.entry(model.id.as_str()).or_default().push(provider.id.as_str());
             }
-            map
-        };
-        let sample = offers
+        }
+        // Sort before sampling: `HashMap` iteration order is randomised per
+        // process, so picking the "first" match makes this test flaky.
+        let mut candidates: Vec<&str> = offers
             .iter()
-            .find(|(_, providers)| providers.len() == 1)
+            .filter(|(_, providers)| providers.len() == 1)
             .map(|(model, _)| *model)
-            .expect("expected at least one unambiguous model in the snapshot");
-        let reference = resolve(catalog, &Config::default(), sample).unwrap();
-        assert_eq!(reference.model, sample);
-        assert!(catalog.provider(&reference.provider).is_some());
+            .collect();
+        candidates.sort();
+        assert!(!candidates.is_empty(), "expected an unambiguous model in the snapshot");
+
+        // Aggregators publish model ids that themselves contain a `/`
+        // (`alibaba/qwen-3-14b`), which is only addressable as `provider/id`.
+        let (bare, qualified): (Vec<&str>, Vec<&str>) =
+            candidates.iter().partition(|id| !id.contains('/'));
+
+        for sample in bare {
+            let reference = resolve(catalog, &Config::default(), sample)
+                .unwrap_or_else(|| panic!("bare id `{sample}` failed to resolve"));
+            assert_eq!(reference.model, sample, "bare id `{sample}` was rewritten");
+            assert!(catalog.provider(&reference.provider).is_some());
+        }
+        // A qualified ref splits on the *first* `/`, so the remainder (which may
+        // itself contain `/`) stays intact.
+        for sample in qualified {
+            let provider = offers[sample][0];
+            let reference = resolve(catalog, &Config::default(), &format!("{provider}/{sample}"))
+                .unwrap_or_else(|| panic!("qualified id `{provider}/{sample}` failed to resolve"));
+            assert_eq!(reference.provider, provider);
+            assert_eq!(reference.model, sample, "qualified id `{sample}` was rewritten");
+        }
         assert!(resolve(catalog, &Config::default(), "claude-sonnet-4-6").is_none());
     }
 

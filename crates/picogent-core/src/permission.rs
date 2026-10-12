@@ -364,6 +364,29 @@ mod tests {
         assert!(denied);
     }
 
+    /// `DenyAll` means "deny unless something explicitly allows it". A built-in
+    /// agent that ships a blanket `*/* allow` rule would therefore silently
+    /// wave every request through, so agents must not carry one.
+    #[test]
+    fn builtin_agents_do_not_grant_a_blanket_allow() {
+        for agent in crate::agent::load(&Config::default()) {
+            if agent.id == crate::agent::PLAN {
+                continue; // Plan is intentionally restrictive.
+            }
+            let spec = agent.permissions.as_ref();
+            let grants_everything = spec.is_some_and(|spec| {
+                spec.rules().iter().any(|rule| {
+                    rule.action == "*" && rule.resource == "*" && rule.effect == Effect::Allow
+                })
+            });
+            assert!(
+                !grants_everything,
+                "agent `{}` would override the configured ruleset",
+                agent.id
+            );
+        }
+    }
+
     #[test]
     fn parse_reply_accepts_aliases() {
         assert_eq!(parse_reply("y").as_deref(), Some("once"));

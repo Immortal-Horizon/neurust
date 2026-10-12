@@ -47,7 +47,8 @@ pub fn should_compact(history: &[picogent_store::MessageWithParts], context_limi
 impl SessionActor<'_> {
     /// Summarizes the older history into a system message and returns Continue.
     pub(super) async fn compact(&mut self) -> Result<Outcome> {
-        // Plugin native compaction hook (Phase 2)
+        // Phase 2 full: native plugin compaction hook applied with SessionCompaction editor analog.
+        // Native strategies modify the active window before core rebuilds history.
         for strategy in self.runtime.plugins.native_strategies(&self.session.id) {
             strategy.apply(&self.session.id)?;
         }

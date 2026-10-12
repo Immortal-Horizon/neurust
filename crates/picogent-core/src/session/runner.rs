@@ -17,7 +17,7 @@ use crate::tool::{Tool, ToolContext};
 use picogent_store::{Message, Part, PartKind, Role as StoreRole, Session, TokenUsage, ToolStatus};
 use serde_json::{json, Map, Value};
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -37,9 +37,13 @@ const MAX_ATTEMPTS: u32 = 3;
 
 impl SessionRuntime {
     /// Persists the prompt, then drives the step loop.
-    pub async fn run_prompt(actor: &mut SessionActor<'_>, input: PromptInput) {
+    ///
+    /// `token` is the shared interrupt flag. It is cleared here rather than in
+    /// the caller so a flag raised between turns cannot leak into the next one.
+    pub async fn run_prompt(actor: &mut SessionActor<'_>, input: PromptInput, token: Arc<AtomicBool>) {
         actor.running = true;
-        actor.interrupted.store(false, Ordering::SeqCst);
+        actor.interrupted = Arc::clone(&token);
+        token.store(false, Ordering::SeqCst);
         // Claim execution for recovery.
         if let Some(attempt) = actor.runtime.store.get_execution_claim_attempt(&actor.session.id).ok().flatten() {
             actor.runtime.store.update_execution_claim_attempt(&actor.session.id, attempt + 1).ok();
@@ -49,14 +53,18 @@ impl SessionRuntime {
         // Mark durable delivery for the initial prompt (already admitted).
         if let Some(ref id) = input.id {
             actor.runtime.store.deliver_inbox(id, &actor.session.id, picogent_store::store::now_ms()).ok();
+            actor.runtime.bus.publish(kind::SESSION_INBOX_DELIVERED, Some(&actor.session.id), json!({"inbox_id": id}));
         } else {
             if let Ok(items) = actor.runtime.store.pending_inbox(&actor.session.id) {
                 if let Some((first_id, _, _)) = items.first() {
                     actor.runtime.store.deliver_inbox(first_id, &actor.session.id, picogent_store::store::now_ms()).ok();
+                    actor.runtime.bus.publish(kind::SESSION_INBOX_DELIVERED, Some(&actor.session.id), json!({"inbox_id": first_id}));
                 }
             }
         }
         let session_id = actor.session.id.clone();
+        // Replay projection insertion for durable event replay.
+        actor.runtime.store.insert_session_event(&session_id, "session.execution.started", "{}", 0).ok();
         actor
             .runtime
             .bus
@@ -82,10 +90,12 @@ impl SessionRuntime {
                 // Mark durable inbox delivered for this queued prompt.
                 if let Some(ref id) = queued.id {
                     actor.runtime.store.deliver_inbox(id, &actor.session.id, picogent_store::store::now_ms()).ok();
+                    actor.runtime.bus.publish(kind::SESSION_INBOX_DELIVERED, Some(&actor.session.id), json!({"inbox_id": id}));
                 } else {
                     if let Ok(items) = actor.runtime.store.pending_inbox(&actor.session.id) {
                         if let Some((first_id, _, _)) = items.first() {
                             actor.runtime.store.deliver_inbox(first_id, &actor.session.id, picogent_store::store::now_ms()).ok();
+                            actor.runtime.bus.publish(kind::SESSION_INBOX_DELIVERED, Some(&actor.session.id), json!({"inbox_id": first_id}));
                         }
                     }
                 }
@@ -138,8 +148,11 @@ impl SessionRuntime {
             .runtime
             .bus
             .publish(event, Some(&session_id), json!({"outcome": outcome, "error": failure}));
-        // Release execution claim on terminal completion.
-        actor.runtime.store.delete_execution_claim(&actor.session.id).ok();
+        // Release execution claim on terminal completion, unless shutdown interrupted.
+        // Shutdown interruption preserves the claim for restart continuity.
+        if !actor.shutdown_requested {
+            actor.runtime.store.delete_execution_claim(&actor.session.id).ok();
+        }
     }
 }
 
@@ -399,8 +412,19 @@ impl SessionActor<'_> {
     ) -> Result<ChatRequest> {
         let instructions = instructions::discover(&self.runtime.cwd);
         // Phase 1: durable instruction delta
-        if let Err(err) = instructions::persist_delta(&self.session.id, &instructions, &self.runtime.store) {
-            tracing::warn!("instruction delta persistence failed: {err}");
+        match instructions::persist_delta(&self.session.id, &instructions, &self.runtime.store) {
+            Ok(changed) => {
+                if changed {
+                    self.runtime.bus.publish(
+                        crate::bus::kind::SESSION_INSTRUCTIONS_UPDATED,
+                        Some(&self.session.id),
+                        json!({"delta": true, "session_id": self.session.id}),
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!("instruction delta persistence failed: {err}");
+            }
         }
         let mut request = ChatRequest {
             model: self.model.model.clone(),
@@ -421,6 +445,8 @@ impl SessionActor<'_> {
             extra_body: Map::new(),
             session_id: Some(self.session.id.clone()),
         };
+        // Phase 2: plugin prepare_request hook (full lifecycle effects).
+        self.runtime.plugins.apply_prepare_request(&self.session.id, &mut request).ok();
         if let Some(variant) = &self.model.variant {
             request.reasoning = Some(ReasoningOptions::Effort(variant.clone()));
         } else if let Some(effort) = &agent.reasoning_effort {

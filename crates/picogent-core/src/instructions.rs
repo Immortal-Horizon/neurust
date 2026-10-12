@@ -88,52 +88,69 @@ pub fn content_hash(content: &str) -> String {
 
 /// Persist instruction value deltas to durable storage (
 /// `instruction_blob` + `instruction_state`).
-/// Returns the initial delta (complete) or empty if unchanged.
+/// Only writes new `instruction_blob` rows for changed content; reuses existing blobs when unchanged.
+/// Returns true if any delta was recorded.
 pub fn persist_delta(
     session_id: &str,
     instructions: &[Instruction],
     store: &picogent_store::Store,
-) -> crate::error::Result<()> {
-    let session_id = session_id.to_string();
+) -> crate::error::Result<bool> {
+    let session_id_str = session_id.to_string();
+    // Read previous instruction state to compute actual delta.
+    let previous_state = store.get_instruction_state(&session_id_str)?;
+    let previous_updated_ids: Vec<String> = previous_state
+        .as_ref()
+        .map(|ids_str| ids_str.split(',').map(String::from).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+
     let mut initial_blobs = Vec::new();
     let mut updated_blobs = Vec::new();
+    let mut changed = false;
     for instr in instructions {
         let key = instr.name.clone();
         let hash = content_hash(&instr.content);
-        // Reuse existing blob id if content unchanged.
-        let blob_id = if let Some(existing_id) = store.get_instruction_blob_id(&session_id, &key, &hash).ok().flatten() {
-            existing_id
+        // Check if this source has an existing blob with the same hash.
+        let existing_blob_id = store.get_instruction_blob_id(&session_id_str, &key, &hash).ok().flatten();
+        if let Some(id) = existing_blob_id {
+            // Unchanged: reuse existing blob id for initial projection.
+            initial_blobs.push(id.clone());
+            // Only include in updated_blobs if it was previously updated.
+            if previous_updated_ids.contains(&id) {
+                updated_blobs.push(id);
+            }
         } else {
-            crate::id::ascending()
-        };
-        store.insert_instruction_blob(
-            &blob_id,
-            &session_id,
-            &key,
-            &hash,
-            &instr.content,
-            picogent_store::store::now_ms(),
-        )?;
-        // Only reference blob ids that actually exist in DB.
-        if store.get_instruction_blob_id(&session_id, &key, &hash).is_ok() {
+            // Changed or new: generate new blob id and persist.
+            let blob_id = crate::id::ascending();
+            store.insert_instruction_blob(
+                &blob_id,
+                &session_id_str,
+                &key,
+                &hash,
+                &instr.content,
+                picogent_store::store::now_ms(),
+            )?;
             initial_blobs.push(blob_id.clone());
             updated_blobs.push(blob_id);
+            changed = true;
         }
     }
-    // Update instruction_state (snapshot for Phase 1; delta refinement tracked in GAP_ANALYSIS.md)
+    // Update instruction_state with computed delta.
     let epoch_id = crate::id::ascending();
     let initial_ids = initial_blobs.join(",");
     let updated_ids = updated_blobs.join(",");
+    // Frozen update text is set only when a freeze boundary exists (not implemented in basic delta).
     store.update_instruction_state(
-        &session_id,
+        &session_id_str,
         &epoch_id,
         &initial_ids,
         &updated_ids,
         None,
         picogent_store::store::now_ms(),
     )?;
-    // Emit instruction delta event via bus is done by caller (runner).
-    Ok(())
+    if changed {
+        tracing::trace!("instruction delta persisted for session {} ({} changed sources)", session_id_str, updated_blobs.len());
+    }
+    Ok(changed)
 }
 
 pub fn read(path: &Path) -> Option<Instruction> {

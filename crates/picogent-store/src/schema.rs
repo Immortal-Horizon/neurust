@@ -2,9 +2,10 @@
 
 use rusqlite::Connection;
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 4;
 
-const MIGRATIONS: &[&str] = &[r#"
+/// The initial schema. Frozen at version 1: never edit this again.
+const BASE: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -147,7 +148,24 @@ CREATE TABLE IF NOT EXISTS kv (
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
-"#];
+"#;
+
+const MIGRATIONS_V4: &str = r##"
+CREATE TABLE IF NOT EXISTS session_event (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES session(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS session_event_session ON session_event(session_id, sequence ASC);
+"##;
+
+const MIGRATIONS_V3: &str = r##"
+ALTER TABLE session_inbox ADD COLUMN delivery TEXT NOT NULL DEFAULT 'steer';
+"##;
 
 const MIGRATIONS_V2: &str = r##"
 CREATE TABLE IF NOT EXISTS execution_claim (
@@ -159,7 +177,12 @@ CREATE TABLE IF NOT EXISTS execution_claim (
 CREATE INDEX IF NOT EXISTS execution_claim_session ON execution_claim(session_id);
 "##;
 
-/// Applies every migration that has not run yet.
+/// Ordered migration list. Index + 1 is the schema version the entry produces,
+/// so an entry must never be edited after release — append a new one instead.
+const STEPS: &[&str] = &[BASE, MIGRATIONS_V2, MIGRATIONS_V3, MIGRATIONS_V4];
+
+/// Applies every migration that has not run yet, in order, each in its own
+/// transaction, then records the resulting version.
 pub fn migrate(connection: &Connection) -> rusqlite::Result<u32> {
     let current: u32 = connection
         .query_row("SELECT value FROM meta WHERE key = 'version'", [], |row| {
@@ -167,26 +190,113 @@ pub fn migrate(connection: &Connection) -> rusqlite::Result<u32> {
         })
         .unwrap_or(0);
 
-    for (index, migration) in MIGRATIONS.iter().enumerate() {
+    let mut applied = current;
+    for (index, migration) in STEPS.iter().enumerate() {
         let version = index as u32 + 1;
         if current >= version {
             continue;
         }
-        connection.execute_batch(migration)?;
-        connection.execute(
-            "INSERT INTO meta (key, value) VALUES ('version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [version.to_string()],
-        )?;
+        connection.execute_batch("BEGIN IMMEDIATE")?;
+        let applied_result = connection.execute_batch(migration).and_then(|_| {
+            connection.execute(
+                "INSERT INTO meta (key, value) VALUES ('version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [version.to_string()],
+            )
+        });
+        match applied_result {
+            Ok(_) => connection.execute_batch("COMMIT")?,
+            Err(err) => {
+                connection.execute_batch("ROLLBACK").ok();
+                return Err(err);
+            }
+        }
+        applied = version;
     }
-    // V2 migration (execution claim) applied separately if needed.
-    if current < 2 {
-        connection.execute_batch(MIGRATIONS_V2)?;
-        connection.execute(
-            "INSERT INTO meta (key, value) VALUES ('version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            ["2"],
-        )?;
+    Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn columns(connection: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = connection
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .expect("prepare");
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query");
+        rows.map(|row| row.expect("row")).collect()
     }
-    Ok(current.max(VERSION))
+
+    /// A fresh database must reach the current version with every table present.
+    #[test]
+    fn fresh_database_reaches_the_current_version() {
+        let connection = Connection::open_in_memory().unwrap();
+        assert_eq!(migrate(&connection).unwrap(), VERSION);
+        for table in [
+            "meta",
+            "project",
+            "session",
+            "message",
+            "part",
+            "permission",
+            "session_inbox",
+            "execution_claim",
+            "session_event",
+            "instruction_blob",
+            "instruction_state",
+            "session_context",
+            "provider_config",
+            "kv",
+        ] {
+            let exists: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "missing table {table}");
+        }
+        assert!(columns(&connection, "session_inbox").contains(&"delivery".to_string()));
+    }
+
+    /// Every historical version must upgrade cleanly to the current one. This is
+    /// the regression guard against editing a released migration in place.
+    #[test]
+    fn every_prior_version_upgrades_to_the_current_version() {
+        for from in 0..VERSION {
+            let connection = Connection::open_in_memory().unwrap();
+            for step in STEPS.iter().take(from as usize) {
+                connection.execute_batch(step).unwrap();
+            }
+            if from > 0 {
+                // From v1 up, `meta` exists; at v0 the database is empty.
+                connection
+                    .execute(
+                        "INSERT INTO meta (key, value) VALUES ('version', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        [from.to_string()],
+                    )
+                    .unwrap();
+            }
+
+            let reached = migrate(&connection).unwrap();
+            assert_eq!(reached, VERSION, "upgrade from v{from} stopped early");
+            assert!(
+                columns(&connection, "session_inbox").contains(&"delivery".to_string()),
+                "upgrade from v{from} left the inbox without a delivery column"
+            );
+        }
+    }
+
+    /// Migrating an already-current database must be a no-op.
+    #[test]
+    fn migrate_is_idempotent() {
+        let connection = Connection::open_in_memory().unwrap();
+        migrate(&connection).unwrap();
+        assert_eq!(migrate(&connection).unwrap(), VERSION);
+    }
 }

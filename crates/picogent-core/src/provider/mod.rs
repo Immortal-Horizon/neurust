@@ -369,7 +369,7 @@ pub fn parse_fixture(text: &str) -> Vec<SseEvent> {
 #[cfg(test)]
 pub fn drain_translator<S>(mut stream: S) -> Vec<Result<StreamEvent>>
 where
-    S: Stream<Item = Result<StreamEvent>> + Unpin,
+    S: futures_util::Stream<Item = Result<StreamEvent>> + Unpin,
 {
     let waker = futures_util::task::noop_waker();
     let mut context = std::task::Context::from_waker(&waker);

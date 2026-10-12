@@ -14,6 +14,7 @@ pub mod kind {
     pub const SESSION_UPDATED: &str = "session.updated";
     pub const SESSION_DELETED: &str = "session.deleted";
     pub const SESSION_EXECUTION_STARTED: &str = "session.execution.started";
+    pub const SESSION_EXECUTION_RECOVERED: &str = "session.execution.recovered";
     pub const SESSION_EXECUTION_SUCCEEDED: &str = "session.execution.succeeded";
     pub const SESSION_EXECUTION_FAILED: &str = "session.execution.failed";
     pub const SESSION_EXECUTION_INTERRUPTED: &str = "session.execution.interrupted";
@@ -39,6 +40,11 @@ pub mod kind {
     pub const COMPACTION_ENDED: &str = "session.compaction.ended";
 
     pub const SESSION_QUEUED: &str = "session.queued";
+    pub const SESSION_INBOX_ENQUEUED: &str = "session.inbox.enqueued";
+    pub const SESSION_INBOX_DELIVERED: &str = "session.inbox.delivered";
+    pub const SESSION_INBOX_CANCELLED: &str = "session.inbox.cancelled";
+    pub const SESSION_INBOX_DELIVERY_CHANGED: &str = "session.inbox.delivery.changed";
+    pub const SESSION_INSTRUCTIONS_UPDATED: &str = "session.instructions.updated";
 
     pub const TOAST: &str = "tui.toast";
 }

@@ -21,6 +21,7 @@ pub mod provider;
 pub mod registry;
 pub mod retry;
 pub mod session;
+pub mod skill;
 pub mod time;
 pub mod tool;
 pub mod util;

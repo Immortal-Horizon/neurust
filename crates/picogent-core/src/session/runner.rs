@@ -530,8 +530,9 @@ impl SessionActor<'_> {
             agents: &crate::agent::load(&self.runtime.config),
         };
         let guidance = self.runtime.tools.guidance(agent);
+        let skills = self.runtime.skills();
         request.system = vec![SystemBlock {
-            text: prompt::system(agent, &guidance, &environment),
+            text: prompt::system(agent, &guidance, &environment, &skills),
             cache: true,
         }];
 

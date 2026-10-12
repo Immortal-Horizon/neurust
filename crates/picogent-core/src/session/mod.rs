@@ -607,6 +607,7 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
             workspace_root: self.workspace_root.clone(),
             idle,
             shutting_down: Arc::clone(&self.shutting_down),
+            skills: discover_skills(&self.cwd, &self.workspace_root),
         };
         tokio::spawn(async move {
             let actor = runtime.actor(session);
@@ -628,6 +629,49 @@ pub struct Recovery {
     pub reason: String,
 }
 
+/// Finds skills in the workspace, in the directories the config lists.
+///
+/// `cwd` first, then up from the workspace root, so a marker in the working
+/// directory wins and a shared one still applies. Duplicates by name keep the
+/// first, which is the closest.
+pub fn discover_skills(cwd: &std::path::Path, workspace_root: &std::path::Path) -> Vec<crate::skill::Skill> {
+    let mut roots = vec![cwd.to_path_buf(), workspace_root.to_path_buf()];
+    // Their parents, so `.opencode/skills` next to the project still applies.
+    if let Some(parent) = cwd.parent() {
+        roots.push(parent.to_path_buf());
+    }
+    if let Some(parent) = workspace_root.parent() {
+        roots.push(parent.to_path_buf());
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut skills = Vec::new();
+    for root in roots {
+        for directory in skill_directories(&root) {
+            if !directory.is_dir() {
+                continue;
+            }
+            for skill in crate::skill::load(&directory) {
+                if seen.insert(skill.name.clone()) {
+                    skills.push(skill);
+                }
+            }
+        }
+    }
+    skills
+}
+
+/// Conventional locations a skill directory can live in.
+fn skill_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    [
+        root.join("skills"),
+        root.join(".picogent/skills"),
+        root.join(".opencode/skills"),
+    ]
+    .into_iter()
+    .collect()
+}
+
 /// Per-session runtime, shared immutably by the actor task.
 pub struct SessionRuntime {
     pub config: Arc<Config>,
@@ -643,9 +687,18 @@ pub struct SessionRuntime {
     /// polling for it.
     pub idle: Arc<IdleSignal>,
     pub shutting_down: Arc<AtomicBool>,
+    /// Skills available to this session, discovered once at construction.
+    skills: Vec<crate::skill::Skill>,
 }
 
 impl SessionRuntime {
+    /// Skills that apply, filtered by nothing: an agent's tool map is applied at
+    /// prompt time, so a skill gated on a tool the agent disabled still loads
+    /// and is just not advertised.
+    pub fn skills(&self) -> Vec<crate::skill::Skill> {
+        self.skills.clone()
+    }
+
     pub fn actor(&self, session: Session) -> SessionActor<'_> {
         let agents = crate::agent::load(&self.config);
         let agent_id = session

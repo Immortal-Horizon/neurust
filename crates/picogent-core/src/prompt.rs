@@ -28,7 +28,7 @@ pub struct GitEnvironment {
     pub branch: Option<String>,
 }
 
-pub fn system(agent: &Agent, tools: &[ToolGuidance], env: &Environment<'_>) -> String {
+pub fn system(agent: &Agent, tools: &[ToolGuidance], env: &Environment<'_>, skills: &[crate::skill::Skill]) -> String {
     let mut out = String::with_capacity(4096);
 
     out.push_str("You are Picogent, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n");
@@ -73,6 +73,18 @@ pub fn system(agent: &Agent, tools: &[ToolGuidance], env: &Environment<'_>) -> S
         out.push_str("\n# Agent instructions\n\n");
         out.push_str(system.trim());
         out.push('\n');
+    }
+
+    if !skills.is_empty() {
+        out.push_str("\n# Skills\n");
+        out.push_str(
+            "You have these skills. Each one's body below is the guidance it gives you; \
+             read the files it lists with `read` when you need the detail.\n\n",
+        );
+        for skill in skills {
+            out.push_str(&crate::skill::instructions_for(skill));
+            out.push_str("\n\n");
+        }
     }
 
     out
@@ -148,7 +160,7 @@ mod tests {
             instructions: &[],
             agents: &[agent()],
         };
-        let prompt = system(&agent(), &tools, &env);
+        let prompt = system(&agent(), &tools, &env, &[]);
         assert!(prompt.contains("You are Picogent"));
         assert!(prompt.contains("- `read`: Read a file."));
         assert!(prompt.contains("Platform: linux"));
@@ -170,7 +182,7 @@ mod tests {
             instructions: &[],
             agents: &[],
         };
-        let prompt = system(&custom, &[], &env);
+        let prompt = system(&custom, &[], &env, &[]);
         assert!(prompt.trim_end().ends_with("Only review code."));
     }
 
@@ -190,7 +202,7 @@ mod tests {
             instructions: &instructions,
             agents: &[],
         };
-        let prompt = system(&agent(), &[], &env);
+        let prompt = system(&agent(), &[], &env, &[]);
         assert!(prompt.contains("<instruction path=\"/x/AGENTS.md\">"));
         assert!(prompt.contains("Use tabs."));
         assert!(prompt.contains("</instruction>"));

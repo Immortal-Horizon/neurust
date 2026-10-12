@@ -15,6 +15,7 @@ pub mod edit;
 pub mod glob;
 pub mod grep;
 pub mod read;
+pub mod sandbox;
 pub mod shell;
 pub mod webfetch;
 pub mod write;
@@ -99,6 +100,7 @@ impl ToolRegistry {
                 Arc::new(grep::GrepTool),
                 Arc::new(shell::ShellTool),
                 Arc::new(webfetch::WebFetchTool),
+                Arc::new(sandbox::SandboxTool::default()),
             ],
         }
     }
@@ -173,6 +175,7 @@ pub fn aliases(name: &'static str) -> &'static [&'static str] {
         "glob" => &["find", "search_files"],
         "grep" => &["search", "search_content"],
         "webfetch" => &["fetch", "web_fetch"],
+        "sandbox" => &["execute_sandboxed"],
         _ => &[],
     }
 }

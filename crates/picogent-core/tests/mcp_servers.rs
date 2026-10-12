@@ -248,7 +248,11 @@ async fn an_mcp_tool_joins_the_registry_and_works() {
         .iter()
         .find(|tool| tool.name() == "mcp__fixture__echo")
         .expect("the discovered tool should be in the registry");
-    assert!(discovered.description().contains("Return the text"));
+    assert!(
+        discovered.description().contains("Return the text"),
+        "the description must come from the server, not from us: {}",
+        discovered.description()
+    );
 
     let output = discovered
         .execute(&context(), json!({"text": "hello from the model"}))

@@ -280,6 +280,37 @@ impl McpServerConfig {
 }
 
 // ---------------------------------------------------------------------------
+// Sandbox
+// ---------------------------------------------------------------------------
+
+/// How `sandbox` gets its isolation.
+///
+/// The defaults are deliberately restrictive and deliberately **not**
+/// "run it locally". There is no fallback: if no container runtime is
+/// available, the tool says so and does nothing, because unconfined execution
+/// wearing the name of a sandbox is worse than no sandbox.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SandboxConfig {
+    /// Container runtime binary. Discovered from `PATH` when unset.
+    pub runtime: Option<String>,
+    /// Image the code runs in. Pinned by tag so a run is reproducible.
+    pub image: String,
+    /// Interpreter passed to the image by default.
+    pub language: String,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        SandboxConfig {
+            runtime: None,
+            image: "alpine:3.20".to_string(),
+            language: "sh".to_string(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TUI
 // ---------------------------------------------------------------------------
 
@@ -328,6 +359,7 @@ pub struct Config {
     pub instructions: Vec<String>,
     pub disabled_providers: Vec<String>,
     pub shell: ShellConfig,
+    pub sandbox: SandboxConfig,
     pub provider: HashMap<String, ProviderConfig>,
     pub agent: HashMap<String, AgentConfig>,
     pub permissions: PermissionSpec,
@@ -358,6 +390,7 @@ impl Default for Config {
             instructions: Vec::new(),
             disabled_providers: Vec::new(),
             shell: ShellConfig::default(),
+            sandbox: SandboxConfig::default(),
             provider: HashMap::new(),
             agent: HashMap::new(),
             permissions: PermissionSpec::default(),

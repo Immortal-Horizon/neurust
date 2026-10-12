@@ -139,9 +139,16 @@ impl Bus {
         let payload = serde_json::to_value(&data).unwrap_or(serde_json::Value::Null);
         let durable = kind::is_durable(kind);
 
+        // The event insert and its projection share one transaction, so the
+        // read model can never drift from the log.
         let seq = match (durable, &self.store, session_id) {
             (true, Some(store), Some(session)) => store
-                .append_event(session, kind, &payload.to_string())
+                .append_event_and_project(
+                    session,
+                    kind,
+                    &payload.to_string(),
+                    picogent_store::project::project,
+                )
                 .ok()
                 .map(|row| row.seq),
             _ => None,

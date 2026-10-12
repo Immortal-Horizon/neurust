@@ -127,8 +127,6 @@ impl SessionActor<'_> {
             created_at: now,
             completed_at: Some(now),
         };
-        self.runtime.store.insert_message(&marker)?;
-        self.runtime.store.insert_part(&part)?;
         let _ = recent;
         self.runtime.bus.publish(
             kind::COMPACTION_ENDED,
@@ -139,7 +137,13 @@ impl SessionActor<'_> {
                 "summary": summary,
             }),
         );
-        self.runtime.bus.publish(kind::MESSAGE_UPDATED, Some(&session_id), json!({"info": marker, "parts": [part]}));
+        // One event carries the marker and its summary part; the projector
+        // writes both.
+        self.runtime.bus.publish(
+            kind::MESSAGE_UPDATED,
+            Some(&session_id),
+            json!({"info": marker, "parts": [part]}),
+        );
 
         Ok(Outcome::Continue)
     }

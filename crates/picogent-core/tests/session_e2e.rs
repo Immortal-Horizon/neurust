@@ -202,10 +202,15 @@ fn config_for(url: &str) -> Config {
     config
 }
 
-fn manager(config: Config, bus: Bus, workspace: &std::path::Path) -> SessionManager {
+/// A manager wired to a durable in-memory store.
+///
+/// The bus must be durable: persistence now happens by projection, so a
+/// non-durable bus would broadcast events and write nothing.
+fn manager(config: Config, workspace: &std::path::Path) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
     let catalog = Catalog::bundled().clone();
     let registry = Registry::build(&config, &catalog);
     let store = Arc::new(picogent_store::Store::memory().unwrap());
+    let bus = Bus::with_store(1024, Arc::clone(&store));
     let permissions = Arc::new(Permissions::new(
         &config,
         "prj_test",
@@ -214,16 +219,17 @@ fn manager(config: Config, bus: Bus, workspace: &std::path::Path) -> SessionMana
         bus.clone(),
         Arc::clone(&store),
     ));
-    SessionManager::new(
+    let manager = SessionManager::new(
         Arc::new(config),
-        store,
-        bus,
+        Arc::clone(&store),
+        bus.clone(),
         Arc::new(registry),
         Arc::new(ToolRegistry::builtin()),
         permissions,
         workspace.to_path_buf(),
         workspace.to_path_buf(),
-    )
+    );
+    (manager, bus, store)
 }
 
 #[tokio::test]
@@ -250,8 +256,7 @@ async fn runs_a_tool_and_reports_the_result() {
     })
     .await;
 
-    let bus = Bus::new(256);
-    let manager = manager(config_for(&server.url), bus.clone(), dir.path());
+    let (manager, bus, _store) = manager(config_for(&server.url), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
         .prompt(
@@ -300,7 +305,6 @@ async fn denied_permissions_surface_as_tool_errors() {
     })
     .await;
 
-    let bus = Bus::new(256);
     let mut config = config_for(&server.url);
     // Only reads are permitted.
     config.permissions = picogent_core::config::PermissionSpec(vec![
@@ -310,7 +314,7 @@ async fn denied_permissions_surface_as_tool_errors() {
             effect: picogent_core::config::Effect::Allow,
         },
     ]);
-    let manager = manager(config, bus.clone(), dir.path());
+    let (manager, bus, _store) = manager(config, dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
         .prompt(&session.id, PromptInput { id: None, text: "run it".to_string(), attachments: vec![], agent: None })
@@ -339,8 +343,7 @@ async fn unknown_tools_are_reported_to_the_model() {
     })
     .await;
 
-    let bus = Bus::new(256);
-    let manager = manager(config_for(&server.url), bus.clone(), dir.path());
+    let (manager, bus, _store) = manager(config_for(&server.url), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
         .prompt(&session.id, PromptInput { id: None, text: "go".to_string(), attachments: vec![], agent: None })
@@ -362,8 +365,7 @@ async fn unknown_tools_are_reported_to_the_model() {
 async fn provider_failures_fail_the_turn() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(|_, _| (500, "boom".to_string())).await;
-    let bus = Bus::new(256);
-    let manager = manager(config_for(&server.url), bus.clone(), dir.path());
+    let (manager, bus, _store) = manager(config_for(&server.url), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
         .prompt(&session.id, PromptInput { id: None, text: "go".to_string(), attachments: vec![], agent: None })
@@ -382,8 +384,7 @@ async fn interrupts_stop_the_loop() {
         (200, stream_with_tool_call("read", &json!({"path": "missing.txt"})))
     })
     .await;
-    let bus = Bus::new(256);
-    let manager = manager(config_for(&server.url), bus.clone(), dir.path());
+    let (manager, bus, _store) = manager(config_for(&server.url), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager
         .prompt(&session.id, PromptInput { id: None, text: "loop".to_string(), attachments: vec![], agent: None })
@@ -601,6 +602,114 @@ async fn replay_resumes_from_a_cursor() {
     let first: Vec<_> = full.events.iter().map(|event| event.id.clone()).collect();
     let second: Vec<_> = again.events.iter().map(|event| event.id.clone()).collect();
     assert_eq!(first, second, "replay must be deterministic");
+}
+
+/// The whole point of projection: the read model must be reconstructible from
+/// the log alone. Delete every projected row, replay the events, and the
+/// transcript must come back identical.
+#[tokio::test]
+async fn the_transcript_rebuilds_from_the_log_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("target.txt"), "contents of the file").unwrap();
+    let server = MockServer::start(|_, index| match index {
+        0 => (200, stream_with_tool_call("read", &json!({"path": "target.txt"}))),
+        _ => (200, stream_with_text("All done.")),
+    })
+    .await;
+
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager
+        .prompt(
+            &session.id,
+            PromptInput { id: None, text: "read it".into(), attachments: vec![], agent: None },
+        )
+        .await
+        .unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+
+    let before = store.messages_with_parts(&session.id, 100).unwrap();
+    assert!(before.len() >= 3, "expected a transcript, got {} messages", before.len());
+    assert!(before.iter().flat_map(|e| &e.parts).any(|p| p.tool_name.as_deref() == Some("read")));
+
+    // Wipe the projection. The log is untouched.
+    store.clear_projection(&session.id).unwrap();
+    assert_eq!(
+        store.projected_message_count(&session.id).unwrap(),
+        0,
+        "the projection should be empty"
+    );
+
+    let applied = manager.rebuild_from_log(&session.id).unwrap();
+    assert!(applied > 0, "rebuild applied no events");
+
+    let after = store.messages_with_parts(&session.id, 100).unwrap();
+    assert_eq!(
+        before.len(),
+        after.len(),
+        "rebuilt transcript has a different message count"
+    );
+
+    // Compare the shapes, not the ids' incidental ordering.
+    let shape = |history: &[picogent_store::MessageWithParts]| -> Vec<(String, String, Option<String>, Option<String>)> {
+        history
+            .iter()
+            .flat_map(|entry| {
+                entry.parts.iter().map(move |part| {
+                    (
+                        format!("{:?}", entry.message.role),
+                        format!("{:?}", part.kind),
+                        part.tool_status.as_ref().map(|s| format!("{s:?}")),
+                        part.text.clone(),
+                    )
+                })
+            })
+            .collect()
+    };
+    assert_eq!(
+        shape(&before),
+        shape(&after),
+        "the rebuilt transcript differs from the projected one"
+    );
+
+    // The tool's arguments and result must survive the rebuild too.
+    let tool_after = after
+        .iter()
+        .flat_map(|entry| entry.parts.iter())
+        .find(|part| part.tool_name.as_deref() == Some("read"))
+        .expect("tool part after rebuild");
+    assert!(tool_after.tool_input.as_deref().unwrap().contains("target.txt"));
+    assert!(tool_after.tool_output.as_deref().unwrap().contains("contents of the file"));
+}
+
+/// Rebuilding twice must be idempotent, or replay would duplicate history.
+#[tokio::test]
+async fn rebuilding_twice_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _| (200, stream_with_text("hello"))).await;
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager
+        .prompt(&session.id, PromptInput { id: None, text: "hi".into(), attachments: vec![], agent: None })
+        .await
+        .unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+
+    manager.rebuild_from_log(&session.id).unwrap();
+    let once = store.messages_with_parts(&session.id, 100).unwrap();
+    manager.rebuild_from_log(&session.id).unwrap();
+    let twice = store.messages_with_parts(&session.id, 100).unwrap();
+
+    assert_eq!(once.len(), twice.len(), "rebuild duplicated history");
+    assert_eq!(
+        once.iter().flat_map(|e| &e.parts).count(),
+        twice.iter().flat_map(|e| &e.parts).count(),
+        "rebuild duplicated parts"
+    );
 }
 
 /// Sequences must be dense: a gap means a lost or double-counted fact.

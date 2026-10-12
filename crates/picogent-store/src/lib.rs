@@ -6,6 +6,7 @@ pub mod execution;
 pub mod messages;
 pub mod model;
 pub mod permissions;
+pub mod project;
 pub mod schema;
 pub mod sessions;
 pub mod store;

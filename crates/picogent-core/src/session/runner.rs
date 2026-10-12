@@ -73,12 +73,18 @@ impl SessionRuntime {
             actor.switch_agent(&agent).await;
         }
 
-        let user = user_message(&actor.session, &input, &actor.runtime.store);
+        let (user, user_parts) = user_message(&actor.session, &input);
         actor.runtime.bus.publish(
             kind::MESSAGE_UPDATED,
             Some(&session_id),
             json!({"info": user}),
         );
+        for part in &user_parts {
+            actor
+                .runtime
+                .bus
+                .publish(kind::MESSAGE_PART_UPDATED, Some(&session_id), part);
+        }
 
         let mut failure: Option<String> = None;
         loop {
@@ -108,12 +114,18 @@ impl SessionRuntime {
                 if let Some(agent) = queued.agent.clone() {
                     actor.switch_agent(&agent).await;
                 }
-                let message = user_message(&actor.session, &queued, &actor.runtime.store);
+                let (message, message_parts) = user_message(&actor.session, &queued);
                 actor.runtime.bus.publish(
                     kind::MESSAGE_UPDATED,
                     Some(&session_id),
                     json!({"info": message}),
                 );
+                for part in &message_parts {
+                    actor
+                        .runtime
+                        .bus
+                        .publish(kind::MESSAGE_PART_UPDATED, Some(&session_id), part);
+                }
             }
 
             match actor.run_step().await {
@@ -155,7 +167,13 @@ impl SessionRuntime {
     }
 }
 
-fn user_message(session: &Session, input: &PromptInput, store: &Arc<picogent_store::Store>) -> Message {
+/// Builds the prompt's message and parts without persisting either.
+///
+/// Persistence is the bus's job: publishing `message.updated` and
+/// `message.part.updated` projects them into the read model inside the same
+/// transaction that records the events. Nothing here touches the store, so the
+/// log is the only place a message comes into being.
+fn user_message(session: &Session, input: &PromptInput) -> (Message, Vec<Part>) {
     let now = picogent_store::store::now_ms();
     let message = Message {
         id: crate::id::message(),
@@ -213,11 +231,7 @@ fn user_message(session: &Session, input: &PromptInput, store: &Arc<picogent_sto
         });
         ordinal += 1;
     }
-    store.insert_message(&message).ok();
-    for part in &parts {
-        store.insert_part(part).ok();
-    }
-    message
+    (message, parts)
 }
 
 impl SessionActor<'_> {
@@ -273,8 +287,7 @@ impl SessionActor<'_> {
             tokens: TokenUsage::default(),
             cost: 0.0,
         };
-        self.runtime.store.insert_message(&assistant)?;
-
+        // Publishing projects the message; nothing writes it directly.
         self.runtime.bus.publish(
             kind::STEP_STARTED,
             Some(&session_id),
@@ -293,7 +306,6 @@ impl SessionActor<'_> {
         let mut collector = StreamCollector::new(
             assistant_id.clone(),
             session_id.clone(),
-            Arc::clone(&self.runtime.store),
             self.runtime.bus.clone(),
         );
         let mut usage = Usage::default();
@@ -330,14 +342,11 @@ impl SessionActor<'_> {
         }
 
         if let Some(error) = stream_error {
-            let mut failed = assistant.clone();
-            failed.completed_at = Some(picogent_store::store::now_ms());
-            failed.error = Some(error.clone());
-            self.runtime.store.update_message(&failed)?;
+            // `step.failed` projects the message's terminal error state.
             self.runtime.bus.publish(
                 kind::STEP_FAILED,
                 Some(&session_id),
-                json!({"assistantMessageID": assistant_id, "error": error}),
+                json!({"assistantMessageID": assistant_id, "error": error, "sessionID": session_id}),
             );
             return Err(Error::msg(error));
         }
@@ -349,36 +358,25 @@ impl SessionActor<'_> {
             self.execute_tools(&tool_calls, &permissions, &agent, &collector).await;
         }
 
-        let completed = picogent_store::store::now_ms();
-        let mut done = assistant.clone();
-        done.completed_at = Some(completed);
-        done.finish = Some(
-            if interrupted {
-                "interrupted".to_string()
-            } else {
-                finish.unwrap_or(FinishReason::Stop).as_str().to_string()
-            },
-        );
-        done.tokens = TokenUsage {
+        let tokens = TokenUsage {
             input: usage.input,
             output: usage.output,
             reasoning: usage.reasoning,
             cache_read: usage.cache_read,
             cache_write: 0,
         };
-        done.cost = cost_of(
-            self.runtime.providers.catalog(),
-            &self.model,
-            done.tokens,
-        );
-        self.runtime.store.update_message(&done)?;
-        self.runtime
-            .store
-            .add_session_usage(&session_id, done.tokens, done.cost)
-            .ok();
-        self.session.tokens.add(done.tokens);
-        self.session.cost += done.cost;
-        self.session.updated_at = completed;
+        let step_finish = if interrupted {
+            "interrupted".to_string()
+        } else {
+            finish.unwrap_or(FinishReason::Stop).as_str().to_string()
+        };
+        let step_cost = cost_of(self.runtime.providers.catalog(), &self.model, tokens);
+
+        // The in-memory session is kept in step for display and the next turn;
+        // the durable totals are rolled up by the projector.
+        self.session.tokens.add(tokens);
+        self.session.cost += step_cost;
+        self.session.updated_at = picogent_store::store::now_ms();
 
         let elapsed = started.elapsed().as_millis() as u64;
         self.runtime.bus.publish(
@@ -386,9 +384,15 @@ impl SessionActor<'_> {
             Some(&session_id),
             json!({
                 "assistantMessageID": assistant_id,
-                "finish": done.finish,
-                "tokens": {"input": usage.input, "output": usage.output, "reasoning": usage.reasoning},
-                "cost": done.cost,
+                "sessionID": session_id,
+                "finish": step_finish,
+                "tokens": {
+                    "input": tokens.input,
+                    "output": tokens.output,
+                    "reasoning": tokens.reasoning,
+                    "cacheRead": tokens.cache_read,
+                },
+                "cost": step_cost,
                 "durationMs": elapsed,
             }),
         );

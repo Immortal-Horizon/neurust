@@ -1,10 +1,9 @@
 //! Streaming state for one assistant step.
 
 use crate::bus::{kind, Bus};
-use picogent_store::{Part, PartKind, Store, ToolStatus};
+use picogent_store::{Part, PartKind, ToolStatus};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct ToolCall {
@@ -15,14 +14,15 @@ pub struct ToolCall {
     pub raw_input: String,
 }
 
-/// Accumulates text, reasoning and tool-call fragments as they stream, keeping
-/// the durable parts in step. Deltas are published as ephemeral events; the
-/// parts themselves are written once per step and on every tool completion.
+/// Accumulates text, reasoning and tool-call fragments as they stream.
+///
+/// Nothing here persists. Deltas go out as ephemeral events; the final state of
+/// each part is published, and the bus projects it into the read model inside
+/// the transaction that records it.
 #[derive(Clone)]
 pub struct StreamCollector {
     pub message_id: String,
     pub session_id: String,
-    store: Arc<Store>,
     bus: Bus,
     text: String,
     text_part_id: Option<String>,
@@ -40,11 +40,10 @@ pub struct StreamCollector {
 }
 
 impl StreamCollector {
-    pub fn new(message_id: String, session_id: String, store: Arc<Store>, bus: Bus) -> Self {
+    pub fn new(message_id: String, session_id: String, bus: Bus) -> Self {
         StreamCollector {
             message_id,
             session_id,
-            store,
             bus,
             text: String::new(),
             text_part_id: None,
@@ -63,7 +62,6 @@ impl StreamCollector {
         if self.text_part_id.is_none() {
             self.text_part_id = Some(crate::id::part());
             let part = self.text_part();
-            self.store.upsert_part(&part).ok();
             self.publish_part(&part);
         }
         self.throttled_publish(kind::TEXT_DELTA, json!({"messageID": self.message_id, "partID": self.text_part_id, "delta": text, "text": self.text}));
@@ -74,7 +72,6 @@ impl StreamCollector {
         if self.reasoning_part_id.is_none() {
             self.reasoning_part_id = Some(crate::id::part());
             let part = self.reasoning_part();
-            self.store.upsert_part(&part).ok();
             self.publish_part(&part);
         }
         self.throttled_publish(
@@ -98,7 +95,6 @@ impl StreamCollector {
         // Tool ordinals follow the order they were announced.
         let part = self.tool_part(&self.tools[self.tools.len() - 1], self.ordinal, ToolStatus::Pending, None, None, None);
         self.ordinal += 1;
-        self.store.upsert_part(&part).ok();
         self.publish_part(&part);
     }
 
@@ -145,12 +141,10 @@ impl StreamCollector {
     pub fn flush(&self) {
         if self.text_part_id.is_some() {
             let part = self.text_part();
-            self.store.upsert_part(&part).ok();
             self.publish_part(&part);
         }
         if self.reasoning_part_id.is_some() {
             let part = self.reasoning_part();
-            self.store.upsert_part(&part).ok();
             self.publish_part(&part);
         }
     }
@@ -246,11 +240,10 @@ impl StreamCollector {
             }),
         );
         let part = self.tool_part(call, ordinal, ToolStatus::Running, None, None, None);
-        self.store.upsert_part(&part).ok();
         self.publish_part(&part);
     }
 
-    /// Persists the final tool part and publishes the update.
+    /// Publishes the final tool part. The bus projects it; nothing writes here.
     pub fn finish_tool(
         &self,
         call: &ToolCall,
@@ -261,7 +254,6 @@ impl StreamCollector {
         metadata: Option<Value>,
     ) -> crate::Result<()> {
         let part = self.tool_part(call, ordinal, status, output, error, metadata);
-        self.store.upsert_part(&part)?;
         self.publish_part(&part);
         Ok(())
     }
@@ -276,12 +268,7 @@ mod tests {
     use super::*;
 
     fn collector() -> StreamCollector {
-        StreamCollector::new(
-            "msg_1".into(),
-            "ses_1".into(),
-            Arc::new(picogent_store::Store::memory().unwrap()),
-            Bus::new(16),
-        )
+        StreamCollector::new("msg_1".into(), "ses_1".into(), Bus::new(16))
     }
 
     /// A step that streams text at block 0 and a tool call at block 1 must still

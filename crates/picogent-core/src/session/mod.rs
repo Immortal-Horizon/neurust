@@ -173,7 +173,16 @@ impl SessionManager {
 
     /// Enqueues a prompt; it is admitted immediately when the session is idle
     /// and otherwise delivered at the next step boundary.
+    ///
+    /// Persistence happens by projection, so the bus must be durable. Without
+    /// a store a turn would run, stream, and leave nothing behind — which is
+    /// the silent data loss this refuses to allow.
     pub async fn prompt(&self, session_id: &str, input: PromptInput) -> Result<()> {
+        if !self.bus.is_durable() {
+            return Err(Error::msg(
+                "the session bus has no store: the turn would not be persisted",
+            ));
+        }
         let handle = self.actor(session_id).await?;
         handle
             .tx
@@ -240,11 +249,14 @@ pub fn replay_cursor(&self, session_id: &str) -> Result<i64> {
     self.store.event_cursor(session_id).map_err(Error::from)
 }
 
-/// Reads the whole durable history of a session, oldest first.
-pub fn rebuild_from_log(&self, session_id: &str) -> Result<EventPage> {
-    self.store
-        .events_after(session_id, 0, 100_000)
-        .map_err(Error::from)
+/// Rebuilds a session's read model from its durable log.
+///
+/// This is the recovery path. It clears the projection and replays every event
+/// through the same projector a live subscriber would have seen, so the result
+/// is byte-for-byte what the read model was before — which is the property
+/// that makes the log authoritative.
+pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
+    self.store.rebuild_projection(session_id).map_err(Error::from)
 }
 
     pub async fn shutdown(&self) {
@@ -605,6 +617,54 @@ pub(crate) fn session_permissions(
         permissions,
         crate::permission::policy_for(config, agent, project_id, workspace_root),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bus with no store would run the turn and persist nothing. The manager
+    /// must refuse rather than lose a conversation quietly.
+    #[tokio::test]
+    async fn a_non_durable_bus_refuses_to_run_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let store = Arc::new(picogent_store::Store::memory().unwrap());
+        let bus = Bus::new(16);
+        let manager = SessionManager::new(
+            Arc::new(config.clone()),
+            Arc::clone(&store),
+            bus.clone(),
+            Arc::new(crate::provider::registry::Registry::build(
+                &config,
+                crate::catalog::Catalog::bundled(),
+            )),
+            Arc::new(crate::tool::ToolRegistry::builtin()),
+            Arc::new(crate::permission::Permissions::new(
+                &config,
+                "prj",
+                &dir.path().to_string_lossy(),
+                crate::permission::Mode::DenyAll,
+                bus,
+                Arc::clone(&store),
+            )),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+        );
+
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        let error = manager
+            .prompt(
+                &session.id,
+                PromptInput { id: None, text: "hi".into(), attachments: vec![], agent: None },
+            )
+            .await
+            .expect_err("a non-durable bus must refuse");
+        assert!(
+            error.to_string().contains("not be persisted"),
+            "unhelpful error: {error}"
+        );
+    }
 }
 
 use serde_json::json;

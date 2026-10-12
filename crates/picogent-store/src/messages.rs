@@ -66,79 +66,16 @@ pub fn row_to_part(row: &Row<'_>) -> rusqlite::Result<Part> {
     })
 }
 
-fn role_text(role: Role) -> &'static str {
-    match role {
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::System => "system",
-    }
-}
-
-fn kind_text(kind: PartKind) -> &'static str {
-    match kind {
-        PartKind::Text => "text",
-        PartKind::Reasoning => "reasoning",
-        PartKind::Tool => "tool",
-    }
-}
-
-fn status_text(status: Option<ToolStatus>) -> Option<&'static str> {
-    status.map(|status| match status {
-        ToolStatus::Pending => "pending",
-        ToolStatus::Running => "running",
-        ToolStatus::Completed => "completed",
-        ToolStatus::Error => "error",
-    })
-}
-
 impl crate::store::Store {
+    /// Inserts a message outside the event pipeline.
+    ///
+    /// The engine never uses this: `message`/`part` are a projection, written
+    /// only by `crate::project`. It exists for fixtures and for tests that need
+    /// to set up a transcript without replaying a turn.
     pub fn insert_message(&self, message: &Message) -> Result<()> {
         let message = message.clone();
         self.exec(move |connection| {
-            connection.execute(
-                "INSERT INTO message (id, session_id, role, created_at, completed_at, agent_id, model_ref, finish, error, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                rusqlite::params![
-                    message.id,
-                    message.session_id,
-                    role_text(message.role),
-                    message.created_at,
-                    message.completed_at,
-                    message.agent_id,
-                    message.model_ref,
-                    message.finish,
-                    message.error,
-                    message.tokens.input,
-                    message.tokens.output,
-                    message.tokens.reasoning,
-                    message.tokens.cache_read,
-                    message.cost,
-                ],
-            )?;
-            Ok(())
-        })
-    }
-
-    pub fn update_message(&self, message: &Message) -> Result<()> {
-        let message = message.clone();
-        self.exec(move |connection| {
-            connection.execute(
-                "UPDATE message SET completed_at = ?2, finish = ?3, error = ?4, tokens_input = ?5, tokens_output = ?6,
-                    tokens_reasoning = ?7, tokens_cache_read = ?8, cost = ?9
-                 WHERE id = ?1",
-                rusqlite::params![
-                    message.id,
-                    message.completed_at,
-                    message.finish,
-                    message.error,
-                    message.tokens.input,
-                    message.tokens.output,
-                    message.tokens.reasoning,
-                    message.tokens.cache_read,
-                    message.cost,
-                ],
-            )?;
-            Ok(())
+            crate::project::upsert_message(connection, &message)
         })
     }
 
@@ -169,49 +106,10 @@ impl crate::store::Store {
         })
     }
 
+    /// Inserts a part outside the event pipeline. See [`Store::insert_message`].
     pub fn insert_part(&self, part: &Part) -> Result<()> {
-        self.upsert_part(part)
-    }
-
-    pub fn upsert_part(&self, part: &Part) -> Result<()> {
         let part = part.clone();
-        let metadata = part
-            .tool_metadata
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|source| {
-                crate::store::Error::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(source)))
-            })?;
-        self.exec(move |connection| {
-            connection.execute(
-                "INSERT INTO part (id, message_id, session_id, ordinal, type, text, tool_call_id, tool_name, tool_input, tool_output, tool_error, tool_status, tool_metadata, created_at, completed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-                 ON CONFLICT(id) DO UPDATE SET
-                    text = excluded.text, tool_input = excluded.tool_input,
-                    tool_output = excluded.tool_output, tool_error = excluded.tool_error,
-                    tool_status = excluded.tool_status, tool_metadata = excluded.tool_metadata,
-                    completed_at = excluded.completed_at",
-                rusqlite::params![
-                    part.id,
-                    part.message_id,
-                    part.session_id,
-                    part.ordinal,
-                    kind_text(part.kind),
-                    part.text,
-                    part.tool_call_id,
-                    part.tool_name,
-                    part.tool_input,
-                    part.tool_output,
-                    part.tool_error,
-                    status_text(part.tool_status),
-                    metadata,
-                    part.created_at,
-                    part.completed_at,
-                ],
-            )?;
-            Ok(())
-        })
+        self.exec(move |connection| crate::project::upsert_part(connection, &part))
     }
 
     pub fn parts(&self, message_id: &str) -> Result<Vec<Part>> {
@@ -312,11 +210,11 @@ mod tests {
         };
         store.insert_message(&message).unwrap();
 
-        store.upsert_part(&part("prt_1", None, None)).unwrap();
+        store.insert_part(&part("prt_1", None, None)).unwrap();
         assert_eq!(store.part("prt_1").unwrap().unwrap().tool_input, None);
 
         store
-            .upsert_part(&part("prt_1", Some("{\"path\":\"a.rs\"}"), Some("file contents")))
+            .insert_part(&part("prt_1", Some("{\"path\":\"a.rs\"}"), Some("file contents")))
             .unwrap();
 
         let stored = store.part("prt_1").unwrap().unwrap();

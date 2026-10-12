@@ -73,6 +73,89 @@ impl Store {
         })
     }
 
+    /// Appends a durable event and applies its projection in one transaction.
+    ///
+    /// The projector runs inside the same transaction as the event insert, so
+    /// the read model can never drift from the log: if projection fails, the
+    /// event is rolled back too, and vice versa. That is the whole point — a
+    /// log entry with no projection, or a projection with no log entry, is a
+    /// corrupt state nothing else would notice.
+    pub fn append_event_and_project<F>(
+        &self,
+        aggregate_id: &str,
+        kind: &str,
+        payload: &str,
+        project: F,
+    ) -> Result<EventRow>
+    where
+        F: FnOnce(&rusqlite::Connection, &str, &str) -> rusqlite::Result<()> + Send + 'static,
+    {
+        let aggregate_id = aggregate_id.to_string();
+        let kind = kind.to_string();
+        let payload = payload.to_string();
+        let created_at = crate::store::now_ms();
+
+        self.transaction(move |connection| {
+            let seq: i64 = connection.query_row(
+                "INSERT INTO event_sequence (aggregate_id, seq) VALUES (?1, 1)
+                 ON CONFLICT(aggregate_id) DO UPDATE SET seq = seq + 1
+                 RETURNING seq",
+                [&aggregate_id],
+                |row| row.get(0),
+            )?;
+            let id = format!("evt_{aggregate_id}_{seq}");
+            connection.execute(
+                "INSERT INTO event (id, aggregate_id, seq, type, payload, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![id, aggregate_id, seq, kind, payload, created_at],
+            )?;
+            // Projection failure rolls the whole thing back.
+            project(connection, &kind, &payload)?;
+            Ok(EventRow { id, aggregate_id, seq, kind, payload, created_at })
+        })
+    }
+
+    /// Rebuilds a session's read model from its log alone.
+    ///
+    /// This is the recovery path, and the proof that the projection is
+    /// reconstructible: `project` is applied to every event in sequence order,
+    /// folding by id exactly as a live subscriber would.
+    pub fn rebuild_projection(&self, aggregate_id: &str) -> Result<usize> {
+        let aggregate_id = aggregate_id.to_string();
+        self.transaction(move |connection| {
+            // Clear first, or folding would merge two histories.
+            crate::project::clear_projection(connection, &aggregate_id)?;
+            let mut statement = connection.prepare(
+                "SELECT type, payload FROM event WHERE aggregate_id = ?1 ORDER BY seq ASC",
+            )?;
+            let rows = statement.query_map([&aggregate_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut applied = 0usize;
+            for row in rows {
+                let (kind, payload) = row?;
+                crate::project::project(connection, &kind, &payload)?;
+                applied += 1;
+            }
+            Ok(applied)
+        })
+    }
+
+    /// Deletes every projected row for a session. Test support for proving the
+    /// log can rebuild the transcript.
+    pub fn clear_projection(&self, session_id: &str) -> Result<()> {
+        let session_id = session_id.to_string();
+        self.transaction(move |connection| {
+            crate::project::clear_projection(connection, &session_id)
+        })
+    }
+
+    /// Counts projected messages for a session.
+    pub fn projected_message_count(&self, session_id: &str) -> Result<i64> {
+        let session_id = session_id.to_string();
+        self.exec(move |connection| crate::project::message_count(connection, &session_id))
+    }
+
     /// Appends several events to one aggregate in a single transaction, giving
     /// them consecutive sequence numbers.
     pub fn append_events(

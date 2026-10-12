@@ -181,7 +181,7 @@ fn parts_are_upserted_by_id() {
 
     part.text = Some("Hello world".to_string());
     part.completed_at = Some(now());
-    store.upsert_part(&part).unwrap();
+    store.insert_part(&part).unwrap();
 
     let parts = store.parts("msg_1").unwrap();
     assert_eq!(parts.len(), 1);

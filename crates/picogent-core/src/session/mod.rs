@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::permission::{Permissions, SessionPermissions};
 use crate::tool::ToolRegistry;
 use crate::Config;
-use picogent_store::{Session, Store, TokenUsage};
+use picogent_store::{EventPage, Session, Store, TokenUsage};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -221,40 +221,30 @@ impl SessionManager {
         Ok(())
     }
 
-    pub async fn replay(&self, session_id: &str, after: Option<i64>) -> Result<Vec<serde_json::Value>> {
-    // Replay durable inbox events + replay projection (session_event) for full replay endpoint.
-    let inbox_items = self.store.replay_inbox(session_id, after)?;
-    let inbox_events: Vec<serde_json::Value> = inbox_items.into_iter().map(|(id, item_type, payload, delivered, cancelled, enqueued)| {
-        serde_json::json!({
-            "id": id,
-            "session_id": session_id,
-            "type": item_type,
-            "payload": payload,
-            "enqueued_at": enqueued,
-            "delivered_at": delivered,
-            "cancelled_at": cancelled,
-            "kind": format!("session.inbox.{}", if delivered.is_some() { "delivered" } else if cancelled.is_some() { "cancelled" } else { "enqueued" }),
-        })
-    }).collect();
-    let projection_items = self.store.replay_project(session_id, after)?;
-    let projection_events: Vec<serde_json::Value> = projection_items.into_iter().map(|(id, event_kind, payload, created_at)| {
-        serde_json::json!({
-            "id": id,
-            "session_id": session_id,
-            "kind": event_kind,
-            "payload": payload,
-            "created_at": created_at,
-            "source": "session_project",
-        })
-    }).collect();
-    let mut combined = inbox_events;
-    combined.extend(projection_events);
-    combined.sort_by(|a, b| {
-        let a_time = a.get("enqueued_at").or_else(|| a.get("created_at")).and_then(|v| v.as_i64()).unwrap_or(0);
-        let b_time = b.get("enqueued_at").or_else(|| b.get("created_at")).and_then(|v| v.as_i64()).unwrap_or(0);
-        a_time.cmp(&b_time)
-    });
-    Ok(combined)
+    /// Reads the durable event log for a session.
+///
+/// `after` is a sequence cursor, not a timestamp. The returned `cursor` is the
+/// position to resume from; passing it back yields only what is new, which is
+/// how a follower bridges the gap between a replay and the live stream.
+///
+/// Synchronous on purpose: this is a store read, and making it `async` forces
+/// every caller into a runtime context it may not have.
+pub fn replay(&self, session_id: &str, after: i64) -> Result<EventPage> {
+    self.store
+        .events_after(session_id, after, 1000)
+        .map_err(Error::from)
+}
+
+/// The highest sequence written for a session; `0` when it has no history.
+pub fn replay_cursor(&self, session_id: &str) -> Result<i64> {
+    self.store.event_cursor(session_id).map_err(Error::from)
+}
+
+/// Reads the whole durable history of a session, oldest first.
+pub fn rebuild_from_log(&self, session_id: &str) -> Result<EventPage> {
+    self.store
+        .events_after(session_id, 0, 100_000)
+        .map_err(Error::from)
 }
 
     pub async fn shutdown(&self) {

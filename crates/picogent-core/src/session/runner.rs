@@ -63,8 +63,7 @@ impl SessionRuntime {
             }
         }
         let session_id = actor.session.id.clone();
-        // Replay projection insertion for durable event replay.
-        actor.runtime.store.insert_session_event(&session_id, "session.execution.started", "{}", 0).ok();
+        // The bus appends this to the durable log before broadcasting it.
         actor
             .runtime
             .bus

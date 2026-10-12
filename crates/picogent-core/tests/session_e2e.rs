@@ -404,3 +404,227 @@ async fn manager_history(manager: &SessionManager, session_id: &str) -> Vec<pico
     store.messages_with_parts(session_id, 100).unwrap()
 }
 
+// ---------------------------------------------------------------------------
+// Durable event log
+// ---------------------------------------------------------------------------
+
+/// A manager whose bus records durable events to disk, so durability can be
+/// tested by closing and reopening the database.
+fn durable_manager(
+    config: Config,
+    db_path: &std::path::Path,
+    workspace: &std::path::Path,
+) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
+    let catalog = Catalog::bundled().clone();
+    let registry = Registry::build(&config, &catalog);
+    let store = Arc::new(picogent_store::Store::open(db_path).unwrap());
+    let bus = Bus::with_store(1024, Arc::clone(&store));
+    let permissions = Arc::new(Permissions::new(
+        &config,
+        "prj_durable",
+        &workspace.to_string_lossy(),
+        Mode::DenyAll,
+        bus.clone(),
+        Arc::clone(&store),
+    ));
+    let manager = SessionManager::new(
+        Arc::new(config),
+        Arc::clone(&store),
+        bus.clone(),
+        Arc::new(registry),
+        Arc::new(ToolRegistry::builtin()),
+        permissions,
+        workspace.to_path_buf(),
+        workspace.to_path_buf(),
+    );
+    (manager, bus, store)
+}
+
+fn logged_kinds(store: &picogent_store::Store, session_id: &str) -> Vec<String> {
+    store
+        .events_after(session_id, 0, 1000)
+        .unwrap()
+        .events
+        .into_iter()
+        .map(|event| event.kind)
+        .collect()
+}
+
+/// A completed turn must leave an ordered record of what happened.
+#[tokio::test]
+async fn a_turn_is_recorded_in_the_durable_log() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("target.txt"), "contents of the file").unwrap();
+    let server = MockServer::start(|_, index| match index {
+        0 => (200, stream_with_tool_call("read", &json!({"path": "target.txt"}))),
+        _ => (200, stream_with_text("All done.")),
+    })
+    .await;
+
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager
+        .prompt(&session.id, PromptInput { id: None, text: "read it".into(), attachments: vec![], agent: None })
+        .await
+        .unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+
+    let kinds = logged_kinds(&store, &session.id);
+
+    // The session predates the turn, so `session.created` legitimately leads.
+    assert_eq!(
+        kinds.first().map(String::as_str),
+        Some("session.created"),
+        "the log must begin with session creation: {kinds:?}"
+    );
+
+    // Admission must be recorded before delivery, which must precede execution.
+    let position = |needle: &str| kinds.iter().position(|kind| kind == needle);
+    let (Some(enqueued), Some(delivered), Some(started), Some(ended)) = (
+        position("session.inbox.enqueued"),
+        position("session.inbox.delivered"),
+        position("session.execution.started"),
+        position("session.execution.succeeded"),
+    ) else {
+        panic!("the turn is missing admission or execution facts: {kinds:?}");
+    };
+    assert!(
+        enqueued < delivered && delivered < started && started < ended,
+        "admission must precede delivery, which must precede execution: {kinds:?}"
+    );
+
+    // Both steps are recorded, in order, and the turn ends last.
+    assert_eq!(
+        kinds.iter().filter(|kind| *kind == "session.step.started").count(),
+        2,
+        "a tool call means two steps: {kinds:?}"
+    );
+    assert_eq!(
+        kinds.last().map(String::as_str),
+        Some("session.execution.succeeded"),
+        "the turn must end with its completion: {kinds:?}"
+    );
+
+    // Every tool call and its result are recorded.
+    assert!(kinds.contains(&"session.tool.called".to_string()), "{kinds:?}");
+}
+
+/// Streaming deltas are not facts. Logging one per token would be ruinous and
+/// replaying a delta stream is meaningless.
+#[tokio::test]
+async fn streaming_deltas_never_reach_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _| (200, stream_with_text("streamed answer"))).await;
+
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager
+        .prompt(&session.id, PromptInput { id: None, text: "hi".into(), attachments: vec![], agent: None })
+        .await
+        .unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+
+    assert_eq!(
+        store.count_events(Some("session.text.delta")).unwrap(),
+        0,
+        "text deltas must not be persisted"
+    );
+    assert_eq!(
+        store.count_events(Some("session.reasoning.delta")).unwrap(),
+        0,
+        "reasoning deltas must not be persisted"
+    );
+}
+
+/// The whole point: a closed process leaves a readable record.
+#[tokio::test]
+async fn the_log_survives_reopening_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _| (200, stream_with_text("done"))).await;
+    let db = dir.path().join("picogent.db");
+
+    let session_id;
+    let before;
+    {
+        let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        manager
+            .prompt(&session.id, PromptInput { id: None, text: "hi".into(), attachments: vec![], agent: None })
+            .await
+            .unwrap();
+        wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+        session_id = session.id.clone();
+        before = logged_kinds(&store, &session.id);
+    }
+
+    // A fresh handle on the same file: nothing in memory is involved.
+    let reopened = picogent_store::Store::open(&db).unwrap();
+    let after = logged_kinds(&reopened, &session_id);
+    assert_eq!(before, after, "the log must survive the process");
+    assert!(!after.is_empty(), "the turn should have left a record");
+}
+
+/// Replay is a cursor, not a timestamp: resuming returns only what is new.
+#[tokio::test]
+async fn replay_resumes_from_a_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, index| match index {
+        0 => (200, stream_with_tool_call("read", &json!({"path": "target.txt"}))),
+        _ => (200, stream_with_text("done")),
+    })
+    .await;
+    std::fs::write(dir.path().join("target.txt"), "body").unwrap();
+
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, _store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager
+        .prompt(&session.id, PromptInput { id: None, text: "read it".into(), attachments: vec![], agent: None })
+        .await
+        .unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+
+    let full = manager.replay(&session.id, 0).unwrap();
+    assert!(full.cursor > 0, "the cursor must advance");
+
+    let tail = manager.replay(&session.id, full.cursor).unwrap();
+    assert!(tail.events.is_empty(), "nothing new past the cursor");
+    assert_eq!(tail.cursor, full.cursor, "an idle cursor must not regress");
+
+    // Replaying from zero twice must be identical.
+    let again = manager.replay(&session.id, 0).unwrap();
+    let first: Vec<_> = full.events.iter().map(|event| event.id.clone()).collect();
+    let second: Vec<_> = again.events.iter().map(|event| event.id.clone()).collect();
+    assert_eq!(first, second, "replay must be deterministic");
+}
+
+/// Sequences must be dense: a gap means a lost or double-counted fact.
+#[tokio::test]
+async fn log_sequences_are_dense() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _| (200, stream_with_text("done"))).await;
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, _store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager
+        .prompt(&session.id, PromptInput { id: None, text: "hi".into(), attachments: vec![], agent: None })
+        .await
+        .unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+
+    let page = manager.replay(&session.id, 0).unwrap();
+    let seqs: Vec<i64> = page.events.iter().map(|event| event.seq).collect();
+    for (index, seq) in seqs.iter().enumerate() {
+        assert_eq!(*seq, index as i64 + 1, "sequence gap at position {index}: {seqs:?}");
+    }
+    assert_eq!(
+        manager.replay_cursor(&session.id).unwrap(),
+        *seqs.last().unwrap_or(&0)
+    );
+}

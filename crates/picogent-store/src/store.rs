@@ -155,7 +155,7 @@ pub fn bool_int(value: bool) -> i64 {
 }
 
 impl Store {
-    /// Insert a session inbox item (durable admission).
+    /// Insert a session inbox item (durable admission). Default delivery is 'steer'.
     pub fn insert_inbox(&self, id: &str, session_id: &str, typ: &str, payload: &str, meta: Option<&str>, enqueued_at: i64) -> Result<()> {
         let id = id.to_string();
         let session_id = session_id.to_string();
@@ -165,7 +165,7 @@ impl Store {
         let enqueued_at = enqueued_at.to_string();
         self.exec(move |conn| {
             conn.execute(
-                "INSERT INTO session_inbox (id, session_id, type, payload, metadata, enqueued_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO session_inbox (id, session_id, type, payload, metadata, delivery, enqueued_at) VALUES (?1, ?2, ?3, ?4, ?5, 'steer', ?6)",
                 [&id, &session_id, &typ, &payload, &meta, &enqueued_at],
             )?;
             Ok(())
@@ -179,6 +179,20 @@ impl Store {
         let delivered_at = delivered_at.to_string();
         self.exec(move |conn| {
             conn.execute("UPDATE session_inbox SET delivered_at = ?1 WHERE id = ?2 AND session_id = ?3", [&delivered_at, &id, &session_id])?;
+            Ok(())
+        })
+    }
+
+    /// Update the delivery mode (steer / queue) for a pending inbox item.
+    pub fn update_inbox_delivery(&self, id: &str, session_id: &str, delivery: &str) -> Result<()> {
+        let id = id.to_string();
+        let session_id = session_id.to_string();
+        let delivery = delivery.to_string();
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE session_inbox SET delivery = ?1 WHERE id = ?2 AND session_id = ?3 AND delivered_at IS NULL AND cancelled_at IS NULL",
+                [&delivery, &id, &session_id],
+            )?;
             Ok(())
         })
     }
@@ -385,65 +399,4 @@ impl Store {
         })
     }
 
-    /// Replay durable inbox events for a session (after optional timestamp).
-    pub fn replay_inbox(&self, session_id: &str, after: Option<i64>) -> Result<Vec<(String, String, String, Option<i64>, Option<i64>, i64)>> {
-        let session_id = session_id.to_string();
-        self.exec(move |connection| {
-            if let Some(t) = after {
-                let sql = "SELECT id, type, payload, delivered_at, cancelled_at, enqueued_at FROM session_inbox WHERE session_id = ?1 AND enqueued_at > ?2 ORDER BY enqueued_at ASC";
-                let mut stmt = connection.prepare(sql)?;
-                let rows = stmt.query_map(rusqlite::params![session_id, t], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
-                })?;
-                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
-            } else {
-                let sql = "SELECT id, type, payload, delivered_at, cancelled_at, enqueued_at FROM session_inbox WHERE session_id = ?1 ORDER BY enqueued_at ASC";
-                let mut stmt = connection.prepare(sql)?;
-                let rows = stmt.query_map([session_id.clone()], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
-                })?;
-                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
-            }
-        })
     }
-
-    /// Insert a durable session event (replay projection).
-    pub fn insert_session_event(&self, session_id: &str, event_kind: &str, payload: &str, sequence: i32) -> Result<()> {
-        let session_id = session_id.to_string();
-        let event_kind = event_kind.to_string();
-        let payload = payload.to_string();
-        let created_at = now_ms();
-        self.exec(move |connection| {
-            let event_id = format!("evt_{}_{}", session_id, created_at);
-            connection.execute(
-                "INSERT INTO session_event (id, session_id, event_kind, sequence, payload, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                [&event_id, &session_id, &event_kind, &sequence.to_string(), &payload, &created_at.to_string()],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Replay projection: durable session events (execution, inbox, instructions, etc.).
-    pub fn replay_project(&self, session_id: &str, after: Option<i64>) -> Result<Vec<(String, String, String, Option<i64>)>> {
-        let session_id = session_id.to_string();
-        self.exec(move |connection| {
-            let sql = if after.is_some() {
-                "SELECT id, event_kind, payload, created_at FROM session_event WHERE session_id = ?1 AND created_at > ?2 ORDER BY created_at ASC"
-            } else {
-                "SELECT id, event_kind, payload, created_at FROM session_event WHERE session_id = ?1 ORDER BY created_at ASC"
-            };
-            let mut stmt = connection.prepare(sql)?;
-            let collect_row = |row: &rusqlite::Row| -> rusqlite::Result<(String, String, String, Option<i64>)> {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<i64>>(3)?))
-            };
-            let result: Vec<_> = if let Some(t) = after {
-                let rows = stmt.query_map(rusqlite::params![session_id, t], collect_row)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            } else {
-                let rows = stmt.query_map([session_id.clone()], collect_row)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            Ok(result)
-        })
-    }
-}

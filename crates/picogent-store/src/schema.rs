@@ -2,7 +2,17 @@
 
 use rusqlite::Connection;
 
-pub const VERSION: u32 = 4;
+/// Retires the v4 `session_event` table, superseded by `event`.
+///
+/// It was write-only and unusable: every row carried `sequence = 0` and its id
+/// was derived from a millisecond timestamp, so two events in the same
+/// millisecond collided. Nothing read it. Dropping is safe and leaves the log
+/// with exactly one representation.
+const MIGRATIONS_V6: &str = r##"
+DROP TABLE IF EXISTS session_event;
+"##;
+
+pub const VERSION: u32 = 6;
 
 /// The initial schema. Frozen at version 1: never edit this again.
 const BASE: &str = r#"
@@ -177,9 +187,38 @@ CREATE TABLE IF NOT EXISTS execution_claim (
 CREATE INDEX IF NOT EXISTS execution_claim_session ON execution_claim(session_id);
 "##;
 
+/// The durable event log. `event` is the source of truth for replay; the
+/// message/part tables are a projection of it.
+const MIGRATIONS_V5: &str = r##"
+CREATE TABLE IF NOT EXISTS event (
+    id TEXT PRIMARY KEY,
+    aggregate_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    UNIQUE(aggregate_id, seq)
+);
+CREATE INDEX IF NOT EXISTS event_aggregate_seq ON event(aggregate_id, seq);
+CREATE INDEX IF NOT EXISTS event_type ON event(type);
+
+-- Per-aggregate high-water mark, so the next sequence number is one read.
+CREATE TABLE IF NOT EXISTS event_sequence (
+    aggregate_id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL
+);
+"##;
+
 /// Ordered migration list. Index + 1 is the schema version the entry produces,
 /// so an entry must never be edited after release — append a new one instead.
-const STEPS: &[&str] = &[BASE, MIGRATIONS_V2, MIGRATIONS_V3, MIGRATIONS_V4];
+const STEPS: &[&str] = &[
+    BASE,
+    MIGRATIONS_V2,
+    MIGRATIONS_V3,
+    MIGRATIONS_V4,
+    MIGRATIONS_V5,
+    MIGRATIONS_V6,
+];
 
 /// Applies every migration that has not run yet, in order, each in its own
 /// transaction, then records the resulting version.
@@ -244,7 +283,8 @@ mod tests {
             "permission",
             "session_inbox",
             "execution_claim",
-            "session_event",
+            "event",
+            "event_sequence",
             "instruction_blob",
             "instruction_state",
             "session_context",
@@ -261,6 +301,16 @@ mod tests {
             assert_eq!(exists, 1, "missing table {table}");
         }
         assert!(columns(&connection, "session_inbox").contains(&"delivery".to_string()));
+
+        // The superseded write-only table must be gone, not merely unused.
+        let dropped: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_event'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(dropped, 0, "session_event should have been dropped");
     }
 
     /// Every historical version must upgrade cleanly to the current one. This is

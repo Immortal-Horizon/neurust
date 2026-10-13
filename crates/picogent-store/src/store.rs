@@ -333,6 +333,53 @@ pub struct UndoableRevert {
     pub removed_parts: usize,
 }
 
+/// How many times a session has been reverted.
+///
+/// Derived from the log like everything else, so it cannot disagree with the
+/// transcript. Used to tell a session's *first* revert from its later ones -
+/// which is the difference between one the user can take back and one they
+/// cannot.
+impl Store {
+    pub fn revert_count(&self, aggregate_id: &str) -> Result<usize> {
+        let aggregate_id = aggregate_id.to_string();
+        self.exec(move |connection| {
+            let count: i64 = connection.query_row(
+                "SELECT count(*) FROM event WHERE aggregate_id = ?1 AND type = 'session.reverted'",
+                [&aggregate_id],
+                |row| row.get(0),
+            )?;
+            Ok(count.max(0) as usize)
+        })
+    }
+}
+/// Whether anything has been said since the session's most recent revert.
+///
+/// `false` means a revert written right now would still be recoverable.
+///
+/// **A different question from `undoable_revert`, and not interchangeable with
+/// it.** That one asks "is there an outstanding revert to take back", which is
+/// `false` once you have taken it back. This asks "would a *new* revert be
+/// recoverable", which is `true` in exactly that case - taking a revert back is
+/// not saying something, and the restored messages were replayed rather than
+/// re-sent. Conflating the two makes every undo look like a dead end.
+impl Store {
+    pub fn anything_said_since_last_revert(&self, aggregate_id: &str) -> Result<bool> {
+        let aggregate_id = aggregate_id.to_string();
+        self.exec(move |connection| {
+            let count: i64 = connection.query_row(
+                "SELECT count(*) FROM event
+                 WHERE aggregate_id = ?1 AND type = 'message.updated'
+                   AND seq > COALESCE(
+                         (SELECT max(seq) FROM event WHERE aggregate_id = ?1 AND type = 'session.reverted'),
+                         0)",
+                [&aggregate_id],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        })
+    }
+}
+
 impl Store {
     /// The session's most recent revert, if it can still be undone.
     ///

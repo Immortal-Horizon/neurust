@@ -111,6 +111,26 @@ pub struct RevertReport {
     /// transcript that no longer exists; they are kept rather than silently
     /// dropped, but the caller has to be able to say so.
     pub pending_prompts: usize,
+    /// Whether this revert can still be taken back.
+    ///
+    /// Reported rather than left for the caller to work out: a permanent revert
+    /// announced only by the absence of an undo button is a surprise, and a
+    /// surprise that deletes a conversation.
+    #[serde(default)]
+    pub undoable: bool,
+}
+
+/// Whether a revert would still be undoable once it had run.
+///
+/// `true` means the point of no return has not been reached and the caller can
+/// proceed without asking. It is a *prediction*, not a property of the past, so
+/// it is computed before the revert rather than read off the report after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RevertGuard {
+    /// The revert can be taken back.
+    pub undoable: bool,
+    /// How many times this session has been reverted before.
+    pub previous_reverts: usize,
 }
 
 /// What an undo put back.

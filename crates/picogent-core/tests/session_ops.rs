@@ -727,3 +727,98 @@ async fn a_revert_and_undo_leave_no_trace() {
     store.rebuild_projection(&session.id).unwrap();
     assert_eq!(transcript(&store, &session.id), original, "replay changed the restored transcript");
 }
+// ---------------------------------------------------------------------------
+// The guard: when is a revert worth asking about?
+// ---------------------------------------------------------------------------
+
+/// The first revert of a session needs no confirmation, and neither does a
+/// later one while the previous is still undoable.
+///
+/// This is the rule that makes the dialog rare rather than annoying: it keys on
+/// recoverability, not on a counter.
+#[tokio::test]
+async fn a_revert_that_can_be_taken_back_never_needs_confirming() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start().await;
+    let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
+    let (session, original) = converse(&manager, &bus, &store, 2).await;
+
+    assert!(
+        manager.revert_guard(&session.id).undoable,
+        "the first revert needs no confirmation"
+    );
+
+    // Revert, and then revert again with nothing said in between: the second
+    // replaces the first and is itself recoverable.
+    manager.revert(&session.id, Some(&original[1])).await.unwrap();
+    let second = manager.revert_guard(&session.id);
+    assert_eq!(second.previous_reverts, 1);
+    assert!(second.undoable, "a second revert is recoverable while nothing has been said");
+}
+
+/// The point of no return: the second revert *after* something has been said.
+/// The guard says so before anything is deleted, so the caller can ask.
+#[tokio::test]
+async fn a_second_revert_after_a_new_message_is_permanent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start().await;
+    let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
+    let (session, original) = converse(&manager, &bus, &store, 2).await;
+
+    manager.revert(&session.id, Some(&original[1])).await.unwrap();
+    turn(&manager, &bus, &session.id, "carry on from here").await;
+
+    let guard = manager.revert_guard(&session.id);
+    assert_eq!(guard.previous_reverts, 1);
+    assert!(!guard.undoable, "a permanent revert was reported as recoverable");
+}
+
+/// A session that has never been reverted is safe by the same argument — this
+/// would be its first, and nothing can predate it.
+#[tokio::test]
+async fn a_session_with_no_history_of_reverts_never_needs_confirming() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start().await;
+    let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
+    let (session, _) = converse(&manager, &bus, &store, 2).await;
+
+    let guard = manager.revert_guard(&session.id);
+    assert_eq!(guard.previous_reverts, 0);
+    assert!(guard.undoable);
+}
+
+/// The report has to say whether *this* revert can be taken back, because the
+/// caller cannot work it out afterwards from the transcript.
+#[tokio::test]
+async fn the_report_says_whether_it_can_be_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start().await;
+    let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
+    let (session, original) = converse(&manager, &bus, &store, 2).await;
+
+    assert!(
+        manager.revert(&session.id, Some(&original[1])).await.unwrap().undoable,
+        "the first revert should report itself as recoverable"
+    );
+
+    turn(&manager, &bus, &session.id, "onwards").await;
+    let report = manager.revert(&session.id, Some(&original[0])).await.unwrap();
+    assert!(!report.undoable, "a permanent revert reported itself as recoverable");
+}
+
+/// Undoing the revert does not make the *next* one safe by accident — it makes
+/// it the session's second revert, with the window open again.
+#[tokio::test]
+async fn undoing_reopens_the_window_for_the_next_revert() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start().await;
+    let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
+    let (session, original) = converse(&manager, &bus, &store, 2).await;
+
+    manager.revert(&session.id, Some(&original[1])).await.unwrap();
+    manager.undo_revert(&session.id).await.unwrap();
+    assert!(
+        manager.revert_guard(&session.id).undoable,
+        "after an undo the next revert is recoverable again"
+    );
+}

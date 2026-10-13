@@ -17,7 +17,7 @@
 //! What is deliberately *not* re-emitted is `session.step.ended`. Those events
 //! are what roll cost into the session, and a fork has spent nothing yet.
 
-use super::{RevertReport, SessionManager, UndoReport};
+use super::{RevertGuard, RevertReport, SessionManager, UndoReport};
 use crate::bus::kind;
 use crate::error::{Error, Result};
 use picogent_store::{Message, MessageWithParts, Part, Session};
@@ -133,6 +133,8 @@ impl SessionManager {
 
         let (removed_messages, removed_parts) = self.store.count_from(session_id, from)?;
         let pending_prompts = self.store.pending_inbox_count(session_id)? as usize;
+        // Read *before* the revert, because the revert is what opens the window.
+        let undoable = self.revert_guard(session_id).undoable;
 
         self.bus.publish(
             kind::SESSION_REVERTED,
@@ -154,6 +156,7 @@ impl SessionManager {
             removed_messages,
             removed_parts,
             pending_prompts,
+            undoable,
         })
     }
 
@@ -200,6 +203,33 @@ impl SessionManager {
     /// never be holding a stale "yes you can" while the window has closed.
     pub fn undoable_revert(&self, session_id: &str) -> Option<picogent_store::UndoableRevert> {
         self.store.undoable_revert(session_id).ok().flatten()
+    }
+
+    /// Whether reverting this session now would be recoverable.
+    ///
+    /// The answer that matters is not "how many reverts has this had" but "can
+    /// this one be taken back" — and a revert can always be taken back until
+    /// something is said after it. So a session on its second, third or tenth
+    /// revert that has not spoken since the last one is perfectly safe, while a
+    /// session's *second* revert after a new message is the point of no return.
+    ///
+    /// A session that has never been reverted is safe by the same argument: this
+    /// would be its first, and nothing can predate it.
+    ///
+    /// Errors resolve to "not undoable". A caller that cannot tell should ask
+    /// rather than proceed — a redundant confirm is a small cost and an
+    /// irreversible revert is not.
+    pub fn revert_guard(&self, session_id: &str) -> RevertGuard {
+        let previous_reverts = self.store.revert_count(session_id).unwrap_or(0);
+        // Not `undoable_revert`: that asks whether there is an outstanding
+        // revert to take back, which is false right after you take it back. This
+        // asks whether a *new* revert would be recoverable, which is true in
+        // exactly that case.
+        let said_since = self
+            .store
+            .anything_said_since_last_revert(session_id)
+            .unwrap_or(true);
+        RevertGuard { undoable: previous_reverts == 0 || !said_since, previous_reverts }
     }
 
     /// Renames a session.

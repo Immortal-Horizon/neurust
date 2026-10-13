@@ -113,6 +113,14 @@ pub struct RevertReport {
     pub pending_prompts: usize,
 }
 
+/// What an undo put back.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UndoReport {
+    pub session: String,
+    pub restored_messages: usize,
+    pub restored_parts: usize,
+}
+
 pub enum Command {
     /// Make sure a turn is running to deliver anything waiting in the inbox.
     Run,

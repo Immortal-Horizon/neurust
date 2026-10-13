@@ -62,6 +62,7 @@ pub fn project(
         }
         "session.updated" => project_session_updated(connection, &value),
         "session.reverted" => project_reverted(connection, aggregate_id, &value),
+        "session.revert.undone" => project_revert_undone(connection, aggregate_id, &value),
         "session.step.ended" => project_step_ended(connection, &value),
         "session.step.failed" => project_step_failed(connection, &value),
         "session.execution.started" => project_execution_started(connection, aggregate_id),
@@ -141,14 +142,17 @@ fn project_session_updated(
     Ok(())
 }
 
-/// Truncates a session's transcript back to a message boundary.
+/// Truncates a session's transcript from a message onward.
 ///
-/// The boundary is the message to **keep**, not the one to drop: "revert to
-/// this message" should mean this message is still there. Ordering uses
-/// `(created_at, id)` — the same order the transcript is read in — because
-/// messages created in the same millisecond are otherwise ordered arbitrarily,
-/// and a revert that sometimes removes one message too many is worse than one
-/// that never runs.
+/// The boundary is the first message to **delete**, not the last to keep. "Revert
+/// to this message" means this message goes too — you pointed at it because you
+/// wanted it gone, and a row that survives the action you took it in is a row you
+/// cannot trust.
+///
+/// Ordering uses `(created_at, id)` — the same total order the transcript is read
+/// in — because messages created in the same millisecond are otherwise ordered
+/// arbitrarily, and a revert that sometimes removes one message too few is worse
+/// than one that never runs.
 ///
 /// The session's usage counters are recomputed rather than decremented. The
 /// removed messages carried cost, and a session that reports money it did not
@@ -161,7 +165,8 @@ fn project_reverted(
 ) -> rusqlite::Result<()> {
     let boundary = value.get("at").and_then(serde_json::Value::as_str);
     let (created_at, id) = match boundary {
-        None => (-1i64, String::new()),
+        // No boundary: empty the session.
+        None => return clear_transcript(connection, aggregate_id),
         Some(at) => {
             let found = connection
                 .query_row(
@@ -185,16 +190,83 @@ fn project_reverted(
     connection.execute(
         "DELETE FROM part WHERE session_id = ?1 AND message_id IN (
              SELECT id FROM message WHERE session_id = ?1
-               AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))
+               AND (created_at > ?2 OR (created_at = ?2 AND id >= ?3))
          )",
         params![aggregate_id, created_at, id],
     )?;
     connection.execute(
         "DELETE FROM message WHERE session_id = ?1
-           AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))",
+           AND (created_at > ?2 OR (created_at = ?2 AND id >= ?3))",
         params![aggregate_id, created_at, id],
     )?;
     recompute_session_usage(connection, aggregate_id)?;
+    Ok(())
+}
+
+/// Puts a truncated transcript back.
+///
+/// Nothing was destroyed — the durable log still holds every message, because
+/// `session.reverted` only moved the read model. So undoing it is not "restore
+/// from a backup"; it is *rebuild the projection from the log, stopping just
+/// before the revert*. That is why the payload carries the revert's sequence
+/// number rather than a list of message ids: the prefix is already recorded, and
+/// a second copy of it is a second thing that can disagree.
+///
+/// The usage counters are zeroed first. `session.step.ended` adds to the session
+/// rather than assigning, so replaying over a total that was never reduced would
+/// double-count everything that comes back.
+fn project_revert_undone(
+    connection: &Connection,
+    aggregate_id: &str,
+    value: &serde_json::Value,
+) -> rusqlite::Result<()> {
+    // The sequence number of the revert being undone. Zero would mean "replay
+    // nothing", and is refused rather than silently emptying the session.
+    let undoing = value
+        .get("undoing")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_default();
+    if undoing <= 0 {
+        return Ok(());
+    }
+    crate::project::clear_projection(connection, aggregate_id)?;
+    zero_session_usage(connection, aggregate_id)?;
+
+    // Replaying the prefix can reach an earlier `session.revert.undone`, which
+    // replays a strictly shorter prefix. Terminates; bounded by how many reverts
+    // have been undone, which is a handful.
+    let mut statement = connection.prepare(
+        "SELECT type, payload FROM event WHERE aggregate_id = ?1 AND seq < ?2 ORDER BY seq ASC",
+    )?;
+    let rows = statement.query_map(params![aggregate_id, undoing], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut applied = 0usize;
+    for row in rows {
+        let (kind, payload) = row?;
+        project(connection, aggregate_id, &kind, &payload)?;
+        applied += 1;
+    }
+    tracing::trace!("undid a revert for {aggregate_id}: {applied} event(s) replayed");
+    Ok(())
+}
+
+/// Empties a session's transcript without touching its usage.
+///
+/// Only valid when there is nothing left to bill for; callers that remove part
+/// of a session recompute the totals from what survives.
+fn clear_transcript(connection: &Connection, session_id: &str) -> rusqlite::Result<()> {
+    crate::project::clear_projection(connection, session_id)?;
+    zero_session_usage(connection, session_id)
+}
+
+fn zero_session_usage(connection: &Connection, session_id: &str) -> rusqlite::Result<()> {
+    connection.execute(
+        "UPDATE session SET tokens_input = 0, tokens_output = 0, tokens_reasoning = 0,
+             tokens_cache_read = 0, cost = 0
+         WHERE id = ?1",
+        [session_id],
+    )?;
     Ok(())
 }
 

@@ -19,7 +19,7 @@ pub use model::{
     Message, MessageWithParts, Part, PartKind, Project, Role, SavedPermission, Session, Stats, TokenUsage,
     ToolStatus,
 };
-pub use store::{Error, Result, Store};
+pub use store::{Error, Result, Store, UndoableRevert};
 pub use usage::{UsageReport, UsageRow};
 
 pub const VERSION: u32 = schema::VERSION;

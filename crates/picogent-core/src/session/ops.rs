@@ -17,7 +17,7 @@
 //! What is deliberately *not* re-emitted is `session.step.ended`. Those events
 //! are what roll cost into the session, and a fork has spent nothing yet.
 
-use super::{RevertReport, SessionManager};
+use super::{RevertReport, SessionManager, UndoReport};
 use crate::bus::kind;
 use crate::error::{Error, Result};
 use picogent_store::{Message, MessageWithParts, Part, Session};
@@ -107,35 +107,38 @@ impl SessionManager {
         Ok(fork)
     }
 
-    /// Truncates a session's transcript back to a message boundary.
+    /// Truncates a session's transcript from a message onward.
+    ///
+    /// `from` is the first message to **delete**, not the last to keep: pointing
+    /// at a message means you want it gone.
     ///
     /// Refuses while a turn is running. The turn is reading the transcript it is
     /// halfway through; cutting it out from under a live step produces a
     /// conversation with a hole in the middle and a model that believes its own
     /// tool output exists.
-    pub async fn revert(&self, session_id: &str, at: Option<&str>) -> Result<RevertReport> {
+    pub async fn revert(&self, session_id: &str, from: Option<&str>) -> Result<RevertReport> {
         self.get(session_id).await?;
         if self.is_running(session_id) {
             return Err(Error::msg(format!(
                 "session {session_id} is mid-turn; interrupt it before reverting"
             )));
         }
-        if let Some(at) = at {
-            if !self.store.message_exists(session_id, at)? {
+        if let Some(from) = from {
+            if !self.store.message_exists(session_id, from)? {
                 return Err(Error::msg(format!(
-                    "`{at}` is not a message of session {session_id}, so there is nothing to revert to"
+                    "`{from}` is not a message of session {session_id}, so there is nothing to revert from"
                 )));
             }
         }
 
-        let (removed_messages, removed_parts) = self.store.count_after(session_id, at)?;
+        let (removed_messages, removed_parts) = self.store.count_from(session_id, from)?;
         let pending_prompts = self.store.pending_inbox_count(session_id)? as usize;
 
         self.bus.publish(
             kind::SESSION_REVERTED,
             Some(session_id),
             json!({
-                "at": at,
+                "at": from,
                 "removedMessages": removed_messages,
                 "removedParts": removed_parts,
                 "pendingPrompts": pending_prompts,
@@ -147,11 +150,56 @@ impl SessionManager {
 
         Ok(RevertReport {
             session: session_id.to_string(),
-            at: at.map(str::to_string),
+            at: from.map(str::to_string),
             removed_messages,
             removed_parts,
             pending_prompts,
         })
+    }
+
+    /// Takes back the session's most recent revert.
+    ///
+    /// Only while nothing has been said since. Once the user has written into the
+    /// conversation again, restoring the removed messages would splice the old
+    /// exchange onto the front of a new one and read as something they said
+    /// afterwards — so the window closes, and it closes loudly rather than by
+    /// doing nothing.
+    pub async fn undo_revert(&self, session_id: &str) -> Result<UndoReport> {
+        self.get(session_id).await?;
+        if self.is_running(session_id) {
+            return Err(Error::msg(format!(
+                "session {session_id} is mid-turn; interrupt it before undoing"
+            )));
+        }
+        let undoable = self.store.undoable_revert(session_id)?.ok_or_else(|| {
+            Error::msg(format!(
+                "nothing to undo in {session_id}: no revert, or something has been said since"
+            ))
+        })?;
+
+        // The projection replays the log up to the revert's own sequence number.
+        // Passing that instead of the messages themselves is what keeps one
+        // source of truth for the transcript.
+        self.bus.publish(
+            kind::SESSION_REVERT_UNDONE,
+            Some(session_id),
+            json!({"undoing": undoable.seq, "from": undoable.from}),
+        );
+        let (messages, parts) = self.store.transcript_counts(session_id)?;
+
+        Ok(UndoReport {
+            session: session_id.to_string(),
+            restored_messages: messages,
+            restored_parts: parts,
+        })
+    }
+
+    /// The session's most recent revert, if it can still be taken back.
+    ///
+    /// Derived from the log on every read rather than cached, so a caller can
+    /// never be holding a stale "yes you can" while the window has closed.
+    pub fn undoable_revert(&self, session_id: &str) -> Option<picogent_store::UndoableRevert> {
+        self.store.undoable_revert(session_id).ok().flatten()
     }
 
     /// Renames a session.

@@ -184,44 +184,66 @@ impl crate::store::Store {
         self.with_parts(messages)
     }
 
-    /// Counts what a revert at `at` would remove, as `(messages, parts)`.
+    /// How many messages and parts a session's transcript holds.
+///
+/// Two counts for one read, because "how much came back" is what an undo
+/// reports and fetching the rows to count them would be work for a number.
+pub fn transcript_counts(&self, session_id: &str) -> Result<(usize, usize)> {
+    let session_id = session_id.to_string();
+    self.exec(move |connection| {
+        let messages: i64 = connection.query_row(
+            "SELECT count(*) FROM message WHERE session_id = ?1",
+            [&session_id],
+            |row| row.get(0),
+        )?;
+        let parts: i64 = connection.query_row(
+            "SELECT count(*) FROM part WHERE session_id = ?1",
+            [&session_id],
+            |row| row.get(0),
+        )?;
+        Ok((messages.max(0) as usize, parts.max(0) as usize))
+    })
+}
+
+/// Counts what a revert starting at `from` would remove, as `(messages, parts)`.
     ///
-    /// Ordered exactly as [`Store::project::project`]'s revert orders its
-    /// deletion — `(created_at, id)`, a total order — so the number a caller
+    /// `from` is the first message to go, matching the projection exactly.
+    /// Ordered by `(created_at, id)` — a total order — so the number a caller
     /// reports before acting is the number the projection actually removes. Both
     /// sides deriving the boundary independently is a disagreement waiting to
     /// happen.
-    pub fn count_after(&self, session_id: &str, at: Option<&str>) -> Result<(usize, usize)> {
+    pub fn count_from(&self, session_id: &str, from: Option<&str>) -> Result<(usize, usize)> {
         let session_id = session_id.to_string();
-        let at = at.map(str::to_string);
+        let from = from.map(str::to_string);
         self.exec(move |connection| {
-            let (created_at, id) = match &at {
-                None => (-1i64, String::new()),
-                Some(at) => {
+            let (created_at, id) = match &from {
+                // Below every timestamp, so `>=` takes everything.
+                None => (i64::MIN, String::new()),
+                Some(from) => {
                     let found = connection
                         .query_row(
                             "SELECT created_at FROM message WHERE session_id = ?1 AND id = ?2",
-                            rusqlite::params![session_id, at],
+                            rusqlite::params![session_id, from],
                             |row| row.get::<_, i64>(0),
                         )
                         .optional()?;
                     match found {
-                        Some(created_at) => (created_at, at.clone()),
-                        // Not there: nothing follows it that can be named.
+                        Some(created_at) => (created_at, from.clone()),
+                        // Not there: nothing at or after it can be named.
                         None => return Ok((0, 0)),
                     }
                 }
             };
             let messages: i64 = connection.query_row(
                 "SELECT count(*) FROM message WHERE session_id = ?1
-                   AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))",
+                   AND (created_at > ?2 OR (created_at = ?2 AND id >= ?3))",
                 rusqlite::params![session_id, created_at, id],
                 |row| row.get(0),
             )?;
             let parts: i64 = connection.query_row(
                 "SELECT count(*) FROM part WHERE session_id = ?1 AND message_id IN (
                      SELECT id FROM message WHERE session_id = ?2
-                       AND (created_at > ?3 OR (created_at = ?3 AND id > ?4))
+                       AND (created_at > ?3 OR (created_at = ?3 AND id >= ?4))
                  )",
                 rusqlite::params![session_id, session_id, created_at, id],
                 |row| row.get(0),

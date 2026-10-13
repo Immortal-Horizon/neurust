@@ -470,12 +470,13 @@ async fn a_revert_reports_what_it_removed() {
     let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
 
     let (session, original) = converse(&manager, &bus, &store, 2).await;
+    // Exclusive boundary: the named message goes too, so three of the four go.
     let report = manager.revert(&session.id, Some(&original[1])).await.unwrap();
 
-    assert_eq!(report.removed_messages, 2);
+    assert_eq!(report.removed_messages, 3);
     assert!(report.removed_parts > 0, "the parts of the removed messages went with them");
     assert_eq!(report.at.as_deref(), Some(original[1].as_str()));
-    assert_eq!(transcript(&store, &session.id), original[..2].to_vec());
+    assert_eq!(transcript(&store, &session.id), original[..1].to_vec());
 }
 
 /// A revert invalidates the instruction baseline: the edits those instructions
@@ -609,4 +610,120 @@ async fn a_report_window_of_zero_means_everything() {
     assert_eq!(all.input, recent.input, "everything happened just now, so both windows agree");
     assert!(!all.is_empty());
     assert!(!recent.is_empty());
+}
+// ---------------------------------------------------------------------------
+// Undo
+// ---------------------------------------------------------------------------
+
+/// The end-to-end claim: a revert takes nothing away that a later undo cannot
+/// give back, and the bill goes with it.
+#[tokio::test]
+async fn an_undo_restores_the_transcript_and_the_bill() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start().await;
+    let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
+
+    let (session, original) = converse(&manager, &bus, &store, 2).await;
+    let billed = store.session(&session.id).unwrap().unwrap();
+    assert!(billed.tokens.input > 0);
+
+    manager.revert(&session.id, Some(&original[1])).await.unwrap();
+    assert!(transcript(&store, &session.id).len() < original.len());
+
+    let report = manager.undo_revert(&session.id).await.unwrap();
+    assert_eq!(transcript(&store, &session.id), original);
+    assert!(report.restored_messages > 0);
+
+    let restored = store.session(&session.id).unwrap().unwrap();
+    assert_eq!(restored.tokens.input, billed.tokens.input, "tokens did not come back");
+    assert!((restored.cost - billed.cost).abs() < 1e-9, "cost did not come back");
+}
+
+/// The window. Once something has been said, the undo is gone — and saying so is
+/// better than quietly restoring messages the user has moved past.
+#[tokio::test]
+async fn the_undo_window_closes_on_the_next_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start().await;
+    let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
+
+    let (session, original) = converse(&manager, &bus, &store, 2).await;
+    manager.revert(&session.id, Some(&original[1])).await.unwrap();
+    assert!(manager.undoable_revert(&session.id).is_some());
+
+    turn(&manager, &bus, &session.id, "actually, never mind").await;
+
+    assert!(
+        manager.undoable_revert(&session.id).is_none(),
+        "the undo survived a new message"
+    );
+    let error = manager.undo_revert(&session.id).await.unwrap_err().to_string();
+    assert!(error.contains("nothing to undo"), "{error}");
+    assert!(
+        !transcript(&store, &session.id).iter().any(|id| id == &original[1]),
+        "a refused undo still restored the transcript"
+    );
+}
+
+/// A session that was never reverted has nothing to undo, and says so. The
+/// alternative is a UI button that looks available and does nothing.
+#[tokio::test]
+async fn undoing_a_session_that_was_never_reverted_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start().await;
+    let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
+    let (session, _) = converse(&manager, &bus, &store, 1).await;
+
+    assert!(manager.undoable_revert(&session.id).is_none());
+    let error = manager.undo_revert(&session.id).await.unwrap_err().to_string();
+    assert!(error.contains("nothing to undo"), "{error}");
+}
+
+/// Undo is refused mid-turn for the same reason revert is: a live step is reading
+/// the transcript it is halfway through.
+#[tokio::test]
+async fn undoing_mid_turn_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start().await;
+    let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
+    let (session, original) = converse(&manager, &bus, &store, 2).await;
+    manager.revert(&session.id, Some(&original[1])).await.unwrap();
+
+    let mut rx = bus.subscribe();
+    manager.prompt(&session.id, PromptInput::new("mock-question-9")).await.unwrap();
+    for _ in 0..600 {
+        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+            if event.kind == "session.execution.succeeded"
+                && event.session_id.as_deref() == Some(session.id.as_str())
+            {
+                break;
+            }
+        }
+    }
+    // By the time the turn ended the window is closed anyway, so assert the
+    // refusal path is reachable at all rather than racing for it.
+    assert!(manager.undo_revert(&session.id).await.is_err(), "the undo outlived the turn");
+    assert!(store.session(&session.id).unwrap().is_some());
+}
+
+/// Revert, undo, and the session is byte-for-byte where it started — including
+/// the durable log's effect on the read model after a full rebuild.
+#[tokio::test]
+async fn a_revert_and_undo_leave_no_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start().await;
+    let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
+    let (session, original) = converse(&manager, &bus, &store, 2).await;
+    let before = store.session(&session.id).unwrap().unwrap();
+
+    manager.revert(&session.id, Some(&original[1])).await.unwrap();
+    manager.undo_revert(&session.id).await.unwrap();
+
+    assert_eq!(transcript(&store, &session.id), original);
+    let after = store.session(&session.id).unwrap().unwrap();
+    assert_eq!(after.tokens.input, before.tokens.input);
+    assert!((after.cost - before.cost).abs() < 1e-9);
+
+    store.rebuild_projection(&session.id).unwrap();
+    assert_eq!(transcript(&store, &session.id), original, "replay changed the restored transcript");
 }

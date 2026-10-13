@@ -318,7 +318,80 @@ impl Store {
             Ok(())
         })
     }
+}
 
+/// A revert that can still be taken back.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct UndoableRevert {
+    /// The message the revert started deleting from. `None` emptied the session.
+    pub from: Option<String>,
+    /// Sequence number of the `session.reverted` event, so undoing it can replay
+    /// the log up to exactly that point.
+    pub seq: i64,
+    /// What the revert reported removing, for the confirmation.
+    pub removed_messages: usize,
+    pub removed_parts: usize,
+}
+
+impl Store {
+    /// The session's most recent revert, if it can still be undone.
+    ///
+    /// Derived from the durable log rather than kept as state, because there are
+    /// three ways a revert stops being undoable and only one of them is an event:
+    /// it can be undone, or a message can arrive. A separate flag would have to
+    /// be cleared from three places and would eventually miss one.
+    ///
+    /// The window closes when anything new is said. Once the user has written
+    /// into the conversation after the revert, restoring the removed messages
+    /// would splice the old exchange onto the front of a new one and read as
+    /// something they said after the fact.
+    pub fn undoable_revert(&self, aggregate_id: &str) -> Result<Option<UndoableRevert>> {
+        let aggregate_id = aggregate_id.to_string();
+        self.exec(move |connection| {
+            let last: Option<(String, i64, String)> = connection
+                .query_row(
+                    "SELECT type, seq, payload FROM event
+                     WHERE aggregate_id = ?1 AND type IN ('session.reverted', 'session.revert.undone')
+                     ORDER BY seq DESC LIMIT 1",
+                    [&aggregate_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+
+            let Some((kind, seq, payload)) = last else { return Ok(None) };
+            // The last thing that happened was an undo, so there is nothing
+            // outstanding to undo.
+            if kind == "session.revert.undone" {
+                return Ok(None);
+            }
+
+            let since: i64 = connection.query_row(
+                "SELECT count(*) FROM event WHERE aggregate_id = ?1 AND type = 'message.updated' AND seq > ?2",
+                rusqlite::params![aggregate_id, seq],
+                |row| row.get(0),
+            )?;
+            if since > 0 {
+                return Ok(None);
+            }
+
+            let value: serde_json::Value = serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
+            Ok(Some(UndoableRevert {
+                from: value.get("at").and_then(serde_json::Value::as_str).map(str::to_string),
+                seq,
+                removed_messages: value
+                    .get("removedMessages")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default() as usize,
+                removed_parts: value
+                    .get("removedParts")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default() as usize,
+            }))
+        })
+    }
+}
+
+impl Store {
     /// Find existing instruction blob id by session/key/hash.
     pub fn get_instruction_blob_id(&self, session_id: &str, source_key: &str, content_hash: &str) -> Result<Option<String>> {
         let session_id = session_id.to_string();
@@ -335,5 +408,4 @@ impl Store {
                 .map_err(Into::into)
         })
     }
-
-    }
+}

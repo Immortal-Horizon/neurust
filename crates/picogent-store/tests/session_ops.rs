@@ -152,11 +152,14 @@ fn title(store: &Store) -> Option<String> {
     store.session("ses_1").unwrap().unwrap().title
 }
 
-/// Reverting to a message keeps that message and drops everything after it.
-/// "Revert to here" that also deletes the thing you pointed at is the single
-/// most infuriating off-by-one a chat interface can have.
+/// The named message goes too.
+///
+/// "Revert to here" reads as *keep everything up to here*, and the inclusive
+/// boundary that follows from that reading is what this used to do. It is wrong
+/// for this action: you point at a message because you want it gone, and a row
+/// that survives the action you took it in is a row you cannot trust.
 #[test]
-fn a_revert_keeps_the_boundary_message_and_drops_the_rest() {
+fn a_revert_deletes_the_named_message_and_everything_after_it() {
     let store = store();
     for index in 0..3 {
         publish_turn(&store, index, "what now", "an answer", 10, 0.5);
@@ -172,10 +175,10 @@ fn a_revert_keeps_the_boundary_message_and_drops_the_rest() {
         )
         .unwrap();
 
-    assert_eq!(message_ids(&store), vec!["msg_u0", "msg_a0", "msg_u1"]);
+    assert_eq!(message_ids(&store), vec!["msg_u0", "msg_a0"]);
     // Parts go with their message: a tool result whose message is gone is a
     // dangling detail that still renders.
-    let parts = store.parts("msg_u2");
+    let parts = store.parts("msg_u1");
     assert!(parts.unwrap().is_empty(), "the removed message's parts survived");
 }
 
@@ -201,8 +204,7 @@ fn a_revert_recomputes_the_bill() {
         .unwrap();
 
     let after = store.session("ses_1").unwrap().unwrap();
-    // Turn 1's answer is gone; turn 2's user message survives but was never
-    // answered, so only turn 1 is billed.
+    // Two whole turns are gone, so only the first is billed.
     assert_eq!(after.tokens.input, 10, "the removed step is still being billed for");
     assert!((after.cost - 0.5).abs() < 1e-9, "cost did not follow the transcript");
 
@@ -244,7 +246,7 @@ fn a_revert_survives_a_projection_rebuild() {
     for index in 0..3 {
         publish_turn(&store, index, "what now", "an answer", 10, 0.5);
     }
-    // Back to the second answer: two answered turns survive, one is gone.
+    // Everything from the second answer onward goes, leaving one turn.
     store
         .append_event_and_project(
             "ses_1",
@@ -257,8 +259,15 @@ fn a_revert_survives_a_projection_rebuild() {
 
     store.rebuild_projection("ses_1").unwrap();
     assert_eq!(message_ids(&store), live, "replay produced a different transcript");
-    assert_eq!(live.len(), 4);
-    assert_eq!(store.session("ses_1").unwrap().unwrap().tokens.input, 20);
+    // The boundary is `msg_a1`, so `msg_u1` — which comes *before* it —
+    // survives. Reverting to an assistant message leaves the user's question
+    // that prompted it in place, which is the point of aiming there.
+    assert_eq!(live, vec!["msg_u0", "msg_a0", "msg_u1"]);
+    // Ten, not twenty. The replay adds both steps' usage back and then the revert
+    // recomputes from what survives, so the total is a function of the transcript
+    // rather than of how the numbers got there. That is why the live and rebuilt
+    // figures agree even though the rebuild walked a different path.
+    assert_eq!(store.session("ses_1").unwrap().unwrap().tokens.input, 10);
 }
 
 /// A revert to a message that is not there must not be read as "revert to
@@ -323,7 +332,9 @@ fn a_revert_uses_a_total_order() {
             picogent_store::project::project,
         )
         .unwrap();
-    assert_eq!(message_ids(&store), vec!["msg_a"]);
+    // `msg_a` is removed *as well as* everything after it. An off-by-one that
+    // keeps it would leave the exact message the user pointed at on screen.
+    assert!(message_ids(&store).is_empty(), "{:?}", message_ids(&store));
 }
 
 /// A rename is a fact, so it is a logged event — and the read model follows.

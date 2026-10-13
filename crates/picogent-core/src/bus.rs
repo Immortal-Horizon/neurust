@@ -39,6 +39,7 @@ pub mod kind {
     pub const SESSION_DELETED: &str = "session.deleted";
     pub const SESSION_FORKED: &str = "session.forked";
     pub const SESSION_REVERTED: &str = "session.reverted";
+    pub const SESSION_REVERT_UNDONE: &str = "session.revert.undone";
     pub const SESSION_EXECUTION_STARTED: &str = "session.execution.started";
     pub const SESSION_EXECUTION_RECOVERED: &str = "session.execution.recovered";
     pub const SESSION_EXECUTION_SUCCEEDED: &str = "session.execution.succeeded";
@@ -282,7 +283,7 @@ mod tests {
     fn the_two_event_sets_are_disjoint() {
         let all = [
             kind::SESSION_CREATED, kind::SESSION_UPDATED, kind::SESSION_DELETED,
-            kind::SESSION_FORKED, kind::SESSION_REVERTED,
+            kind::SESSION_FORKED, kind::SESSION_REVERTED, kind::SESSION_REVERT_UNDONE,
             kind::SESSION_EXECUTION_STARTED, kind::SESSION_EXECUTION_SUCCEEDED,
             kind::SESSION_EXECUTION_FAILED, kind::SESSION_EXECUTION_INTERRUPTED,
             kind::MESSAGE_UPDATED, kind::MESSAGE_PART_UPDATED,

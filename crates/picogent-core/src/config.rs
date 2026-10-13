@@ -396,6 +396,14 @@ pub struct WebSearchConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<WebSearchSelection>,
     pub providers: HashMap<String, crate::search::searxng::Config>,
+    /// Allow a provider that leaves the machine without asking first.
+    ///
+    /// Only meaningful for hosted providers. A self-hosted SearXNG answers on
+    /// the user's own network and is never asked about; a hosted one is somebody
+    /// else's server on the user's credit card, so the first query is put to the
+    /// user as a question. Set this for somebody who has decided, or for a front
+    /// end that cannot ask at all.
+    pub consent: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

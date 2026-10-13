@@ -378,8 +378,16 @@ pub fn transport_for(
     default_timeout: Duration,
 ) -> Result<BoxFuture<'static, Result<Box<dyn Transport>, String>>, String> {
     if let Some(url) = &config.server_url {
-        let headers = config.headers.clone();
         let url = url.clone();
+        // Header values carry credentials, so this is the one place a `${VAR}`
+        // reference is worth expanding — and where sending a literal
+        // `$EXA_API_KEY` would produce a request that looks authenticated and
+        // is not. Only headers, only here; config elsewhere is left alone so a
+        // prompt or a shell snippet keeps its dollar signs.
+        let headers = crate::credential::build_headers(&config.headers, |name| {
+            std::env::var(name).ok()
+        })
+        .map_err(|unresolved| unresolved.to_string())?;
         return Ok(Box::pin(async move {
             Ok(Box::new(HttpTransport::new(url, headers, default_timeout)) as Box<dyn Transport>)
         }));
@@ -519,6 +527,39 @@ mod tests {
         let config = McpServerConfig {
             server_url: Some("http://example.invalid/mcp".into()),
             command: Some(vec!["should-not-run".into()]),
+            ..Default::default()
+        };
+        assert!(transport_for(&config, Duration::from_secs(1)).is_ok());
+    }
+
+    /// The reason this exists. Without expansion, a hosted search server means
+    /// an API key in a plaintext config file; with the reference sent literally,
+    /// it means a request that looks authenticated and is not.
+    #[test]
+    fn an_unset_credential_variable_stops_the_server_starting() {
+        let config = McpServerConfig {
+            server_url: Some("http://mcp.exa.invalid/mcp".into()),
+            headers: HashMap::from([("Authorization".into(), "Bearer ${PICO_TEST_NOT_SET}".into())]),
+            ..Default::default()
+        };
+        let failure = match transport_for(&config, Duration::from_secs(1)) {
+            Ok(_) => panic!("an unset variable sent `Bearer ` and called it a credential"),
+            Err(failure) => failure,
+        };
+        assert!(failure.contains("Authorization"), "{failure}");
+        assert!(failure.contains("PICO_TEST_NOT_SET"), "{failure}");
+    }
+
+    /// A header with no reference is passed through exactly. A config file is
+    /// not a shell, and a literal `$` in a value is more likely to be meant.
+    #[test]
+    fn a_literal_header_is_sent_as_written() {
+        let config = McpServerConfig {
+            server_url: Some("http://example.invalid/mcp".into()),
+            headers: HashMap::from([
+                ("Authorization".into(), "Bearer tvly-realliteral".into()),
+                ("X-Cost".into(), "a$b".into()),
+            ]),
             ..Default::default()
         };
         assert!(transport_for(&config, Duration::from_secs(1)).is_ok());

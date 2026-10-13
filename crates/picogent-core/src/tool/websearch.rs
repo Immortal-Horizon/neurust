@@ -27,10 +27,31 @@ use serde_json::{json, Value};
 
 use super::{object_schema, Tool, ToolContext, ToolOutput};
 use crate::error::{Error, Result};
+use crate::interaction::{Asked, Choice, Outcome, Prompt};
+use crate::search::consent::{Answer, Consent, ConsentGate};
 use crate::search::{Failure, Query, Registry};
 
 pub struct WebSearchTool {
     pub registry: Arc<Registry>,
+    /// Where "may I send this to somebody?" is answered.
+    ///
+    /// `None` in tests and anywhere else with nowhere to remember a decision,
+    /// which degrades to never asking rather than to always asking: a registry
+    /// built outside a turn has no user attached, and a dialog to nobody is a
+    /// turn that hangs.
+    pub consent: Option<Arc<ConsentGate>>,
+}
+
+impl WebSearchTool {
+    pub fn new(registry: Registry) -> Self {
+        WebSearchTool { registry: Arc::new(registry), consent: None }
+    }
+
+    /// The shape a real process uses: search, and somebody to ask about sending
+    /// it off the machine.
+    pub fn with_consent(registry: Registry, gate: Arc<ConsentGate>) -> Self {
+        WebSearchTool { registry: Arc::new(registry), consent: Some(gate) }
+    }
 }
 
 impl Tool for WebSearchTool {
@@ -69,15 +90,29 @@ impl Tool for WebSearchTool {
             .unwrap_or_default()
     }
 
-    fn execute<'a>(&'a self, _ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+    fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             let query = super::required_param("websearch", &input, "query")?.trim().to_string();
             if query.is_empty() {
                 return Err(Error::tool("websearch", "the query is empty; there is nothing to search for"));
             }
+
+            // Asked before the query, not after. A provider that sends the query
+            // to somebody else on the user's credit should not find out whether
+            // that is acceptable by looking at a bill.
+            let provider = self
+                .registry
+                .resolve()
+                .map_err(|failure| Error::tool("websearch", failure.explain()))?;
+            if provider.reaches_the_internet()
+                && let Some(paused) = self.check_consent(ctx, provider.id()).await?
+            {
+                return Ok(paused);
+            }
+
             // Config is a ceiling, not a target. A model that says "give me 2"
             // means it, and asking for more than the config allows is clamped
-            // rather than refused — the query is the useful part of the call.
+            // rather than refused - the query is the useful part of the call.
             let ceiling = self.registry.max_results();
             let wanted = input
                 .get("count")
@@ -97,6 +132,9 @@ impl Tool for WebSearchTool {
                 attachments: Vec::new(),
                 metadata: json!({
                     "query": query,
+                    // Which index answered. Two runs of the same question are
+                    // comparable or visibly not.
+                    "provider": results.provider,
                     "results": results.hits.len(),
                     "failedEngines": results.failed_engines,
                     "partial": !results.failed_engines.is_empty(),
@@ -106,8 +144,183 @@ impl Tool for WebSearchTool {
     }
 }
 
-/// The model's view of a search.
+impl WebSearchTool {
+    /// Asks, if this has not been decided, and waits for the answer.
+    ///
+    /// Blocking is the point. A consent dialog that the search can race ahead of
+    /// is a dialog that arrives after the bill does.
+    ///
+    /// `Ok(None)` means go ahead. `Ok(Some(_))` means the call is finished and
+    /// nothing was searched: the user has already been asked this turn and there
+    /// is no second answer to wait for. `Err` means the answer settled it.
+    async fn check_consent(
+        &self,
+        ctx: &ToolContext,
+        provider: &str,
+    ) -> Result<Option<ToolOutput>> {
+        let Some(gate) = self.consent.as_ref() else { return Ok(None) };
+        match gate.state(provider) {
+            Consent::Granted => return Ok(None),
+            Consent::Denied => {
+                return Err(Error::tool(
+                    "websearch",
+                    format!(
+                        "Web search through {provider} was turned off and nothing was searched. \
+                         Tell the user; do not try another provider, they have already answered."
+                    ),
+                ));
+            }
+            Consent::Unknown => {}
+        }
+
+        let Some(interaction) = ctx.interaction.as_ref() else {
+            return Ok(Self::nobody_to_ask(provider));
+        };
+        // `Interaction::ask` already refuses to wait when nobody can answer, but
+        // it would report that as a generic unanswered question. This names the
+        // setting that changes it, which is what someone reading a headless
+        // failure actually needs.
+        if !interaction.is_answerable() {
+            gate.clear_asked(provider);
+            return Ok(Self::nobody_to_ask(provider));
+        }
+
+        // Asked this process and never answered: another call is holding the
+        // question open, and a second form on top of it has nowhere to go.
+        if gate.has_asked(provider) {
+            return Ok(Some(ToolOutput {
+                text: format!(
+                    "Another part of this turn is already waiting for permission to use {provider}. \
+                     Nothing has been searched; call again once that answer is in."
+                ),
+                attachments: Vec::new(),
+                metadata: json!({ "consentPending": true, "provider": provider }),
+            }));
+        }
+        gate.mark_asked_now(provider);
+
+        let asked = Asked {
+            id: crate::id::question(),
+            session_id: ctx.session_id.clone(),
+            call_id: ctx.call_id.clone(),
+            message_id: ctx.message_id.clone(),
+            questions: vec![Prompt {
+                question: format!(
+                    "Web search will send your query to {provider}, a third party, on your account \
+                     and possibly at your cost. Allow it?"
+                ),
+                header: Some("web search".into()),
+                options: vec![
+                    Choice { label: "Yes, always".into(), description: Some("do not ask again".into()) },
+                    Choice { label: "Yes, this time".into(), description: None },
+                    Choice { label: "No".into(), description: Some("nothing will be searched".into()) },
+                ],
+                multiple: false,
+            }],
+            metadata: Some(json!({ "consent": true, "provider": provider })),
+        };
+
+        match decide(interaction.ask(asked, ctx.interrupt.clone()).await) {
+            Decision::Granted { remember } => {
+                // A failed durable write still records the answer for this
+                // process. Forgetting a "yes" costs one question; losing it
+                // costs a search the user agreed to.
+                let _ = gate.record(provider, Answer { granted: true, remember });
+                Ok(None)
+            }
+            Decision::Refused => {
+                // A failed durable write still holds for this process. Asking once more
+                // next session is cheaper than losing the answer entirely.
+                let _ = gate.record(provider, Answer::once(false));
+                Err(Error::tool(
+                    "websearch",
+                    "They said no, so nothing was searched. Say so and stop; do not try another \
+                     provider, because they have already answered about this one.",
+                ))
+            }
+            Decision::Dismissed => {
+                // Not a refusal, and not consent either. The ask is taken back
+                // so a later turn can put it in plain text rather than
+                // re-opening a form that was closed once already.
+                gate.clear_asked(provider);
+                Err(Error::tool(
+                    "websearch",
+                    "They closed the permission question without answering, so nothing was \
+                     searched. That is not a no. Offer the search again in plain text instead of \
+                     putting up another form.",
+                ))
+            }
+            Decision::Unavailable { reason } => {
+                gate.clear_asked(provider);
+                Err(Error::tool(
+                    "websearch",
+                    format!(
+                        "Nothing was searched, because the permission question was never answered: \
+                         {reason}. Set `websearch.consent = true` in the config to allow web search \
+                         without asking."
+                    ),
+                ))
+            }
+        }
+    }
+
+    /// What to say when there is nobody to ask. Named rather than refused,
+    /// because the model has to explain the stop to somebody.
+    fn nobody_to_ask(provider: &str) -> Option<ToolOutput> {
+        Some(ToolOutput {
+            text: format!(
+                "Web search would send the query to {provider}, outside this machine, and this \
+                 front end cannot ask permission, so nothing was searched. Set \
+                 `websearch.consent = true` in the config, or run a front end that can ask, to \
+                 allow it."
+            ),
+            attachments: Vec::new(),
+            metadata: json!({ "consentUnasked": true, "provider": provider }),
+        })
+    }
+}
+
+/// What an answer to the permission question meant.
+enum Decision {
+    /// Go ahead. `remember` is whether they asked not to be asked again.
+    Granted { remember: bool },
+    Refused,
+    /// Closed without answering. Not a refusal — see `interaction`.
+    Dismissed,
+    Unavailable { reason: String },
+}
+
+/// Reads the answer.
 ///
+/// The options are advisory, so a user who types their own answer is obeyed
+/// rather than told they picked from the wrong list. "always" is the difference
+/// between writing a row to the store and not, and guessing it the wrong way
+/// means either a dialog every session or one they cannot take back.
+fn decide(outcome: Outcome) -> Decision {
+    match outcome {
+        Outcome::Answered(answers) => {
+            let said = answers.join(" ");
+            let lowered = said.trim().to_lowercase();
+            // "no", "no thanks", "not right now". Anything else is read as a yes:
+            // the options are advisory, so a user who wrote their own answer has
+            // answered, and treating an unrecognised answer as a refusal would
+            // silently stop a search they allowed.
+            if lowered.is_empty() || lowered.starts_with("no") {
+                return Decision::Refused;
+            }
+            Decision::Granted { remember: lowered.contains("always") }
+        }
+        Outcome::Cancelled => Decision::Dismissed,
+        Outcome::Unanswered { reason } => Decision::Unavailable { reason },
+        Outcome::Interrupted => Decision::Unavailable {
+            reason: "the turn was stopped while the question was up".to_string(),
+        },
+    }
+}
+
+
+/// An empty result and a partial one are formatted differently on purpose: the
+/// first means "look elsewhere", the second means "this may be incomplete".
 /// An empty result and a partial one are formatted differently on purpose: the
 /// first means "look elsewhere", the second means "this may be incomplete".
 fn render(query: &str, results: &crate::search::Results) -> String {
@@ -185,6 +398,7 @@ mod tests {
     #[test]
     fn results_are_links_the_model_can_follow() {
         let results = Results {
+            provider: "searxng".into(),
             hits: vec![hit("https://a.example/1", "One"), hit("https://b.example/2", "Two")],
             failed_engines: vec![],
         };
@@ -198,6 +412,7 @@ mod tests {
     #[test]
     fn an_untitled_result_still_shows_its_url() {
         let results = Results {
+            provider: "searxng".into(),
             hits: vec![Hit {
                 url: "https://a.example/1".into(),
                 title: None,
@@ -214,6 +429,7 @@ mod tests {
     #[test]
     fn a_partial_search_leads_with_its_results() {
         let results = Results {
+            provider: "searxng".into(),
             hits: vec![hit("https://a.example/1", "One")],
             failed_engines: vec!["google".into()],
         };

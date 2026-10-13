@@ -7,6 +7,7 @@ pub mod base64_lite;
 pub mod bus;
 pub mod catalog;
 pub mod config;
+pub mod credential;
 pub mod error;
 pub mod id;
 pub mod instructions;

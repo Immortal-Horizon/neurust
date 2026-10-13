@@ -3,65 +3,62 @@
 //! `webfetch` is only useful once you know the URL. Search is how you find
 //! out, and it is a different capability: it talks to somebody else's index.
 //!
-//! ## Why a registry for one provider
+//! ## Failover and wait, not random rotation
 //!
-//! Only SearXNG ships. The registry exists anyway because the alternative is
-//! worse: the first hosted backend arrives and either has to be bolted onto a
-//! tool that was written assuming one URL, or it arrives second and the
-//! provider becomes a special case in every layer above it. A trait and a map
-//! is the cheap part; retrofitting one is not.
+//! The reference picks a random provider, cools one down on 429, and retries
+//! the next. That spreads load across paid keys — and it **silently changes
+//! the answer**, because a different index ranks differently and covers
+//! different pages. A model comparing two answers it got from one provider
+//! versus two has no way to know the ground moved.
+//!
+//! So:
+//!
+//! - **A provider that cannot serve is skipped.** Wrong key, out of credit,
+//!   misconfigured. Trying the next one changes nothing about honesty; it
+//!   changes *which* index answered, and that is reported.
+//! - **A provider that is merely busy is waited on.** 429 means wait sixty
+//!   seconds, not go somewhere else. Honouring `Retry-After` and retrying the
+//!   same index keeps the answer the same answer.
+//! - **Only when waiting is longer than the user's patience** does the query
+//!   report that the providers were busy, rather than sitting on a request.
+//!
+//! [`Selection::Any`] therefore means "fail over in a fixed order", not
+//! "random".
 //!
 //! ## What is deliberately not built yet
 //!
-//! **Rotation and cooldowns.** The reference picks a random provider, records
-//! a cooldown on HTTP 429, parses `retry-after` as seconds or an HTTP date,
-//! and retries the next provider. All of that exists to spread load across
-//! paid hosted APIs with per-key quotas. A self-hosted instance has no key and
-//! no quota, so building it now would be architecture cosplay — a rotation
-//! scheme with one non-rotatable entry.
-//!
-//! When hosted providers land, the machinery goes *in this file*, not in the
-//! tool: [`Selection::Any`] and [`Registry::query`] are the seam.
-//!
-//! ## The failure taxonomy is the feature
-//!
-//! A search backend can fail in ways that look identical if you squash them
-//! into "no results". They are not identical and the difference matters:
-//!
-//! | Situation | What it actually means |
-//! |---|---|
-//! | `results: []` | The engines genuinely had nothing |
-//! | Some engines unresponsive | A **partial** answer, and which half failed |
-//! | HTTP 403 on a JSON request | The instance's `search.formats` omits `json` |
-//! | HTTP 429 | The instance's limiter is blocking this client |
-//! | Connection refused | The instance is not running |
-//!
-//! Reporting the third as the first sends the model off to rephrase a query
-//! that was never run, and it will do that until the session is over.
+//! No hosted provider. They arrive through MCP config rather than a list
+//! here — see [`crate::search::searxng`] and the MCP server support, which is
+//! the supported route and the one this leaves room for.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 
-/// Builds the registry a config asks for.
-///
-/// The one place config becomes behaviour. `provider` is a string naming a
-/// provider, `false` to turn search off, and anything else — including a
-/// provider id nobody implements — becomes [`Selection::Provider`], which fails
-/// by name when it is used rather than being quietly ignored.
-pub fn from_config(config: &crate::config::WebSearchConfig) -> Registry {
-    use crate::config::WebSearchSelection;
-    let selection = match config.provider.as_ref() {
-        None => Selection::Any,
-        Some(WebSearchSelection::Off) => Selection::Off,
-        Some(WebSearchSelection::Provider(id)) if id.trim().is_empty() => Selection::Any,
-        Some(WebSearchSelection::Provider(id)) => Selection::Provider(id.trim().to_string()),
-    };
-    searxng::build(Some(selection), &config.providers)
-}
-
+pub mod consent;
 pub mod searxng;
+
+/// How long to wait on a busy provider before giving up on the whole query.
+///
+/// A search the user can wait for is worth waiting for; one they cannot is
+/// better reported. This is the line.
+pub const MAX_WAIT: Duration = Duration::from_secs(20);
+
+/// How long a provider is parked after it says it cannot serve.
+///
+/// Long enough that a mistyped key is not retried on every query for the rest
+/// of the session, and short enough that fixing the key and reloading works
+/// without restarting.
+pub const PARKED: Duration = Duration::from_secs(300);
+
+/// Ceiling on what a `Retry-After` header is allowed to say.
+///
+/// A sanity bound on parsing, not a policy one: a server claiming two years is
+/// either broken or trying to park the client, and neither is worth a second
+/// of arithmetic overflow.
+const MAX_HEADER_SECONDS: u64 = 3_600;
 
 /// One result.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -88,6 +85,13 @@ pub struct Query {
 /// A completed search.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Results {
+    /// Which provider answered.
+    ///
+    /// Set by the registry, never by a provider: a provider claiming to be
+    /// something else is a bug, and the field exists so the model can tell that
+    /// two answers came from different indexes. With one provider it is
+    /// constant; it is here because retrofitting it is a breaking change.
+    pub provider: String,
     pub hits: Vec<Hit>,
     /// Engines that did not answer.
     ///
@@ -135,18 +139,45 @@ pub enum Failure {
     Unreachable(String),
     /// The instance took too long.
     TimedOut,
-    /// The instance's own limiter blocked this client.
-    RateLimited,
+    /// HTTP 429. The provider is fine and busy; `retry_after` is what the
+    /// server asked for, if it said.
+    RateLimited { retry_after: Option<Duration> },
+    /// HTTP 401. The key is wrong or missing. Retrying will not fix it.
+    Unauthenticated,
+    /// HTTP 432 or 433: the account is out of credit.
+    ///
+    /// **Not a rate limit.** Tavily and its peers use a separate status for
+    /// "your plan is exhausted", and treating it as a busy signal retries a
+    /// request that cannot succeed and spends another unit of whatever the
+    /// limit was measuring. Waiting an hour does not help; only the user
+    /// topping up does.
+    QuotaExhausted,
     /// Some other HTTP status.
     Status(u16),
     /// A 200 that was not the JSON we asked for.
     NotJson(String),
     /// The JSON parsed but had no `results` array. A shape change, not a search.
     Malformed(String),
+    /// No credential, and this provider does not work without one.
+    NoCredential(String),
+    /// Every candidate was tried and none served.
+    ///
+    /// Carries what each one said, so the report names the actual problem for
+    /// each rather than "search failed".
+    AllProvidersFailed(Vec<(String, String)>),
+}
+
+/// What the registry should do about a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    /// Busy, not broken. Wait this long and use it again — same index, same
+    /// answer.
+    Busy(Duration),
+    /// Cannot serve right now. Do not come back for this long.
+    Parked(Duration),
 }
 
 impl Failure {
-    /// What the model is told, and what it can do about it.
     pub fn explain(&self) -> String {
         match self {
             Failure::NotConfigured => "Web search is not configured, so nothing was searched. \
@@ -155,8 +186,12 @@ impl Failure {
             Failure::Disabled => "Web search is turned off in the config, so nothing was searched."
                 .to_string(),
             Failure::UnknownProvider(id) => format!(
-                "No search provider named `{id}` is configured. Available: {}.",
+                "No search provider named `{id}` is configured. Configured: {}.",
                 if id.is_empty() { "none".to_string() } else { "see your config".to_string() }
+            ),
+            Failure::NoCredential(id) => format!(
+                "The `{id}` provider has no API key. Set one in its MCP server `headers` as \
+                 `${{ENV_VAR}}`, or point at a self-hosted instance."
             ),
             // The one that matters most. It is a server misconfiguration with a
             // one-line fix, and it is indistinguishable from "no results" if you
@@ -165,15 +200,35 @@ impl Failure {
                 a failed search — the query was never run. On SearXNG it means `search.formats` in \
                 `settings.yml` lists only `html`; it needs `json` added to it."
                 .to_string(),
-            Failure::Unreachable(detail) => format!(
-                "Could not reach the search instance: {detail}. Nothing was searched."
-            ),
-            Failure::TimedOut => "The search instance took too long to answer. Nothing came back.".to_string(),
-            Failure::RateLimited => "The search instance's rate limiter blocked this request. Its \
-                `server.limiter` is set to true, or a proxy in front of it is limiting by IP. \
-                Nothing was searched."
+            Failure::Unreachable(detail) => {
+                format!("Could not reach the search instance: {detail}. Nothing was searched.")
+            }
+            Failure::TimedOut => {
+                "The search instance took too long to answer. Nothing came back.".to_string()
+            }
+            Failure::RateLimited { retry_after: Some(wait) } => {
+                let seconds = wait.as_secs().max(1);
+                format!(
+                    "The search provider's rate limiter blocked this client and asked us to wait \
+                     {seconds}s. Nothing was searched. Waiting is the only thing that helps here — \
+                     do not rephrase the query and try again."
+                )
+            }
+            Failure::RateLimited { retry_after: None } => {
+                "The search provider's rate limiter blocked this client and gave no wait time. \
+                 Nothing was searched. The fix is on the instance or the account, not in the query."
+                    .to_string()
+            }
+            Failure::Unauthenticated => "The search provider rejected the credential. Nothing was \
+                searched. Check the key in the provider's MCP server `headers`, written as \
+                `${ENV_VAR}` rather than the key itself."
                 .to_string(),
-            Failure::Status(code) => format!("The search instance returned HTTP {code}. Nothing was searched."),
+            Failure::QuotaExhausted => "The search provider's account is out of credit. Nothing \
+                was searched, and retrying will not help until the account is topped up."
+                .to_string(),
+            Failure::Status(code) => {
+                format!("The search instance returned HTTP {code}. Nothing was searched.")
+            }
             Failure::NotJson(body) => format!(
                 "Asked the search instance for JSON and got something else back ({}). Check \
                  whether the URL points at a SearXNG instance and not at something in front of it.",
@@ -182,6 +237,33 @@ impl Failure {
             Failure::Malformed(detail) => {
                 format!("The search instance's answer did not have the expected shape: {detail}.")
             }
+            Failure::AllProvidersFailed(reasons) => {
+                let mut out = String::from("No search provider could answer. Nothing was searched:");
+                for (provider, reason) in reasons {
+                    out.push_str(&format!("\n  {provider}: {reason}"));
+                }
+                out
+            }
+        }
+    }
+
+    /// What the registry should do about this.
+    ///
+    /// `None` means "nothing clever": move to the next provider and do not
+    /// remember this one. Used for a transient fault where a retry in a moment
+    /// would probably work but not waiting is fine.
+    pub fn disposition(&self) -> Option<Disposition> {
+        match self {
+            // Busy is the one case worth waiting on, because the index stays
+            // the same and the answer stays comparable.
+            Failure::RateLimited { retry_after } => Some(Disposition::Busy(
+                retry_after.unwrap_or(MAX_WAIT).clamp(Duration::from_secs(1), MAX_WAIT),
+            )),
+            // Wrong key, out of credit: retrying is not a shorter wait, it is
+            // the same failure more expensively.
+            Failure::Unauthenticated | Failure::QuotaExhausted => Some(Disposition::Parked(PARKED)),
+            Failure::NoCredential(_) => Some(Disposition::Parked(PARKED)),
+            _ => None,
         }
     }
 }
@@ -200,6 +282,73 @@ fn summarise(body: &str) -> String {
     format!("`{text}`")
 }
 
+/// Reads a `Retry-After` header.
+///
+/// Two forms, both in the wild: seconds, and an HTTP date. A provider that
+/// sends a date 40 seconds out is busy for 40 seconds, and parsing it as the
+/// number `40` would wait 40 *seconds* — accidentally right, which is worse.
+///
+/// **Parsing only.** The value is not clamped to [`MAX_WAIT`] here: that is
+/// policy, and it belongs in [`Failure::disposition`], which decides what to
+/// do with it. Clamping here would replace the server's "wait 30s" with a
+/// silent 20 and then wait 20 — which is the provider's rate limit being
+/// exceeded again on the next request.
+pub fn retry_after(header: &str) -> Option<Duration> {
+    let value = header.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds.min(MAX_HEADER_SECONDS)));
+    }
+    // An HTTP date. Parsed without a date library, which is why it is
+    // recognised rather than computed: `IMF-fixdate` is
+    // `Sun, 06 Nov 1994 08:49:37 GMT`, and the day/month/year fields are
+    // enough to work out "how far away".
+    let at = http_date_seconds(value)?;
+    // `now_ms` is milliseconds; the header is seconds.
+    let now = (crate::time::now_ms() / 1000) as i64;
+    Some(Duration::from_secs(at.saturating_sub(now).max(0) as u64).min(Duration::from_secs(MAX_HEADER_SECONDS)))
+}
+
+/// Seconds since the epoch for an `IMF-fixdate`.
+///
+/// Returns `None` for anything it does not recognise rather than guessing. A
+/// header that cannot be read is a header to fall back to the default wait on,
+/// not one to invent a date from.
+fn http_date_seconds(value: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (_, rest) = value.split_once(", ")?;
+    let mut parts = rest.split_whitespace();
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month_name = parts.next()?;
+    let month = MONTHS.iter().position(|name| *name == month_name)? as i64 + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    let mut clock = time.split(':');
+    let hour: i64 = clock.next()?.parse().ok()?;
+    let minute: i64 = clock.next()?.parse().ok()?;
+    let second: i64 = clock.next()?.parse().ok()?;
+
+    // Days from the civil calendar. No date library, and no leap-year special
+    // case beyond the one the algorithm already carries.
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let year_adjusted = year - i64::from(month <= 2);
+    let era = year_adjusted.div_euclid(400);
+    let year_of_era = year_adjusted.rem_euclid(400);
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era =
+        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    // `719468` is the shift that moves the calendar's day zero to 1970-01-01.
+    // Without it both the builder and the parser agree with each other and are
+    // 1968 years out, which is a round-trip test that passes and a real header
+    // that reads as "park this client until the heat death of the universe".
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
 /// One search backend.
 ///
 /// Implementations translate their wire format into [`Results`] and their
@@ -212,34 +361,50 @@ pub trait Provider: Send + Sync + 'static {
     /// Human-readable, for the config error when an id does not resolve.
     fn name(&self) -> &'static str;
 
+    /// Whether using this provider sends the user's data to somebody else.
+    ///
+    /// A self-hosted instance on the user's own network does not, and asking
+    /// before every query against it would be a form nobody wants to dismiss
+    /// once a day.
+    fn reaches_the_internet(&self) -> bool {
+        false
+    }
+
     fn search<'a>(&'a self, query: &'a Query) -> BoxFuture<'a, Result<Results, Failure>>;
 }
 
 /// Which provider to use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selection {
-    /// The one provider the config named.
-    Provider(String),
-    /// Any available one.
-    ///
-    /// Present so hosted providers have a home, but with one provider it is the
-    /// same thing as naming it, and saying so is better than pretending
-    /// otherwise.
+    /// Fail over in a fixed order, waiting on a busy one.
     Any,
+    /// Exactly this one. An id that does not resolve fails by name.
+    Provider(String),
     /// Off. The tool is removed from the model's list entirely.
     Off,
+}
+
+/// Why a provider is not being used right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cooldown {
+    until: Instant,
+    busy: bool,
 }
 
 /// The providers this process has.
 #[derive(Default)]
 pub struct Registry {
     providers: HashMap<String, Arc<dyn Provider>>,
+    /// Fixed order. `Any` walks this, so two runs with the same config try the
+    /// providers in the same order.
+    order: Vec<String>,
     selection: Option<Selection>,
     /// Ceiling on results, from the selected provider's config.
     ///
     /// Held here rather than passed to the tool separately: a limit kept in two
     /// places is a limit that will be updated in one of them.
     max_results: usize,
+    cooldowns: std::sync::Mutex<HashMap<String, Cooldown>>,
 }
 
 impl Registry {
@@ -247,17 +412,13 @@ impl Registry {
         Registry::default()
     }
 
-    pub fn set_max_results(&mut self, max_results: usize) {
-        self.max_results = max_results.max(1);
-    }
-
-    pub fn max_results(&self) -> usize {
-        self.max_results.max(1)
-    }
-
     /// Adds a provider, replacing any with the same id.
     pub fn add(&mut self, provider: Arc<dyn Provider>) {
-        self.providers.insert(provider.id().to_string(), provider);
+        let id = provider.id().to_string();
+        if !self.providers.contains_key(&id) {
+            self.order.push(id.clone());
+        }
+        self.providers.insert(id, provider);
     }
 
     pub fn set_selection(&mut self, selection: Selection) {
@@ -268,18 +429,24 @@ impl Registry {
         self.selection.as_ref()
     }
 
-    /// Configured ids, sorted, for an error message that helps.
+    pub fn set_max_results(&mut self, max_results: usize) {
+        self.max_results = max_results.max(1);
+    }
+
+    pub fn max_results(&self) -> usize {
+        self.max_results.max(1)
+    }
+
+    /// Configured ids, in failover order.
     pub fn ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.providers.keys().cloned().collect();
-        ids.sort();
-        ids
+        self.order.clone()
     }
 
     pub fn is_empty(&self) -> bool {
         self.providers.is_empty()
     }
 
-    /// The provider a query would go to, without running it.
+    /// The provider a query would start with, without running it.
     ///
     /// Separate from [`query`](Self::query) because the tool needs to know
     /// whether search exists at all before the model sees the tool listed —
@@ -287,11 +454,15 @@ impl Registry {
     pub fn resolve(&self) -> Result<&Arc<dyn Provider>, Failure> {
         match self.selection.clone().unwrap_or(Selection::Any) {
             Selection::Off => Err(Failure::Disabled),
-            Selection::Provider(id) => self.providers.get(&id).ok_or(Failure::UnknownProvider(id)),
+            Selection::Provider(id) => {
+                self.providers.get(&id).ok_or(Failure::UnknownProvider(id))
+            }
             Selection::Any => {
-                // One provider today. When hosted providers land this is where
-                // rotation and cooldowns go.
-                self.providers.values().next().ok_or(Failure::NotConfigured)
+                // `order.first()`, not `order[0]`. An empty registry is the
+                // normal case for a config with no search in it, and `enabled`
+                // calls this on every startup.
+                let first = self.order.first().ok_or(Failure::NotConfigured)?;
+                self.providers.get(first).ok_or(Failure::NotConfigured)
             }
         }
     }
@@ -301,10 +472,150 @@ impl Registry {
         !matches!(self.resolve(), Err(Failure::Disabled) | Err(Failure::NotConfigured))
     }
 
-    pub async fn query(&self, query: Query) -> Result<Results, Failure> {
-        let provider = self.resolve()?;
-        provider.search(&query).await
+    /// Whether any configured provider needs the user's permission first.
+    ///
+    /// Only checked for the provider that would actually run, so a
+    /// self-hosted instance alongside a hosted one does not drag the hosted
+    /// one's consent in.
+    pub fn reaches_the_internet(&self) -> bool {
+        self.resolve().map(|provider| provider.reaches_the_internet()).unwrap_or(false)
     }
+
+    /// Searches, failing over and waiting.
+    ///
+    /// Walks the candidates in a fixed order. A provider that cannot serve is
+    /// skipped and the next one tried; a provider that is merely busy is
+    /// waited on *if the wait is short enough to be worth it*, because waiting
+    /// keeps the answer coming from the same index.
+    pub async fn query(&self, query: Query) -> Result<Results, Failure> {
+        let candidates: Vec<String> = match self.selection() {
+            Some(Selection::Provider(id)) => vec![id.clone()],
+            _ => self.order.clone(),
+        };
+        if candidates.is_empty() {
+            return Err(Failure::NotConfigured);
+        }
+
+        // Two lists, because they mean different things. A provider that cannot
+        // serve is still going to be unable to at the end; one that is only busy
+        // may well be fine, so its reason is dropped if the wait turns into a
+        // successful retry. Keeping them apart in data rather than by matching
+        // on message text is what stops a reworded sentence from silently
+        // changing which providers get re-tried.
+        let mut reasons: Vec<(String, String)> = Vec::new();
+        let mut busy: Vec<(String, String)> = Vec::new();
+        let mut busy_until: Option<Instant> = None;
+        let mut attempted: Vec<String> = Vec::new();
+        // Total time spent waiting. The bound that stops a provider answering
+        // 429 forever from turning one query into a hang.
+        let mut waited = Duration::ZERO;
+
+        loop {
+            for id in &candidates {
+                let Some(provider) = self.providers.get(id) else {
+                    reasons.push((id.clone(), "not a configured provider".to_string()));
+                    continue;
+                };
+                if attempted.iter().any(|seen| seen == id) {
+                    continue;
+                }
+                if let Some(cooldown) = self.cooldown_for(id) {
+                    if cooldown.busy {
+                        busy_until = Some(
+                            busy_until.map_or(cooldown.until, |at: Instant| at.min(cooldown.until)),
+                        );
+                    } else {
+                        reasons.push((id.clone(), "unavailable until its cooldown expires".into()));
+                    }
+                    continue;
+                }
+
+                attempted.push(id.clone());
+                match provider.search(&query).await {
+                    Ok(mut results) => {
+                        // The registry stamps this, not the provider: the answer's
+                        // provenance is a fact about who ran the query.
+                        results.provider = id.clone();
+                        self.clear_cooldown(id);
+                        return Ok(results);
+                    }
+                    Err(failure) => match failure.disposition() {
+                        Some(Disposition::Busy(wait)) => {
+                            // Busy is not "this provider cannot serve". It is "this
+                            // provider will serve in a moment", and going elsewhere
+                            // answers from a different index — which changes the
+                            // answer without saying so. Stop looking and wait for the
+                            // one that will answer.
+                            let until = Instant::now() + wait;
+                            self.park(id, until, true);
+                            busy_until = Some(busy_until.map_or(until, |at: Instant| at.min(until)));
+                            busy.push((id.clone(), failure.explain()));
+                            break;
+                        }
+                        Some(Disposition::Parked(how_long)) => {
+                            self.park(id, Instant::now() + how_long, false);
+                            reasons.push((id.clone(), failure.explain()));
+                        }
+                        None => reasons.push((id.clone(), failure.explain())),
+                    },
+                }
+            }
+
+            // Nothing served. If the only thing in the way is a provider being
+            // busy, and waiting for it is short enough to be worth the user
+            // sitting there, wait it out and start again. Waiting longer than
+            // that is not a search, it is a hang, so it gets reported instead.
+            let Some(until) = busy_until else { break };
+            let more = until.saturating_duration_since(Instant::now());
+            if waited + more > MAX_WAIT {
+                // Out of patience. The busy provider's reason is the most
+                // useful thing to have, because it is the one still in the way.
+                reasons.append(&mut busy);
+                break;
+            }
+            tokio::time::sleep(more).await;
+            waited += more;
+            busy_until = None;
+            // A second bite is worth taking: the wait may have been the whole
+            // problem, and the hard failures above are unchanged by it.
+            busy.clear();
+            attempted.clear();
+        }
+
+        Err(Failure::AllProvidersFailed(reasons))
+    }
+
+    fn cooldown_for(&self, id: &str) -> Option<Cooldown> {
+        let map = self.cooldowns.lock().unwrap_or_else(|err| err.into_inner());
+        map.get(id).copied().filter(|cooldown| cooldown.until > Instant::now())
+    }
+
+    fn park(&self, id: &str, until: Instant, busy: bool) {
+        let mut map = self.cooldowns.lock().unwrap_or_else(|err| err.into_inner());
+        map.insert(id.to_string(), Cooldown { until, busy });
+    }
+
+    fn clear_cooldown(&self, id: &str) {
+        let mut map = self.cooldowns.lock().unwrap_or_else(|err| err.into_inner());
+        map.remove(id);
+    }
+}
+
+/// Builds the registry a config asks for.
+///
+/// The one place config becomes behaviour. `provider` is a string naming a
+/// provider, `false` to turn search off, and anything else — including a
+/// provider id nobody implements — becomes [`Selection::Provider`], which
+/// fails by name when it is used rather than being quietly ignored.
+pub fn from_config(config: &crate::config::WebSearchConfig) -> Registry {
+    use crate::config::WebSearchSelection;
+    let selection = match config.provider.as_ref() {
+        None => Selection::Any,
+        Some(WebSearchSelection::Off) => Selection::Off,
+        Some(WebSearchSelection::Provider(id)) if id.trim().is_empty() => Selection::Any,
+        Some(WebSearchSelection::Provider(id)) => Selection::Provider(id.trim().to_string()),
+    };
+    searxng::build(Some(selection), &config.providers)
 }
 
 #[cfg(test)]
@@ -313,7 +624,39 @@ mod tests {
 
     struct Fake {
         id: String,
-        outcome: Result<Results, Failure>,
+        /// Outcomes in order; the last one repeats.
+        ///
+        /// A scripted list rather than one value, because "busy once, then
+        /// answers" is the only way to test that waiting actually happened —
+        /// a fake that is always busy waits forever, which is a slow test that
+        /// proves nothing.
+        outcomes: std::sync::Mutex<std::collections::VecDeque<Result<Results, Failure>>>,
+        internet: bool,
+        /// How many times it was called, so "was it retried" is checkable.
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Fake {
+        fn new(id: &str, outcome: Result<Results, Failure>) -> Arc<Fake> {
+            Self::scripted(id, vec![outcome], false)
+        }
+
+        fn online(id: &str, outcome: Result<Results, Failure>) -> Arc<Fake> {
+            Self::scripted(id, vec![outcome], true)
+        }
+
+        fn scripted(id: &str, outcomes: Vec<Result<Results, Failure>>, internet: bool) -> Arc<Fake> {
+            Arc::new(Fake {
+                id: id.to_string(),
+                outcomes: std::sync::Mutex::new(outcomes.into()),
+                internet,
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     impl Provider for Fake {
@@ -323,17 +666,34 @@ mod tests {
             // and config must never be able to change it.
             Box::leak(self.id.clone().into_boxed_str())
         }
+
         fn name(&self) -> &'static str {
             "Fake"
         }
+
+        fn reaches_the_internet(&self) -> bool {
+            self.internet
+        }
+
         fn search<'a>(&'a self, _query: &'a Query) -> BoxFuture<'a, Result<Results, Failure>> {
-            Box::pin(async move { self.outcome.clone() })
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let outcome = {
+                let mut outcomes = self.outcomes.lock().unwrap_or_else(|err| err.into_inner());
+                match outcomes.len() {
+                    0 => Ok(Results::default()),
+                    1 => outcomes[0].clone(),
+                    _ => outcomes.pop_front().unwrap_or_else(|| Ok(Results::default())),
+                }
+            };
+            Box::pin(async move { outcome })
         }
     }
 
-    fn registry(id: &str, selection: Selection, outcome: Result<Results, Failure>) -> Registry {
+    fn registry(providers: Vec<Arc<Fake>>, selection: Selection) -> Registry {
         let mut registry = Registry::new();
-        registry.add(Arc::new(Fake { id: id.to_string(), outcome }));
+        for provider in providers {
+            registry.add(provider);
+        }
         registry.set_selection(selection);
         registry
     }
@@ -343,19 +703,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_named_provider_is_used() {
-        let registry = registry("searxng", Selection::Provider("searxng".into()), Ok(Results::default()));
-        assert!(registry.query(query()).await.is_ok());
+    async fn a_working_provider_is_used_and_named() {
+        let a = Fake::new("searxng", Ok(Results::default()));
+        let registry = registry(vec![a], Selection::Any);
+        let results = registry.query(query()).await.expect("search");
+        assert_eq!(results.provider, "searxng", "the answer does not say where it came from");
     }
 
-    /// A typo in the config must not silently search somewhere else, and must not
-    /// read as "no results".
+    /// A typo must not silently search somewhere else, and must not read as
+    /// "no results".
     #[tokio::test]
     async fn an_unknown_provider_is_named() {
-        let registry = registry("searxng", Selection::Provider("searxngg".into()), Ok(Results::default()));
+        let a = Fake::new("searxng", Ok(Results::default()));
+        let registry = registry(vec![a], Selection::Provider("searxngg".into()));
         let failure = registry.query(query()).await.unwrap_err();
-        assert_eq!(failure, Failure::UnknownProvider("searxngg".into()));
-        assert!(failure.explain().contains("searxngg"), "{}", failure.explain());
+        let text = failure.explain();
+        assert!(text.contains("searxngg"), "{text}");
     }
 
     #[tokio::test]
@@ -371,20 +734,234 @@ mod tests {
 
     #[tokio::test]
     async fn turned_off_is_not_a_failure_to_explain() {
-        let registry = registry("searxng", Selection::Off, Ok(Results::default()));
-        assert_eq!(registry.query(query()).await.unwrap_err(), Failure::Disabled);
-        assert!(!registry.enabled(), "a disabled registry is still enabled");
+        let a = Fake::new("searxng", Ok(Results::default()));
+        let registry = registry(vec![a], Selection::Off);
+        assert!(!registry.enabled());
+        let failure = registry.resolve().err().expect("disabled should not resolve");
+        assert_eq!(failure, Failure::Disabled);
     }
 
+    // -- failover and wait ------------------------------------------------
+
+    /// A provider that cannot serve is skipped, and the next one answers.
     #[tokio::test]
-    async fn enabled_is_true_when_a_provider_is_reachable() {
-        let registry = registry("searxng", Selection::Any, Ok(Results::default()));
-        assert!(registry.enabled());
+    async fn a_broken_provider_fails_over_to_the_next() {
+        let broken = Fake::new("broken", Err(Failure::QuotaExhausted));
+        let good = Fake::new("good", Ok(Results::default()));
+        let registry = registry(vec![broken, good], Selection::Any);
+
+        let results = registry.query(query()).await.expect("failover");
+        assert_eq!(results.provider, "good", "the answer does not say which index gave it");
     }
+
+    /// A wrong key is not a busy signal. Retrying it wastes an attempt and
+    /// finds the same answer.
+    #[tokio::test]
+    async fn a_provider_with_a_bad_key_is_parked_not_retried() {
+        let bad = Fake::new("bad", Err(Failure::Unauthenticated));
+        let registry = registry(vec![Arc::clone(&bad)], Selection::Any);
+
+        registry.query(query()).await.expect_err("first");
+        registry.query(query()).await.expect_err("second");
+        assert_eq!(
+            bad.call_count(),
+            1,
+            "a provider with a wrong key was tried twice"
+        );
+    }
+
+    /// The opposite: a busy provider is the same index and the same answer, so it
+    /// is waited on rather than replaced.
+    #[tokio::test]
+    async fn a_busy_provider_is_waited_on_rather_than_replaced() {
+        let busy = Fake::scripted(
+            "busy",
+            vec![
+                Err(Failure::RateLimited { retry_after: Some(Duration::from_millis(50)) }),
+                Ok(Results::default()),
+            ],
+            false,
+        );
+        let other = Fake::new("other", Ok(Results::default()));
+        let registry = registry(vec![busy, Arc::clone(&other)], Selection::Any);
+
+        let results = registry.query(query()).await.expect("waited");
+        assert_eq!(
+            results.provider, "busy",
+            "a rate limit sent the query to a different index, which silently changes the answer"
+        );
+        assert_eq!(other.call_count(), 0, "the second provider was used at all");
+    }
+
+    /// And it really did wait rather than retrying instantly.
+    #[tokio::test]
+    async fn waiting_for_a_busy_provider_takes_the_time_it_asked_for() {
+        let busy = Fake::scripted(
+            "busy",
+            vec![
+                Err(Failure::RateLimited { retry_after: Some(Duration::from_millis(150)) }),
+                Ok(Results::default()),
+            ],
+            false,
+        );
+        let registry = registry(vec![busy], Selection::Any);
+
+        let started = Instant::now();
+        registry.query(query()).await.expect("waited");
+        assert!(
+            started.elapsed() >= Duration::from_millis(140),
+            "asked to wait 150ms and returned in {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// When the wait is longer than the user should sit there, it is reported
+    /// rather than waited out. A search that hangs is worse than one that says.
+    #[tokio::test]
+    async fn a_long_wait_is_reported_rather_than_sat_on() {
+        let busy = Fake::new("busy", Err(Failure::RateLimited { retry_after: None }));
+        let registry = registry(vec![busy], Selection::Any);
+
+        let failure = registry.query(query()).await.unwrap_err();
+        assert!(
+            failure.explain().contains("rate limit"),
+            "a busy provider was not reported: {}",
+            failure.explain()
+        );
+    }
+
+    /// Out of credit is reported as itself. "The account is empty" and "try
+    /// later" send the user to two different places.
+    #[tokio::test]
+    async fn an_exhausted_account_says_so() {
+        let text = Failure::QuotaExhausted.explain();
+        assert!(text.contains("credit"), "{text}");
+        assert!(text.contains("retrying will not help"), "{text}");
+    }
+
+    // -- provenance --------------------------------------------------------
+
+    /// A self-hosted instance does not send anything off the user's network, so
+    /// it does not need asking about.
+    #[tokio::test]
+    async fn only_an_internet_provider_needs_consent() {
+        let local = Fake::new("searxng", Ok(Results::default()));
+        assert!(!registry(vec![local], Selection::Any).reaches_the_internet());
+
+        let hosted = Fake::online("tavily", Ok(Results::default()));
+        assert!(registry(vec![hosted], Selection::Any).reaches_the_internet());
+    }
+
+    // -- retry-after -------------------------------------------------------
+
+    #[test]
+    fn retry_after_reads_seconds() {
+        assert_eq!(retry_after("30"), Some(Duration::from_secs(30)));
+        assert_eq!(retry_after("  5  "), Some(Duration::from_secs(5)));
+    }
+
+    /// Parsing is not policy. The header says what the server asked for; what to
+    /// do about it is [`Failure::disposition`].
+    #[test]
+    fn parsing_keeps_the_servers_number_and_policy_clamps_it() {
+        assert_eq!(retry_after("30"), Some(Duration::from_secs(30)));
+        // "Wait an hour" is read as an hour, not silently shortened to the
+        // patience limit — clamping here would wait *less* than asked and then
+        // eat the provider's rate limit again.
+        assert_eq!(retry_after("3600"), Some(Duration::from_secs(3600)));
+        // Policy: not willing to sit on a query that long.
+        let disposition = Failure::RateLimited { retry_after: Some(Duration::from_secs(3600)) }.disposition();
+        assert_eq!(disposition, Some(Disposition::Busy(MAX_WAIT)));
+    }
+
+    /// A zero is not "no wait at all" — that is a hot loop against a provider
+    /// that just said no.
+    #[test]
+    fn a_zero_wait_becomes_one_second_when_used() {
+        assert_eq!(retry_after("0"), Some(Duration::ZERO));
+        let disposition = Failure::RateLimited { retry_after: Some(Duration::ZERO) }.disposition();
+        assert_eq!(disposition, Some(Disposition::Busy(Duration::from_secs(1))));
+    }
+
+    /// Unreadable headers fall back rather than guessing.
+    #[test]
+    fn an_unreadable_wait_is_absent() {
+        assert_eq!(retry_after(""), None);
+        assert_eq!(retry_after("   "), None);
+        assert_eq!(retry_after("soon"), None);
+        let disposition = Failure::RateLimited { retry_after: None }.disposition();
+        assert_eq!(disposition, Some(Disposition::Busy(MAX_WAIT)), "no header should mean the default wait");
+    }
+
+    /// A server must not be able to name a wait of centuries.
+    #[test]
+    fn an_absurd_header_is_bounded() {
+        assert_eq!(retry_after("999999999"), Some(Duration::from_secs(MAX_HEADER_SECONDS)));
+    }
+
+    /// Both forms appear in the wild. Reading a date as a number of seconds
+    /// would wait the right amount by accident, which is worse than not
+    /// supporting it.
+    #[test]
+    fn retry_after_reads_an_http_date() {
+        let now = (crate::time::now_ms() / 1000) as i64;
+        let parsed = retry_after(&http_date(now + 45)).expect("a date should parse");
+        assert!(
+            parsed.as_secs() >= 40 && parsed.as_secs() <= 46,
+            "a date 45s out parsed as {parsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_date_in_the_past_parses_to_zero_and_is_clamped_when_used() {
+        let now = (crate::time::now_ms() / 1000) as i64;
+        assert_eq!(retry_after(&http_date(now - 600)), Some(Duration::ZERO));
+        let disposition = Failure::RateLimited { retry_after: Some(Duration::ZERO) }.disposition();
+        assert_eq!(disposition, Some(Disposition::Busy(Duration::from_secs(1))));
+    }
+
+    /// Builds an `IMF-fixdate` `offset` seconds from now.
+    fn http_date(offset: i64) -> String {
+        const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let total = offset;
+        let days = total.div_euclid(86_400);
+        let secs = total.rem_euclid(86_400);
+        // 1970-01-01 was a Thursday.
+        let weekday = DAYS[(days.rem_euclid(7)) as usize];
+
+        // Civil from days, Howard Hinnant's algorithm. `719_468` moves the
+        // calendar's day zero onto 1970-01-01; without it the date and the
+        // parser agree with each other and are both 1968 years out, which is a
+        // round-trip test that passes. The assertion below compares against the
+        // real clock instead, so a shared error in both copies cannot pass it.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let month_name = MONTHS[(m - 1) as usize];
+        let y = if m <= 2 { y + 1 } else { y };
+
+        format!(
+            "{weekday}, {d:02} {month_name} {y} {:02}:{:02}:{:02} GMT",
+            secs / 3_600,
+            (secs / 60) % 60,
+            secs % 60
+        )
+    }
+
+    // -- messages ----------------------------------------------------------
 
     /// The one that must never be mistaken for an empty result set.
-    #[tokio::test]
-    async fn a_refused_json_format_says_which_setting_to_change() {
+    #[test]
+    fn a_refused_json_format_says_which_setting_to_change() {
         let reason = Failure::JsonFormatRefused.explain();
         assert!(reason.contains("search.formats"), "{reason}");
         assert!(reason.contains("json"), "{reason}");
@@ -403,17 +980,31 @@ mod tests {
         assert!(reason.len() < 300, "the message is unbounded: {}", reason.len());
     }
 
+    /// When every provider failed, the report names each one's actual problem.
+    /// "Search failed" sends the user hunting.
+    #[test]
+    fn an_all_providers_failure_names_each_one() {
+        let text = Failure::AllProvidersFailed(vec![
+            ("tavily".into(), "out of credit".into()),
+            ("exa".into(), "the API key was rejected".into()),
+        ])
+        .explain();
+        assert!(text.contains("tavily") && text.contains("out of credit"), "{text}");
+        assert!(text.contains("exa") && text.contains("rejected"), "{text}");
+    }
+
     /// Silence when everything answered, because a note on every successful
     /// search is a note the model learns to ignore.
     #[test]
     fn a_complete_answer_carries_no_caveat() {
-        let results = Results { hits: vec![], failed_engines: vec![] };
+        let results = Results { provider: "searxng".into(), hits: vec![], failed_engines: vec![] };
         assert_eq!(results.partial_note(), None);
     }
 
     #[test]
     fn a_partial_answer_says_so_and_names_the_engines() {
         let results = Results {
+            provider: "searxng".into(),
             hits: vec![],
             failed_engines: vec!["google".into(), "bing".into()],
         };

@@ -120,7 +120,15 @@ impl Provider for Searxng {
 /// Pure, because this is the decision that must never be guessed at runtime —
 /// a 403 here is a server misconfiguration with a one-line fix, and the whole
 /// point is that it is reported as one.
-pub fn classify(status: u16) -> Result<(), Failure> {
+/// Reads a `Retry-After` header off a response.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(super::retry_after)
+}
+
+pub fn classify(status: u16, headers: &reqwest::header::HeaderMap) -> Result<(), Failure> {
     match status {
         200..=299 => Ok(()),
         // Asked for JSON and refused. On SearXNG this is `search.formats` in
@@ -133,7 +141,7 @@ pub fn classify(status: u16) -> Result<(), Failure> {
         // matters into a vague "something in front of it is wrong".
         403 => Err(Failure::JsonFormatRefused),
         // The instance's own bot-detection limiter.
-        429 => Err(Failure::RateLimited),
+        429 => Err(Failure::RateLimited { retry_after: retry_after(headers) }),
         other => Err(Failure::Status(other)),
     }
 }
@@ -167,7 +175,7 @@ pub fn parse(body: &str, max_results: usize) -> Result<Results, Failure> {
         });
     }
 
-    Ok(Results { hits, failed_engines: failed_engines(&json) })
+    Ok(Results { provider: String::new(), hits, failed_engines: failed_engines(&json) })
 }
 
 /// The engines that did not answer.
@@ -281,13 +289,14 @@ async fn run(config: &Config, query: &Query) -> Result<Results, Failure> {
         .map_err(classify_transport)?;
 
     let status = response.status().as_u16();
+    let response_headers = response.headers().clone();
     // Read the body before classifying: a proxy in front of a misconfigured
     // instance answers 200 with an HTML error page, and that is a different
     // problem from a 403.
     let bytes = bounded(response).await.map_err(classify_transport)?;
     let body = String::from_utf8_lossy(&bytes);
 
-    classify(status)?;
+    classify(status, &response_headers)?;
     // A 2xx that is not JSON is a proxy's error page or a redirect to a login.
     // Parsing it would report "no results" for a server that never searched.
     if body.trim_start().starts_with('<') {
@@ -356,7 +365,7 @@ mod tests {
     /// the server rather than a failed search.
     #[test]
     fn a_403_is_the_json_format_and_says_which_setting() {
-        assert_eq!(classify(403), Err(Failure::JsonFormatRefused));
+        assert_eq!(classify(403, &reqwest::header::HeaderMap::new()), Err(Failure::JsonFormatRefused));
         let reason = Failure::JsonFormatRefused.explain();
         assert!(reason.contains("search.formats") && reason.contains("json"), "{reason}");
     }
@@ -367,18 +376,18 @@ mod tests {
     /// one-line fix as a vague "check the URL". The body proves nothing here.
     #[test]
     fn a_403_stays_the_json_format_even_when_the_body_is_html() {
-        assert_eq!(classify(403), Err(Failure::JsonFormatRefused));
+        assert_eq!(classify(403, &reqwest::header::HeaderMap::new()), Err(Failure::JsonFormatRefused));
     }
 
     #[test]
     fn a_limiter_block_is_named_as_such() {
-        assert_eq!(classify(429), Err(Failure::RateLimited));
-        assert!(Failure::RateLimited.explain().contains("limiter"));
+        assert_eq!(classify(429, &reqwest::header::HeaderMap::new()), Err(Failure::RateLimited { retry_after: None }));
+        assert!(Failure::RateLimited { retry_after: None }.explain().contains("rate limiter"));
     }
 
     #[test]
     fn other_statuses_report_their_number() {
-        assert_eq!(classify(500), Err(Failure::Status(500)));
+        assert_eq!(classify(500, &reqwest::header::HeaderMap::new()), Err(Failure::Status(500)));
     }
 
     // -- the query --------------------------------------------------------

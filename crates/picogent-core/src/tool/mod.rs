@@ -137,7 +137,18 @@ impl ToolRegistry {
 
     /// The built-ins, with `websearch` included if the config has an instance.
     pub fn from_config(config: &crate::config::Config) -> Self {
-        Self::builtin_with_search(crate::search::from_config(&config.websearch))
+        Self::from_config_with_consent(config, None)
+    }
+
+    /// As [`Self::from_config`], with the gate that decides whether a query may
+    /// leave this machine.
+    pub fn from_config_with_consent(
+        config: &crate::config::Config,
+        consent: Option<std::sync::Arc<crate::search::consent::ConsentGate>>,
+    ) -> Self {
+        ToolRegistry {
+            inner: crate::registry::ToolRegistry::from_config_with_consent(config, consent),
+        }
     }
 
     /// Registers a change. Appending is all it does: existing readers are

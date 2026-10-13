@@ -156,7 +156,16 @@ impl ToolRegistry {
     /// The built-ins, with `websearch` included if the config has an
     /// instance to search.
     pub fn from_config(config: &crate::config::Config) -> Self {
-        Self::builtin_with_search(crate::search::from_config(&config.websearch))
+        Self::from_config_with_consent(config, None)
+    }
+
+    /// As [`Self::from_config`], and with somewhere to ask the user about
+    /// sending a query off the machine.
+    pub fn from_config_with_consent(
+        config: &crate::config::Config,
+        consent: Option<Arc<crate::search::consent::ConsentGate>>,
+    ) -> Self {
+        Self::builtin_with_consent(crate::search::from_config(&config.websearch), consent)
     }
 
     /// The built-ins plus `websearch`, when the config has somewhere to search.
@@ -166,6 +175,15 @@ impl ToolRegistry {
     /// configurations do not have one. Advertising it anyway would spend a turn
     /// discovering that.
     pub fn builtin_with_search(search: crate::search::Registry) -> Self {
+        Self::builtin_with_consent(search, None)
+    }
+
+    /// As [`Self::builtin_with_search`], with the permission gate a hosted
+    /// provider needs before its first query leaves the machine.
+    pub fn builtin_with_consent(
+        search: crate::search::Registry,
+        consent: Option<Arc<crate::search::consent::ConsentGate>>,
+    ) -> Self {
         use crate::tool::{browser, edit, glob, grep, question, read, sandbox, shell, task, webfetch, websearch, write};
         let mut base: Vec<Arc<dyn crate::tool::Tool>> = vec![
             Arc::new(read::ReadTool),
@@ -181,7 +199,15 @@ impl ToolRegistry {
             Arc::new(question::QuestionTool),
         ];
         if search.enabled() {
-            base.push(Arc::new(websearch::WebSearchTool { registry: Arc::new(search) }));
+            let registry = Arc::new(search);
+            let tool = match consent {
+                Some(gate) => websearch::WebSearchTool {
+                    registry,
+                    consent: Some(gate),
+                },
+                None => websearch::WebSearchTool { registry, consent: None },
+            };
+            base.push(Arc::new(tool));
         }
         ToolRegistry { base, edits: Arc::new(Mutex::new(Vec::new())) }
     }

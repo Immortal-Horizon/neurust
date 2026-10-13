@@ -10,6 +10,8 @@
 
 use picogent_core::config::{WebSearchConfig, WebSearchSelection};
 use picogent_core::search::searxng::Config;
+use picogent_core::interaction::Outcome;
+use picogent_core::search::consent::{Consent, ConsentGate};
 use picogent_core::search::{self, Query, Registry};
 use picogent_core::tool::websearch::WebSearchTool;
 use picogent_core::tool::{Tool, ToolContext};
@@ -75,7 +77,7 @@ fn registry_for(url: &str) -> Registry {
 }
 
 async fn ask(registry: Registry, input: Value) -> Result<String, String> {
-    let tool = WebSearchTool { registry: Arc::new(registry) };
+    let tool = WebSearchTool::new(registry);
     tool.execute(&context(), input)
         .await
         .map(|out| out.text)
@@ -191,15 +193,18 @@ async fn a_rate_limited_instance_says_the_limiter_blocked_it() {
 /// An instance that is not running must not read as a topic with no results.
 #[tokio::test]
 async fn an_unreachable_instance_says_so() {
-    // Bound and then released, so the port is closed rather than filtered.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
-
-    let err = ask(registry_for(&format!("http://127.0.0.1:{port}")), json!({ "query": "rust" }))
+    // A fixed port below the ephemeral range, not `bind(0)`-then-drop. The
+    // obvious trick has every other test in this file as a competitor: they all
+    // ask the OS for port 0, and the window between dropping and connecting is
+    // long enough for one of them to be handed the port this test just
+    // released — which is how this test once passed by searching a live server
+    // and failing for a reason that had nothing to do with the code under test.
+    const CLOSED: u16 = 3939;
+    let err = ask(registry_for(&format!("http://127.0.0.1:{CLOSED}")), json!({ "query": "rust" }))
         .await
         .unwrap_err();
     assert!(!err.to_lowercase().contains("no results"), "{err}");
+    assert!(err.to_lowercase().contains("could not reach"), "{err}");
 }
 
 // ---------------------------------------------------------------------------
@@ -326,4 +331,273 @@ async fn an_unknown_provider_id_fails_by_name() {
         .await
         .unwrap_err();
     assert!(err.explain().contains("searxngg"), "{}", err.explain());
+}
+
+// ---------------------------------------------------------------------------
+// Consent
+// ---------------------------------------------------------------------------
+//
+// A self-hosted instance is the user's own server. A hosted one is somebody
+// else's, on the user's credit card. Only the second one is worth a dialog, and
+// the dialog has to come out before the query rather than after the bill.
+
+/// A provider that counts its calls, so "was it asked" is checkable rather than
+/// inferred from the absence of an error.
+struct Counting {
+    id: &'static str,
+    online: bool,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Counting {
+    fn hosted(id: &'static str) -> Arc<Counting> {
+        Arc::new(Counting { id, online: true, calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)) })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl search::Provider for Counting {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+
+    fn name(&self) -> &'static str {
+        "Counting"
+    }
+
+    fn reaches_the_internet(&self) -> bool {
+        self.online
+    }
+
+    fn search<'a>(&'a self, _query: &'a Query) -> futures_util::future::BoxFuture<'a, Result<search::Results, search::Failure>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(search::Results {
+                provider: self.id.to_string(),
+                hits: vec![search::Hit { url: "https://hosted.example/1".into(), title: Some("One".into()), content: None, published: None, engines: Vec::new() }],
+                failed_engines: Vec::new(),
+            })
+        })
+    }
+}
+
+fn hosted_registry(provider: Arc<Counting>) -> Registry {
+    let mut registry = Registry::new();
+    registry.add(provider);
+    registry
+}
+
+/// A tool with a gate, and a context that can answer.
+fn hosted_tool(provider: Arc<Counting>, gate: Arc<ConsentGate>) -> WebSearchTool {
+    WebSearchTool::with_consent(hosted_registry(provider), gate)
+}
+
+/// A context with a front end attached, and one without.
+fn answerable() -> (ToolContext, Arc<picogent_core::interaction::Interaction>) {
+    let chat = Arc::new(picogent_core::interaction::Interaction::new(picogent_core::Bus::new(64)));
+    chat.set_answerable(true);
+    let mut ctx = context();
+    ctx.interaction = Some(Arc::clone(&chat));
+    (ctx, chat)
+}
+
+/// Answers the first question with `reply`, on a task of its own.
+///
+/// Polls for the question rather than sleeping a guess, and gives up rather
+/// than hanging: a test that passes because the question never appeared is
+/// worse than one that fails.
+async fn answer_with(chat: Arc<picogent_core::interaction::Interaction>, reply: &'static str) {
+    for _ in 0..400 {
+        if let Some(first) = chat.list().await.first() {
+            let _ = chat.answer(&first.id, Outcome::Answered(vec![reply.into()])).await;
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// The whole point of the feature. A query that would go to a third party is
+/// not sent until somebody has said yes.
+#[tokio::test]
+async fn a_hosted_provider_is_asked_before_the_query_is_sent() {
+    let provider = Counting::hosted("hosted");
+    let gate = Arc::new(ConsentGate::new(None, false));
+    let tool = hosted_tool(Arc::clone(&provider), Arc::clone(&gate));
+
+    // A front end that never answers, so the only way this can pass is by
+    // refusing to search at all.
+    let ctx = context();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tool.execute(&ctx, json!({ "query": "rust" })),
+    )
+    .await
+    .expect("the search parked a turn with nobody to ask");
+
+    assert_eq!(provider.calls(), 0, "the query left the machine before permission");
+    let text = outcome.map(|out| out.text).unwrap_or_else(|err| err.to_string());
+    assert!(text.contains("websearch.consent"), "the setting that changes it is not named: {text}");
+}
+
+/// A local instance is the user's own server, and a form nobody wants to
+/// dismiss once a day is not a feature.
+#[tokio::test]
+async fn a_local_instance_is_never_asked_about() {
+    let (url, _seen) = serve("200 OK", "application/json", ANSWER).await;
+    let gate = Arc::new(ConsentGate::new(None, false));
+    // Deliberately no interaction: if this asked, it would report that instead
+    // of searching.
+    let tool = WebSearchTool::with_consent(registry_for(&url), Arc::clone(&gate));
+
+    let text = tool.execute(&context(), json!({ "query": "rust" })).await.expect("search").text;
+    assert!(text.contains("a.example"), "{text}");
+}
+
+/// Yes, this time. The dialog is not repeated for the rest of the session.
+#[tokio::test]
+async fn saying_yes_lets_this_session_search() {
+    let provider = Counting::hosted("hosted");
+    let gate = Arc::new(ConsentGate::new(None, false));
+    let tool = hosted_tool(Arc::clone(&provider), Arc::clone(&gate));
+    let (ctx, chat) = answerable();
+    let answering = tokio::spawn(answer_with(chat, "Yes, this time"));
+
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), tool.execute(&ctx, json!({ "query": "rust" })))
+        .await
+        .expect("the permission question never came back")
+        .expect("search")
+        .text;
+    assert!(first.contains("hosted.example"), "{first}");
+    assert_eq!(provider.calls(), 1);
+
+    // Second call: no second dialog, straight through.
+    let second = tool.execute(&ctx, json!({ "query": "rust" })).await.expect("search").text;
+    assert!(second.contains("hosted.example"), "{second}");
+    answering.await.expect("answer task");
+}
+
+/// No. And a refusal that is forgotten and asked again is nagging, not consent.
+#[tokio::test]
+async fn saying_no_stops_the_search_for_the_session() {
+    let provider = Counting::hosted("hosted");
+    let gate = Arc::new(ConsentGate::new(None, false));
+    let tool = hosted_tool(Arc::clone(&provider), Arc::clone(&gate));
+    let (ctx, chat) = answerable();
+    let answering = tokio::spawn(answer_with(chat, "No"));
+
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(10), tool.execute(&ctx, json!({ "query": "rust" })))
+        .await
+        .expect("the permission question never came back")
+        .expect_err("a refusal was reported as a search");
+    assert!(refused.to_string().contains("no"), "{refused}");
+
+    let again = tool.execute(&ctx, json!({ "query": "rust" })).await.expect_err("a refusal was forgotten");
+    assert!(again.to_string().contains("turned off"), "a refusal was asked about again: {again}");
+    assert_eq!(provider.calls(), 0, "a refused search went out anyway");
+    answering.await.expect("answer task");
+}
+
+/// "Yes, always" is the difference between writing a row and not.
+#[tokio::test]
+async fn yes_always_survives_a_new_process() {
+    let store = Arc::new(picogent_store::Store::memory().expect("store"));
+    let provider = Counting::hosted("hosted");
+    let gate = Arc::new(ConsentGate::new(Some(Arc::clone(&store)), false));
+    let (ctx, chat) = answerable();
+    let answering = tokio::spawn(answer_with(chat, "Yes, always"));
+    hosted_tool(Arc::clone(&provider), Arc::clone(&gate))
+        .execute(&ctx, json!({ "query": "rust" }))
+        .await
+        .expect("search");
+    answering.await.expect("answer task");
+
+    // A different process would build a new gate over the same store.
+    let next = Arc::new(ConsentGate::new(Some(store), false));
+    assert_eq!(next.state("hosted"), Consent::Granted);
+}
+
+/// The dangerous default: `answerable` is false until a front end says otherwise,
+/// so forgetting is a degraded search rather than a turn that hangs.
+#[tokio::test]
+async fn nobody_to_ask_reports_rather_than_waits() {
+    let provider = Counting::hosted("hosted");
+    let gate = Arc::new(ConsentGate::new(None, false));
+    let tool = hosted_tool(Arc::clone(&provider), Arc::clone(&gate));
+    // An `Interaction` with no front end attached: present, but deaf.
+    let mut ctx = context();
+    ctx.interaction = Some(Arc::new(picogent_core::interaction::Interaction::new(picogent_core::Bus::new(8))));
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tool.execute(&ctx, json!({ "query": "rust" })),
+    )
+    .await
+    .expect("a headless run waited for an answer nobody could give")
+    .expect("a headless run is told how to allow this");
+    assert_eq!(provider.calls(), 0);
+    assert!(outcome.metadata.get("consentUnasked").is_some(), "{:?}", outcome.metadata);
+}
+
+/// A closed dialog is not a "no", and reporting it as one tells the model the
+/// user said something they did not. It has to leave the ask open.
+#[tokio::test]
+async fn closing_the_question_is_not_a_refusal() {
+    let provider = Counting::hosted("hosted");
+    let gate = Arc::new(ConsentGate::new(None, false));
+    let tool = hosted_tool(Arc::clone(&provider), Arc::clone(&gate));
+    let (ctx, chat) = answerable();
+    tokio::spawn(async move {
+        for _ in 0..400 {
+            if let Some(first) = chat.list().await.first() {
+                let _ = chat.answer(&first.id, Outcome::Cancelled).await;
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
+
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(10), tool.execute(&ctx, json!({ "query": "rust" })))
+        .await
+        .expect("the permission question never came back")
+        .expect_err("a dismissed dialog was treated as consent");
+    assert!(closed.to_string().contains("not a no"), "{closed}");
+    assert_eq!(
+        gate.state("hosted"),
+        Consent::Unknown,
+        "dismissing the question was recorded as an answer"
+    );
+}
+
+/// Config is the "I have already decided" path, and the one a headless run needs.
+#[tokio::test]
+async fn the_config_setting_asks_nothing() {
+    let provider = Counting::hosted("hosted");
+    let gate = Arc::new(ConsentGate::new(None, true));
+    let tool = hosted_tool(Arc::clone(&provider), Arc::clone(&gate));
+
+    let text = tool.execute(&context(), json!({ "query": "rust" })).await.expect("search").text;
+    assert!(text.contains("hosted.example"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// Provenance
+// ---------------------------------------------------------------------------
+
+/// Which index answered is the difference between two runs of the same question
+/// being comparable and not.
+#[tokio::test]
+async fn the_answer_names_the_provider_that_produced_it() {
+    let (url, _seen) = serve("200 OK", "application/json", ANSWER).await;
+    let tool = WebSearchTool::new(registry_for(&url));
+    let out = tool.execute(&context(), json!({ "query": "rust" })).await.expect("search");
+
+    assert_eq!(
+        out.metadata.get("provider").and_then(Value::as_str),
+        Some("searxng"),
+        "the caller cannot tell which instance answered: {:?}",
+        out.metadata
+    );
 }

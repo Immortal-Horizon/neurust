@@ -150,23 +150,40 @@ impl Default for ToolRegistry {
 
 impl ToolRegistry {
     pub fn builtin() -> Self {
-        use crate::tool::{browser, edit, glob, grep, question, read, sandbox, shell, task, webfetch, write};
-        ToolRegistry {
-            base: vec![
-                Arc::new(read::ReadTool),
-                Arc::new(write::WriteTool),
-                Arc::new(edit::EditTool),
-                Arc::new(glob::GlobTool),
-                Arc::new(grep::GrepTool),
-                Arc::new(shell::ShellTool),
-                Arc::new(webfetch::WebFetchTool),
-                Arc::new(sandbox::SandboxTool::default()),
-                Arc::new(browser::BrowserTool),
-                Arc::new(task::TaskTool),
-                Arc::new(question::QuestionTool),
-            ],
-            edits: Arc::new(Mutex::new(Vec::new())),
+        Self::builtin_with_search(crate::search::Registry::new())
+    }
+
+    /// The built-ins, with `websearch` included if the config has an
+    /// instance to search.
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        Self::builtin_with_search(crate::search::from_config(&config.websearch))
+    }
+
+    /// The built-ins plus `websearch`, when the config has somewhere to search.
+    ///
+    /// `websearch` is conditional where every other tool is not, because it is
+    /// the only one whose absence is normal: search needs an instance, and most
+    /// configurations do not have one. Advertising it anyway would spend a turn
+    /// discovering that.
+    pub fn builtin_with_search(search: crate::search::Registry) -> Self {
+        use crate::tool::{browser, edit, glob, grep, question, read, sandbox, shell, task, webfetch, websearch, write};
+        let mut base: Vec<Arc<dyn crate::tool::Tool>> = vec![
+            Arc::new(read::ReadTool),
+            Arc::new(write::WriteTool),
+            Arc::new(edit::EditTool),
+            Arc::new(glob::GlobTool),
+            Arc::new(grep::GrepTool),
+            Arc::new(shell::ShellTool),
+            Arc::new(webfetch::WebFetchTool),
+            Arc::new(sandbox::SandboxTool::default()),
+            Arc::new(browser::BrowserTool),
+            Arc::new(task::TaskTool),
+            Arc::new(question::QuestionTool),
+        ];
+        if search.enabled() {
+            base.push(Arc::new(websearch::WebSearchTool { registry: Arc::new(search) }));
         }
+        ToolRegistry { base, edits: Arc::new(Mutex::new(Vec::new())) }
     }
 
     /// Registers a change. Appending is all it does — existing readers are

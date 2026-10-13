@@ -209,6 +209,7 @@ pub struct SessionManager {
     /// passed in, because it is the bus that carries questions to whichever
     /// front end is listening and nothing else configures it.
     pub interaction: Arc<crate::interaction::Interaction>,
+
     /// Background commands started by any turn in this process.
     ///
     /// Shared rather than per-session because a cargo build outlives the turn
@@ -295,6 +296,15 @@ impl SessionManager {
             idle: Arc::new(std::sync::Mutex::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Builds the search registry the config asks for.
+    ///
+    /// A method rather than a field so the registry is built where the tool
+    /// registry is built — the two have to agree, and two constructors reading
+    /// the same config is two places to forget.
+    pub fn search(&self) -> Arc<crate::search::Registry> {
+        Arc::new(crate::search::from_config(&self.config.websearch))
     }
 
     /// Creates a session row and starts its actor.
@@ -849,6 +859,7 @@ pub struct SessionServices {
     /// degrade in the way that is true rather than in the way that is safe for
     /// permissions.
     pub interaction: Arc<crate::interaction::Interaction>,
+
     /// Background commands started by any turn in this process.
     ///
     /// Shared rather than per-session because a cargo build outlives the turn

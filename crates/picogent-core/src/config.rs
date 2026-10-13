@@ -344,6 +344,59 @@ impl Default for TuiConfig {
 // Config
 // ---------------------------------------------------------------------------
 
+/// Which search provider to use.
+///
+/// Absent means "the only one configured". `false` turns search off, which
+/// removes the tool from the model's list rather than leaving it there to
+/// refuse every call — a tool that can only fail is a tool that costs a turn to
+/// discover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebSearchSelection {
+    Provider(String),
+    Off,
+}
+
+impl Serialize for WebSearchSelection {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            WebSearchSelection::Provider(id) => serializer.serialize_str(id),
+            WebSearchSelection::Off => serializer.serialize_bool(false),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WebSearchSelection {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        match Value::deserialize(deserializer)? {
+            Value::String(id) => Ok(WebSearchSelection::Provider(id)),
+            Value::Bool(false) => Ok(WebSearchSelection::Off),
+            // Rejected rather than guessed at. `true` and a number would
+            // otherwise become a provider id that matches nothing, and the
+            // search would fail by name on first use instead of at load.
+            Value::Bool(true) => Err(D::Error::custom(
+                "`websearch.provider: true` means nothing. Leave it out for the default, or set \
+                 `false` to turn web search off.",
+            )),
+            other => Err(D::Error::custom(format!(
+                "`websearch.provider` must be a provider id or false, got {other}"
+            ))),
+        }
+    }
+}
+
+/// Where web search comes from.
+///
+/// One provider ships. The shape is a map because the second one will not be
+/// shaped like the first, and a `url: Option<String>` here would have to become
+/// a breaking change.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WebSearchConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<WebSearchSelection>,
+    pub providers: HashMap<String, crate::search::searxng::Config>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
@@ -359,6 +412,7 @@ pub struct Config {
     pub instructions: Vec<String>,
     pub disabled_providers: Vec<String>,
     pub shell: ShellConfig,
+    pub websearch: WebSearchConfig,
     pub sandbox: SandboxConfig,
     pub provider: HashMap<String, ProviderConfig>,
     pub agent: HashMap<String, AgentConfig>,
@@ -390,6 +444,7 @@ impl Default for Config {
             instructions: Vec::new(),
             disabled_providers: Vec::new(),
             shell: ShellConfig::default(),
+            websearch: WebSearchConfig::default(),
             sandbox: SandboxConfig::default(),
             provider: HashMap::new(),
             agent: HashMap::new(),

@@ -21,6 +21,7 @@ pub mod prompt;
 pub mod provider;
 pub mod registry;
 pub mod retry;
+pub mod search;
 pub mod session;
 pub mod shell;
 pub mod skill;

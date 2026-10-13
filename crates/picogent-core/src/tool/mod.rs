@@ -21,6 +21,7 @@ pub mod sandbox;
 pub mod shell;
 pub mod task;
 pub mod webfetch;
+pub mod websearch;
 pub mod write;
 
 /// Everything a tool needs to run, resolved once per call.
@@ -127,6 +128,16 @@ impl Default for ToolRegistry {
 impl ToolRegistry {
     pub fn builtin() -> Self {
         ToolRegistry { inner: crate::registry::ToolRegistry::builtin() }
+    }
+
+    /// The built-ins plus `websearch`, when the config has somewhere to search.
+    pub fn builtin_with_search(search: crate::search::Registry) -> Self {
+        ToolRegistry { inner: crate::registry::ToolRegistry::builtin_with_search(search) }
+    }
+
+    /// The built-ins, with `websearch` included if the config has an instance.
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        Self::builtin_with_search(crate::search::from_config(&config.websearch))
     }
 
     /// Registers a change. Appending is all it does: existing readers are

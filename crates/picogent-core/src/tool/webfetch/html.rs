@@ -239,20 +239,30 @@ impl<'a> Writer<'a> {
 
     fn push_collapsed(&mut self, raw: &str) {
         let mut space = false;
-        let mut wrote = false;
         for c in raw.chars() {
             if c.is_whitespace() {
                 space = true;
                 continue;
             }
-            if space && wrote {
-                self.out.push(' ');
+            if space {
+                self.separate();
             }
             space = false;
-            wrote = true;
             self.out.push(c);
         }
-        if space && wrote {
+        if space {
+            self.separate();
+        }
+    }
+
+    /// A word break, unless the output is empty or already ends in whitespace.
+    ///
+    /// This has to look at the buffer and not only at the run being pushed.
+    /// Whitespace arrives at the start of a run whenever a tag intervenes, so
+    /// `<b>bold</b> text` is pushed as "text" — and a check scoped to the run
+    /// alone sees no output yet and drops the space, rendering "boldtext".
+    fn separate(&mut self) {
+        if !self.out.is_empty() && !self.out.ends_with(' ') && !self.out.ends_with('\n') {
             self.out.push(' ');
         }
     }
@@ -688,6 +698,17 @@ mod tests {
     }
 
     // -- structure ---------------------------------------------------------
+
+    /// A tag inside a sentence splits the text into separate runs, and the
+    /// space after the tag starts a run. Checking only the current run drops it
+    /// and glues two words together — which reads as one word to everything
+    /// downstream, including search snippets.
+    #[test]
+    fn a_tag_in_the_middle_of_a_sentence_does_not_glue_words() {
+        assert_eq!(md("<p>a <b>bold</b> word</p>"), "a bold word");
+        assert_eq!(md("<p><span>x</span> <span>y</span></p>"), "x y");
+        assert_eq!(to_text("<p>one <em>two</em> three</p>"), "one two three");
+    }
 
     #[test]
     fn headings_become_headings() {

@@ -17,15 +17,14 @@ pub struct Environment<'a> {
     pub workspace_root: &'a Path,
     pub platform: &'static str,
     pub date: String,
-    pub git: Option<GitEnvironment>,
+    /// What git says about the working tree, read once per turn.
+    ///
+    /// A reference, not a copy: the same struct the tool layer and any future
+    /// `git` surface use, so the model cannot be told one thing here and
+    /// another elsewhere.
+    pub git: Option<&'a crate::vcs::RepoState>,
     pub instructions: &'a [Instruction],
     pub agents: &'a [Agent],
-}
-
-#[derive(Clone, Debug)]
-pub struct GitEnvironment {
-    pub repo: bool,
-    pub branch: Option<String>,
 }
 
 pub fn system(agent: &Agent, tools: &[ToolGuidance], env: &Environment<'_>, skills: &[crate::skill::Skill]) -> String {
@@ -90,19 +89,29 @@ pub fn system(agent: &Agent, tools: &[ToolGuidance], env: &Environment<'_>, skil
     out
 }
 
+/// How many changed paths to name in the system prompt.
+///
+/// The full list is still counted and the remainder reported; this only caps
+/// what is enumerated, because a model cannot usefully read forty file names
+/// and the tokens are better spent on the work.
+const GIT_CHANGE_LINES: usize = 15;
+
 pub fn environment_section(env: &Environment<'_>) -> String {
     let mut out = String::from("# Environment\n");
     out.push_str(&format!("- Platform: {}\n", env.platform));
     out.push_str(&format!("- Today's date: {}\n", env.date));
     out.push_str(&format!("- Working directory: {}\n", env.cwd.display()));
     out.push_str(&format!("- Workspace root: {}\n", env.workspace_root.display()));
-    if let Some(git) = &env.git {
-        if git.repo {
-            out.push_str("- Git repository: yes\n");
-            if let Some(branch) = &git.branch {
-                out.push_str(&format!("- Current branch: {branch}\n"));
-            }
-        }
+    if let Some(git) = env.git.filter(|git| git.is_repo) {
+        // One block, so the model reads the branch and the state of the tree
+        // together rather than as two unrelated facts. A clean tree still gets
+        // a line: "working tree clean" is worth knowing precisely because it is
+        // true, and a model told only the branch will assume it.
+        out.push_str(&format!(
+            "- Git repository:{}",
+            git.summary(GIT_CHANGE_LINES).unwrap_or_default()
+        ));
+        out.push('\n');
     }
     if !env.agents.is_empty() {
         let selectable: Vec<&str> = env
@@ -151,12 +160,18 @@ mod tests {
     #[test]
     fn system_prompt_includes_all_sections() {
         let tools = vec![ToolGuidance { name: "read", line: "Read a file." }];
+        let repo = crate::vcs::RepoState {
+            is_repo: true,
+            branch: Some("main".to_string()),
+            cleanliness: crate::vcs::Cleanliness::Clean,
+            ..Default::default()
+        };
         let env = Environment {
             cwd: Path::new("/tmp/project"),
             workspace_root: Path::new("/tmp/project"),
             platform: "linux",
             date: "2026-10-11".to_string(),
-            git: Some(GitEnvironment { repo: true, branch: Some("main".to_string()) }),
+            git: Some(&repo),
             instructions: &[],
             agents: &[agent()],
         };
@@ -165,8 +180,83 @@ mod tests {
         assert!(prompt.contains("- `read`: Read a file."));
         assert!(prompt.contains("Platform: linux"));
         assert!(prompt.contains("Today's date: 2026-10-11"));
-        assert!(prompt.contains("Current branch: main"));
+        assert!(prompt.contains("Current branch: main") || prompt.contains("branch `main`"));
         assert!(prompt.contains("Available agents: build"));
+    }
+
+    /// The model has to be able to tell a clean tree from an unreadable one.
+    ///
+    /// These are not the same statement and conflating them is how an agent ends
+    /// up claiming a change is committed because nothing told it otherwise.
+    #[test]
+    fn the_prompt_distinguishes_a_clean_tree_from_an_unknown_one() {
+        let build = |cleanliness: crate::vcs::Cleanliness, git_missing: bool| {
+            let repo = crate::vcs::RepoState {
+                is_repo: true,
+                branch: Some("main".to_string()),
+                cleanliness,
+                git_missing,
+                ..Default::default()
+            };
+            environment_section(&Environment {
+                cwd: Path::new("/tmp/project"),
+                workspace_root: Path::new("/tmp/project"),
+                platform: "linux",
+                date: "2026-10-11".to_string(),
+                git: Some(&repo),
+                instructions: &[],
+                agents: &[agent()],
+            })
+        };
+
+        let clean = build(crate::vcs::Cleanliness::Clean, false);
+        assert!(clean.contains("working tree clean"), "{clean}");
+
+        let unknown = build(crate::vcs::Cleanliness::Unknown, true);
+        assert!(unknown.contains("UNKNOWN"), "{unknown}");
+        assert!(!unknown.contains("working tree clean"), "{unknown}");
+
+        // And a non-repository says nothing at all rather than claiming clean.
+        let empty = crate::vcs::RepoState::default();
+        let none = environment_section(&Environment {
+            cwd: Path::new("/tmp/project"),
+            workspace_root: Path::new("/tmp/project"),
+            platform: "linux",
+            date: "2026-10-11".to_string(),
+            git: Some(&empty),
+            instructions: &[],
+            agents: &[agent()],
+        });
+        assert!(!none.contains("Git"), "{none}");
+        assert!(!none.contains("clean"), "a non-repo claimed a clean tree: {none}");
+    }
+
+    /// Dirty paths are named, and the total is honest about how many were cut.
+    #[test]
+    fn the_prompt_names_changes_and_counts_the_rest() {
+        let repo = crate::vcs::RepoState {
+            is_repo: true,
+            branch: Some("main".to_string()),
+            cleanliness: crate::vcs::Cleanliness::Dirty { truncated: true },
+            changes: (0..20).map(|i| crate::vcs::Change::Modified(format!("f{i}.rs"))).collect(),
+            changed_total: 97,
+            ..Default::default()
+        };
+        let env = Environment {
+            cwd: Path::new("/tmp/project"),
+            workspace_root: Path::new("/tmp/project"),
+            platform: "linux",
+            date: "2026-10-11".to_string(),
+            git: Some(&repo),
+            instructions: &[],
+            agents: &[agent()],
+        };
+        let section = environment_section(&env);
+        assert!(section.contains("97 uncommitted changes"), "{section}");
+        assert!(section.contains("f0.rs"), "{section}");
+        // Fifteen named, not twenty: the cap exists so the prompt stays readable.
+        assert!(!section.contains("f15.rs"), "the change cap was not applied:\n{section}");
+        assert!(section.contains("more"), "{section}");
     }
 
     #[test]

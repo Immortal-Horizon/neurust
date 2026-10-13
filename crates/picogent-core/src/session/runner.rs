@@ -8,7 +8,7 @@ use crate::catalog::ModelRef;
 use crate::error::{Error, Result};
 use crate::instructions;
 use crate::permission::SessionPermissions;
-use crate::prompt::{self, Environment, GitEnvironment};
+use crate::prompt::{self, Environment};
 use crate::provider::{
     ChatRequest, FinishReason, ReasoningOptions, StreamEvent, SystemBlock, ToolChoice, Usage,
     WireContent,
@@ -18,7 +18,6 @@ use crate::tool::{Tool, ToolContext};
 use picogent_store::inbox::InboxItem;
 use picogent_store::{Message, Part, PartKind, Role as StoreRole, Session, TokenUsage, ToolStatus};
 use serde_json::{json, Map, Value};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -531,10 +530,7 @@ impl SessionActor<'_> {
             workspace_root: &self.runtime.workspace_root,
             platform: std::env::consts::OS,
             date: crate::time::utc_date(crate::time::now_ms()),
-            git: Some(GitEnvironment {
-                repo: self.runtime.workspace_root.join(".git").exists(),
-                branch: git_branch(&self.runtime.workspace_root),
-            }),
+            git: Some(&self.repo),
             instructions: &instructions,
             agents: &crate::agent::load(&self.runtime.config),
         };
@@ -794,15 +790,6 @@ async fn run_tool(
                 Some(json!({"denied": denied, "durationMs": elapsed})),
             )
         }
-    }
-}
-
-pub fn git_branch(root: &Path) -> Option<String> {
-    let head = std::fs::read_to_string(root.join(".git").join("HEAD")).ok()?;
-    let head = head.trim();
-    match head.strip_prefix("ref: refs/heads/") {
-        Some(branch) => Some(branch.to_string()),
-        None => head.get(..7).map(str::to_string),
     }
 }
 

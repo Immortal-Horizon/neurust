@@ -25,6 +25,7 @@ pub mod skill;
 pub mod time;
 pub mod tool;
 pub mod util;
+pub mod vcs;
 pub mod yaml_lite;
 
 pub use agent::Agent;

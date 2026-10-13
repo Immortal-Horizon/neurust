@@ -803,6 +803,12 @@ impl SessionRuntime {
         session: Session,
         ancestors: Vec<Arc<AtomicBool>>,
     ) -> SessionActor<'_> {
+        let workspace_root = self.workspace_root.clone();
+        let cwd_for_repo = if self.cwd.starts_with(&workspace_root) {
+            self.cwd.clone()
+        } else {
+            workspace_root.clone()
+        };
         let agents = crate::agent::load(&self.config);
         let agent_id = session
             .agent_id
@@ -841,6 +847,7 @@ impl SessionRuntime {
             ancestors,
             tool_restrictions: HashMap::new(),
             running: false,
+            repo: crate::vcs::discover(&cwd_for_repo, &workspace_root),
         }
     }
 }
@@ -868,6 +875,15 @@ pub struct SessionActor<'a> {
     /// How many sessions this one is nested inside. `0` is top level.
     pub depth: u32,
     pub running: bool,
+    /// The working tree as it was when this turn started.
+    ///
+    /// Read once per turn rather than once per step. Not a cache in the usual
+    /// sense — `git status` is a subprocess, but it is *not* memoised on the
+    /// filesystem: editing a tracked file moves neither `HEAD` nor `index`, so an
+    /// mtime-keyed cache would report a clean tree for the whole turn, which is
+    /// exactly when the agent is dirtying it. Per-turn is the honest interval:
+    /// it is fresh at the moment the turn begins, and stable for the rest of it.
+    pub repo: crate::vcs::RepoState,
 }
 
 impl SessionActor<'_> {

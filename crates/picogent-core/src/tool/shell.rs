@@ -20,26 +20,48 @@ impl Tool for ShellTool {
     }
 
     fn description(&self) -> &'static str {
-        "Run a shell command in the working directory. Output beyond the tail is written to a file."
+        "Run a shell command. Output beyond the tail is written to a file.\n\n\
+         Set `background: true` for anything long — a build, a test suite, a \
+         server. The call returns straight away with an id and the work carries \
+         on. When it finishes you are told, with its exit code and the tail of \
+         its output.\n\n\
+         To read a background job's output, call this again with `id` and no \
+         `command`. Output is spooled and read back by byte cursor, so pass the \
+         `cursor` you were given to continue where you left off rather than \
+         re-reading from the start. A job that is still running says so; it does \
+         not report whatever happens to be on disk as though that were the \
+         result."
     }
 
     fn guidance(&self) -> &'static str {
-        "Run a shell command. Set `background: true` for long-running processes; they keep running and notify on completion."
+        "Run a shell command. Set `background: true` for anything that takes \
+         more than a minute - a build, a test suite, a dev server - and carry \
+         on with something else. You will be told when it finishes. Read its \
+         output with the id it returned."
     }
 
     fn schema(&self) -> Value {
         object_schema(
             json!({
-                "command": {"type": "string", "description": "The command line to run."},
+                "command": {"type": "string", "description": "The command line to run. Omit to read a background job instead."},
+                "id": {"type": "string", "description": "A background job's id, to read its output. Requires `command` to be absent."},
+                "cursor": {"type": "integer", "description": "Byte offset to read from. Use the cursor a previous read returned."},
+                "limit": {"type": "integer", "description": "Bytes to read for a background job.", "minimum": 1, "maximum": 1048576, "default": 65536},
                 "workdir": {"type": "string", "description": "Directory to run in. Defaults to the working directory."},
-                "timeout": {"type": "integer", "description": "Timeout in milliseconds.", "minimum": 1, "maximum": 600000, "default": 120000},
+                "timeout": {"type": "integer", "description": "How long to WAIT, in milliseconds. For a background job this does not limit the work, only how long you wait before being told it is still going. Omit for background work.", "minimum": 1, "maximum": 600000, "default": 120000},
                 "background": {"type": "boolean", "description": "Run without waiting for completion.", "default": false}
             }),
-            &["command"],
+            &[],
         )
     }
 
     fn permission_resources(&self, input: &Value) -> Vec<String> {
+        // Reading a job's output is not a privilege: the command that produced
+        // it already had to be allowed, and re-prompting to look at the result
+        // would be a second ask for the same permission.
+        if input.get("command").and_then(Value::as_str).is_none() {
+            return Vec::new();
+        }
         input
             .get("command")
             .and_then(Value::as_str)
@@ -49,7 +71,15 @@ impl Tool for ShellTool {
 
     fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
-            let command = super::required_param("shell", &input, "command")?;
+            // Two modes in one tool: start something, or read what one started.
+            // A model that has to pick between `shell` and `shell_output` has to
+            // guess which one owns the thing it just started, and getting that
+            // wrong costs a round trip.
+            let command = input.get("command").and_then(Value::as_str).map(str::trim);
+            if command.is_none() {
+                return read_background(ctx, &input).await;
+            }
+            let command = command.expect("checked above").to_string();
             let workdir = match input.get("workdir").and_then(Value::as_str) {
                 Some(dir) => resolve_path(&ctx.cwd, dir),
                 None => ctx.cwd.clone(),
@@ -59,8 +89,9 @@ impl Tool for ShellTool {
                 .and_then(Value::as_u64)
                 .unwrap_or(DEFAULT_TIMEOUT_MS)
                 .clamp(1, 600_000);
+
             if input.get("background").and_then(Value::as_bool).unwrap_or(false) {
-                return Err(Error::tool("shell", "background execution is not supported yet"));
+                return start_background(ctx, command, workdir, input.get("timeout")).await;
             }
 
             let program = shell_program();
@@ -183,6 +214,107 @@ pub fn shell_args(program: &str, command: &str) -> Vec<String> {
     }
 }
 
+/// Starts a command that keeps running, and says so honestly.
+///
+/// The result is not "started successfully" and then silence: it names the
+/// id, says the work has not finished, and says how to read it later. A
+/// model that believes a build is done because the call returned is worse
+/// than one that never started it.
+async fn start_background(
+    ctx: &ToolContext,
+    command: String,
+    workdir: std::path::PathBuf,
+    timeout: Option<&Value>,
+) -> Result<ToolOutput> {
+    let Some(shell) = ctx.shell.clone() else {
+        return Err(Error::tool(
+            "shell",
+            "background execution needs a shell registry, and this call has none",
+        ));
+    };
+
+    // A background job with no explicit wait runs until it ends. `timeout` here
+    // means "how long to wait before telling the model it is still going", not
+    // "how long the work may take" — confusing the two is how a ten-minute build
+    // gets killed at two minutes.
+    let wait = timeout
+        .and_then(Value::as_u64)
+        .filter(|ms| *ms > 0)
+        .map(std::time::Duration::from_millis);
+
+    let program = shell_program();
+    let args = shell_args(program, &command);
+    let job = shell
+        .start(crate::shell::Start {
+            session_id: ctx.session_id.clone(),
+            command: command.clone(),
+            workdir,
+            shell_program: program.to_string(),
+            shell_args: args,
+            wait,
+        })
+        .await
+        .map_err(|err| Error::tool("shell", err))?;
+
+    Ok(ToolOutput {
+        text: format!(
+            "Started in the background as `{id}`.\n\n\
+             `{command}` has NOT finished. Its output is being written as it \
+             happens.\n\n\
+             Carry on with something else. When it ends you will be told the exit \
+             code and the tail of its output. To read it sooner, call `shell` with \
+             `id: \"{id}\"`; pass back the `cursor` each read returns to pick up \
+             where you left off.",
+            id = job.id,
+            command = command,
+        ),
+        attachments: Vec::new(),
+        metadata: json!({
+            "shellId": job.id,
+            "running": true,
+            "path": job.path.to_string_lossy(),
+        }),
+    })
+}
+
+/// Reads a slice of a background job's output.
+async fn read_background(ctx: &ToolContext, input: &Value) -> Result<ToolOutput> {
+    let Some(shell) = ctx.shell.clone() else {
+        return Err(Error::tool("shell", "reading background output needs a shell registry, and this call has none"));
+    };
+    let id = input
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            Error::tool(
+                "shell",
+                "give an `id` to read, or a `command` to run. Ids come from a \
+                 call with background: true",
+            )
+        })?;
+    let cursor = input.get("cursor").and_then(Value::as_u64).unwrap_or(0);
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::shell::READ_LIMIT as u64) as usize;
+
+    let chunk = shell.output(id, cursor, limit).await.map_err(|err| Error::tool("shell", err))?;
+    let job = shell.get(id).await.ok_or_else(|| Error::tool("shell", format!("no background job `{id}`")))?;
+    Ok(ToolOutput {
+        text: chunk.to_model_content(&job),
+        attachments: Vec::new(),
+        metadata: json!({
+            "shellId": id,
+            "running": job.running(),
+            "cursor": chunk.cursor,
+            "remaining": chunk.remaining,
+            "outcome": format!("{:?}", chunk.outcome),
+        }),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +325,7 @@ mod tests {
             subagent: None,
             interaction: None,
             interrupt: None,
+            shell: None,
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),
@@ -217,8 +350,7 @@ mod tests {
     async fn captures_non_zero_exit_codes() {
         let dir = tempfile::tempdir().unwrap();
         let context = ctx(dir.path());
-        let command = if cfg!(windows) { "exit 3" } else { "exit 3" };
-        let output = ShellTool.execute(&context, json!({"command": command})).await.unwrap();
+        let output = ShellTool.execute(&context, json!({"command": "exit 3"})).await.unwrap();
         assert_eq!(output.metadata["exitCode"], 3);
         assert!(output.text.contains("exit code 3"));
     }

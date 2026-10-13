@@ -151,6 +151,7 @@ mod tests {
         let config = crate::Config::default();
         let bus = crate::bus::Bus::new(8);
         let interaction = Arc::new(crate::interaction::Interaction::new(bus.clone()));
+        let shell = Arc::new(crate::shell::Shell::new(bus.clone(), std::path::PathBuf::from(dir).join("shell")));
         Arc::new(crate::session::SessionServices {
             config: Arc::new(config.clone()),
             store: Arc::clone(&store),
@@ -170,6 +171,7 @@ mod tests {
             )),
             plugins: Arc::new(crate::plugin::PluginRegistry::new()),
             interaction,
+            shell,
             cwd: dir.to_path_buf(),
             workspace_root: dir.to_path_buf(),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -196,6 +198,7 @@ mod tests {
             subagent: None,
             interaction: None,
             interrupt: None,
+            shell: None,
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_1".into(),

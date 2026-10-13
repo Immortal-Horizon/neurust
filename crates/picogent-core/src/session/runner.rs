@@ -764,6 +764,7 @@ async fn run_tool(
         // end is whoever can answer for the whole tree.
         interaction: Some(runtime.interaction.clone()),
         interrupt: Some(interrupt),
+        shell: Some(Arc::clone(&runtime.shell)),
     };
     let started = Instant::now();
     let result = tool.execute(&context, call.input.clone()).await;

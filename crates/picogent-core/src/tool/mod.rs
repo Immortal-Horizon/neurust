@@ -51,6 +51,11 @@ pub struct ToolContext {
     /// This turn's stop flag, so a question in flight ends when the user
     /// interrupts instead of parking the turn indefinitely.
     pub interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Where background commands live.
+    ///
+    /// `None` outside a session. The `shell` tool reports that rather than
+    /// pretending it started something it cannot later find.
+    pub shell: Option<Arc<crate::shell::Shell>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -247,6 +252,7 @@ mod tests {
             subagent: None,
             interaction: None,
             interrupt: None,
+            shell: None,
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_1".into(),

@@ -209,6 +209,11 @@ pub struct SessionManager {
     /// passed in, because it is the bus that carries questions to whichever
     /// front end is listening and nothing else configures it.
     pub interaction: Arc<crate::interaction::Interaction>,
+    /// Background commands started by any turn in this process.
+    ///
+    /// Shared rather than per-session because a cargo build outlives the turn
+    /// that started it, and a process is the right scope for a process.
+    pub shell: Arc<crate::shell::Shell>,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,
     live: LiveSessions,
@@ -219,6 +224,45 @@ pub struct SessionManager {
     shutting_down: Arc<AtomicBool>,
 }
 
+/// What a notifier needs: the store to admit into, and the bus to report on.
+///
+/// A narrower handle than [`SessionManager`] on purpose. A completion notice
+/// runs on the shell's task, not inside a turn, and handing it the whole manager
+/// would make it look like it could start one.
+#[derive(Clone)]
+pub struct SessionManagerRef {
+    pub store: Arc<Store>,
+    pub bus: Bus,
+}
+
+impl SessionManagerRef {
+    /// Admits a prompt without starting a turn.
+    pub fn admit(&self, session_id: &str, input: &PromptInput, delivery: Delivery) -> Result<Option<String>> {
+        let id = input.id.clone().unwrap_or_else(crate::id::inbox);
+        let mut record = input.clone();
+        record.id = Some(id.clone());
+        let payload = serde_json::to_string(&record)?;
+        let inserted = self.store.admit_inbox(
+            &id,
+            session_id,
+            "prompt",
+            &payload,
+            None,
+            delivery,
+            picogent_store::store::now_ms(),
+        )?;
+        if inserted {
+            self.bus.publish(
+                kind::SESSION_INBOX_ENQUEUED,
+                Some(session_id),
+                json!({"inbox_id": id, "type": "prompt", "delivery": delivery.as_str()}),
+            );
+            Ok(Some(id))
+        } else {
+            Ok(None)
+        }
+    }
+}
 impl SessionManager {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -232,6 +276,10 @@ impl SessionManager {
         workspace_root: PathBuf,
     ) -> Self {
         let interaction = Arc::new(crate::interaction::Interaction::new(bus.clone()));
+        let shell = Arc::new(crate::shell::Shell::new(
+            bus.clone(),
+            crate::paths::state_dir().join("shell"),
+        ));
         SessionManager {
             config,
             store,
@@ -240,6 +288,7 @@ impl SessionManager {
             tools,
             permissions,
             interaction,
+            shell,
             cwd,
             workspace_root,
             live: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -433,6 +482,11 @@ impl SessionManager {
     }
 
     pub async fn interrupt(&self, session_id: &str) -> Result<()> {
+        // Stop the session's background commands first. Raising the turn's flag
+        // does not reach a process the turn started ten minutes ago and has
+        // already returned from, so without this /interrupt would report that it
+        // stopped something while the build carried on.
+        self.shell.kill_session(session_id).await;
         let handle = self.actor(session_id).await?;
         // Raise the flag first: the actor may be mid-turn and will not reach its
         // command queue until the turn ends.
@@ -517,6 +571,15 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
     /// streaming right now cannot see a command, but it can see the flag.
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        // Background work must not outlive the process that was asked to stop.
+        // kill_on_drop only fires if a task is dropped; this asks properly, so
+        // each command winds up and reports an exit code rather than being cut
+        // off. Either way it reaches the direct child and nothing further.
+        for job in self.shell.list(None).await {
+            if job.running() {
+                self.shell.kill(&job.id).await;
+            }
+        }
         let handles: Vec<SessionHandle> = self.live.lock().unwrap().values().cloned().collect();
         for handle in handles {
             // Raise the interrupt before sending: the actor is mid-turn and will
@@ -631,6 +694,30 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
     fn start_actor(&self, session: Session) -> SessionHandle {
         let (tx, rx) = mpsc::unbounded_channel();
         let interrupted = Arc::new(AtomicBool::new(false));
+
+        // A finished background command has to reach the session that started it,
+        // and it may finish long after the turn that launched it. The inbox is
+        // the only thing that survives both a turn ending and this process
+        // exiting, so a notice that skipped it would be one the user never sees.
+        //
+        // Admitted and *not* resumed. A turn that starts by itself, with nobody
+        // watching, spends tokens on a result the user may not be there for; the
+        // notice waits for the next thing they say, which is also when they are
+        // present.
+        //
+        // Set once per session, and safe to set repeatedly: the notifier is a
+        // process-wide service holding a handle to the same store and bus.
+        let manager = SessionManagerRef {
+            store: Arc::clone(&self.store),
+            bus: self.bus.clone(),
+        };
+        self.shell.set_notifier(move |session_id, notice| {
+            let input = PromptInput::queued(notice);
+            // A failed admit costs the *notice*, not the result: the outcome
+            // stays on the spool file, and the next `shell` read by id reports it.
+            let _ = manager.admit(&session_id, &input, Delivery::Queue);
+        });
+
         let idle = self
             .idle
             .lock()
@@ -663,6 +750,7 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
                 tools: Arc::clone(&self.tools),
                 permissions: Arc::clone(&self.permissions),
                 interaction: Arc::clone(&self.interaction),
+                shell: Arc::clone(&self.shell),
                 plugins: Arc::clone(&plugins),
                 cwd: self.cwd.clone(),
                 workspace_root: self.workspace_root.clone(),
@@ -761,6 +849,11 @@ pub struct SessionServices {
     /// degrade in the way that is true rather than in the way that is safe for
     /// permissions.
     pub interaction: Arc<crate::interaction::Interaction>,
+    /// Background commands started by any turn in this process.
+    ///
+    /// Shared rather than per-session because a cargo build outlives the turn
+    /// that started it, and a process is the right scope for a process.
+    pub shell: Arc<crate::shell::Shell>,
     pub plugins: Arc<crate::plugin::PluginRegistry>,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,

@@ -63,6 +63,15 @@ pub mod kind {
     pub const PERMISSION_ASKED: &str = "permission.asked";
     pub const PERMISSION_REPLIED: &str = "permission.replied";
 
+    /// A background command was started.
+    pub const SHELL_STARTED: &str = "shell.started";
+    /// A background command reached a terminal outcome.
+    ///
+    /// Ephemeral. The *durable* half is the inbox item the completion
+    /// publishes, because a spool file on disk is not something a new process
+    /// can discover on its own.
+    pub const SHELL_FINISHED: &str = "shell.finished";
+
     /// The model asked the user something and the turn is waiting.
     ///
     /// Ephemeral, like `permission.asked`: it describes a live pause, not a
@@ -98,6 +107,8 @@ pub mod kind {
         // process that would have answered is gone.
         QUESTION_ASKED,
         QUESTION_ANSWERED,
+        SHELL_STARTED,
+        SHELL_FINISHED,
     ];
 
     /// True when this event is a fact that must survive a crash.

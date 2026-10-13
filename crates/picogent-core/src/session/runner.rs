@@ -642,6 +642,7 @@ impl SessionActor<'_> {
                 ordinal,
                 depth,
                 ancestors.clone(),
+                Arc::clone(&self.interrupted),
             ));
         }
         for result in futures_util::future::join_all(futures).await {
@@ -713,6 +714,7 @@ async fn run_tool(
     ordinal: usize,
     depth: u32,
     ancestors: Vec<Arc<AtomicBool>>,
+    interrupt: Arc<AtomicBool>,
 ) -> Result<()> {
     let ordinal = ordinal as u32;
     let Some(tool) = tool else {
@@ -720,20 +722,25 @@ async fn run_tool(
         return collector.finish_tool(&call, ordinal, ToolStatus::Error, None, Some(error.to_string()), Some(json!({"denied": false})));
     };
 
-    let resources = tool.permission_resources(&call.input);
-    if let Err(err) = permissions
-        .check(tool.permission_action(), &resources, &collector.session_id)
-        .await
-    {
-        let denied = matches!(err, Error::PermissionDenied { .. });
-        return collector.finish_tool(
-            &call,
-            ordinal,
-            ToolStatus::Error,
-            None,
-            Some(err.to_string()),
-            Some(json!({"denied": denied})),
-        );
+    // Gated only when the tool says so. `question` opts out: asking the user
+    // something is not a privileged act, and a permission prompt in front of
+    // every question is a prompt people stop reading.
+    if tool.requires_permission() {
+        let resources = tool.permission_resources(&call.input);
+        if let Err(err) = permissions
+            .check(tool.permission_action(), &resources, &collector.session_id)
+            .await
+        {
+            let denied = matches!(err, Error::PermissionDenied { .. });
+            return collector.finish_tool(
+                &call,
+                ordinal,
+                ToolStatus::Error,
+                None,
+                Some(err.to_string()),
+                Some(json!({"denied": denied})),
+            );
+        }
     }
 
     collector.tool_started(&call, ordinal as u32);
@@ -753,6 +760,10 @@ async fn run_tool(
             depth,
             ancestors,
         )),
+        // A subagent can ask too, and it is the same channel: the parent front
+        // end is whoever can answer for the whole tree.
+        interaction: Some(runtime.interaction.clone()),
+        interrupt: Some(interrupt),
     };
     let started = Instant::now();
     let result = tool.execute(&context, call.input.clone()).await;

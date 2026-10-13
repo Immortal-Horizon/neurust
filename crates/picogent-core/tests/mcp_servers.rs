@@ -41,6 +41,8 @@ fn config() -> McpServerConfig {
 fn context() -> ToolContext {
     ToolContext {
         subagent: None,
+        interaction: None,
+        interrupt: None,
         session_id: "ses_1".into(),
         message_id: "msg_1".into(),
         call_id: "call_1".into(),

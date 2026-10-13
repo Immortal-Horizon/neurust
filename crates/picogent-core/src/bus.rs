@@ -63,6 +63,16 @@ pub mod kind {
     pub const PERMISSION_ASKED: &str = "permission.asked";
     pub const PERMISSION_REPLIED: &str = "permission.replied";
 
+    /// The model asked the user something and the turn is waiting.
+    ///
+    /// Ephemeral, like `permission.asked`: it describes a live pause, not a
+    /// fact. Replaying "the model is waiting for an answer" after a restart is
+    /// a lie — nothing is waiting, the process that would have answered is gone.
+    pub const QUESTION_ASKED: &str = "question.asked";
+    /// Somebody answered. The *answer itself* is the durable part, and it
+    /// reaches the model as the tool result, not as this event.
+    pub const QUESTION_ANSWERED: &str = "question.answered";
+
     pub const COMPACTION_STARTED: &str = "session.compaction.started";
     pub const COMPACTION_ENDED: &str = "session.compaction.ended";
 
@@ -83,6 +93,11 @@ pub mod kind {
         TOOL_PROGRESS,
         MESSAGE_PART_DELTA,
         TOAST,
+        // A live pause, not a fact. Replaying "the model is waiting for an
+        // answer" after a restart would be false: nothing is waiting, and the
+        // process that would have answered is gone.
+        QUESTION_ASKED,
+        QUESTION_ANSWERED,
     ];
 
     /// True when this event is a fact that must survive a crash.
@@ -290,6 +305,7 @@ mod tests {
             kind::STEP_STARTED, kind::STEP_ENDED, kind::STEP_FAILED,
             kind::TOOL_CALLED, kind::TOOL_UPDATED, kind::RETRY_SCHEDULED,
             kind::PERMISSION_ASKED, kind::PERMISSION_REPLIED,
+            kind::QUESTION_ASKED, kind::QUESTION_ANSWERED,
             kind::COMPACTION_STARTED, kind::COMPACTION_ENDED,
             kind::SESSION_INBOX_ENQUEUED, kind::SESSION_INBOX_DELIVERED,
             kind::SESSION_INSTRUCTIONS_UPDATED,

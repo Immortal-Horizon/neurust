@@ -150,6 +150,7 @@ mod tests {
         let store = Arc::new(picogent_store::Store::memory().unwrap());
         let config = crate::Config::default();
         let bus = crate::bus::Bus::new(8);
+        let interaction = Arc::new(crate::interaction::Interaction::new(bus.clone()));
         Arc::new(crate::session::SessionServices {
             config: Arc::new(config.clone()),
             store: Arc::clone(&store),
@@ -168,6 +169,7 @@ mod tests {
                 Arc::clone(&store),
             )),
             plugins: Arc::new(crate::plugin::PluginRegistry::new()),
+            interaction,
             cwd: dir.to_path_buf(),
             workspace_root: dir.to_path_buf(),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -192,6 +194,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext {
             subagent: None,
+            interaction: None,
+            interrupt: None,
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_1".into(),

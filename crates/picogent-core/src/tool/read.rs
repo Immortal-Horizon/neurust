@@ -188,6 +188,8 @@ mod tests {
         let root = cwd.to_path_buf();
         let context = ToolContext {
             subagent: None,
+            interaction: None,
+            interrupt: None,
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),

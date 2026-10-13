@@ -74,6 +74,15 @@ pub fn form() -> String {
     format!("frm_{}", ascending())
 }
 
+/// Identifies one `question` tool call while it waits for an answer.
+///
+/// Distinct from `form` because a permission form and a question are different
+/// things that happen to share a channel; giving them one id space would make a
+/// collision between the two indistinguishable from a collision within one.
+pub fn question() -> String {
+    format!("qst_{}", ascending())
+}
+
 pub fn shell() -> String {
     format!("sh_{}", ascending())
 }

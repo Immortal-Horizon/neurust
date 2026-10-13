@@ -205,6 +205,10 @@ pub struct SessionManager {
     pub providers: Arc<crate::provider::registry::Registry>,
     pub tools: Arc<ToolRegistry>,
     pub permissions: Arc<Permissions>,
+    /// Where the user can be asked something. Built from the bus rather than
+    /// passed in, because it is the bus that carries questions to whichever
+    /// front end is listening and nothing else configures it.
+    pub interaction: Arc<crate::interaction::Interaction>,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,
     live: LiveSessions,
@@ -227,6 +231,7 @@ impl SessionManager {
         cwd: PathBuf,
         workspace_root: PathBuf,
     ) -> Self {
+        let interaction = Arc::new(crate::interaction::Interaction::new(bus.clone()));
         SessionManager {
             config,
             store,
@@ -234,6 +239,7 @@ impl SessionManager {
             providers,
             tools,
             permissions,
+            interaction,
             cwd,
             workspace_root,
             live: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -656,6 +662,7 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
                 providers: Arc::clone(&self.providers),
                 tools: Arc::clone(&self.tools),
                 permissions: Arc::clone(&self.permissions),
+                interaction: Arc::clone(&self.interaction),
                 plugins: Arc::clone(&plugins),
                 cwd: self.cwd.clone(),
                 workspace_root: self.workspace_root.clone(),
@@ -746,6 +753,14 @@ pub struct SessionServices {
     pub providers: Arc<crate::provider::registry::Registry>,
     pub tools: Arc<ToolRegistry>,
     pub permissions: Arc<Permissions>,
+    /// Where the user can be asked something.
+    ///
+    /// Separate from `permissions` because a question has no safe default: if
+    /// nobody answers a permission we deny, and if nobody answers a question
+    /// there is no denial to fall back to. Keeping them apart is what lets each
+    /// degrade in the way that is true rather than in the way that is safe for
+    /// permissions.
+    pub interaction: Arc<crate::interaction::Interaction>,
     pub plugins: Arc<crate::plugin::PluginRegistry>,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,

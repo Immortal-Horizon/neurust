@@ -10,6 +10,7 @@ pub mod config;
 pub mod error;
 pub mod id;
 pub mod instructions;
+pub mod interaction;
 pub mod jsonc;
 pub mod mcp;
 pub mod mime;

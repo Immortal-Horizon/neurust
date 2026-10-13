@@ -15,6 +15,7 @@ pub mod browser;
 pub mod edit;
 pub mod glob;
 pub mod grep;
+pub mod question;
 pub mod read;
 pub mod sandbox;
 pub mod shell;
@@ -35,10 +36,21 @@ pub struct ToolContext {
     pub permissions: Option<Arc<crate::permission::SessionPermissions>>,
     /// How to start a child session, when the caller is inside a turn.
     ///
-    /// `None` outside one — a registry built by something that has no session
+    /// `None` outside one - a registry built by something that has no session
     /// to parent to. The `task` tool reports that rather than pretending it
     /// could run a subagent and returning nothing.
     pub subagent: Option<crate::session::subagent::SubagentHost>,
+    /// Where to ask the user something, when there is anybody to ask.
+    ///
+    /// `None` when nothing can answer: a headless `picogent run`, a tool
+    /// registry built outside a turn, a subagent with no interactive parent.
+    /// The `question` tool treats that as an immediate, *reported* no-answer
+    /// rather than waiting — a turn that blocks forever on a prompt nobody can
+    /// see is the failure this project already paid for once.
+    pub interaction: Option<Arc<crate::interaction::Interaction>>,
+    /// This turn's stop flag, so a question in flight ends when the user
+    /// interrupts instead of parking the turn indefinitely.
+    pub interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -73,6 +85,16 @@ pub trait Tool: Send + Sync {
     /// Permission action this tool is gated by; defaults to the tool name.
     fn permission_action(&self) -> &'static str {
         self.name()
+    }
+    /// Whether this tool is gated by the permission system at all.
+    ///
+    /// `false` for a tool whose only effect is to talk to the user. Gating
+    /// `question` behind a permission would put two prompts in front of every
+    /// question — "may I ask you something?" followed by the question — and the
+    /// first one is the kind of thing people learn to answer `a` to without
+    /// reading.
+    fn requires_permission(&self) -> bool {
+        true
     }
     /// One-line guidance for the system prompt.
     fn guidance(&self) -> &'static str {
@@ -223,6 +245,8 @@ mod tests {
     fn context(dir: &std::path::Path) -> ToolContext {
         ToolContext {
             subagent: None,
+            interaction: None,
+            interrupt: None,
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_1".into(),

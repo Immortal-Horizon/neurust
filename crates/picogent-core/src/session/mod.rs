@@ -5,6 +5,7 @@ pub mod compact;
 pub mod history;
 pub mod ops;
 pub mod runner;
+pub mod subagent;
 pub mod stream;
 
 use crate::agent::Agent;
@@ -620,17 +621,19 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
             registry
         });
         let runtime = SessionRuntime {
-            config: Arc::clone(&self.config),
-            store: Arc::clone(&self.store),
-            bus: self.bus.clone(),
-            providers: Arc::clone(&self.providers),
-            tools: Arc::clone(&self.tools),
-            permissions: Arc::clone(&self.permissions),
-            plugins: Arc::clone(&plugins),
-            cwd: self.cwd.clone(),
-            workspace_root: self.workspace_root.clone(),
+            services: Arc::new(SessionServices {
+                config: Arc::clone(&self.config),
+                store: Arc::clone(&self.store),
+                bus: self.bus.clone(),
+                providers: Arc::clone(&self.providers),
+                tools: Arc::clone(&self.tools),
+                permissions: Arc::clone(&self.permissions),
+                plugins: Arc::clone(&plugins),
+                cwd: self.cwd.clone(),
+                workspace_root: self.workspace_root.clone(),
+                shutting_down: Arc::clone(&self.shutting_down),
+            }),
             idle,
-            shutting_down: Arc::clone(&self.shutting_down),
             skills: discover_skills(&self.cwd, &self.workspace_root),
         };
         tokio::spawn(async move {
@@ -696,8 +699,19 @@ fn skill_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     .collect()
 }
 
-/// Per-session runtime, shared immutably by the actor task.
-pub struct SessionRuntime {
+/// Everything a turn needs that a child session inherits unchanged.
+///
+/// Split out of [`SessionRuntime`] for one reason: a subagent has to be able to
+/// run a turn, and it is invoked from inside a tool call that borrows the
+/// parent's runtime. Handing the tool an `Arc` to the shared parts — rather than
+/// a `Weak` back to a manager, or a reference into the actor — means there is no
+/// cycle to leak and no `upgrade()` that can fail at 3am with a tool error
+/// nobody can act on.
+///
+/// The per-session state stays on [`SessionRuntime`]: its own idle signal, its
+/// own shutdown flag, its own discovered skills.
+#[derive(Clone)]
+pub struct SessionServices {
     pub config: Arc<Config>,
     pub store: Arc<Store>,
     pub bus: Bus,
@@ -707,15 +721,39 @@ pub struct SessionRuntime {
     pub plugins: Arc<crate::plugin::PluginRegistry>,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,
+    /// Raised before shutdown commands are sent. Inherited by every child, so a
+    /// shutdown stops the whole tree rather than orphaning a running subagent.
+    pub shutting_down: Arc<AtomicBool>,
+}
+
+/// Per-session runtime, shared immutably by the actor task.
+pub struct SessionRuntime {
+    /// `Deref` so `runtime.cwd` reads the same as it always did. A session
+    /// runtime *is* its services, plus the state that belongs to this session
+    /// alone; spelling out `runtime.services.cwd` everywhere would say that more
+    /// loudly than it is true.
+    services: Arc<SessionServices>,
     /// Raised and lowered by the turn, so waiters learn the turn ended without
     /// polling for it.
     pub idle: Arc<IdleSignal>,
-    pub shutting_down: Arc<AtomicBool>,
     /// Skills available to this session, discovered once at construction.
     skills: Vec<crate::skill::Skill>,
 }
 
+impl std::ops::Deref for SessionRuntime {
+    type Target = SessionServices;
+
+    fn deref(&self) -> &SessionServices {
+        &self.services
+    }
+}
+
 impl SessionRuntime {
+    /// The shared half, for handing to something that needs to run a turn.
+    pub fn services(&self) -> Arc<SessionServices> {
+        Arc::clone(&self.services)
+    }
+
     /// Skills that apply, filtered by nothing: an agent's tool map is applied at
     /// prompt time, so a skill gated on a tool the agent disabled still loads
     /// and is just not advertised.
@@ -724,6 +762,19 @@ impl SessionRuntime {
     }
 
     pub fn actor(&self, session: Session) -> SessionActor<'_> {
+        self.actor_with_ancestors(session, Vec::new())
+    }
+
+    /// An actor for a child session, which inherits its ancestors' interrupt
+    /// flags so `/interrupt` reaches the whole tree.
+    ///
+    /// Without that, interrupting a parent turn would leave a subagent running
+    /// to completion — and the user, who pressed stop, would be told it stopped.
+    pub fn actor_with_ancestors(
+        &self,
+        session: Session,
+        ancestors: Vec<Arc<AtomicBool>>,
+    ) -> SessionActor<'_> {
         let agents = crate::agent::load(&self.config);
         let agent_id = session
             .agent_id
@@ -754,6 +805,13 @@ impl SessionRuntime {
             model,
             step: 0,
             interrupted: Arc::new(AtomicBool::new(false)),
+            // Depth *is* the number of sessions nested above: a top-level
+            // session has no ancestors, a child has one. Deriving it from the
+            // flags rather than threading a second counter means the two cannot
+            // disagree about how deep a subagent is.
+            depth: ancestors.len() as u32,
+            ancestors,
+            tool_restrictions: HashMap::new(),
             running: false,
         }
     }
@@ -767,11 +825,30 @@ pub struct SessionActor<'a> {
     /// Logical steps taken **in the current turn**. Reset when a turn starts:
     /// this is the agent's step budget for one request, not a lifetime total.
     pub step: u32,
+    /// This session's own interrupt flag.
     pub interrupted: Arc<AtomicBool>,
+    /// Ancestors' interrupt flags, inherited by a subagent. Read-only here: a
+    /// child clearing its parent's stop request would resurrect the turn the
+    /// user just cancelled.
+    pub ancestors: Vec<Arc<AtomicBool>>,
+    /// Tool switches applied on top of the agent's own, for this actor only.
+    ///
+    /// How the subagent depth bound is enforced: the switch removes the
+    /// definition from what the model is sent, rather than letting the model
+    /// call a tool that could only ever refuse.
+    pub tool_restrictions: HashMap<String, bool>,
+    /// How many sessions this one is nested inside. `0` is top level.
+    pub depth: u32,
     pub running: bool,
 }
 
 impl SessionActor<'_> {
+    /// True when this session, or anything it is nested inside, was interrupted.
+    pub fn stop_requested(&self) -> bool {
+        self.interrupted.load(Ordering::SeqCst)
+            || self.ancestors.iter().any(|flag| flag.load(Ordering::SeqCst))
+    }
+
     /// True when something is waiting in the durable inbox.
     pub fn has_pending_work(&self) -> bool {
         self.runtime

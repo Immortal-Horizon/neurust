@@ -150,7 +150,7 @@ impl Default for ToolRegistry {
 
 impl ToolRegistry {
     pub fn builtin() -> Self {
-        use crate::tool::{browser, edit, glob, grep, read, sandbox, shell, webfetch, write};
+        use crate::tool::{browser, edit, glob, grep, read, sandbox, shell, task, webfetch, write};
         ToolRegistry {
             base: vec![
                 Arc::new(read::ReadTool),
@@ -162,6 +162,7 @@ impl ToolRegistry {
                 Arc::new(webfetch::WebFetchTool),
                 Arc::new(sandbox::SandboxTool::default()),
                 Arc::new(browser::BrowserTool),
+                Arc::new(task::TaskTool),
             ],
             edits: Arc::new(Mutex::new(Vec::new())),
         }

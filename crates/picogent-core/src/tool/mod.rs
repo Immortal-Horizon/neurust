@@ -18,6 +18,7 @@ pub mod grep;
 pub mod read;
 pub mod sandbox;
 pub mod shell;
+pub mod task;
 pub mod webfetch;
 pub mod write;
 
@@ -32,6 +33,12 @@ pub struct ToolContext {
     pub workspace_root: PathBuf,
     pub bus: Bus,
     pub permissions: Option<Arc<crate::permission::SessionPermissions>>,
+    /// How to start a child session, when the caller is inside a turn.
+    ///
+    /// `None` outside one — a registry built by something that has no session
+    /// to parent to. The `task` tool reports that rather than pretending it
+    /// could run a subagent and returning nothing.
+    pub subagent: Option<crate::session::subagent::SubagentHost>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -215,6 +222,7 @@ mod tests {
 
     fn context(dir: &std::path::Path) -> ToolContext {
         ToolContext {
+            subagent: None,
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_1".into(),

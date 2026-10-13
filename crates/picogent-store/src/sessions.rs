@@ -154,6 +154,24 @@ impl Store {
         })
     }
 
+    /// Subagent sessions spawned by one session, newest first.
+    ///
+    /// Separate from `sessions()` and `all_sessions()`, both of which hide
+    /// children on purpose. "What did this session delegate, and what did each
+    /// of them spend?" is the question a subagent exists to make answerable, and
+    /// it is unanswerable while the rows are unreachable.
+    pub fn children_of(&self, session_id: &str) -> Result<Vec<Session>> {
+        let sql = format!(
+            "SELECT {SESSION_COLUMNS} FROM session WHERE parent_id = ?1 ORDER BY created_at DESC"
+        );
+        let session_id = session_id.to_string();
+        self.exec(move |connection| {
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map([&session_id], row_to_session)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+    }
+
     /// True when a message belongs to this session.
     ///
     /// Used to validate a fork or revert boundary before anything is written: a

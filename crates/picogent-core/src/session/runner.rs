@@ -70,7 +70,7 @@ impl SessionRuntime {
         let mut interrupted = false;
         let mut stepped = false;
         loop {
-            if actor.interrupted.load(Ordering::SeqCst) {
+            if actor.stop_requested() {
                 interrupted = true;
                 break;
             }
@@ -361,7 +361,7 @@ impl SessionActor<'_> {
         let mut stream_error = None;
 
         for attempt in 0..MAX_ATTEMPTS {
-            if self.interrupted.load(Ordering::SeqCst) {
+            if self.stop_requested() {
                 stream_error = Some("interrupted before the attempt completed".to_string());
                 break;
             }
@@ -423,7 +423,7 @@ impl SessionActor<'_> {
 
         collector.flush();
         let tool_calls = collector.tool_calls();
-        let interrupted = self.interrupted.load(Ordering::SeqCst);
+        let interrupted = self.stop_requested();
         if !interrupted && !tool_calls.is_empty() {
             self.execute_tools(&tool_calls, &permissions, &agent, &collector).await;
         }
@@ -574,10 +574,17 @@ impl SessionActor<'_> {
 
     fn current_agent(&self) -> Agent {
         let agents = crate::agent::load(&self.runtime.config);
-        crate::agent::get(&agents, &self.agent_id)
+        let mut agent = crate::agent::get(&agents, &self.agent_id)
             .cloned()
             .or_else(|| agents.first().cloned())
-            .unwrap_or_else(Agent::fallback)
+            .unwrap_or_else(Agent::fallback);
+        // This actor's own switches win over the agent's: the subagent depth
+        // bound lives here, and it has to beat a `general` agent that leaves
+        // every tool enabled.
+        for (tool, enabled) in &self.tool_restrictions {
+            agent.tools.insert(tool.clone(), *enabled);
+        }
+        agent
     }
 
     /// Streams one provider step, feeding the collector.
@@ -590,7 +597,7 @@ impl SessionActor<'_> {
         let mut usage = Usage::default();
         let mut finish = None;
         while let Some(event) = futures_util::StreamExt::next(&mut stream).await {
-            if self.interrupted.load(Ordering::SeqCst) {
+            if self.stop_requested() {
                 break;
             }
             match event? {
@@ -622,12 +629,24 @@ impl SessionActor<'_> {
         collector: &StreamCollector,
     ) {
         let mut futures = Vec::new();
+        let depth = self.depth;
+        let ancestors = crate::session::subagent::inherited_flags(self);
         for (ordinal, call) in calls.iter().enumerate() {
             let tool = self.runtime.tools.get(&call.name);
             let permissions = permissions.clone();
             let agent = agent.clone();
             let collector = collector.clone();
-            futures.push(run_tool(self.runtime, tool, call.clone(), permissions, agent, collector, ordinal));
+            futures.push(run_tool(
+                self.runtime,
+                tool,
+                call.clone(),
+                permissions,
+                agent,
+                collector,
+                ordinal,
+                depth,
+                ancestors.clone(),
+            ));
         }
         for result in futures_util::future::join_all(futures).await {
             match result {
@@ -696,6 +715,8 @@ async fn run_tool(
     agent: Agent,
     collector: StreamCollector,
     ordinal: usize,
+    depth: u32,
+    ancestors: Vec<Arc<AtomicBool>>,
 ) -> Result<()> {
     let ordinal = ordinal as u32;
     let Some(tool) = tool else {
@@ -730,6 +751,12 @@ async fn run_tool(
         workspace_root: runtime.workspace_root.clone(),
         bus: runtime.bus.clone(),
         permissions: None,
+        subagent: Some(crate::session::subagent::SubagentHost::new(
+            runtime.services(),
+            collector.session_id.clone(),
+            depth,
+            ancestors,
+        )),
     };
     let started = Instant::now();
     let result = tool.execute(&context, call.input.clone()).await;

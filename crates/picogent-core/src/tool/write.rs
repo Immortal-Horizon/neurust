@@ -95,6 +95,7 @@ mod tests {
 
     fn ctx(cwd: &Path) -> ToolContext {
         ToolContext {
+            subagent: None,
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),

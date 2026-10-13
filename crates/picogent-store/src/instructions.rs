@@ -93,8 +93,7 @@ impl Store {
                         })
                     },
                 )
-                .optional()
-                .map_err(rusqlite::Error::from)?;
+                .optional()?;
             Ok(row)
         })
     }
@@ -233,7 +232,7 @@ fn blob(store: &Store, session: &str, key: &str, content: &str) -> (String, Stri
         let first = blob(&store, "ses_1", "AGENTS.md", "use tabs").0;
         let second = blob(&store, "ses_1", "ROOT.md", "be careful").0;
         store
-            .put_instruction_state(&state("ses_1", "epo_1", &[first.clone()], &[second.clone()]))
+            .put_instruction_state(&state("ses_1", "epo_1", std::slice::from_ref(&first), std::slice::from_ref(&second)))
             .unwrap();
 
         let read = store.instruction_state("ses_1").unwrap().unwrap();
@@ -262,7 +261,7 @@ fn blob(store: &Store, session: &str, key: &str, content: &str) -> (String, Stri
         let first = blob(&store, "ses_1", "AGENTS.md", "one").0;
         let second = blob(&store, "ses_1", "CLAUDE.md", "two").0;
         store
-            .put_instruction_state(&state("ses_1", "epo_1", &[first.clone()], &[second.clone()]))
+            .put_instruction_state(&state("ses_1", "epo_1", std::slice::from_ref(&first), std::slice::from_ref(&second)))
             .unwrap();
 
         let advanced = store
@@ -291,7 +290,7 @@ fn blob(store: &Store, session: &str, key: &str, content: &str) -> (String, Stri
     fn a_reset_forgets_the_baseline_and_keeps_the_blobs() {
         let store = store();
         let (id, hash) = blob(&store, "ses_1", "AGENTS.md", "use tabs");
-        store.put_instruction_state(&state("ses_1", "epo_1", &[id.clone()], &[])).unwrap();
+        store.put_instruction_state(&state("ses_1", "epo_1", std::slice::from_ref(&id), &[])).unwrap();
 
         assert!(store.clear_instruction_state("ses_1").unwrap());
         assert!(store.instruction_state("ses_1").unwrap().is_none());

@@ -136,7 +136,7 @@ impl crate::store::Store {
     /// Messages of a session with their parts, oldest first.
     pub fn messages_with_parts(&self, session_id: &str, limit: usize) -> Result<Vec<MessageWithParts>> {
         let messages = self.messages(session_id, limit)?;
-        Ok(self.with_parts(messages)?)
+        self.with_parts(messages)
     }
 
     /// A session's transcript from the very beginning, optionally stopping after
@@ -181,7 +181,7 @@ impl crate::store::Store {
             })?;
             messages.truncate(at + 1);
         }
-        Ok(self.with_parts(messages)?)
+        self.with_parts(messages)
     }
 
     /// Counts what a revert at `at` would remove, as `(messages, parts)`.

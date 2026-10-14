@@ -449,8 +449,6 @@ pub struct Config {
     pub default_agent: Option<String>,
     pub theme: Option<String>,
     pub username: Option<String>,
-    pub autoupdate: bool,
-    pub share: bool,
     pub instructions: Vec<String>,
     pub disabled_providers: Vec<String>,
     pub shell: ShellConfig,
@@ -481,8 +479,6 @@ impl Default for Config {
             default_agent: None,
             theme: None,
             username: None,
-            autoupdate: true,
-            share: false,
             instructions: Vec::new(),
             disabled_providers: Vec::new(),
             shell: ShellConfig::default(),
@@ -553,7 +549,95 @@ impl Config {
         if config.default_agent.as_deref() == Some("") {
             config.default_agent = None;
         }
+
+        // A key nothing reads is the failure mode of this file. `autoupdate`,
+        // `share` and all seven `tui.*` fields parsed, validated, serialised and
+        // did nothing, and nobody was told — which is how `sandbox.runtime` came
+        // to be a setting the product's own error message told users to set.
+        for problem in config.unrecognised_keys() {
+            tracing::warn!("{problem}");
+        }
         Ok(config)
+    }
+
+    /// Keys the document sets that nothing reads.
+    ///
+    /// Two kinds, and they need different words: a key that never existed is
+    /// almost always a typo, while a key that was *removed* was once real and
+    /// now silently does nothing for a user who still has it in their config.
+    ///
+    /// Nested one level, because the sub-structs are where the real settings
+    /// live and where a typo is most likely.
+    pub fn unrecognised_keys(&self) -> Vec<String> {
+        const KNOWN: &[&str] = &[
+            "$schema",
+            "model",
+            "smallModel",
+            "defaultAgent",
+            "theme",
+            "username",
+            "instructions",
+            "disabledProviders",
+            "shell",
+            "websearch",
+            "sandbox",
+            "provider",
+            "agent",
+            "permissions",
+            "mcp",
+            "tui",
+            "experimental",
+        ];
+        /// Removed rather than never added. Say so, because "unknown key" would
+        /// send the user looking for a typo instead of at a version note.
+        const REMOVED: &[&str] = &["autoupdate", "share"];
+
+        const NESTED: &[(&str, &[&str])] = &[
+            (
+                "tui",
+                &[
+                    "theme",
+                    "themeMode",
+                    "mouse",
+                    "sidebar",
+                    "diffView",
+                    "showThinking",
+                    "animations",
+                    "sessions",
+                ],
+            ),
+            ("shell", &["path", "args"]),
+            ("sandbox", &["runtime", "image", "language", "timeoutMs", "memoryMb", "cpus", "pids"]),
+        ];
+
+        let Some(document) = self.document.as_object() else { return Vec::new() };
+        let mut problems = Vec::new();
+
+        for key in document.keys() {
+            if REMOVED.contains(&key.as_str()) {
+                problems
+                    .push(format!("config: `{key}` has been removed and does nothing. Delete it."));
+            } else if !KNOWN.contains(&key.as_str()) {
+                problems.push(format!(
+                    "config: `{key}` is not a setting anything reads. It looks like a typo."
+                ));
+            }
+        }
+
+        for (section, known) in NESTED {
+            let Some(Value::Object(fields)) = document.get(*section) else { continue };
+            for key in fields.keys() {
+                if !known.contains(&key.as_str()) {
+                    problems.push(format!(
+                        "config: `{section}.{key}` is not a setting anything reads. \
+                         It looks like a typo."
+                    ));
+                }
+            }
+        }
+
+        problems.sort();
+        problems
     }
 
     /// Rule list for a session: global rules plus per-agent rules.
@@ -648,6 +732,90 @@ pub fn merge_into(base: &mut Map<String, Value>, overlay: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_document(json: &str) -> Config {
+        let mut config: Config = serde_json::from_str(json).expect("valid config");
+        config.document = serde_json::from_str(json).expect("valid document");
+        config
+    }
+
+    /// A key nothing reads is the failure mode this file has produced repeatedly.
+    ///
+    /// `autoupdate`, `share` and all seven `tui.*` fields parsed, validated and
+    /// did nothing. A user who typed `"showThiniking": false` has no way to tell
+    /// that from one who typed it correctly.
+    #[test]
+    fn a_typo_is_reported_rather_than_ignored() {
+        let config = with_document(r#"{"model":"a/b","tui":{"showThiniking":false}}"#);
+        let problems = config.unrecognised_keys();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("tui.showThiniking"), "{problems:?}");
+    }
+
+    /// A removed key gets different words from a typo.
+    ///
+    /// "Unknown setting" would send the user hunting for a misspelling when the
+    /// real answer is that they have a setting from an older version.
+    #[test]
+    fn a_removed_key_says_it_was_removed() {
+        let config = with_document(r#"{"autoupdate":true,"share":true}"#);
+        let problems = config.unrecognised_keys();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems.iter().any(|p| p.contains("`autoupdate`") && p.contains("removed")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("`share`") && p.contains("removed")),
+            "{problems:?}"
+        );
+    }
+
+    /// Everything this build actually reads must not be reported.
+    ///
+    /// A check like this is only useful if it stays quiet; a noisy warning is
+    /// one users learn to ignore, which is the same as no warning.
+    #[test]
+    fn every_supported_key_is_silent() {
+        let config = with_document(
+            r#"{
+                "$schema": "x",
+                "model": "a/b",
+                "smallModel": "a/c",
+                "defaultAgent": "build",
+                "theme": "dark",
+                "username": "sam",
+                "instructions": ["docs/STYLE.md"],
+                "disabledProviders": ["x"],
+                "shell": {"path": "bash", "args": ["-c"]},
+                "websearch": {"consent": true},
+                "sandbox": {"image": "alpine", "language": "sh", "runtime": "docker"},
+                "provider": {"a": {}},
+                "agent": {"build": {}},
+                "permissions": [],
+                "mcp": {},
+                "tui": {"theme":"light","themeMode":"auto","mouse":true,"sidebar":"auto","diffView":"auto","showThinking":true,"animations":true,"sessions":5},
+                "experimental": {}
+            }"#,
+        );
+        assert_eq!(config.unrecognised_keys(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_default_config_is_silent() {
+        assert_eq!(Config::default().unrecognised_keys(), Vec::<String>::new());
+    }
+
+    /// A section that is not an object is serde's error to report, not ours.
+    ///
+    /// `{"tui": "dark"}` fails to deserialize with a message naming the field
+    /// and the type, which is more useful than anything this pass could add.
+    #[test]
+    fn a_non_object_section_is_rejected_by_serde_not_reported_here() {
+        let err = serde_json::from_str::<Config>(r#"{"tui": "dark"}"#).expect_err("must not parse");
+        assert!(err.to_string().contains("TuiConfig"), "the error should name the type: {err}");
+    }
+
     use tempfile::tempdir;
 
     fn config_from(text: &str) -> Config {

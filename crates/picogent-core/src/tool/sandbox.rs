@@ -38,11 +38,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
 
-const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
-const DEFAULT_MEMORY_MB: u64 = 512;
-const DEFAULT_CPUS: f64 = 1.0;
-const DEFAULT_PIDS: u64 = 128;
 const CONTAINER_WORKDIR: &str = "/workspace";
 
 /// How long the preflight steps may take.
@@ -326,14 +322,10 @@ pub struct Limits {
 }
 
 impl Default for Limits {
+    /// The values `SandboxConfig::default()` carries, named once there so there
+    /// is no second copy to drift.
     fn default() -> Self {
-        Limits {
-            network: false,
-            read_write: false,
-            memory_mb: DEFAULT_MEMORY_MB,
-            cpus: DEFAULT_CPUS,
-            pids: DEFAULT_PIDS,
-        }
+        crate::config::SandboxConfig::default().limits()
     }
 }
 
@@ -385,11 +377,19 @@ impl Tool for SandboxTool {
     /// Nothing changes for a run that leaves the defaults alone; a run that asks
     /// for either has to be allowed that specifically.
     fn escalation_checks(&self, _ctx: &ToolContext, input: &Value) -> Vec<(String, Vec<String>)> {
+        // Reads the same source as `execute` -- the call's value falling back to
+        // the configured default. These two used to each read `input` with its
+        // own `unwrap_or(false)`, so setting `sandbox.network` would have made
+        // the tool run with network while the escalation check still believed it
+        // was not asking for one. The permission check has to see the same
+        // decision the container actually gets, or it is checking nothing.
+        let configured = self.config.limits();
         let mut checks = Vec::new();
-        if input.get("network").and_then(Value::as_bool).unwrap_or(false) {
+        if input.get("network").and_then(Value::as_bool).unwrap_or(configured.network) {
             checks.push((ACTION_SANDBOX_NETWORK.to_string(), vec![RESOURCE_NETWORK.to_string()]));
         }
-        if input.get("readWriteWorkspace").and_then(Value::as_bool).unwrap_or(false) {
+        if input.get("readWriteWorkspace").and_then(Value::as_bool).unwrap_or(configured.read_write)
+        {
             checks.push((
                 ACTION_SANDBOX_READ_WRITE_WORKSPACE.to_string(),
                 vec![RESOURCE_READ_WRITE_WORKSPACE.to_string()],
@@ -416,33 +416,43 @@ impl Tool for SandboxTool {
             let mut argv = interpreter(&language)?;
             argv.push(code);
 
+            // The model may ask for any of these per call; each falls back to the
+            // user's configured default, and the configured default is clamped
+            // here rather than trusted. The model's own value is clamped to the
+            // same bounds, so config cannot loosen what a call may ask for
+            // beyond the ceiling the tool already enforced.
+            let configured = self.config.limits();
             let limits = Limits {
-                network: input.get("network").and_then(Value::as_bool).unwrap_or(false),
+                network: input
+                    .get("network")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(configured.network),
                 read_write: input
                     .get("readWriteWorkspace")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                    .unwrap_or(configured.read_write),
                 memory_mb: input
                     .get("memoryMb")
                     .and_then(Value::as_u64)
-                    .unwrap_or(DEFAULT_MEMORY_MB)
-                    .clamp(64, 8192),
+                    .unwrap_or(configured.memory_mb)
+                    .clamp(64, 65_536),
                 cpus: input
                     .get("cpus")
                     .and_then(Value::as_f64)
-                    .unwrap_or(DEFAULT_CPUS)
-                    .clamp(0.1, 8.0),
+                    .filter(|value| value.is_finite())
+                    .unwrap_or(configured.cpus)
+                    .clamp(0.1, 64.0),
                 pids: input
                     .get("pids")
                     .and_then(Value::as_u64)
-                    .unwrap_or(DEFAULT_PIDS)
-                    .clamp(8, 4096),
+                    .unwrap_or(configured.pids)
+                    .clamp(8, 65_536),
             };
             let timeout_ms = input
                 .get("timeout")
                 .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_TIMEOUT_MS)
-                .clamp(1000, 600_000);
+                .unwrap_or(self.config.timeout_ms)
+                .clamp(1_000, 600_000);
 
             let (runtime, path) = find_runtime(self.config.runtime.as_deref()).await?;
             SandboxTool::check_runtime(&runtime, &path).await?;

@@ -39,7 +39,7 @@ fn context() -> ToolContext {
 }
 
 async fn fetch(_url: &str, input: serde_json::Value) -> Result<ToolOutput, String> {
-    let tool = picogent_core::tool::webfetch::WebFetchTool;
+    let tool = picogent_core::tool::webfetch::WebFetchTool::default();
     tool.execute(&context(), input).await.map_err(|err| err.to_string())
 }
 

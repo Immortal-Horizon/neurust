@@ -156,6 +156,13 @@ impl Registry {
                 config.provider(id).and_then(|entry| entry.key()).or_else(|| env_key(catalog, id));
             let has_key = api_key.is_some() || base_url_is_local(base_url.as_deref());
             let headers = config.provider(id).map(|entry| entry.headers()).unwrap_or_default();
+            // Per-provider, falling back to the shared default. A self-hosted
+            // endpoint and a hosted API do not have the same patience, and one
+            // constant for both meant the slow one decided for everyone.
+            let timeout = Duration::from_millis(match config.provider(id) {
+                Some(entry) => entry.resolved_timeout_ms(),
+                None => DEFAULT_TIMEOUT.as_millis() as u64,
+            });
             let base_url = match base_url {
                 Some(url) => url,
                 None => return,
@@ -167,14 +174,14 @@ impl Registry {
                     base_url: base_url.clone(),
                     api_key: api_key.clone(),
                     headers: headers.clone(),
-                    timeout: DEFAULT_TIMEOUT,
+                    timeout,
                 }),
                 Dialect::Responses => DialectClient::Responses(responses::Request {
                     client: http.clone(),
                     base_url: base_url.clone(),
                     api_key: api_key.clone(),
                     headers: headers.clone(),
-                    timeout: DEFAULT_TIMEOUT,
+                    timeout,
                 }),
                 Dialect::OpenAi | Dialect::OpenAiCompatible => {
                     let reasoning =
@@ -184,7 +191,7 @@ impl Registry {
                         base_url: base_url.clone(),
                         api_key: api_key.clone(),
                         headers: headers.clone(),
-                        timeout: DEFAULT_TIMEOUT,
+                        timeout,
                         max_completion_tokens: reasoning,
                         stream_usage: true,
                     })
@@ -194,7 +201,7 @@ impl Registry {
                     base_url: base_url.clone(),
                     api_key: api_key.clone(),
                     headers: headers.clone(),
-                    timeout: DEFAULT_TIMEOUT,
+                    timeout,
                 }),
             };
 

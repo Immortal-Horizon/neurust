@@ -177,6 +177,7 @@ impl ToolRegistry {
             consent,
             config.sandbox.clone(),
             config.shell.clone(),
+            config.tools,
         )
     }
 
@@ -192,6 +193,7 @@ impl ToolRegistry {
             None,
             crate::config::SandboxConfig::default(),
             crate::config::ShellConfig::default(),
+            crate::config::ToolsConfig::default(),
         )
     }
 
@@ -210,6 +212,7 @@ impl ToolRegistry {
         consent: Option<Arc<crate::search::consent::ConsentGate>>,
         sandbox: crate::config::SandboxConfig,
         config_shell: crate::config::ShellConfig,
+        config_tools: crate::config::ToolsConfig,
     ) -> Self {
         use crate::tool::{
             browser, edit, glob, grep, question, read, sandbox, shell, task, webfetch, websearch,
@@ -222,9 +225,9 @@ impl ToolRegistry {
             Arc::new(glob::GlobTool),
             Arc::new(grep::GrepTool),
             Arc::new(shell::ShellTool::new(config_shell.clone())),
-            Arc::new(webfetch::WebFetchTool),
+            Arc::new(webfetch::WebFetchTool::new(config_tools.webfetch_timeout_ms())),
             Arc::new(sandbox::SandboxTool::new(sandbox)),
-            Arc::new(browser::BrowserTool),
+            Arc::new(browser::BrowserTool::new(config_tools.browser_timeout_ms())),
             Arc::new(task::TaskTool),
             Arc::new(question::QuestionTool),
         ];

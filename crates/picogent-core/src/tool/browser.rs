@@ -180,7 +180,28 @@ pub fn build_args(profile: &str, url: &str) -> Vec<String> {
     ]
 }
 
-pub struct BrowserTool;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BrowserTool {
+    /// Default wall-clock wait when the model passes no `timeout`.
+    ///
+    /// Zero means "the constant", so `BrowserTool::default()` and a registry
+    /// built without config behave identically.
+    timeout_ms: u64,
+}
+
+impl BrowserTool {
+    pub fn new(timeout_ms: u64) -> Self {
+        BrowserTool { timeout_ms }
+    }
+
+    fn default_timeout_ms(&self) -> u64 {
+        if self.timeout_ms == 0 {
+            DEFAULT_TIMEOUT_MS
+        } else {
+            self.timeout_ms.clamp(1_000, 120_000)
+        }
+    }
+}
 
 impl Tool for BrowserTool {
     fn name(&self) -> &'static str {
@@ -225,11 +246,10 @@ impl Tool for BrowserTool {
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 return Err(Error::tool("browser", format!("unsupported URL: {url}")));
             }
-            let timeout_ms = input
-                .get("timeout")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_TIMEOUT_MS)
-                .clamp(1000, 120_000);
+            let timeout_ms = match input.get("timeout").and_then(Value::as_u64) {
+                Some(requested) => requested.clamp(1_000, 120_000),
+                None => self.default_timeout_ms(),
+            };
 
             let (name, path) = find_browser()?;
 
@@ -478,7 +498,7 @@ mod tests {
     async fn non_http_urls_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         for url in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,<h1>hi</h1>"] {
-            let err = BrowserTool
+            let err = BrowserTool::default()
                 .execute(&context(dir.path()), json!({"url": url}))
                 .await
                 .expect_err("only http(s) may be rendered");
@@ -489,7 +509,7 @@ mod tests {
     #[tokio::test]
     async fn empty_input_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let err = BrowserTool
+        let err = BrowserTool::default()
             .execute(&context(dir.path()), json!({}))
             .await
             .expect_err("no URL, no render");
@@ -591,7 +611,8 @@ mod tests {
             .expect("the test server should send a body");
         assert!(fetched.contains("visible"), "the test server served: {fetched}");
 
-        let output = BrowserTool.execute(&context(dir.path()), json!({"url": url})).await;
+        let output =
+            BrowserTool::default().execute(&context(dir.path()), json!({"url": url})).await;
 
         // A cold browser start can exceed the default budget on a slow machine;
         // one retry with a generous budget keeps this from being flaky without
@@ -601,7 +622,7 @@ mod tests {
             Err(err) => {
                 let message = err.to_string();
                 assert!(message.contains("timed out"), "{message}");
-                BrowserTool
+                BrowserTool::default()
                     .execute(
                         &context(dir.path()),
                         json!({

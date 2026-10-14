@@ -270,3 +270,72 @@ async fn a_typo_in_a_flag_does_not_silently_change_containment() {
         );
     }
 }
+
+/// The escalation checks must see the same decision `execute` will make.
+///
+/// They each read `input` with their own `unwrap_or(false)` while `execute` read
+/// the same two keys. Wiring `sandbox.network` made that gap reachable: the
+/// container would run with network while the permission check still believed
+/// the call had not asked for it, so the check would pass on something the user
+/// never approved. The two now read one source.
+#[test]
+fn a_configured_relaxation_is_still_asked_for() {
+    let relaxed = SandboxTool::new(SandboxConfig {
+        network: true,
+        read_write: true,
+        ..SandboxConfig::default()
+    });
+    let input = json!({"code": "echo hi"});
+    let actions: Vec<String> = relaxed
+        .escalation_checks(&context(std::path::Path::new("/")), &input)
+        .into_iter()
+        .map(|(action, _)| action)
+        .collect();
+    assert!(
+        actions.iter().any(|a| a == picogent_core::tool::sandbox::ACTION_SANDBOX_NETWORK),
+        "a configured network default must still be asked for: {actions:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| a == picogent_core::tool::sandbox::ACTION_SANDBOX_READ_WRITE_WORKSPACE),
+        "a configured writable workspace must still be asked for: {actions:?}"
+    );
+}
+
+/// The other direction: config sets the *default*, so a model that does not want
+/// the relaxed mode can still refuse it and be asked nothing.
+#[test]
+fn the_model_can_still_tighten_a_permissive_default() {
+    let relaxed = SandboxTool::new(SandboxConfig {
+        network: true,
+        read_write: false,
+        ..SandboxConfig::default()
+    });
+    let input = json!({"code": "echo hi", "network": false, "readWriteWorkspace": false});
+    let checks = relaxed.escalation_checks(&context(std::path::Path::new("/")), &input);
+    assert!(checks.is_empty(), "an explicit false must not ask: {checks:?}");
+}
+
+#[test]
+fn sandbox_config_limits_are_clamped_to_something_that_works() {
+    let absurd =
+        SandboxConfig { memory_mb: 0, cpus: f64::NAN, pids: 0, ..SandboxConfig::default() };
+    let limits = absurd.limits();
+    assert_eq!(limits.memory_mb, 64, "a zero memory limit is not a limit");
+    assert_eq!(limits.cpus, 1.0, "NaN cores would serialise as invalid");
+    assert_eq!(limits.pids, 8, "one process cannot run anything");
+}
+
+/// The defaults are the values that were hardcoded, so a config that says
+/// nothing behaves exactly as before.
+#[test]
+fn the_sandbox_defaults_are_the_previous_constants() {
+    let defaults = SandboxConfig::default();
+    assert_eq!(defaults.image, "alpine:3.20");
+    assert_eq!(defaults.language, "sh");
+    assert_eq!(defaults.memory_mb, 512);
+    assert_eq!(defaults.cpus, 1.0);
+    assert_eq!(defaults.pids, 128);
+    assert_eq!(defaults.timeout_ms, 60_000);
+}

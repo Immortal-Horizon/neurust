@@ -66,12 +66,12 @@ async fn browser_sees_what_webfetch_cannot() {
     let dir = tempfile::tempdir().unwrap();
     let (url, _server) = serve().await;
 
-    let raw = picogent_core::tool::webfetch::WebFetchTool
+    let raw = picogent_core::tool::webfetch::WebFetchTool::default()
         .execute(&context(dir.path()), json!({"url": url}))
         .await
         .expect("webfetch should fetch the page");
 
-    let rendered = picogent_core::tool::browser::BrowserTool
+    let rendered = picogent_core::tool::browser::BrowserTool::default()
         .execute(&context(dir.path()), json!({"url": url}))
         .await
         .expect("browser should render the page");
@@ -120,7 +120,7 @@ async fn a_missing_browser_is_an_error_not_a_downgrade() {
     // message the tool produces when discovery fails, which is covered in the
     // unit tests. Here we assert the *positive* requirement: the tool returns
     // rendered content and labels it as such, so a downgrade would be visible.
-    let rendered = picogent_core::tool::browser::BrowserTool
+    let rendered = picogent_core::tool::browser::BrowserTool::default()
         .execute(&context(dir.path()), json!({"url": url}))
         .await;
     match rendered {
@@ -159,7 +159,7 @@ async fn an_error_page_is_still_rendered_content() {
         }
     });
 
-    let output = picogent_core::tool::browser::BrowserTool
+    let output = picogent_core::tool::browser::BrowserTool::default()
         .execute(&context(dir.path()), json!({"url": format!("http://127.0.0.1:{port}/")}))
         .await
         .expect("the render itself succeeds even when the page is a 404");

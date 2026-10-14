@@ -120,7 +120,7 @@ impl Tool for ShellTool {
             let timeout = input
                 .get("timeout")
                 .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_TIMEOUT_MS)
+                .unwrap_or(self.config.resolved_timeout_ms())
                 .clamp(1, 600_000);
 
             if input.get("background").and_then(Value::as_bool).unwrap_or(false) {
@@ -498,8 +498,11 @@ mod tests {
     /// default and no warning.
     #[test]
     fn a_configured_path_and_args_are_used() {
-        let configured =
-            crate::config::ShellConfig { path: Some("bash".into()), args: vec!["-c".into()] };
+        let configured = crate::config::ShellConfig {
+            path: Some("bash".into()),
+            args: vec!["-c".into()],
+            ..Default::default()
+        };
         assert_eq!(shell_program(&configured), "bash");
         assert_eq!(
             shell_args(&configured, "echo hi"),

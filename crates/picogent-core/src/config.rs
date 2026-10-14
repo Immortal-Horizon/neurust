@@ -163,6 +163,27 @@ pub struct ProviderConfig {
     pub options: HashMap<String, Value>,
     pub models: HashMap<String, ModelOverride>,
     pub disabled: bool,
+    /// Wall-clock limit on a request to this provider, in milliseconds.
+    ///
+    /// Was a 600s constant shared by all four dialects, so a single slow
+    /// provider killed every turn after ten minutes regardless of which one it
+    /// was. A self-hosted endpoint and a hosted API do not have the same
+    /// patience.
+    pub timeout_ms: Option<u64>,
+}
+
+impl ProviderConfig {
+    /// The configured timeout, or the global default.
+    ///
+    /// Clamped to a second and an hour. Zero is not "no timeout": it would fail
+    /// every request instantly, which looks like a broken endpoint rather than a
+    /// setting.
+    #[must_use]
+    pub fn resolved_timeout_ms(&self) -> u64 {
+        self.timeout_ms
+            .unwrap_or(crate::provider::registry::DEFAULT_TIMEOUT.as_millis() as u64)
+            .clamp(1_000, 3_600_000)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -304,18 +325,57 @@ impl McpServerConfig {
 pub struct SandboxConfig {
     /// Container runtime binary. Discovered from `PATH` when unset.
     pub runtime: Option<String>,
+    /// Allow the container network. Off by default and gated on its own
+    /// permission; a setting here is a default, not a grant.
+    pub network: bool,
+    /// Mount the workspace writable rather than read-only. Same caveat.
+    pub read_write: bool,
     /// Image the code runs in. Pinned by tag so a run is reproducible.
     pub image: String,
     /// Interpreter passed to the image by default.
     pub language: String,
+    /// Default wall-clock limit for a container, when the model does not pass
+    /// `timeout`.
+    pub timeout_ms: u64,
+    /// Memory ceiling in megabytes. The default is the user's own code's, so it
+    /// is a setting rather than a constant.
+    pub memory_mb: u64,
+    /// CPU cores. Fractional values are allowed; a container may be throttled.
+    pub cpus: f64,
+    /// Maximum process and thread ids.
+    pub pids: u64,
+}
+
+impl SandboxConfig {
+    /// Clamped, and rounded up to whole megabytes and processes.
+    ///
+    /// These are a containment boundary, so the floor matters: a memory limit
+    /// that rounds to zero is not a limit, and a pid limit of one makes a
+    /// container that cannot run anything at all.
+    #[must_use]
+    pub fn limits(&self) -> crate::tool::sandbox::Limits {
+        crate::tool::sandbox::Limits {
+            network: self.network,
+            read_write: self.read_write,
+            memory_mb: self.memory_mb.clamp(64, 65_536),
+            cpus: if self.cpus.is_finite() { self.cpus.clamp(0.1, 64.0) } else { 1.0 },
+            pids: self.pids.clamp(8, 65_536),
+        }
+    }
 }
 
 impl Default for SandboxConfig {
     fn default() -> Self {
         SandboxConfig {
             runtime: None,
+            network: false,
+            read_write: false,
             image: "alpine:3.20".to_string(),
             language: "sh".to_string(),
+            timeout_ms: 60_000,
+            memory_mb: 512,
+            cpus: 1.0,
+            pids: 128,
         }
     }
 }
@@ -451,6 +511,42 @@ pub struct Limits {
 }
 
 // ---------------------------------------------------------------------------
+// Tool timeouts
+// ---------------------------------------------------------------------------
+
+/// Default wall-clock waits for the built-in tools.
+///
+/// Only used when the model does not pass a `timeout` itself, so these change
+/// the default rather than the ceiling — a model asking for longer still can,
+/// within the clamp the tool already enforced.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ToolsConfig {
+    pub webfetch_timeout_ms: u64,
+    pub browser_timeout_ms: u64,
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        ToolsConfig { webfetch_timeout_ms: 30_000, browser_timeout_ms: 45_000 }
+    }
+}
+
+impl ToolsConfig {
+    /// Clamped to the range each tool already accepted, so a configured default
+    /// can never sit outside what a model-supplied value could.
+    #[must_use]
+    pub fn webfetch_timeout_ms(&self) -> u64 {
+        self.webfetch_timeout_ms.clamp(1_000, 120_000)
+    }
+
+    #[must_use]
+    pub fn browser_timeout_ms(&self) -> u64 {
+        self.browser_timeout_ms.clamp(1_000, 120_000)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Retry
 // ---------------------------------------------------------------------------
 
@@ -572,6 +668,8 @@ pub struct Config {
     pub limits: LimitsConfig,
     /// How hard to try when a provider call fails.
     pub retry: RetryConfig,
+    /// Default waits for the built-in tools, used when the model passes none.
+    pub tools: ToolsConfig,
     pub provider: HashMap<String, ProviderConfig>,
     pub agent: HashMap<String, AgentConfig>,
     pub permissions: PermissionSpec,
@@ -607,6 +705,7 @@ impl Default for Config {
             permissions: PermissionSpec::default(),
             limits: LimitsConfig::default(),
             retry: RetryConfig::default(),
+            tools: ToolsConfig::default(),
             mcp: HashMap::new(),
             tui: TuiConfig::default(),
             experimental: HashMap::new(),
@@ -619,10 +718,41 @@ impl Default for Config {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-#[derive(Default)]
 pub struct ShellConfig {
     pub path: Option<String>,
     pub args: Vec<String>,
+    /// Default wall-clock wait for a foreground command, when the model does
+    /// not pass `timeout`.
+    ///
+    /// 120s is short for a cold `cargo build --release` or a full test suite on a
+    /// loaded machine, and the model had to remember to pass `timeout` every
+    /// time. It can still pass one; this only changes what happens when it does
+    /// not.
+    pub timeout_ms: u64,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        ShellConfig {
+            path: None,
+            args: Vec::new(),
+            // Named here rather than derived. `#[derive(Default)]` would give
+            // zero, and zero clamped to the floor is one second -- so every
+            // default-configured command would have a 1s timeout. It surfaced as
+            // four shell tests failing only in the full run, where a cold
+            // `powershell.exe` cannot start inside a second.
+            timeout_ms: crate::tool::shell::DEFAULT_TIMEOUT_MS,
+        }
+    }
+}
+
+impl ShellConfig {
+    /// Clamped to a second and an hour: zero would kill every command
+    /// immediately, and an unbounded wait is not a wait.
+    #[must_use]
+    pub fn resolved_timeout_ms(&self) -> u64 {
+        self.timeout_ms.clamp(1_000, 3_600_000)
+    }
 }
 
 impl Config {
@@ -925,6 +1055,21 @@ mod tests {
             "a threshold above 1 would never compact"
         );
         assert_eq!(resolved.history_page_size, 100_000);
+    }
+
+    /// A derived `Default` would give `timeout_ms: 0`, which clamps to the
+    /// one-second floor -- so every default-configured command gets a 1s
+    /// timeout. It showed up as shell tests failing only in the full run, where
+    /// a cold `powershell.exe` cannot start inside a second.
+    #[test]
+    fn the_default_shell_timeout_is_the_previous_constant() {
+        let config = ShellConfig::default();
+        assert_eq!(config.timeout_ms, crate::tool::shell::DEFAULT_TIMEOUT_MS);
+        assert!(
+            config.resolved_timeout_ms() > 10_000,
+            "a default shell timeout of {}ms would fail any cold start",
+            config.resolved_timeout_ms()
+        );
     }
 
     #[test]

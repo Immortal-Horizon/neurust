@@ -121,7 +121,25 @@ pub fn classify(status: u16, content_type: &str, cloudflare_challenge: bool) -> 
     Verdict::Accept
 }
 
-pub struct WebFetchTool;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WebFetchTool {
+    timeout_ms: u64,
+}
+
+impl WebFetchTool {
+    /// The default wait when the model passes no `timeout`.
+    pub fn new(timeout_ms: u64) -> Self {
+        WebFetchTool { timeout_ms }
+    }
+
+    fn default_timeout_ms(&self) -> u64 {
+        if self.timeout_ms == 0 {
+            DEFAULT_TIMEOUT_MS
+        } else {
+            self.timeout_ms.clamp(1_000, 120_000)
+        }
+    }
+}
 
 impl Tool for WebFetchTool {
     fn name(&self) -> &'static str {
@@ -169,11 +187,10 @@ impl Tool for WebFetchTool {
             }
             let format =
                 input.get("format").and_then(Value::as_str).unwrap_or("markdown").to_string();
-            let timeout_ms = input
-                .get("timeout")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_TIMEOUT_MS)
-                .clamp(1_000, 120_000);
+            let timeout_ms = match input.get("timeout").and_then(Value::as_u64) {
+                Some(requested) => requested.clamp(1_000, 120_000),
+                None => self.default_timeout_ms(),
+            };
 
             let client = reqwest::Client::new();
             let response = send(&client, &url, &format, timeout_ms)

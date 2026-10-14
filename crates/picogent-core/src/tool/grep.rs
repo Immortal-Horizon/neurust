@@ -107,11 +107,23 @@ impl Tool for GrepTool {
             let files: Vec<std::path::PathBuf> = if root.is_file() {
                 vec![root.clone()]
             } else {
-                WalkBuilder::new(&root)
-                    .hidden(true)
-                    .git_ignore(true)
-                    .require_git(false)
-                    .max_depth(Some(20))
+                // Built from `options` rather than by hand beside it. The two
+                // used to be written independently and the struct was then
+                // dropped with `let _ = options;`, so the only description of
+                // how far the walk went was a literal next to a struct that
+                // said the same thing — and nothing would notice if they
+                // disagreed. §2.18's shape: `let _ =` on a binding whose name
+                // describes what was supposed to happen.
+                let mut builder = WalkBuilder::new(&root);
+                builder
+                    .hidden(!options.include_hidden)
+                    .git_ignore(options.respect_gitignore)
+                    .follow_links(options.follow_symlinks)
+                    .require_git(false);
+                if let Some(depth) = options.max_depth {
+                    builder.max_depth(Some(depth));
+                }
+                builder
                     .build()
                     .filter_map(|entry| entry.ok())
                     .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))

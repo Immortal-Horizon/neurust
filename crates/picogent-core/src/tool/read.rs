@@ -69,13 +69,15 @@ impl Tool for ReadTool {
             let kind = crate::mime::kind_for(&resolved, &bytes);
             if kind.is_binary() {
                 if let Some(attachment) = attachment_for(&resolved, &bytes, &kind) {
-                    let mut output = ToolOutput {
+                    // `kind` belongs here and used to be built and then dropped
+                    // by the assignment one line below, which replaced the whole
+                    // object. The `let mut` hid it: a reader sees the `kind`
+                    // key, assumes it reaches a consumer, and it never did.
+                    return Ok(ToolOutput {
                         text: attachment_text(&relative, &kind),
                         attachments: vec![attachment],
-                        metadata: json!({"path": relative, "kind": kind.as_str()}),
-                    };
-                    output.metadata = json!({"path": relative, "attachment": true});
-                    return Ok(output);
+                        metadata: json!({"path": relative, "kind": kind.as_str(), "attachment": true}),
+                    });
                 }
                 return Err(Error::tool("read", format!("{relative} is a binary file")));
             }

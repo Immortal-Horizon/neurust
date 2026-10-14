@@ -733,8 +733,17 @@ impl SessionManager {
         self.shell.set_notifier(move |session_id, notice| {
             let input = PromptInput::queued(notice);
             // A failed admit costs the *notice*, not the result: the outcome
-            // stays on the spool file, and the next `shell` read by id reports it.
-            let _ = manager.admit(&session_id, &input, Delivery::Queue);
+            // stays on the spool file, and the next `shell` read by id reports
+            // it. So the loss is recoverable — but logged, because a notice
+            // that never arrives looks exactly like a job that finished and said
+            // nothing, and the user has no way to tell those apart. §1.12:
+            // `.ok()` on a durability boundary is a lie.
+            if let Err(err) = manager.admit(&session_id, &input, Delivery::Queue) {
+                tracing::warn!(
+                    target: "picogent::session",
+                    "a finished background job could not deliver its notice: {err}"
+                );
+            }
         });
 
         let idle = self

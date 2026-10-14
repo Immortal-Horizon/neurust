@@ -11,7 +11,28 @@ use tokio::process::Command;
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
-pub struct ShellTool;
+/// The shell to run commands with, from `shell: {path, args}`.
+///
+/// A field rather than a unit struct because `shell.path` and `shell.args` were
+/// parsed, validated, serialised and then never read — `shell_program()` and
+/// `shell_args()` were called with no arguments and returned platform
+/// constants. A user who set `shell.path` to a particular interpreter got the
+/// platform default and no warning.
+#[derive(Default)]
+pub struct ShellTool {
+    config: crate::config::ShellConfig,
+}
+
+impl ShellTool {
+    pub fn new(config: crate::config::ShellConfig) -> Self {
+        ShellTool { config }
+    }
+
+    /// The configuration this tool was built with, for a registry test.
+    pub fn config(&self) -> &crate::config::ShellConfig {
+        &self.config
+    }
+}
 
 impl Tool for ShellTool {
     fn name(&self) -> &'static str {
@@ -103,11 +124,12 @@ impl Tool for ShellTool {
                 .clamp(1, 600_000);
 
             if input.get("background").and_then(Value::as_bool).unwrap_or(false) {
-                return start_background(ctx, command, workdir, input.get("timeout")).await;
+                return start_background(ctx, &self.config, command, workdir, input.get("timeout"))
+                    .await;
             }
 
-            let program = shell_program();
-            let args = shell_args(program, &command);
+            let program = shell_program(&self.config);
+            let args = shell_args(&self.config, &command);
             let mut child = Command::new(program)
                 .args(&args)
                 .current_dir(&workdir)
@@ -212,11 +234,32 @@ pub fn shell_permission_resource(command: &str) -> String {
     command.trim().to_string()
 }
 
-pub fn shell_program() -> &'static str {
+pub fn shell_program(config: &crate::config::ShellConfig) -> String {
+    match &config.path {
+        Some(path) if !path.trim().is_empty() => path.clone(),
+        _ => default_shell_program().to_string(),
+    }
+}
+
+/// The platform default, used when `shell.path` is unset.
+pub fn default_shell_program() -> &'static str {
     if cfg!(windows) { "powershell.exe" } else { "sh" }
 }
 
-pub fn shell_args(program: &str, command: &str) -> Vec<String> {
+/// Builds the argument vector for a command.
+///
+/// `shell.args` replaces the flag style outright and the command is appended as
+/// the final argument, which is the shape git and friends use for their
+/// `core.sshCommand`: `{"path": "bash", "args": ["-c"]}` runs `bash -c <command>`.
+/// With no `args`, the style is chosen from the program name, so a configured
+/// `path` still gets correct flags rather than `sh -lc` for everything.
+pub fn shell_args(config: &crate::config::ShellConfig, command: &str) -> Vec<String> {
+    if !config.args.is_empty() {
+        let mut args = config.args.clone();
+        args.push(command.to_string());
+        return args;
+    }
+    let program = shell_program(config);
     if program.contains("powershell") {
         vec!["-NoProfile".to_string(), "-Command".to_string(), command.to_string()]
     } else {
@@ -232,6 +275,7 @@ pub fn shell_args(program: &str, command: &str) -> Vec<String> {
 /// than one that never started it.
 async fn start_background(
     ctx: &ToolContext,
+    config: &crate::config::ShellConfig,
     command: String,
     workdir: std::path::PathBuf,
     timeout: Option<&Value>,
@@ -250,8 +294,8 @@ async fn start_background(
     let wait =
         timeout.and_then(Value::as_u64).filter(|ms| *ms > 0).map(std::time::Duration::from_millis);
 
-    let program = shell_program();
-    let args = shell_args(program, &command);
+    let program = shell_program(config);
+    let args = shell_args(config, &command);
     let job = shell
         .start(crate::shell::Start {
             session_id: ctx.session_id.clone(),
@@ -355,7 +399,8 @@ mod tests {
     async fn runs_a_command_and_reports_the_exit_code() {
         let dir = tempfile::tempdir().unwrap();
         let context = ctx(dir.path());
-        let output = ShellTool.execute(&context, json!({"command": "echo hello"})).await.unwrap();
+        let output =
+            ShellTool::default().execute(&context, json!({"command": "echo hello"})).await.unwrap();
         assert!(output.text.contains("hello"));
         assert_eq!(output.metadata["exitCode"], 0);
     }
@@ -364,7 +409,8 @@ mod tests {
     async fn captures_non_zero_exit_codes() {
         let dir = tempfile::tempdir().unwrap();
         let context = ctx(dir.path());
-        let output = ShellTool.execute(&context, json!({"command": "exit 3"})).await.unwrap();
+        let output =
+            ShellTool::default().execute(&context, json!({"command": "exit 3"})).await.unwrap();
         assert_eq!(output.metadata["exitCode"], 3);
         assert!(output.text.contains("exit code 3"));
     }
@@ -375,7 +421,8 @@ mod tests {
         let context = ctx(dir.path());
         let command =
             if cfg!(windows) { "Write-Error 'boom'; exit 1" } else { "echo boom 1>&2; exit 1" };
-        let output = ShellTool.execute(&context, json!({"command": command})).await.unwrap();
+        let output =
+            ShellTool::default().execute(&context, json!({"command": command})).await.unwrap();
         assert!(output.metadata["stderr"].as_str().unwrap().contains("boom"));
     }
 
@@ -387,7 +434,7 @@ mod tests {
         std::fs::write(nested.join("marker.txt"), "x").unwrap();
         let context = ctx(dir.path());
         let command = if cfg!(windows) { "Get-ChildItem -Name" } else { "ls" };
-        let output = ShellTool
+        let output = ShellTool::default()
             .execute(&context, json!({"command": command, "workdir": "nested"}))
             .await
             .unwrap();
@@ -399,7 +446,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let context = ctx(dir.path());
         assert!(
-            ShellTool
+            ShellTool::default()
                 .execute(&context, json!({"command": "sleep 5", "background": true}))
                 .await
                 .is_err()
@@ -432,10 +479,59 @@ mod tests {
 
     #[test]
     fn shell_args_match_the_program() {
-        assert_eq!(shell_args("sh", "echo hi"), vec!["-lc".to_string(), "echo hi".to_string()]);
+        let sh = crate::config::ShellConfig { path: Some("sh".into()), ..Default::default() };
+        assert_eq!(shell_args(&sh, "echo hi"), vec!["-lc".to_string(), "echo hi".to_string()]);
+        let powershell = crate::config::ShellConfig {
+            path: Some("powershell.exe".into()),
+            ..Default::default()
+        };
         assert_eq!(
-            shell_args("powershell.exe", "echo hi"),
+            shell_args(&powershell, "echo hi"),
             vec!["-NoProfile".to_string(), "-Command".to_string(), "echo hi".to_string()]
         );
+    }
+
+    /// `shell.path` and `shell.args` were parsed and never read.
+    ///
+    /// `shell_program()` and `shell_args()` took no arguments and returned
+    /// platform constants, so a user who named a specific interpreter got the
+    /// default and no warning.
+    #[test]
+    fn a_configured_path_and_args_are_used() {
+        let configured =
+            crate::config::ShellConfig { path: Some("bash".into()), args: vec!["-c".into()] };
+        assert_eq!(shell_program(&configured), "bash");
+        assert_eq!(
+            shell_args(&configured, "echo hi"),
+            vec!["-c".to_string(), "echo hi".to_string()],
+            "configured args must replace the flag style, with the command appended"
+        );
+
+        // A configured path with no args still gets flags chosen from the
+        // program, rather than `sh -lc` for everything.
+        let path_only = crate::config::ShellConfig {
+            path: Some("powershell.exe".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            shell_args(&path_only, "echo hi"),
+            vec!["-NoProfile".to_string(), "-Command".to_string(), "echo hi".to_string()]
+        );
+
+        // Unset means the platform default, unchanged.
+        let empty = crate::config::ShellConfig::default();
+        assert_eq!(shell_program(&empty), default_shell_program());
+        assert_eq!(
+            shell_args(&empty, "echo hi"),
+            if cfg!(windows) {
+                vec!["-NoProfile".to_string(), "-Command".to_string(), "echo hi".to_string()]
+            } else {
+                vec!["-lc".to_string(), "echo hi".to_string()]
+            }
+        );
+
+        // A blank path is not a path.
+        let blank = crate::config::ShellConfig { path: Some("   ".into()), ..Default::default() };
+        assert_eq!(shell_program(&blank), default_shell_program());
     }
 }

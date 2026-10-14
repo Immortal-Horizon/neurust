@@ -83,7 +83,11 @@ pub enum AttachmentKind {
     File,
 }
 
-pub trait Tool: Send + Sync {
+/// `Any` is a supertrait so a registry can recover the concrete tool from the
+/// trait object — upcasting a `&dyn Tool` to `&dyn Any` and downcasting. Without
+/// it a test cannot see past the registry, and "did the user's configuration
+/// actually reach this tool" is exactly the question that has to be askable.
+pub trait Tool: Send + Sync + std::any::Any {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
     /// JSON Schema for the tool's input.

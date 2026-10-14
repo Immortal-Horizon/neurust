@@ -370,6 +370,35 @@ pub fn build_request(
     Ok(request.json(body))
 }
 
+/// The most of an error body worth keeping.
+///
+/// Generous, because the body is only mined for a message and a 429 from a
+/// misconfigured proxy can be a page of HTML.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Reads a non-2xx body under a cap.
+///
+/// `response.text()` buffers the whole body before anything looks at it, on a
+/// response an endpoint the user did not choose fully controls. The audit
+/// capped the SSE parser, MCP responses and attachments; this path was missed,
+/// and it is the one place a server can send as much as it likes with nothing
+/// in the way.
+///
+/// Truncated rather than refused. An over-large error is still an error worth
+/// reporting, and the head is where the message is.
+pub(crate) async fn error_body(response: reqwest::Response) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let mut stream = response;
+    while let Ok(Some(chunk)) = stream.chunk().await {
+        if out.len() + chunk.len() > MAX_ERROR_BODY_BYTES {
+            out.extend_from_slice(&chunk[..MAX_ERROR_BODY_BYTES.saturating_sub(out.len())]);
+            break;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Builds a typed provider failure from a non-2xx response.
 ///
 /// The status used to be smuggled into the `provider` field as a string, which

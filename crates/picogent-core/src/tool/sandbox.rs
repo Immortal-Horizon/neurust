@@ -140,6 +140,16 @@ impl SandboxTool {
         SandboxTool { config }
     }
 
+    /// The configuration this tool was actually built with.
+    ///
+    /// Exists so a test can tell a configured registry from a default one. The
+    /// bug it guards against was invisible from outside: the registry built
+    /// `SandboxTool::default()`, so every field was read correctly — from the
+    /// wrong value.
+    pub fn config(&self) -> &SandboxConfig {
+        &self.config
+    }
+
     /// Checks the runtime can actually start containers, not just that the
     /// binary exists. Docker installed with the daemon stopped is the common
     /// case, and "cannot connect to the Docker daemon" is not an isolation

@@ -359,9 +359,18 @@ fn http_date_seconds(value: &str) -> Option<i64> {
 /// Implementations translate their wire format into [`Results`] and their
 /// failures into [`Failure`]. Nothing above this line knows what a provider is.
 pub trait Provider: Send + Sync + 'static {
-    /// Stable config key. Changing one breaks every user's config silently, so
-    /// it is a constant rather than something derived from the name.
-    fn id(&self) -> &'static str;
+    /// Stable config key.
+    ///
+    /// Borrowed from the provider rather than `&'static str`, because `websearch.providers`
+    /// is a *map*: two instances can be configured, and each is addressed by the
+    /// key it was written under. A `&'static str` forces every instance to share
+    /// one key, so `add` — which replaces by id — silently keeps only the last
+    /// one, and with two configs `HashMap` iteration order decides which that is.
+    /// The winner would then differ per process, for reasons the user never wrote.
+    ///
+    /// The trade is the usual one: an implementation must own its id for as long
+    /// as it exists, which `Searxng` does as a field.
+    fn id(&self) -> &str;
 
     /// Human-readable, for the config error when an id does not resolve.
     fn name(&self) -> &'static str;
@@ -668,11 +677,13 @@ mod tests {
     }
 
     impl Provider for Fake {
-        fn id(&self) -> &'static str {
-            // Leaked once per test process, and only by the test double. The
-            // trait returns `&'static str` because a provider's id is a constant
-            // and config must never be able to change it.
-            Box::leak(self.id.clone().into_boxed_str())
+        fn id(&self) -> &str {
+            // Borrowed, not leaked. It was `Box::leak(self.id.clone())`, whose
+            // comment claimed the string was "leaked once per test process" —
+            // but `id()` is called by `add`, `query`, `park` and `cooldown_for`,
+            // so every call leaked a fresh copy. `Provider::id` returns a
+            // borrow now, so the whole dance goes away.
+            &self.id
         }
 
         fn name(&self) -> &'static str {

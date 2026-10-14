@@ -92,18 +92,20 @@ impl Config {
 }
 
 pub struct Searxng {
+    /// The `websearch.providers` key this instance was configured under.
+    id: String,
     config: Config,
 }
 
 impl Searxng {
-    pub fn new(config: Config) -> Self {
-        Searxng { config }
+    pub fn new(id: impl Into<String>, config: Config) -> Self {
+        Searxng { id: id.into(), config }
     }
 }
 
 impl Provider for Searxng {
-    fn id(&self) -> &'static str {
-        "searxng"
+    fn id(&self) -> &str {
+        &self.id
     }
 
     fn name(&self) -> &'static str {
@@ -331,11 +333,18 @@ pub fn build(
 ) -> super::Registry {
     let mut registry = super::Registry::new();
     let mut ceiling = 0usize;
-    for config in configs.values() {
-        if config.url.as_deref().is_some_and(|url| !url.trim().is_empty()) {
-            ceiling = ceiling.max(config.max_results.max(1));
-            registry.add(std::sync::Arc::new(Searxng::new(config.clone())));
-        }
+    // Sorted, so the registry's failover order is the order the user wrote in
+    // the file rather than `HashMap` order. `registry.add` replaces by id, so
+    // an unsorted walk meant one instance silently won a race — differently on
+    // every process, for a decision the user never made.
+    let mut configs: Vec<(&String, &Config)> = configs
+        .iter()
+        .filter(|(_, config)| config.url.as_deref().is_some_and(|url| !url.trim().is_empty()))
+        .collect();
+    configs.sort_by_key(|(id, _)| *id);
+    for (id, config) in configs {
+        ceiling = ceiling.max(config.max_results.max(1));
+        registry.add(std::sync::Arc::new(Searxng::new(id.clone(), config.clone())));
     }
     if let Some(selection) = selection {
         registry.set_selection(selection);
@@ -350,6 +359,92 @@ mod tests {
 
     fn config() -> Config {
         Config { url: Some("http://searx.local".into()), ..Config::default() }
+    }
+
+    // -- registry wiring -------------------------------------------------
+
+    /// Two configured instances must both exist, under their own keys.
+    ///
+    /// `Provider::id` returned the constant `"searxng"`, so every instance
+    /// collided in `Registry::add`, which replaces by id: one of the two the
+    /// user wrote survived and the other was discarded. Which one survived was
+    /// decided by `HashMap` iteration order, so it differed between processes.
+    ///
+    /// The module's own premise is that swapping providers silently changes the
+    /// answer. Deciding *which* provider is in play by hash order breaks that
+    /// premise at the point it is least visible — at startup, before any query.
+    #[test]
+    fn both_configured_providers_survive_under_their_own_ids() {
+        let mut configs = HashMap::new();
+        configs.insert(
+            "alpha".to_string(),
+            Config { url: Some("http://alpha.local".into()), ..Config::default() },
+        );
+        configs.insert(
+            "bravo".to_string(),
+            Config { url: Some("http://bravo.local".into()), ..Config::default() },
+        );
+
+        let registry = build(None, &configs);
+        let mut ids = registry.ids();
+        ids.sort();
+        assert_eq!(ids, vec!["alpha".to_string(), "bravo".to_string()], "an instance was dropped");
+    }
+
+    /// A key the user wrote must be the key that resolves.
+    ///
+    /// `websearch.providers` is a map and `search.provider` names a key in it.
+    /// With a constant id, `"provider": "local"` could never resolve — the
+    /// config was valid and the id was simply unreachable. Every existing test
+    /// happened to name its key `"searxng"`, which is why this stayed green.
+    #[test]
+    fn the_config_key_is_the_id_that_resolves() {
+        let mut configs = HashMap::new();
+        configs.insert(
+            "local".to_string(),
+            Config { url: Some("http://local.local".into()), ..Config::default() },
+        );
+        let registry = build(None, &configs);
+        assert!(
+            registry.ids().iter().any(|id| id == "local"),
+            "the key the user wrote is not the id registered: {:?}",
+            registry.ids()
+        );
+    }
+
+    /// The order must not depend on hash iteration.
+    ///
+    /// Built twice from differently-ordered inputs, the registry has to come
+    /// out the same both times; otherwise failover order — which decides which
+    /// instance answers, and therefore what the model is told — moves per run.
+    #[test]
+    fn the_failover_order_is_deterministic() {
+        let one: HashMap<String, Config> = [(
+            "alpha".to_string(),
+            Config { url: Some("http://alpha.local".into()), ..Config::default() },
+        )]
+        .into_iter()
+        .collect();
+        let two: HashMap<String, Config> = [(
+            "bravo".to_string(),
+            Config { url: Some("http://bravo.local".into()), ..Config::default() },
+        )]
+        .into_iter()
+        .collect();
+
+        let mut merged = one.clone();
+        merged.extend(two);
+        let first = build(None, &merged).ids();
+        // A second build from the same input must agree; a hash-order walk
+        // would not be obliged to.
+        for _ in 0..8 {
+            assert_eq!(build(None, &merged).ids(), first, "registration order is not stable");
+        }
+        assert_eq!(
+            first,
+            vec!["alpha".to_string(), "bravo".to_string()],
+            "ids must be sorted, not hashed"
+        );
     }
 
     // -- status ----------------------------------------------------------

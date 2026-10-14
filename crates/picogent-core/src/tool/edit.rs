@@ -11,7 +11,15 @@ pub struct EditTool;
 struct Match {
     start: usize,
     end: usize,
-    _matched: String,
+    /// The leading whitespace of the line this match starts on.
+    ///
+    /// Empty for an exact match, so an exact replacement stays verbatim. Set
+    /// only by the whitespace-tolerant fallback, and the reason the replacement
+    /// is re-indented there: tolerating a mismatch on indentation and then
+    /// writing the needle's indentation back into the file would "succeed" by
+    /// flattening a block. `start` already points at the indentation, so
+    /// re-applying it here is what puts the new text where the old text was.
+    indent: String,
 }
 
 impl Tool for EditTool {
@@ -92,7 +100,21 @@ impl Tool for EditTool {
             let mut cursor = 0;
             for item in &matches {
                 after.push_str(&before[cursor..item.start]);
-                after.push_str(&new);
+                if item.indent.is_empty() {
+                    after.push_str(&new);
+                } else {
+                    for (index, line) in new.split('\n').enumerate() {
+                        if index > 0 {
+                            after.push('\n');
+                        }
+                        // Blank lines stay blank: an indented empty line is
+                        // trailing whitespace, which is its own kind of edit.
+                        if !line.trim().is_empty() {
+                            after.push_str(&item.indent);
+                        }
+                        after.push_str(line);
+                    }
+                }
                 cursor = item.end;
             }
             after.push_str(&before[cursor..]);
@@ -127,7 +149,7 @@ fn find_matches(haystack: &str, needle: &str) -> Vec<Match> {
     let mut offset = 0;
     while let Some(index) = haystack[offset..].find(needle) {
         let start = offset + index;
-        exact.push(Match { start, end: start + needle.len(), _matched: needle.to_string() });
+        exact.push(Match { start, end: start + needle.len(), indent: String::new() });
         offset = start + needle.len().max(1);
     }
     if !exact.is_empty() {
@@ -137,6 +159,17 @@ fn find_matches(haystack: &str, needle: &str) -> Vec<Match> {
 }
 
 /// Matches the needle against the file ignoring per-line leading whitespace.
+///
+/// Both ends of each line are trimmed, not just the trailing one. The
+/// comparison was `trim_end()` on each side, so the *only* whitespace drift
+/// tolerated was trailing — while the whole point of the fallback is a model
+/// that mis-guessed indentation. A needle indented differently from the file
+/// is the case this exists for, and it did not match.
+///
+/// The returned offsets cover the whole line including its real indentation,
+/// and the match carries that indentation so the replacement is re-indented to
+/// match — otherwise tolerating a mismatch on indentation would succeed by
+/// flattening the block it was meant to edit.
 fn line_tolerant(haystack: &str, needle: &str) -> Vec<Match> {
     let needle_lines: Vec<&str> = needle.split('\n').collect();
     let haystack_lines: Vec<(usize, &str)> = line_offsets(haystack);
@@ -147,7 +180,7 @@ fn line_tolerant(haystack: &str, needle: &str) -> Vec<Match> {
     for start in 0..=haystack_lines.len() - needle_lines.len() {
         let mut ok = true;
         for (index, needle_line) in needle_lines.iter().enumerate() {
-            if haystack_lines[start + index].1.trim_end() != needle_line.trim_end() {
+            if haystack_lines[start + index].1.trim() != needle_line.trim() {
                 ok = false;
                 break;
             }
@@ -156,11 +189,9 @@ fn line_tolerant(haystack: &str, needle: &str) -> Vec<Match> {
             let start_offset = haystack_lines[start].0;
             let end_index = start + needle_lines.len() - 1;
             let end_offset = haystack_lines[end_index].0 + haystack_lines[end_index].1.len();
-            matches.push(Match {
-                start: start_offset,
-                end: end_offset,
-                _matched: needle.to_string(),
-            });
+            let indent: String =
+                haystack_lines[start].1.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+            matches.push(Match { start: start_offset, end: end_offset, indent });
         }
     }
     matches
@@ -253,13 +284,39 @@ mod tests {
     #[tokio::test]
     async fn tolerates_indentation_drift() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.rs"), "fn a() {\n    let x = 1;\n}\n").unwrap();
-        let output = edit(dir.path(), "a.rs", "let x = 1;", "let x = 2;").await.unwrap();
+        fs::write(dir.path().join("a.rs"), "fn a() {\n    let x = 1;\n    let y = 2;\n}\n")
+            .unwrap();
+        // A multi-line needle indented differently from the file, so an exact
+        // substring match is impossible and the line-tolerant fallback is the
+        // only thing that can succeed. The previous version of this test used a
+        // single unindented needle, which matched exactly on the first try and
+        // never reached the code it was named for.
+        let output = edit(dir.path(), "a.rs", "let x = 1;\nlet y = 2;", "let x = 9;\nlet y = 9;")
+            .await
+            .unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("a.rs")).unwrap(),
-            "fn a() {\n    let x = 2;\n}\n"
+            "fn a() {\n    let x = 9;\n    let y = 9;\n}\n",
+            "a whitespace-tolerant match must not flatten the block it edited"
         );
         assert_eq!(output.metadata["line"], 2);
+    }
+
+    /// An exact match is replaced verbatim, re-indentation and all.
+    ///
+    /// The re-indent is scoped to the tolerant fallback on purpose: a model
+    /// that quoted the whitespace correctly means it, and rewriting it would be
+    /// the tool second-guessing an unambiguous instruction.
+    #[tokio::test]
+    async fn an_exact_match_is_replaced_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "  let x = 1;\n").unwrap();
+        edit(dir.path(), "a.rs", "  let x = 1;", "let x = 2;").await.unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+            "let x = 2;\n",
+            "an exact replacement must not be re-indented"
+        );
     }
 
     #[tokio::test]

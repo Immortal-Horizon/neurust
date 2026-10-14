@@ -1462,3 +1462,35 @@ async fn a_compacted_transcript_is_not_sent_whole() {
     manager.prompt(&session.id, PromptInput::new("carry on")).await.unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
 }
+
+/// `instructions: [...]` was parsed, had a dedicated implementation in
+/// `instructions::from_config`, and had no callers anywhere in `src/`.
+///
+/// So the setting validated and serialised and did nothing: someone adding
+/// `"instructions": ["docs/HOUSE_STYLE.md"]` got no error and no effect. This
+/// asserts on the request the mock server actually received, because a unit
+/// test of `from_config` would pass whether or not it is ever called.
+#[tokio::test]
+async fn a_configured_instruction_file_reaches_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let style = dir.path().join("HOUSE_STYLE.md");
+    std::fs::write(&style, "HOUSE-STYLE-MARKER: never use tabs.").unwrap();
+
+    let server = MockServer::start(|request, _| {
+        let sent = request["system"].to_string();
+        assert!(
+            sent.contains("HOUSE-STYLE-MARKER"),
+            "the configured instruction file never reached the model: {sent}"
+        );
+        (200, stream_with_text("ok"))
+    })
+    .await;
+    let db = dir.path().join("picogent.db");
+    let mut config = config_for(&server.url);
+    config.instructions = vec![style.to_string_lossy().to_string()];
+    let (manager, bus, _store) = durable_manager(config, &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager.prompt(&session.id, PromptInput::new("hello")).await.unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+}

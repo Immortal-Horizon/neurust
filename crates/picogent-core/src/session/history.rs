@@ -3,8 +3,11 @@
 use crate::provider::{Role as WireRole, WireContent, WireMessage};
 use picogent_store::{MessageWithParts, PartKind, Role as StoreRole};
 
-/// Default budget for a single tool result inside the request.
-const _TOOL_RESULT_LIMIT: usize = 30_000;
+// The budget for one tool result is not decided here. A `_TOOL_RESULT_LIMIT`
+// sat in this file with the same value as `runner.rs::TOOL_HISTORY_LIMIT` and
+// was never read — every caller passes the limit in, because the runner's
+// budget also bounds tool output on the way back. Two names for one number in
+// two files, one of them dead, is how they drift apart without anyone noticing.
 
 pub fn wire_messages(history: &[MessageWithParts], tool_limit: usize) -> Vec<WireMessage> {
     let mut out = Vec::new();

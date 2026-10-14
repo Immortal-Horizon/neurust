@@ -540,7 +540,14 @@ impl SessionActor<'_> {
         history: &[picogent_store::MessageWithParts],
         force_no_tools: bool,
     ) -> Result<ChatRequest> {
-        let instructions = instructions::discover(&self.runtime.cwd);
+        // Configured extras first, then what the tree says. `instructions: [...]` had
+        // a dedicated implementation in `instructions::from_config` and zero
+        // callers, so the setting validated, serialised and did nothing —
+        // someone adding `"instructions": ["docs/HOUSE_STYLE.md"]` got no error
+        // and no effect. Explicit beats discovered, so the configured files
+        // lead the system prompt.
+        let mut instructions = instructions::from_config(&self.runtime.config);
+        instructions.extend(instructions::discover(&self.runtime.cwd));
         // Phase 1: durable instruction delta
         match instructions::persist_delta(&self.session.id, &instructions, &self.runtime.store) {
             Ok(changed) => {

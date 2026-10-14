@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
@@ -72,6 +72,14 @@ struct StdioIo {
 /// A ceiling on frames skipped while looking for an answer, so a server that
 /// notifies in a loop cannot spin this forever.
 const MAX_FRAMES_PER_RESPONSE: usize = 256;
+
+/// A ceiling on the size of a single frame.
+///
+/// A separate limit from `MAX_FRAMES_PER_RESPONSE` because count and size are
+/// different hazards: a server can send one line of any length, and a loop of
+/// small ones is already covered above. The newline is counted against it, so
+/// the usable content is one byte less.
+const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Talks JSON-RPC to a child process over stdin and stdout.
 ///
@@ -149,13 +157,26 @@ impl StdioTransport {
 
         for _ in 0..MAX_FRAMES_PER_RESPONSE {
             let mut line = String::new();
-            let read = io
-                .stdout
-                .read_line(&mut line)
+            // `read_line` grows `line` until it finds a newline, so a server
+            // emitting one enormous unterminated line could allocate without
+            // limit. `MAX_FRAMES_PER_RESPONSE` bounds the *number* of frames,
+            // not their size — which is the distinction the HTTP transport got
+            // right and this one did not, on the same untrusted stream.
+            //
+            // One byte over the cap is read so "oversized" is distinguishable
+            // from "exactly at the cap". The bytes are already buffered in the
+            // process either way; this stops the buffer from growing.
+            // A newline would have terminated the read early, so consuming the
+            // whole budget means no newline was found within it.
+            let mut capped = AsyncReadExt::take(&mut io.stdout, MAX_FRAME_BYTES as u64);
+            let read = AsyncBufReadExt::read_line(&mut capped, &mut line)
                 .await
                 .map_err(|err| format!("could not read from the server: {err}"))?;
             if read == 0 {
                 return Err("the server closed its output".to_string());
+            }
+            if read as usize >= MAX_FRAME_BYTES {
+                return Err(format!("the server sent a frame larger than {MAX_FRAME_BYTES} bytes"));
             }
             let trimmed = line.trim();
             if trimmed.is_empty() {

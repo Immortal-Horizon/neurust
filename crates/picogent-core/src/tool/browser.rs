@@ -52,6 +52,13 @@ use tokio::process::Command;
 
 const DEFAULT_TIMEOUT_MS: u64 = 45_000;
 const MAX_DOM_BYTES: usize = 4 * 1024 * 1024;
+/// Chromium is chatty on stderr for ordinary reasons and only three lines are
+/// ever reported, so this is generously above any real use while still
+/// refusing to let a wedged renderer allocate without limit. `take` keeps the
+/// *head*, so the three reported lines are the first ones rather than the last;
+/// that is the trade for bounding the read, and for D-Bus/GPU noise the first
+/// lines are the more useful half anyway.
+const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 
 /// Chromium-family binaries, in preference order.
@@ -254,19 +261,28 @@ impl Tool for BrowserTool {
             // heavily to stderr; filling that pipe buffer blocks it, so a
             // sequential read of stdout-then-stderr deadlocks with the browser
             // waiting to write. `shell` drains them together for the same reason.
+            // `take`, so the cap bounds the allocation rather than being
+            // compared with it afterwards. `read_to_end` into an unbounded
+            // `Vec` followed by `if out.len() > MAX_DOM_BYTES` is the `webfetch`
+            // defect this tree already fixed once: the check meant to stop a
+            // huge page ran only after the huge page was in memory. One byte
+            // over the cap is read so "too big" stays distinguishable from
+            // "exactly at the cap".
             let read = async {
                 let (out, err_out) = tokio::join!(
                     async {
                         let mut buffer = Vec::new();
-                        if let Some(mut stream) = stdout {
-                            let _ = stream.read_to_end(&mut buffer).await;
+                        if let Some(stream) = stdout {
+                            let mut capped = stream.take((MAX_DOM_BYTES + 1) as u64);
+                            let _ = capped.read_to_end(&mut buffer).await;
                         }
                         buffer
                     },
                     async {
                         let mut buffer = Vec::new();
-                        if let Some(mut stream) = stderr {
-                            let _ = stream.read_to_end(&mut buffer).await;
+                        if let Some(stream) = stderr {
+                            let mut capped = stream.take((MAX_STDERR_BYTES + 1) as u64);
+                            let _ = capped.read_to_end(&mut buffer).await;
                         }
                         buffer
                     }

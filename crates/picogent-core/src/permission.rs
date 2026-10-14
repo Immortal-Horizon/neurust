@@ -250,18 +250,23 @@ impl Permissions {
     /// otherwise only take effect on the next run — the user answers "always" and
     /// is asked the same question again a minute later. Being asked something you
     /// just answered is nagging, not consent.
-    async fn persist_always(&self, request: &Request) {
+    async fn persist_always(&self, request: &Request) -> std::result::Result<(), String> {
         if request.save.is_empty() {
-            return;
+            return Ok(());
         }
         let resources = request.save.clone();
-        if let Err(err) = self.store.save_permission(&self.project_id, &request.action, &resources)
-        {
-            tracing::debug!("failed to persist permission: {err}");
-            return;
-        }
+        let durable = self
+            .store
+            .save_permission(&self.project_id, &request.action, &resources)
+            .err()
+            .map(|err| err.to_string());
+
         // Copy-on-write: readers hold an `Arc` clone, so the writer only takes the
         // lock long enough to swap in a new list and never blocks a tool call.
+        //
+        // Applied whether or not the durable write landed. The user granted
+        // this; failing to record it is a reason to *tell* them, not a reason
+        // to forget the decision they just made and ask again next turn.
         let mut held = self.approved.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut next: Vec<PermissionRule> = held.iter().cloned().collect();
         for resource in resources {
@@ -275,6 +280,11 @@ impl Permissions {
             }
         }
         *held = Arc::from(next);
+
+        match durable {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -376,7 +386,23 @@ impl SessionPermissions {
         let decided = request.clone();
         match self.inner.ask(request).await? {
             reply if reply == REPLY_ALWAYS => {
-                self.inner.persist_always(&decided).await;
+                if let Err(err) = self.inner.persist_always(&decided).await {
+                    // The user was told this decision was permanent. Returning
+                    // `Ok` after a failed write means the tool call proceeds and
+                    // they believe a rule exists when none does — which is the
+                    // "invisible failure" this function was rewritten to remove.
+                    // The in-memory half is applied either way, so the decision
+                    // holds for this run; only the durable half failed, and that
+                    // is what has to be said out loud.
+                    tracing::warn!("the permission was granted for this run but not saved: {err}");
+                    return Err(Error::tool(
+                        "permission",
+                        format!(
+                            "you chose to always allow this, but it could not be saved: {err}. \
+                             It applies to this session only."
+                        ),
+                    ));
+                }
                 Ok(())
             }
             reply if reply == REPLY_ONCE => Ok(()),

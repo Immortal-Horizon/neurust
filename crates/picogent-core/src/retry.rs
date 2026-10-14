@@ -27,7 +27,7 @@ pub const MAX_ATTEMPTS: u32 = 3;
 /// that a turn does not appear to hang.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-const BASE_BACKOFF: Duration = Duration::from_millis(500);
+pub const BASE_BACKOFF: Duration = Duration::from_millis(500);
 
 /// Whether another identical attempt could plausibly succeed.
 ///
@@ -63,23 +63,35 @@ fn is_retryable_status(status: u16) -> bool {
 ///
 /// The actual sleep is jittered within this bound; exposing the bound rather
 /// than the sample is what makes the schedule testable.
-pub fn backoff_ceiling(attempt: u32) -> Duration {
+///
+/// Takes the schedule so a configured one applies; the argumentless form is the
+/// previous behaviour and stays available for callers with no config to hand.
+pub fn backoff_ceiling_with(config: crate::config::RetryConfig, attempt: u32) -> Duration {
     // Saturating shift: a long-lived process must not overflow into a panic.
-    let scaled = BASE_BACKOFF
+    let scaled = Duration::from_millis(config.base_backoff_ms)
         .checked_mul(1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX))
-        .unwrap_or(MAX_BACKOFF);
-    scaled.min(MAX_BACKOFF)
+        .unwrap_or(Duration::from_millis(config.max_backoff_ms));
+    scaled.min(Duration::from_millis(config.max_backoff_ms))
+}
+
+pub fn backoff_ceiling(attempt: u32) -> Duration {
+    backoff_ceiling_with(crate::config::RetryConfig::default(), attempt)
 }
 
 /// How long to wait before the next physical attempt.
 ///
-/// A `Retry-After` from the server overrides the local schedule, clamped to
-/// [`MAX_BACKOFF`] so a hostile or mistaken header cannot park a turn forever.
-pub fn retry_delay(err: &Error, attempt: u32) -> Duration {
+/// A `Retry-After` from the server overrides the local schedule, clamped to the
+/// configured ceiling so a hostile or mistaken header cannot park a turn forever.
+pub fn retry_delay_with(config: crate::config::RetryConfig, err: &Error, attempt: u32) -> Duration {
+    let ceiling = Duration::from_millis(config.max_backoff_ms);
     err.retry_after_ms()
         .map(Duration::from_millis)
-        .unwrap_or_else(|| backoff_ceiling(attempt))
-        .min(MAX_BACKOFF)
+        .unwrap_or_else(|| backoff_ceiling_with(config, attempt))
+        .min(ceiling)
+}
+
+pub fn retry_delay(err: &Error, attempt: u32) -> Duration {
+    retry_delay_with(crate::config::RetryConfig::default(), err, attempt)
 }
 
 /// A concrete delay drawn from the jittered range.

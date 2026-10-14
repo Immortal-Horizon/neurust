@@ -375,6 +375,120 @@ impl Default for TuiConfig {
 }
 
 // ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+/// Turn, context and output budgets.
+///
+/// Every value here was a hardcoded constant with a defensible default and no
+/// way to change it. That is fine until a user hits the edge: a long refactor
+/// that stops at `maxSteps`, a reasoning model capped at 32k output tokens
+/// because a literal said so, a large-context model that compacts far too late
+/// because `0.82` was tuned for a different size.
+///
+/// Each default is the value that was hardcoded, so a config that says nothing
+/// behaves exactly as before. Values that would break something if set to a
+/// foolish number are clamped rather than trusted: `maxSteps: 0` would abort
+/// every turn before it started, and `compactionThreshold: 0` would compact on
+/// every step.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LimitsConfig {
+    /// Model calls in one turn before it is aborted. An agent may override it.
+    pub max_steps: u32,
+    /// Fraction of the context limit at which the transcript is summarized.
+    pub compaction_threshold: f64,
+    /// Tokens reserved for the model's reply when deciding to compact.
+    pub compaction_output_allowance: u64,
+    /// Output ceiling when the catalog does not state one.
+    pub default_max_output_tokens: u32,
+    /// Ceiling on the catalog's output limit.
+    pub max_output_tokens: u32,
+    /// How many messages a step reads from the store.
+    pub history_page_size: usize,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        LimitsConfig {
+            max_steps: crate::session::DEFAULT_MAX_STEPS,
+            compaction_threshold: crate::session::compact::COMPACTION_THRESHOLD,
+            compaction_output_allowance: crate::session::compact::COMPACTION_OUTPUT_ALLOWANCE,
+            default_max_output_tokens: 16_384,
+            max_output_tokens: 32_000,
+            history_page_size: 400,
+        }
+    }
+}
+
+impl LimitsConfig {
+    /// Clamped, with a floor.
+    ///
+    /// A zero here is not "no limit", it is "abort every turn" or "compact on
+    /// every step" — the opposite of what someone setting it to zero wants, and
+    /// a failure mode that looks like the tool is broken.
+    pub fn resolved(&self) -> Limits {
+        Limits {
+            max_steps: self.max_steps.clamp(1, 100_000),
+            compaction_threshold: self.compaction_threshold.clamp(0.1, 0.99),
+            compaction_output_allowance: self.compaction_output_allowance,
+            default_max_output_tokens: self.default_max_output_tokens.clamp(1, 1_000_000),
+            max_output_tokens: self.max_output_tokens.clamp(1, 4_000_000),
+            history_page_size: self.history_page_size.clamp(10, 100_000),
+        }
+    }
+}
+
+/// [`LimitsConfig`] after clamping, in the types the call sites want.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    pub max_steps: u32,
+    pub compaction_threshold: f64,
+    pub compaction_output_allowance: u64,
+    pub default_max_output_tokens: u32,
+    pub max_output_tokens: u32,
+    pub history_page_size: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Retry
+// ---------------------------------------------------------------------------
+
+/// How hard to try when a provider call fails.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RetryConfig {
+    /// Total attempts, including the first. One means no retry at all.
+    pub max_attempts: u32,
+    /// First backoff, doubled per attempt up to `maxBackoffMs`.
+    pub base_backoff_ms: u64,
+    /// Ceiling on the backoff, and on a server's `Retry-After`.
+    pub max_backoff_ms: u64,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        RetryConfig {
+            max_attempts: crate::retry::MAX_ATTEMPTS,
+            base_backoff_ms: crate::retry::BASE_BACKOFF.as_millis() as u64,
+            max_backoff_ms: crate::retry::MAX_BACKOFF.as_millis() as u64,
+        }
+    }
+}
+
+impl RetryConfig {
+    /// Clamped: one attempt is a valid choice, zero is not.
+    #[must_use]
+    pub fn resolved(self) -> RetryConfig {
+        RetryConfig {
+            max_attempts: self.max_attempts.clamp(1, 100),
+            base_backoff_ms: self.base_backoff_ms.clamp(0, 3_600_000),
+            max_backoff_ms: self.max_backoff_ms.clamp(1, 3_600_000),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
@@ -454,6 +568,10 @@ pub struct Config {
     pub shell: ShellConfig,
     pub websearch: WebSearchConfig,
     pub sandbox: SandboxConfig,
+    /// Turn, context and output budgets.
+    pub limits: LimitsConfig,
+    /// How hard to try when a provider call fails.
+    pub retry: RetryConfig,
     pub provider: HashMap<String, ProviderConfig>,
     pub agent: HashMap<String, AgentConfig>,
     pub permissions: PermissionSpec,
@@ -487,6 +605,8 @@ impl Default for Config {
             provider: HashMap::new(),
             agent: HashMap::new(),
             permissions: PermissionSpec::default(),
+            limits: LimitsConfig::default(),
+            retry: RetryConfig::default(),
             mcp: HashMap::new(),
             tui: TuiConfig::default(),
             experimental: HashMap::new(),
@@ -584,6 +704,8 @@ impl Config {
             "provider",
             "agent",
             "permissions",
+            "limits",
+            "retry",
             "mcp",
             "tui",
             "experimental",
@@ -608,6 +730,18 @@ impl Config {
             ),
             ("shell", &["path", "args"]),
             ("sandbox", &["runtime", "image", "language", "timeoutMs", "memoryMb", "cpus", "pids"]),
+            (
+                "limits",
+                &[
+                    "maxSteps",
+                    "compactionThreshold",
+                    "compactionOutputAllowance",
+                    "defaultMaxOutputTokens",
+                    "maxOutputTokens",
+                    "historyPageSize",
+                ],
+            ),
+            ("retry", &["maxAttempts", "baseBackoffMs", "maxBackoffMs"]),
         ];
 
         let Some(document) = self.document.as_object() else { return Vec::new() };
@@ -732,6 +866,89 @@ pub fn merge_into(base: &mut Map<String, Value>, overlay: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A config that says nothing must resolve to exactly what the hardcoded
+    /// constants said, or every existing user gets different behaviour from an
+    /// upgrade that claims only to add settings.
+    #[test]
+    fn the_defaults_are_the_previous_constants() {
+        let limits = LimitsConfig::default().resolved();
+        assert_eq!(limits.max_steps, crate::session::DEFAULT_MAX_STEPS);
+        assert_eq!(limits.compaction_threshold, crate::session::compact::COMPACTION_THRESHOLD);
+        assert_eq!(
+            limits.compaction_output_allowance,
+            crate::session::compact::COMPACTION_OUTPUT_ALLOWANCE
+        );
+        assert_eq!(limits.default_max_output_tokens, 16_384);
+        assert_eq!(limits.max_output_tokens, 32_000);
+        assert_eq!(limits.history_page_size, 400);
+
+        let retry = RetryConfig::default().resolved();
+        assert_eq!(retry.max_attempts, crate::retry::MAX_ATTEMPTS);
+        assert_eq!(retry.base_backoff_ms, crate::retry::BASE_BACKOFF.as_millis() as u64);
+        assert_eq!(retry.max_backoff_ms, crate::retry::MAX_BACKOFF.as_millis() as u64);
+    }
+
+    /// Zero is not "no limit", it is the opposite: abort every turn before it
+    /// starts, or compact on every step. Clamped rather than trusted.
+    #[test]
+    fn absurd_limits_are_clamped() {
+        let zero = LimitsConfig {
+            max_steps: 0,
+            compaction_threshold: 0.0,
+            default_max_output_tokens: 0,
+            max_output_tokens: 0,
+            history_page_size: 0,
+            ..Default::default()
+        };
+        let resolved = zero.resolved();
+        assert_eq!(resolved.max_steps, 1, "zero steps aborts every turn");
+        assert!(
+            (resolved.compaction_threshold - 0.1).abs() < 1e-9,
+            "zero threshold would compact on every step"
+        );
+        assert_eq!(resolved.default_max_output_tokens, 1);
+        assert_eq!(resolved.max_output_tokens, 1);
+        assert_eq!(resolved.history_page_size, 10, "a tiny page would starve the transcript");
+
+        let huge = LimitsConfig {
+            max_steps: u32::MAX,
+            compaction_threshold: 5.0,
+            max_output_tokens: u32::MAX,
+            history_page_size: usize::MAX,
+            ..Default::default()
+        };
+        let resolved = huge.resolved();
+        assert_eq!(resolved.max_steps, 100_000);
+        assert!(
+            (resolved.compaction_threshold - 0.99).abs() < 1e-9,
+            "a threshold above 1 would never compact"
+        );
+        assert_eq!(resolved.history_page_size, 100_000);
+    }
+
+    #[test]
+    fn retry_attempts_of_one_means_no_retry() {
+        assert_eq!(
+            RetryConfig { max_attempts: 1, ..Default::default() }.resolved().max_attempts,
+            1
+        );
+        assert_eq!(
+            RetryConfig { max_attempts: 0, ..Default::default() }.resolved().max_attempts,
+            1
+        );
+    }
+
+    #[test]
+    fn the_two_new_sections_parse() {
+        let config: Config = serde_json::from_str(
+            r#"{"limits":{"maxSteps":300,"compactionThreshold":0.7},"retry":{"maxAttempts":5}}"#,
+        )
+        .expect("valid");
+        assert_eq!(config.limits.resolved().max_steps, 300);
+        assert!((config.limits.resolved().compaction_threshold - 0.7).abs() < 1e-9);
+        assert_eq!(config.retry.resolved().max_attempts, 5);
+    }
 
     fn with_document(json: &str) -> Config {
         let mut config: Config = serde_json::from_str(json).expect("valid config");

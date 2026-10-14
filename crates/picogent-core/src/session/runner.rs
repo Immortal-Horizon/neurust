@@ -1,9 +1,7 @@
 //! One turn: admit a prompt, then step until the model stops calling tools.
 
 use super::stream::StreamCollector;
-use super::{
-    DEFAULT_MAX_STEPS, PromptInput, SessionActor, SessionRuntime, history, session_permissions,
-};
+use super::{PromptInput, SessionActor, SessionRuntime, history, session_permissions};
 use crate::agent::Agent;
 use crate::bus::kind;
 use crate::catalog::ModelRef;
@@ -15,7 +13,7 @@ use crate::provider::{
     ChatRequest, FinishReason, ReasoningOptions, StreamEvent, SystemBlock, ToolChoice, Usage,
     WireContent,
 };
-use crate::retry::MAX_ATTEMPTS;
+
 use crate::tool::{Tool, ToolContext};
 use picogent_store::inbox::InboxItem;
 use picogent_store::{Message, Part, PartKind, Role as StoreRole, Session, TokenUsage, ToolStatus};
@@ -315,7 +313,8 @@ impl SessionActor<'_> {
     ///
     /// Owned, because callers hold it across an await.
     fn request_history(&self, session_id: &str) -> Result<Vec<picogent_store::MessageWithParts>> {
-        let stored = self.runtime.store.messages_with_parts(session_id, 400)?;
+        let page = self.runtime.config.limits.resolved().history_page_size;
+        let stored = self.runtime.store.messages_with_parts(session_id, page)?;
         Ok(super::compact::window(&stored).to_vec())
     }
 
@@ -326,7 +325,7 @@ impl SessionActor<'_> {
         let session_id = self.session.id.clone();
         let agent = self.current_agent();
 
-        let limit = agent.steps.unwrap_or(DEFAULT_MAX_STEPS);
+        let limit = agent.steps.unwrap_or(self.runtime.config.limits.resolved().max_steps);
         if step > limit {
             return Err(Error::msg(format!(
                 "reached the agent step limit ({limit}); ask the user how to proceed"
@@ -341,7 +340,8 @@ impl SessionActor<'_> {
             .context_limit(&self.model.provider, &self.model.model)
             .unwrap_or(128_000);
 
-        if super::compact::should_compact(&history, context_limit) {
+        if super::compact::should_compact_with(&self.runtime.config.limits, &history, context_limit)
+        {
             return self.compact().await;
         }
 
@@ -380,7 +380,7 @@ impl SessionActor<'_> {
                 "agent": self.agent_id,
                 "model": self.model.to_string_ref(),
                 "step": step,
-                "maxAttempts": MAX_ATTEMPTS,
+                "maxAttempts": self.runtime.config.retry.resolved().max_attempts,
             }),
         );
         self.runtime.bus.publish(
@@ -405,7 +405,8 @@ impl SessionActor<'_> {
         // stop and was told it had broken.
         let mut stream_interrupted = false;
 
-        for attempt in 0..MAX_ATTEMPTS {
+        let max_attempts = self.runtime.config.retry.resolved().max_attempts;
+        for attempt in 0..max_attempts {
             if self.stop_requested() {
                 stream_interrupted = true;
                 break;
@@ -429,19 +430,23 @@ impl SessionActor<'_> {
                     break;
                 }
                 Err(err) => {
-                    let last = attempt + 1 == MAX_ATTEMPTS;
+                    let last = attempt + 1 == max_attempts;
                     if !crate::retry::is_retryable(&err) || last {
                         // A terminal failure is reported as it arrived. A 401
                         // that has already been retried three times looks like
                         // a network problem and sends the user hunting for one.
                         stream_error = Some(if crate::retry::is_retryable(&err) {
-                            format!("{err} (after {MAX_ATTEMPTS} attempts)")
+                            format!("{err} (after {max_attempts} attempts)")
                         } else {
                             err.to_string()
                         });
                         break;
                     }
-                    let delay = crate::retry::retry_delay(&err, attempt);
+                    let delay = crate::retry::retry_delay_with(
+                        self.runtime.config.retry.resolved(),
+                        &err,
+                        attempt,
+                    );
                     self.runtime.bus.publish(
                         kind::RETRY_SCHEDULED,
                         Some(&session_id),
@@ -449,7 +454,7 @@ impl SessionActor<'_> {
                             "assistantMessageID": assistant_id,
                             "step": step,
                             "attempt": attempt + 1,
-                            "of": MAX_ATTEMPTS,
+                            "of": max_attempts,
                             "delayMs": delay.as_millis(),
                             "status": err.status(),
                             "error": err.to_string(),
@@ -624,14 +629,19 @@ impl SessionActor<'_> {
     }
 
     fn max_output_tokens(&self) -> u32 {
+        // Two hardcoded numbers, neither of which a user could change: a 16k
+        // fallback when the catalog says nothing, and a 32k ceiling over what it
+        // does say. A reasoning model with a 64k output limit was silently held
+        // to half of it.
+        let limits = self.runtime.config.limits.resolved();
         self.runtime
             .providers
             .catalog()
             .model(&self.model.provider, &self.model.model)
             .and_then(|model| model.limit)
             .and_then(|limit| limit.out)
-            .unwrap_or(16_384)
-            .min(32_000) as u32
+            .unwrap_or(limits.default_max_output_tokens as u64)
+            .min(limits.max_output_tokens as u64) as u32
     }
 
     fn current_agent(&self) -> Agent {

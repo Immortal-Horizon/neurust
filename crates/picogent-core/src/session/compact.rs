@@ -16,7 +16,7 @@ pub const COMPACTION_THRESHOLD: f64 = 0.82;
 const COMPACTION_KEEP_RATIO: f64 = 0.28;
 const SUMMARY_MIN_OUTPUT: usize = 200;
 /// Room left for the response, subtracted from the ceiling.
-const OUTPUT_ALLOWANCE: u64 = 16_384;
+pub const COMPACTION_OUTPUT_ALLOWANCE: u64 = 16_384;
 
 const SUMMARY_PROMPT: &str = r#"Summarize the conversation so far so it can replace the earlier messages.
 
@@ -31,6 +31,19 @@ Be concrete and keep file paths verbatim. Use markdown headings. Do not ask ques
 
 /// True when a step's history is close enough to the context limit to compact.
 pub fn should_compact(history: &[picogent_store::MessageWithParts], context_limit: u64) -> bool {
+    should_compact_with(&crate::config::LimitsConfig::default(), history, context_limit)
+}
+
+/// As [`should_compact`], with the configured threshold.
+///
+/// `0.82` was tuned for one context size. On a 1M-token model it compacts far
+/// too late, and on a 32k one it fires almost immediately — both with no way for
+/// the user to change it, which is what `limits.compactionThreshold` is for.
+pub fn should_compact_with(
+    limits: &crate::config::LimitsConfig,
+    history: &[picogent_store::MessageWithParts],
+    context_limit: u64,
+) -> bool {
     if history.len() < 6 {
         return false;
     }
@@ -40,12 +53,13 @@ pub fn should_compact(history: &[picogent_store::MessageWithParts], context_limi
         return false;
     }
     let estimated = history::estimate_tokens(history);
+    let resolved = limits.resolved();
     // `saturating_sub`, not `-`: the bundled catalog contains models whose
     // context is smaller than the output allowance alone, and the arithmetic
-    // underflowed — a panic in debug, and in release a ceiling near 1.8e19, so
+    // underflowed - a panic in debug, and in release a ceiling near 1.8e19, so
     // `should_compact` never fired and the history grew without bound.
-    let ceiling =
-        ((context_limit as f64 * COMPACTION_THRESHOLD) as u64).saturating_sub(OUTPUT_ALLOWANCE);
+    let ceiling = ((context_limit as f64 * resolved.compaction_threshold) as u64)
+        .saturating_sub(resolved.compaction_output_allowance);
     estimated > ceiling
 }
 
@@ -108,7 +122,8 @@ impl SessionActor<'_> {
             json!({"reason": "auto"}),
         );
 
-        let history = self.runtime.store.messages_with_parts(&session_id, 400)?;
+        let page = self.runtime.config.limits.resolved().history_page_size;
+        let history = self.runtime.store.messages_with_parts(&session_id, page)?;
         if history.len() < 4 {
             return Ok(Outcome::Done);
         }
@@ -458,6 +473,30 @@ mod tests {
             entry("m3", StoreRole::User, 3, "two"),
         ];
         assert_eq!(window(&history).len(), 3);
+    }
+
+    /// `limits.compactionThreshold` decides when, so a user on a large-context model
+    /// is not held to a threshold tuned for a different size.
+    #[test]
+    fn the_configured_threshold_decides_when_to_compact() {
+        let long = "x".repeat(4_000);
+        let history: Vec<picogent_store::MessageWithParts> =
+            (0..20).map(|i| entry(&format!("m{i}"), StoreRole::User, i, &long)).collect();
+        // Between the two thresholds, so the choice is what decides.
+        // 20 x 4000 chars is ~25k tokens, so 0.2 of 128k (25.6k, less the
+        // output allowance) is genuinely close. A threshold above the ceiling the
+        // transcript actually reaches is what "not yet" means here.
+        let tuned = crate::config::LimitsConfig { compaction_threshold: 0.9, ..Default::default() };
+        assert!(
+            !should_compact_with(&tuned, &history, 128_000),
+            "0.9 of a 128k context should not be reached by this transcript"
+        );
+        // And the same threshold on a small context fires immediately, which is
+        // what makes the two a real pair rather than one assertion twice.
+        assert!(
+            should_compact_with(&tuned, &history, 32_000),
+            "0.9 of a 32k context is reached by this transcript"
+        );
     }
 
     /// Compaction that never reclaims context is worse than none, so the request

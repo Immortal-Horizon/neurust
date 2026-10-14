@@ -24,7 +24,12 @@ impl Default for GlobOptions {
     }
 }
 
-pub fn glob_paths(root: impl AsRef<Path>, pattern: &str, limit: usize, options: &GlobOptions) -> Vec<PathBuf> {
+pub fn glob_paths(
+    root: impl AsRef<Path>,
+    pattern: &str,
+    limit: usize,
+    options: &GlobOptions,
+) -> Vec<PathBuf> {
     let root = root.as_ref();
     let matcher = match build_matcher(pattern) {
         Some(matcher) => matcher,
@@ -75,11 +80,7 @@ fn strip_root(path: &Path, root: &Path) -> PathBuf {
 /// like `*.rs` match at any depth.
 pub fn build_matcher(pattern: &str) -> Option<GlobMatcher> {
     let normalized = pattern.trim_start_matches("./").replace('\\', "/");
-    let candidates = [
-        normalized.clone(),
-        format!("**/{normalized}"),
-        format!("{normalized}/**"),
-    ];
+    let candidates = [normalized.clone(), format!("**/{normalized}"), format!("{normalized}/**")];
     for candidate in candidates {
         if let Ok(glob) = Glob::new(&candidate) {
             return Some(glob.compile_matcher());

@@ -8,8 +8,8 @@ pub mod registry;
 pub mod responses;
 
 use crate::error::Result;
-use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
@@ -292,11 +292,7 @@ pub fn sse_events(response: reqwest::Response) -> BoxStream<'static, Result<SseE
                         .into_iter()
                         .map(Ok)
                         .collect::<Vec<_>>();
-                    if events.is_empty() {
-                        None
-                    } else {
-                        Some((events, (bytes, None, true)))
-                    }
+                    if events.is_empty() { None } else { Some((events, (bytes, None, true))) }
                 }
             }
         },

@@ -23,10 +23,7 @@ pub fn config_dir() -> PathBuf {
     env_dir("PICOGENT_CONFIG", || {
         #[cfg(windows)]
         {
-            std::env::var_os("APPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(home)
-                .join("picogent")
+            std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(home).join("picogent")
         }
         #[cfg(not(windows))]
         {

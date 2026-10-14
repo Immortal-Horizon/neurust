@@ -41,10 +41,10 @@
 //! the model must read as a human would see it"), and a half-built automation
 //! protocol on top of it would be another thing that looks finished and is not.
 
-use super::{object_schema, Tool, ToolContext, ToolOutput};
+use super::{Tool, ToolContext, ToolOutput, object_schema};
 use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -59,25 +59,34 @@ const MAX_TEXT_BYTES: usize = 256 * 1024;
 /// Covers the browsers that are actually installed on the machines people run
 /// coding agents on: Chrome, Edge, Brave, and their dev channels.
 const CANDIDATES: &[(&str, &[&str])] = &[
-    ("chrome", &[
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/usr/bin/google-chrome",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-    ]),
-    ("edge", &[
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        "/usr/bin/microsoft-edge",
-    ]),
-    ("brave", &[
-        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-        "/usr/bin/brave-browser",
-    ]),
+    (
+        "chrome",
+        &[
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ],
+    ),
+    (
+        "edge",
+        &[
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/usr/bin/microsoft-edge",
+        ],
+    ),
+    (
+        "brave",
+        &[
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/usr/bin/brave-browser",
+        ],
+    ),
 ];
 
 /// Finds a usable browser, or explains that there is none.
@@ -199,7 +208,11 @@ impl Tool for BrowserTool {
             .unwrap_or_default()
     }
 
-    fn execute<'a>(&'a self, _ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             let url = super::required_param("browser", &input, "url")?;
             if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -215,7 +228,8 @@ impl Tool for BrowserTool {
 
             // A private, throwaway profile directory. Without it Chrome can pick
             // up the user's real session, and a render should never touch that.
-            let profile = std::env::temp_dir().join(format!("picogent-browser-{}", profile_name(&url)));
+            let profile =
+                std::env::temp_dir().join(format!("picogent-browser-{}", profile_name(&url)));
             let _ = std::fs::remove_dir_all(&profile);
             let args = build_args(&profile.to_string_lossy(), &url);
 
@@ -393,29 +407,29 @@ mod tests {
     }
 
     /// A URL is not a valid directory name — it contains `:` and `//`, and Windows
-/// forbids both in a path component. Chrome rejects the whole invocation when
-/// the profile path is malformed, with an error that mentions neither.
-#[test]
-fn the_profile_directory_name_is_safe_on_every_platform() {
-    for url in [
-        "http://127.0.0.1:8080/",
-        "https://example.com/a/b?c=d&e=f",
-        "file:///etc/passwd",
-        "https://user:pass@host:1/x",
-    ] {
-        let name = profile_name(url);
-        assert!(
-            name.chars().all(|c| c.is_ascii_alphanumeric()),
-            "{url} produced an unsafe directory name: {name}"
-        );
-        assert!(!name.is_empty());
+    /// forbids both in a path component. Chrome rejects the whole invocation when
+    /// the profile path is malformed, with an error that mentions neither.
+    #[test]
+    fn the_profile_directory_name_is_safe_on_every_platform() {
+        for url in [
+            "http://127.0.0.1:8080/",
+            "https://example.com/a/b?c=d&e=f",
+            "file:///etc/passwd",
+            "https://user:pass@host:1/x",
+        ] {
+            let name = profile_name(url);
+            assert!(
+                name.chars().all(|c| c.is_ascii_alphanumeric()),
+                "{url} produced an unsafe directory name: {name}"
+            );
+            assert!(!name.is_empty());
+        }
+        // Stable for the same URL, so repeated renders reuse one directory.
+        assert_eq!(profile_name("https://example.com/"), profile_name("https://example.com/"));
+        assert_ne!(profile_name("https://example.com/"), profile_name("https://example.org/"));
     }
-    // Stable for the same URL, so repeated renders reuse one directory.
-    assert_eq!(profile_name("https://example.com/"), profile_name("https://example.com/"));
-    assert_ne!(profile_name("https://example.com/"), profile_name("https://example.org/"));
-}
 
-/// Chromium reads every argument after the URL as another target to open and
+    /// Chromium reads every argument after the URL as another target to open and
     /// refuses to start. The URL must therefore be the final argument. This was
     /// not a guess: putting `--user-data-dir` after the URL fails every render.
     #[test]
@@ -486,10 +500,12 @@ fn the_profile_directory_name_is_safe_on_every_platform() {
             while let Ok((mut stream, _)) = srv.accept().await {
                 let mut sink = [0u8; 8192];
                 let _ = stream.read(&mut sink).await;
-                let body = "<html><head><title>T</title></head><body><h1>visible</h1></body></html>";
+                let body =
+                    "<html><head><title>T</title></head><body><h1>visible</h1></body></html>";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    body.len(), body
+                    body.len(),
+                    body
                 );
                 stream.write_all(response.as_bytes()).await.ok();
             }
@@ -559,9 +575,7 @@ fn the_profile_directory_name_is_safe_on_every_platform() {
             .expect("the test server should send a body");
         assert!(fetched.contains("visible"), "the test server served: {fetched}");
 
-                let output = BrowserTool
-            .execute(&context(dir.path()), json!({"url": url}))
-            .await;
+        let output = BrowserTool.execute(&context(dir.path()), json!({"url": url})).await;
 
         // A cold browser start can exceed the default budget on a slow machine;
         // one retry with a generous budget keeps this from being flaky without

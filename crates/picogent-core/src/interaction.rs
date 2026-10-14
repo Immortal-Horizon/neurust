@@ -17,13 +17,13 @@
 //! answerer registered the question returns immediately.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{Mutex, oneshot};
 
-use crate::bus::{kind, Bus};
+use crate::bus::{Bus, kind};
 
 /// Resolves once the interrupt flag is set.
 ///
@@ -102,12 +102,10 @@ impl Outcome {
                      user's answers in mind."
                 )
             }
-            Outcome::Cancelled => {
-                "The user closed the question without answering. They did not \
+            Outcome::Cancelled => "The user closed the question without answering. They did not \
                  refuse it. If you can continue without the answer, do so; \
                  otherwise ask again in plain text."
-                    .to_string()
-            }
+                .to_string(),
             Outcome::Interrupted => {
                 "The turn was stopped before the user answered, so the question \
                  was never put to them. Treat every part of this turn as \
@@ -452,7 +450,8 @@ mod tests {
     /// model needs to know the question was never put to anyone.
     #[tokio::test]
     async fn unanswered_says_that_nobody_was_there() {
-        let text = Outcome::Unanswered { reason: "this is a headless run".into() }.to_model_content();
+        let text =
+            Outcome::Unanswered { reason: "this is a headless run".into() }.to_model_content();
         assert!(text.contains("headless run"), "{text}");
         assert!(text.contains("Do not assume"), "{text}");
         assert!(text.contains("do not retry"), "{text}");
@@ -551,14 +550,12 @@ mod tests {
         let chat = Interaction::new(Bus::new(64));
         assert!(!chat.is_answerable(), "a channel that nobody attached to claims a front end");
 
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), chat.ask(asked("q1"), None))
-            .await
-            .expect("a headless run waited for an answer nobody could give");
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(5), chat.ask(asked("q1"), None))
+                .await
+                .expect("a headless run waited for an answer nobody could give");
         assert!(matches!(outcome, Outcome::Unanswered { .. }), "{outcome:?}");
-        assert!(
-            chat.list().await.is_empty(),
-            "a question it could never answer was left pending"
-        );
+        assert!(chat.list().await.is_empty(), "a question it could never answer was left pending");
     }
 
     /// Opting in is what makes the tool usable at all, so it has to be reachable

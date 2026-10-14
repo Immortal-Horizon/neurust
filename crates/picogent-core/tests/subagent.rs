@@ -6,6 +6,7 @@
 //! streams a real `task` tool call, a real child session runs a real turn, and
 //! the parent's next step has to carry the child's words back.
 
+use picogent_core::Bus;
 use picogent_core::catalog::Catalog;
 use picogent_core::config::Config;
 use picogent_core::permission::{Mode, Permissions};
@@ -13,8 +14,7 @@ use picogent_core::provider::registry::Registry;
 use picogent_core::session::subagent::MAX_SUBAGENT_DEPTH;
 use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
 use picogent_core::tool::ToolRegistry;
-use picogent_core::Bus;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,20 +28,41 @@ fn sse(frames: &[(&str, Value)]) -> String {
 
 fn with_text(text: &str) -> String {
     sse(&[
-        ("message_start", json!({"type": "message_start", "message": {"usage": {"input_tokens": 30, "output_tokens": 0}}})),
-        ("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}})),
-        ("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 8}})),
+        (
+            "message_start",
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 30, "output_tokens": 0}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        ),
+        (
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 8}}),
+        ),
         ("message_stop", json!({"type": "message_stop"})),
     ])
 }
 
 fn with_tool_call(name: &str, input: &Value) -> String {
     sse(&[
-        ("message_start", json!({"type": "message_start", "message": {"usage": {"input_tokens": 20, "output_tokens": 0}}})),
-        ("content_block_start", json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": name}})),
-        ("content_block_delta", json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}})),
+        (
+            "message_start",
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 20, "output_tokens": 0}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": name}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+        ),
         ("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
-        ("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 12}})),
+        (
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 12}}),
+        ),
         ("message_stop", json!({"type": "message_stop"})),
     ])
 }
@@ -139,13 +160,12 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
 fn config_for(url: &str) -> Config {
     let mut config = Config::default();
     config.model = Some("mock/test-model".to_string());
-    config.permissions = picogent_core::config::PermissionSpec(vec![
-        picogent_core::config::PermissionRule {
+    config.permissions =
+        picogent_core::config::PermissionSpec(vec![picogent_core::config::PermissionRule {
             action: "*".to_string(),
             resource: "*".to_string(),
             effect: picogent_core::config::Effect::Allow,
-        },
-    ]);
+        }]);
     config.provider.insert(
         "mock".to_string(),
         picogent_core::config::ProviderConfig {
@@ -213,20 +233,17 @@ async fn turn(manager: &SessionManager, bus: &Bus, session: &str, text: &str) {
     panic!("timed out waiting for the turn to finish");
 }
 
-fn tool_outputs(store: &picogent_store::Store, session: &str) -> Vec<(String, Option<String>, Option<String>)> {
+fn tool_outputs(
+    store: &picogent_store::Store,
+    session: &str,
+) -> Vec<(String, Option<String>, Option<String>)> {
     store
         .transcript(session, None, 500)
         .unwrap()
         .into_iter()
         .flat_map(|entry| entry.parts)
         .filter(|part| part.kind == picogent_store::PartKind::Tool)
-        .map(|part| {
-            (
-                part.tool_name.unwrap_or_default(),
-                part.tool_output,
-                part.tool_error,
-            )
-        })
+        .map(|part| (part.tool_name.unwrap_or_default(), part.tool_output, part.tool_error))
         .collect()
 }
 
@@ -237,10 +254,13 @@ async fn a_subagent_runs_and_its_answer_reaches_the_parent() {
     let dir = tempfile::tempdir().unwrap();
     // 0: the parent calls `task`. 1: the child's turn. 2: the parent's reply.
     let mock = Mock::start_with(|_, index| match index {
-        0 => with_tool_call("task", &json!({
-            "description": "find the failing test",
-            "prompt": "Which test in the suite fails when Docker is down?"
-        })),
+        0 => with_tool_call(
+            "task",
+            &json!({
+                "description": "find the failing test",
+                "prompt": "Which test in the suite fails when Docker is down?"
+            }),
+        ),
         1 => with_text("the sandbox containment test skips without Docker"),
         _ => with_text("understood"),
     })
@@ -313,12 +333,8 @@ async fn a_subagents_spend_is_recorded_on_the_child() {
     let parent = manager.create(CreateOptions::default()).await.unwrap();
     turn(&manager, &bus, &parent.id, "delegate").await;
 
-    let child = store
-        .children_of(&parent.id)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("no child session");
+    let child =
+        store.children_of(&parent.id).unwrap().into_iter().next().expect("no child session");
     assert!(child.tokens.input > 0, "the child spent nothing on the model");
     assert!(child.updated_at >= parent.updated_at - 1);
 
@@ -348,7 +364,10 @@ async fn a_subagent_is_hidden_from_the_session_list_but_kept() {
     assert_eq!(listed, vec![parent.id.clone()], "a subagent cluttered the session list");
 
     let child = store.children_of(&parent.id).unwrap()[0].clone();
-    assert!(store.session(&child.id).unwrap().is_some(), "the child was deleted rather than hidden");
+    assert!(
+        store.session(&child.id).unwrap().is_some(),
+        "the child was deleted rather than hidden"
+    );
 }
 
 /// The depth bound has to hold in the thing the model is actually sent. At the
@@ -393,10 +412,8 @@ async fn the_offered_task_schema_requires_a_description_and_a_prompt() {
 #[tokio::test]
 async fn the_task_guidance_warns_that_the_child_cannot_see_the_conversation() {
     let guidance = ToolRegistry::builtin().guidance(&picogent_core::agent::Agent::fallback());
-    let task = guidance
-        .iter()
-        .find(|entry| entry.name == "task")
-        .expect("no guidance for the task tool");
+    let task =
+        guidance.iter().find(|entry| entry.name == "task").expect("no guidance for the task tool");
     assert!(
         task.line.contains("cannot see this conversation"),
         "the guidance does not warn the model: {}",
@@ -421,7 +438,9 @@ async fn a_grandchild_is_not_offered_the_task_tool() {
     // 0: parent calls task. 1: child calls task. 2: grandchild answers.
     // 3: child answers. 4: parent answers.
     let mock = Mock::start_with(|_, index| match index {
-        0 | 1 => with_tool_call("task", &json!({"description": format!("level {index}"), "prompt": "p"})),
+        0 | 1 => {
+            with_tool_call("task", &json!({"description": format!("level {index}"), "prompt": "p"}))
+        }
         2 => with_text("deepest answer"),
         3 => with_text("middle answer"),
         _ => with_text("top answer"),
@@ -435,7 +454,12 @@ async fn a_grandchild_is_not_offered_the_task_tool() {
     let child = store.children_of(&parent.id).unwrap();
     assert_eq!(child.len(), 1, "the child did not run");
     let grandchild = store.children_of(&child[0].id).unwrap();
-    assert_eq!(grandchild.len(), 1, "the grandchild did not run: {:#?}", store.children_of(&child[0].id));
+    assert_eq!(
+        grandchild.len(),
+        1,
+        "the grandchild did not run: {:#?}",
+        store.children_of(&child[0].id)
+    );
 
     // The grandchild's first request is index 2 — the one it was answered on.
     let deepest = mock.request(2);

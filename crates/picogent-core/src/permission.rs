@@ -77,7 +77,14 @@ pub struct SessionPolicy {
 }
 
 impl Permissions {
-    pub fn new(config: &Config, project_id: &str, workspace_root: &str, mode: Mode, bus: Bus, store: Arc<Store>) -> Self {
+    pub fn new(
+        config: &Config,
+        project_id: &str,
+        workspace_root: &str,
+        mode: Mode,
+        bus: Bus,
+        store: Arc<Store>,
+    ) -> Self {
         let mut rules = vec![PermissionRule {
             action: "*".to_string(),
             resource: "*".to_string(),
@@ -169,7 +176,10 @@ impl Permissions {
             return Ok(REPLY_REJECT.to_string());
         }
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(request.id.clone(), Pending { request: request.clone(), reply: tx });
+        self.pending
+            .lock()
+            .await
+            .insert(request.id.clone(), Pending { request: request.clone(), reply: tx });
         self.bus.publish(crate::bus::kind::PERMISSION_ASKED, Some(&request.session_id), &request);
         match rx.await {
             Ok(reply) => Ok(reply),
@@ -224,12 +234,10 @@ impl SessionPermissions {
         if self.inner.mode == Mode::Bypass {
             return Ok(());
         }
-        let resources: Vec<String> = if resources.is_empty() {
-            vec!["*".to_string()]
-        } else {
-            resources.to_vec()
-        };
-        let effects: Vec<Effect> = resources.iter().map(|resource| self.effect(action, resource)).collect();
+        let resources: Vec<String> =
+            if resources.is_empty() { vec!["*".to_string()] } else { resources.to_vec() };
+        let effects: Vec<Effect> =
+            resources.iter().map(|resource| self.effect(action, resource)).collect();
         if effects.iter().any(|effect| *effect == Effect::Deny) {
             return Err(Error::PermissionDenied {
                 action: action.to_string(),
@@ -240,11 +248,8 @@ impl SessionPermissions {
             return Ok(());
         }
 
-        let save: Vec<String> = if self.inner.mode == Mode::DenyAll {
-            Vec::new()
-        } else {
-            resources.clone()
-        };
+        let save: Vec<String> =
+            if self.inner.mode == Mode::DenyAll { Vec::new() } else { resources.clone() };
         let request = Request {
             id: id::permission(),
             session_id: session_id.to_string(),
@@ -258,8 +263,13 @@ impl SessionPermissions {
         let request_id = request.id.clone();
         match self.inner.ask(request).await? {
             reply if reply == REPLY_ALWAYS => {
-                if let Some(request) =
-                    self.inner.pending.lock().await.get(&request_id).map(|entry| entry.request.clone())
+                if let Some(request) = self
+                    .inner
+                    .pending
+                    .lock()
+                    .await
+                    .get(&request_id)
+                    .map(|entry| entry.request.clone())
                 {
                     self.inner.persist_always(&request);
                 }
@@ -276,16 +286,17 @@ impl SessionPermissions {
         let root = self.policy.workspace_root.replace('\\', "/");
         let path = path.replace('\\', "/");
         let outside = !path.starts_with(&root) && !(root == "/" || root.is_empty());
-        if outside {
-            Some(path)
-        } else {
-            None
-        }
+        if outside { Some(path) } else { None }
     }
 }
 
 /// Builds the effective policy for a session from config plus agent overrides.
-pub fn policy_for(config: &Config, agent: &crate::agent::Agent, project_id: &str, workspace_root: &str) -> SessionPolicy {
+pub fn policy_for(
+    config: &Config,
+    agent: &crate::agent::Agent,
+    project_id: &str,
+    workspace_root: &str,
+) -> SessionPolicy {
     let mut rules = config.permissions.rules().to_vec();
     if let Some(spec) = &agent.permissions {
         rules.extend(spec.rules().iter().cloned());
@@ -308,7 +319,6 @@ pub fn parse_reply(text: &str) -> Option<Reply> {
         _ => None,
     }
 }
-
 
 #[cfg(test)]
 mod tests {

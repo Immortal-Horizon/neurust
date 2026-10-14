@@ -38,12 +38,7 @@ impl Store {
     ///
     /// Returns the stored row so callers can echo the assigned `seq` on the
     /// live event (a TUI needs it to resume replay without a gap).
-    pub fn append_event(
-        &self,
-        aggregate_id: &str,
-        kind: &str,
-        payload: &str,
-    ) -> Result<EventRow> {
+    pub fn append_event(&self, aggregate_id: &str, kind: &str, payload: &str) -> Result<EventRow> {
         let aggregate_id = aggregate_id.to_string();
         let kind = kind.to_string();
         let payload = payload.to_string();
@@ -181,10 +176,8 @@ impl Store {
     ) -> Result<Vec<EventRow>> {
         let aggregate_id = aggregate_id.to_string();
         // Own the kinds: the closure is `'static`, so nothing borrowed escapes.
-        let events: Vec<(String, String)> = events
-            .iter()
-            .map(|(kind, payload)| (kind.to_string(), payload.clone()))
-            .collect();
+        let events: Vec<(String, String)> =
+            events.iter().map(|(kind, payload)| (kind.to_string(), payload.clone())).collect();
         self.transaction(move |connection| {
             let mut rows = Vec::with_capacity(events.len());
             for (kind, payload) in events {
@@ -202,19 +195,21 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     rusqlite::params![id, aggregate_id, seq, kind, payload, created_at],
                 )?;
-                rows.push(EventRow { id, aggregate_id: aggregate_id.clone(), seq, kind, payload, created_at });
+                rows.push(EventRow {
+                    id,
+                    aggregate_id: aggregate_id.clone(),
+                    seq,
+                    kind,
+                    payload,
+                    created_at,
+                });
             }
             Ok(rows)
         })
     }
 
     /// Reads durable events for one aggregate after `after`, oldest first.
-    pub fn events_after(
-        &self,
-        aggregate_id: &str,
-        after: i64,
-        limit: usize,
-    ) -> Result<EventPage> {
+    pub fn events_after(&self, aggregate_id: &str, after: i64, limit: usize) -> Result<EventPage> {
         let aggregate_id = aggregate_id.to_string();
         let limit = limit.clamp(1, 1000) as i64;
         self.exec(move |connection| {
@@ -223,9 +218,8 @@ impl Store {
                  FROM event WHERE aggregate_id = ?1 AND seq > ?2
                  ORDER BY seq ASC LIMIT ?3",
             )?;
-            let rows = statement.query_map(
-                rusqlite::params![aggregate_id, after, limit],
-                |row| {
+            let rows =
+                statement.query_map(rusqlite::params![aggregate_id, after, limit], |row| {
                     Ok(EventRow {
                         id: row.get(0)?,
                         aggregate_id: row.get(1)?,
@@ -234,8 +228,7 @@ impl Store {
                         payload: row.get(4)?,
                         created_at: row.get(5)?,
                     })
-                },
-            )?;
+                })?;
             let mut events = Vec::new();
             for row in rows {
                 events.push(row?);
@@ -271,9 +264,8 @@ impl Store {
                     [kind],
                     |row| row.get::<_, u64>(0),
                 )?,
-                None => {
-                    connection.query_row("SELECT count(*) FROM event", [], |row| row.get::<_, u64>(0))?
-                }
+                None => connection
+                    .query_row("SELECT count(*) FROM event", [], |row| row.get::<_, u64>(0))?,
             };
             Ok(count)
         })
@@ -296,7 +288,8 @@ mod tests {
         let store = store();
         let mut seen = Vec::new();
         for index in 0..10 {
-            let row = store.append_event("ses_1", "test.event", &format!("{{\"n\":{index}}}")).unwrap();
+            let row =
+                store.append_event("ses_1", "test.event", &format!("{{\"n\":{index}}}")).unwrap();
             seen.push(row.seq);
         }
         assert_eq!(seen, (1..=10).collect::<Vec<i64>>(), "sequence must be dense and monotonic");

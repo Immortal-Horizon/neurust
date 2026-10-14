@@ -4,7 +4,7 @@
 use crate::schema;
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -40,9 +40,11 @@ impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| Error::Open { path: path.clone(), source })?;
+            std::fs::create_dir_all(parent)
+                .map_err(|source| Error::Open { path: path.clone(), source })?;
         }
-        let connection = Connection::open(&path).map_err(|source| Error::OpenDatabase { path: path.clone(), source })?;
+        let connection = Connection::open(&path)
+            .map_err(|source| Error::OpenDatabase { path: path.clone(), source })?;
         connection.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -53,7 +55,8 @@ impl Store {
         drop(connection);
 
         let (tx, rx): (Sender<Job>, Receiver<Job>) = channel();
-        let mut worker = Connection::open(&path).map_err(|source| Error::OpenDatabase { path: path.clone(), source })?;
+        let mut worker = Connection::open(&path)
+            .map_err(|source| Error::OpenDatabase { path: path.clone(), source })?;
         worker
             .execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
             .map_err(|source| Error::OpenDatabase { path: path.clone(), source })?;
@@ -158,16 +161,20 @@ pub fn now_ms() -> i64 {
 }
 
 pub fn bool_int(value: bool) -> i64 {
-    if value {
-        1
-    } else {
-        0
-    }
+    if value { 1 } else { 0 }
 }
 
 impl Store {
     /// Instruction blob insert.
-    pub fn insert_instruction_blob(&self, id: &str, session_id: &str, source_key: &str, content_hash: &str, content: &str, created_at: i64) -> Result<()> {
+    pub fn insert_instruction_blob(
+        &self,
+        id: &str,
+        session_id: &str,
+        source_key: &str,
+        content_hash: &str,
+        content: &str,
+        created_at: i64,
+    ) -> Result<()> {
         let id = id.to_string();
         let session_id = session_id.to_string();
         let source_key = source_key.to_string();
@@ -192,7 +199,11 @@ impl Store {
     pub fn get_instruction_epoch(&self, session_id: &str) -> Result<Option<String>> {
         let session_id = session_id.to_string();
         self.exec(move |conn| {
-            let result = conn.query_row("SELECT epoch_id FROM instruction_state WHERE session_id = ?1", [&session_id], |row| row.get::<_, String>(0));
+            let result = conn.query_row(
+                "SELECT epoch_id FROM instruction_state WHERE session_id = ?1",
+                [&session_id],
+                |row| row.get::<_, String>(0),
+            );
             match result {
                 Ok(v) => Ok(Some(v)),
                 Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -202,7 +213,13 @@ impl Store {
     }
 
     /// Session context snapshot.
-    pub fn set_session_context(&self, session_id: &str, workspace_id: Option<&str>, snapshot: &str, now: i64) -> Result<()> {
+    pub fn set_session_context(
+        &self,
+        session_id: &str,
+        workspace_id: Option<&str>,
+        snapshot: &str,
+        now: i64,
+    ) -> Result<()> {
         let session_id = session_id.to_string();
         let workspace_id = workspace_id.map(|s| s.to_string());
         let snapshot = snapshot.to_string();
@@ -218,7 +235,10 @@ impl Store {
 
 impl Store {
     /// Provider config persistence.
-    pub fn get_provider_config(&self, provider_id: &str) -> Result<Option<(String, Option<String>, Option<String>, bool)>> {
+    pub fn get_provider_config(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<(String, Option<String>, Option<String>, bool)>> {
         let id = provider_id.to_string();
         self.exec(move |conn| {
             let result = conn.query_row(
@@ -242,7 +262,14 @@ impl Store {
     }
 
     /// Set/update provider config.
-    pub fn set_provider_config(&self, provider_id: &str, base_url: Option<&str>, api_key: Option<&str>, active: bool, now: i64) -> Result<()> {
+    pub fn set_provider_config(
+        &self,
+        provider_id: &str,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+        active: bool,
+        now: i64,
+    ) -> Result<()> {
         let id = provider_id.to_string();
         let base_url = base_url.map(|s| s.to_string());
         let api_key = api_key.map(|s| s.to_string());
@@ -264,7 +291,9 @@ mod tests {
     fn opens_and_migrates() {
         let store = Store::memory().unwrap();
         let version = store.exec(|connection| {
-            connection.query_row("SELECT value FROM meta WHERE key = 'version'", [], |row| row.get::<_, String>(0))
+            connection.query_row("SELECT value FROM meta WHERE key = 'version'", [], |row| {
+                row.get::<_, String>(0)
+            })
         });
         assert_eq!(version.unwrap(), schema::VERSION.to_string());
     }
@@ -281,7 +310,8 @@ mod tests {
         let store = Store::memory().unwrap();
         store
             .transaction(|connection| {
-                connection.execute("INSERT INTO kv (key, value, updated_at) VALUES ('a', '1', 0)", [])?;
+                connection
+                    .execute("INSERT INTO kv (key, value, updated_at) VALUES ('a', '1', 0)", [])?;
                 rusqlite::Result::<()>::Err(rusqlite::Error::QueryReturnedNoRows)
             })
             .unwrap_err();
@@ -304,7 +334,15 @@ mod tests {
 
 impl Store {
     /// Update durable instruction state (epoch, blob references).
-    pub fn update_instruction_state(&self, session_id: &str, epoch_id: &str, initial_blob_ids: &str, updated_blob_ids: &str, frozen_text: Option<&str>, now: i64) -> Result<()> {
+    pub fn update_instruction_state(
+        &self,
+        session_id: &str,
+        epoch_id: &str,
+        initial_blob_ids: &str,
+        updated_blob_ids: &str,
+        frozen_text: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
         let session_id = session_id.to_string();
         let epoch_id = epoch_id.to_string();
         let initial_ids = initial_blob_ids.to_string();
@@ -440,7 +478,12 @@ impl Store {
 
 impl Store {
     /// Find existing instruction blob id by session/key/hash.
-    pub fn get_instruction_blob_id(&self, session_id: &str, source_key: &str, content_hash: &str) -> Result<Option<String>> {
+    pub fn get_instruction_blob_id(
+        &self,
+        session_id: &str,
+        source_key: &str,
+        content_hash: &str,
+    ) -> Result<Option<String>> {
         let session_id = session_id.to_string();
         let source_key = source_key.to_string();
         let content_hash = content_hash.to_string();

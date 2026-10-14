@@ -1,8 +1,8 @@
 //! Streaming state for one assistant step.
 
-use crate::bus::{kind, Bus};
+use crate::bus::{Bus, kind};
 use picogent_store::{Part, PartKind, ToolStatus};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
@@ -106,7 +106,14 @@ impl StreamCollector {
         self.tools.push(ToolCall { id, name, input: Value::Null, raw_input: String::new() });
         self.drain_buffered(index);
         // Tool ordinals follow the order they were announced.
-        let part = self.tool_part(&self.tools[self.tools.len() - 1], self.ordinal, ToolStatus::Pending, None, None, None);
+        let part = self.tool_part(
+            &self.tools[self.tools.len() - 1],
+            self.ordinal,
+            ToolStatus::Pending,
+            None,
+            None,
+            None,
+        );
         self.ordinal += 1;
         self.publish_part(&part);
     }
@@ -158,15 +165,14 @@ impl StreamCollector {
         self.tools
             .iter()
             .map(|tool| {
-                let input = serde_json::from_str(&tool.raw_input)
-                    .unwrap_or_else(|_| {
-                        // Some providers stream arguments piecemeal; recover what we can.
-                        let mut raw = tool.raw_input.trim().to_string();
-                        if !raw.starts_with('{') {
-                            raw = format!("{{{}", raw);
-                        }
-                        serde_json::from_str(&raw).unwrap_or(Value::Object(Default::default()))
-                    });
+                let input = serde_json::from_str(&tool.raw_input).unwrap_or_else(|_| {
+                    // Some providers stream arguments piecemeal; recover what we can.
+                    let mut raw = tool.raw_input.trim().to_string();
+                    if !raw.starts_with('{') {
+                        raw = format!("{{{}", raw);
+                    }
+                    serde_json::from_str(&raw).unwrap_or(Value::Object(Default::default()))
+                });
                 ToolCall { input, ..tool.clone() }
             })
             .collect()

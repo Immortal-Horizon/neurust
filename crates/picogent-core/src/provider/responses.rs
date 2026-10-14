@@ -2,11 +2,11 @@
 
 use crate::error::Result;
 use crate::provider::{
-    build_request, error_from_status, sse_events, ChatRequest, FinishReason, ProviderStream, Role, StreamEvent,
-    SseEvent, ToolChoice, Usage, WireContent, WireMessage,
+    ChatRequest, FinishReason, ProviderStream, Role, SseEvent, StreamEvent, ToolChoice, Usage,
+    WireContent, WireMessage, build_request, error_from_status, sse_events,
 };
 use futures_util::stream::Stream;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -29,12 +29,8 @@ impl Request {
         body.insert("model".into(), json!(request.model));
         body.insert("stream".into(), json!(true));
 
-        let instructions: String = request
-            .system
-            .iter()
-            .map(|block| block.text.clone())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let instructions: String =
+            request.system.iter().map(|block| block.text.clone()).collect::<Vec<_>>().join("\n\n");
         if !instructions.is_empty() {
             body.insert("instructions".into(), json!(instructions));
         }
@@ -275,12 +271,17 @@ impl<S> Translator<S> {
                 if item.get("type").and_then(Value::as_str) == Some("function_call") {
                     self.ensure_started();
                     let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default();
-                    let name = item.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let name =
+                        item.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
                     let output_index = value.get("output_index").and_then(Value::as_u64);
                     let index = self.tool_index(call_id, output_index);
                     self.pending.push(Ok(StreamEvent::ToolCallStart {
                         index,
-                        id: if call_id.is_empty() { format!("resp_{index}") } else { call_id.to_string() },
+                        id: if call_id.is_empty() {
+                            format!("resp_{index}")
+                        } else {
+                            call_id.to_string()
+                        },
                         name,
                     }));
                 }
@@ -290,7 +291,8 @@ impl<S> Translator<S> {
                     let call_id = value.get("item_id").and_then(Value::as_str).unwrap_or_default();
                     let output_index = value.get("output_index").and_then(Value::as_u64);
                     let index = self.tool_index(call_id, output_index);
-                    self.pending.push(Ok(StreamEvent::ToolCallDelta { index, json: json.to_string() }));
+                    self.pending
+                        .push(Ok(StreamEvent::ToolCallDelta { index, json: json.to_string() }));
                 }
             }
             "response.output_item.done" => {
@@ -306,7 +308,8 @@ impl<S> Translator<S> {
                 if let Some(usage) = value.pointer("/response/usage").and_then(responses_usage) {
                     self.usage = Some(usage);
                 }
-                let status = value.pointer("/response/status").and_then(Value::as_str).unwrap_or("");
+                let status =
+                    value.pointer("/response/status").and_then(Value::as_str).unwrap_or("");
                 self.finish = match status {
                     "completed" => Some(FinishReason::Stop),
                     "incomplete" => Some(FinishReason::Length),

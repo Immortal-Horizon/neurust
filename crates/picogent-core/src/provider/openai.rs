@@ -3,11 +3,11 @@
 
 use crate::error::Result;
 use crate::provider::{
-    build_request, error_from_status, extract_error_message, sse_events, ChatRequest, FinishReason, ProviderStream,
-    Role, StreamEvent, SseEvent, ToolChoice, Usage, WireContent, WireMessage,
+    ChatRequest, FinishReason, ProviderStream, Role, SseEvent, StreamEvent, ToolChoice, Usage,
+    WireContent, WireMessage, build_request, error_from_status, extract_error_message, sse_events,
 };
 use futures_util::stream::Stream;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -69,7 +69,8 @@ impl Request {
             body.insert("tool_choice".into(), json!("none"));
         }
 
-        let token_field = if self.max_completion_tokens { "max_completion_tokens" } else { "max_tokens" };
+        let token_field =
+            if self.max_completion_tokens { "max_completion_tokens" } else { "max_tokens" };
         body.insert(token_field.into(), json!(request.max_tokens));
         if let Some(temperature) = request.temperature {
             body.insert("temperature".into(), json!(temperature));
@@ -306,7 +307,11 @@ impl<S> Translator<S> {
                     .unwrap_or_default();
                 if !id.is_empty() || !name.is_empty() {
                     let id = if id.is_empty() { format!("call_{index}") } else { id.to_string() };
-                    self.pending.push(Ok(StreamEvent::ToolCallStart { index, id, name: name.to_string() }));
+                    self.pending.push(Ok(StreamEvent::ToolCallStart {
+                        index,
+                        id,
+                        name: name.to_string(),
+                    }));
                     self.tool_indices.insert(index);
                 }
                 if let Some(arguments) = function
@@ -453,7 +458,8 @@ mod tests {
 
     #[test]
     fn surfaces_mid_stream_errors() {
-        let fixture = "data: {\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit\"}}\n\n";
+        let fixture =
+            "data: {\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit\"}}\n\n";
         let mut results = events(fixture);
         let error = results.remove(0);
         assert!(error.is_err());

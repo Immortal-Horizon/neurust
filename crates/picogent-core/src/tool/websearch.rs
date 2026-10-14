@@ -23,9 +23,9 @@
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use super::{object_schema, Tool, ToolContext, ToolOutput};
+use super::{Tool, ToolContext, ToolOutput, object_schema};
 use crate::error::{Error, Result};
 use crate::interaction::{Asked, Choice, Outcome, Prompt};
 use crate::search::consent::{Answer, Consent, ConsentGate};
@@ -90,11 +90,18 @@ impl Tool for WebSearchTool {
             .unwrap_or_default()
     }
 
-    fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             let query = super::required_param("websearch", &input, "query")?.trim().to_string();
             if query.is_empty() {
-                return Err(Error::tool("websearch", "the query is empty; there is nothing to search for"));
+                return Err(Error::tool(
+                    "websearch",
+                    "the query is empty; there is nothing to search for",
+                ));
             }
 
             // Asked before the query, not after. A provider that sends the query
@@ -153,11 +160,7 @@ impl WebSearchTool {
     /// `Ok(None)` means go ahead. `Ok(Some(_))` means the call is finished and
     /// nothing was searched: the user has already been asked this turn and there
     /// is no second answer to wait for. `Err` means the answer settled it.
-    async fn check_consent(
-        &self,
-        ctx: &ToolContext,
-        provider: &str,
-    ) -> Result<Option<ToolOutput>> {
+    async fn check_consent(&self, ctx: &ToolContext, provider: &str) -> Result<Option<ToolOutput>> {
         let Some(gate) = self.consent.as_ref() else { return Ok(None) };
         match gate.state(provider) {
             Consent::Granted => return Ok(None),
@@ -211,9 +214,15 @@ impl WebSearchTool {
                 ),
                 header: Some("web search".into()),
                 options: vec![
-                    Choice { label: "Yes, always".into(), description: Some("do not ask again".into()) },
+                    Choice {
+                        label: "Yes, always".into(),
+                        description: Some("do not ask again".into()),
+                    },
                     Choice { label: "Yes, this time".into(), description: None },
-                    Choice { label: "No".into(), description: Some("nothing will be searched".into()) },
+                    Choice {
+                        label: "No".into(),
+                        description: Some("nothing will be searched".into()),
+                    },
                 ],
                 multiple: false,
             }],
@@ -283,11 +292,15 @@ impl WebSearchTool {
 /// What an answer to the permission question meant.
 enum Decision {
     /// Go ahead. `remember` is whether they asked not to be asked again.
-    Granted { remember: bool },
+    Granted {
+        remember: bool,
+    },
     Refused,
     /// Closed without answering. Not a refusal — see `interaction`.
     Dismissed,
-    Unavailable { reason: String },
+    Unavailable {
+        reason: String,
+    },
 }
 
 /// Reads the answer.
@@ -317,7 +330,6 @@ fn decide(outcome: Outcome) -> Decision {
         },
     }
 }
-
 
 /// An empty result and a partial one are formatted differently on purpose: the
 /// first means "look elsewhere", the second means "this may be incomplete".
@@ -444,7 +456,10 @@ mod tests {
     /// about; discovering it by calling it costs a turn.
     #[test]
     fn an_unusable_registry_explains_its_absence() {
-        assert_eq!(absence_reason(&Registry::new()).as_deref(), Some("no search provider is configured"));
+        assert_eq!(
+            absence_reason(&Registry::new()).as_deref(),
+            Some("no search provider is configured")
+        );
 
         let mut registry = Registry::new();
         registry.set_selection(crate::search::Selection::Off);

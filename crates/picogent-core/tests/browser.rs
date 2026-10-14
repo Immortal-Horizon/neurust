@@ -128,7 +128,8 @@ async fn a_missing_browser_is_an_error_not_a_downgrade() {
         Err(err) => {
             let message = err.to_string();
             assert!(
-                message.contains("no Chromium-family browser") || message.contains("will not fall back"),
+                message.contains("no Chromium-family browser")
+                    || message.contains("will not fall back"),
                 "an unavailable browser must be reported as such: {message}"
             );
         }
@@ -147,7 +148,8 @@ async fn an_error_page_is_still_rendered_content() {
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut sink = [0u8; 8192];
             let _ = stream.read(&mut sink).await;
-            let body = "<html><head><title>404</title></head><body><h1>Not Found</h1></body></html>";
+            let body =
+                "<html><head><title>404</title></head><body><h1>Not Found</h1></body></html>";
             let response = format!(
                 "HTTP/1.1 404 Not Found\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                 body.len(),
@@ -158,10 +160,7 @@ async fn an_error_page_is_still_rendered_content() {
     });
 
     let output = picogent_core::tool::browser::BrowserTool
-        .execute(
-            &context(dir.path()),
-            json!({"url": format!("http://127.0.0.1:{port}/")}),
-        )
+        .execute(&context(dir.path()), json!({"url": format!("http://127.0.0.1:{port}/")}))
         .await
         .expect("the render itself succeeds even when the page is a 404");
     assert!(output.text.contains("Not Found"), "{}", output.text);

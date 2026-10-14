@@ -11,7 +11,11 @@ pub trait Plugin: Send + Sync {
         Ok(())
     }
     /// Hook for request preparation (instructions, tools, etc.).
-    fn prepare_request(&self, _session_id: &str, _request: &mut crate::provider::ChatRequest) -> Result<()> {
+    fn prepare_request(
+        &self,
+        _session_id: &str,
+        _request: &mut crate::provider::ChatRequest,
+    ) -> Result<()> {
         Ok(())
     }
     /// Native compaction strategy registered through SessionCompaction.
@@ -42,13 +46,16 @@ impl PluginRegistry {
         }
         // Basic plugin scanning: load any `.so` / `.dll` or module descriptors in the plugins dir.
         // This is a minimal analog to the reference plugin lifecycle scanning.
-        for entry in std::fs::read_dir(&plugin_dir).unwrap_or_else(|_| {
-            std::fs::read_dir(".").unwrap()
-        }) {
+        for entry in
+            std::fs::read_dir(&plugin_dir).unwrap_or_else(|_| std::fs::read_dir(".").unwrap())
+        {
             if let Ok(entry) = entry {
                 let name = entry.file_name();
                 if let Some(name_str) = name.to_str() {
-                    tracing::info!("plugin discovered: {} (not fully loaded in basic framework)", name_str);
+                    tracing::info!(
+                        "plugin discovered: {} (not fully loaded in basic framework)",
+                        name_str
+                    );
                 }
             }
         }
@@ -69,7 +76,11 @@ impl PluginRegistry {
         guard.iter().filter_map(|p| p.native_compaction()).collect()
     }
     /// Apply prepare_request hooks to all registered plugins.
-    pub fn apply_prepare_request(&self, session_id: &str, request: &mut crate::provider::ChatRequest) -> crate::error::Result<()> {
+    pub fn apply_prepare_request(
+        &self,
+        session_id: &str,
+        request: &mut crate::provider::ChatRequest,
+    ) -> crate::error::Result<()> {
         let guard = self.plugins.lock().unwrap();
         for plugin in guard.iter() {
             plugin.prepare_request(session_id, request)?;

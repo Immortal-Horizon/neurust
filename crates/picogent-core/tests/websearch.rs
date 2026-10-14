@@ -9,16 +9,16 @@
 //! instance has `json` missing from `search.formats` fixes one line.
 
 use picogent_core::config::{WebSearchConfig, WebSearchSelection};
-use picogent_core::search::searxng::Config;
 use picogent_core::interaction::Outcome;
 use picogent_core::search::consent::{Consent, ConsentGate};
+use picogent_core::search::searxng::Config;
 use picogent_core::search::{self, Query, Registry};
+use picogent_core::tool::ToolRegistry;
 use picogent_core::tool::websearch::WebSearchTool;
 use picogent_core::tool::{Tool, ToolContext};
-use picogent_core::tool::ToolRegistry;
-use std::sync::Arc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn context() -> ToolContext {
@@ -39,12 +39,17 @@ fn context() -> ToolContext {
 }
 
 /// Serves one canned response, forever, and records what was asked for.
-async fn serve(status: &str, content_type: &str, body: &str) -> (String, Arc<tokio::sync::Mutex<Vec<String>>>) {
+async fn serve(
+    status: &str,
+    content_type: &str,
+    body: &str,
+) -> (String, Arc<tokio::sync::Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let seen: Arc<tokio::sync::Mutex<Vec<String>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let recorder = Arc::clone(&seen);
-    let (status, content_type, body) = (status.to_string(), content_type.to_string(), body.to_string());
+    let (status, content_type, body) =
+        (status.to_string(), content_type.to_string(), body.to_string());
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut sink = [0u8; 8192];
@@ -52,10 +57,7 @@ async fn serve(status: &str, content_type: &str, body: &str) -> (String, Arc<tok
             // causes an RST, which surfaces as a transport error and makes the
             // test fail for a reason unrelated to what it checks.
             let read = stream.read(&mut sink).await.unwrap_or(0);
-            recorder
-                .lock()
-                .await
-                .push(String::from_utf8_lossy(&sink[..read]).to_string());
+            recorder.lock().await.push(String::from_utf8_lossy(&sink[..read]).to_string());
             let response = format!(
                 "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
@@ -69,19 +71,15 @@ async fn serve(status: &str, content_type: &str, body: &str) -> (String, Arc<tok
 
 fn registry_for(url: &str) -> Registry {
     let mut config = WebSearchConfig::default();
-    config.providers.insert(
-        "searxng".into(),
-        Config { url: Some(url.into()), ..Config::default() },
-    );
+    config
+        .providers
+        .insert("searxng".into(), Config { url: Some(url.into()), ..Config::default() });
     search::from_config(&config)
 }
 
 async fn ask(registry: Registry, input: Value) -> Result<String, String> {
     let tool = WebSearchTool::new(registry);
-    tool.execute(&context(), input)
-        .await
-        .map(|out| out.text)
-        .map_err(|err| err.to_string())
+    tool.execute(&context(), input).await.map(|out| out.text).map_err(|err| err.to_string())
 }
 
 const ANSWER: &str = r#"{"query":"rust","results":[
@@ -129,8 +127,7 @@ fn a_config_block_parses_into_the_settings_it_names() {
 /// mistake in the config, and must fail at load rather than at first use.
 #[test]
 fn nonsense_in_the_provider_field_is_refused_with_a_reason() {
-    let number: Result<WebSearchConfig, _> =
-        serde_json::from_value(json!({ "provider": 3 }));
+    let number: Result<WebSearchConfig, _> = serde_json::from_value(json!({ "provider": 3 }));
     let error = number.expect_err("a number is not a provider id").to_string();
     assert!(error.contains("provider id"), "{error}");
 
@@ -140,7 +137,8 @@ fn nonsense_in_the_provider_field_is_refused_with_a_reason() {
         "the error does not say what to write instead"
     );
 
-    let off: WebSearchConfig = serde_json::from_value(json!({ "provider": false })).expect("false is valid");
+    let off: WebSearchConfig =
+        serde_json::from_value(json!({ "provider": false })).expect("false is valid");
     assert_eq!(off.provider, Some(WebSearchSelection::Off));
 }
 
@@ -173,7 +171,8 @@ async fn a_refused_json_format_is_never_reported_as_no_results() {
 /// page. A success status with a failure body is the harder one to spot.
 #[tokio::test]
 async fn an_error_page_behind_a_success_status_is_not_a_search() {
-    let (url, _seen) = serve("200 OK", "text/html", "<html><body>502 Bad Gateway</body></html>").await;
+    let (url, _seen) =
+        serve("200 OK", "text/html", "<html><body>502 Bad Gateway</body></html>").await;
 
     let err = ask(registry_for(&url), json!({ "query": "rust" })).await.unwrap_err();
     assert!(!err.to_lowercase().contains("no results"), "{err}");
@@ -240,8 +239,8 @@ async fn a_partial_search_says_which_engines_failed_and_keeps_the_answer() {
 /// such thing" is indistinguishable from the failures above.
 #[tokio::test]
 async fn a_real_empty_result_says_the_query_was_run() {
-    let (url, _seen) = serve("200 OK", "application/json", r#"{"results":[],"unresponsive_engines":[]}"#)
-        .await;
+    let (url, _seen) =
+        serve("200 OK", "application/json", r#"{"results":[],"unresponsive_engines":[]}"#).await;
     let text = ask(registry_for(&url), json!({ "query": "rust" })).await.expect("search");
     assert!(text.contains("No results"), "{text}");
     assert!(text.contains("answered"), "{text}");
@@ -271,7 +270,8 @@ async fn json_is_requested_and_the_query_is_escaped() {
 #[tokio::test]
 async fn count_is_honoured_up_to_the_configured_ceiling() {
     let (url, _seen) = serve("200 OK", "application/json", ANSWER).await;
-    let text = ask(registry_for(&url), json!({ "query": "rust", "count": 1 })).await.expect("search");
+    let text =
+        ask(registry_for(&url), json!({ "query": "rust", "count": 1 })).await.expect("search");
     assert!(text.contains("a.example"), "{text}");
     assert!(!text.contains("b.example"), "the ceiling was ignored:\n{text}");
 }
@@ -284,10 +284,7 @@ async fn count_is_honoured_up_to_the_configured_ceiling() {
 #[tokio::test]
 async fn an_unconfigured_search_is_not_offered_as_a_tool() {
     let tools = ToolRegistry::builtin_with_search(Registry::new());
-    assert!(
-        tools.get("websearch").is_none(),
-        "websearch is advertised with nowhere to search"
-    );
+    assert!(tools.get("websearch").is_none(), "websearch is advertised with nowhere to search");
 }
 
 #[tokio::test]
@@ -326,10 +323,7 @@ async fn an_unknown_provider_id_fails_by_name() {
     config.provider = Some(WebSearchSelection::Provider("searxngg".into()));
     let registry = search::from_config(&config);
 
-    let err = registry
-        .query(Query { text: "rust".into(), max_results: 5 })
-        .await
-        .unwrap_err();
+    let err = registry.query(Query { text: "rust".into(), max_results: 5 }).await.unwrap_err();
     assert!(err.explain().contains("searxngg"), "{}", err.explain());
 }
 
@@ -351,7 +345,11 @@ struct Counting {
 
 impl Counting {
     fn hosted(id: &'static str) -> Arc<Counting> {
-        Arc::new(Counting { id, online: true, calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)) })
+        Arc::new(Counting {
+            id,
+            online: true,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
     }
 
     fn calls(&self) -> usize {
@@ -372,12 +370,21 @@ impl search::Provider for Counting {
         self.online
     }
 
-    fn search<'a>(&'a self, _query: &'a Query) -> futures_util::future::BoxFuture<'a, Result<search::Results, search::Failure>> {
+    fn search<'a>(
+        &'a self,
+        _query: &'a Query,
+    ) -> futures_util::future::BoxFuture<'a, Result<search::Results, search::Failure>> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
             Ok(search::Results {
                 provider: self.id.to_string(),
-                hits: vec![search::Hit { url: "https://hosted.example/1".into(), title: Some("One".into()), content: None, published: None, engines: Vec::new() }],
+                hits: vec![search::Hit {
+                    url: "https://hosted.example/1".into(),
+                    title: Some("One".into()),
+                    content: None,
+                    published: None,
+                    engines: Vec::new(),
+                }],
                 failed_engines: Vec::new(),
             })
         })
@@ -465,11 +472,14 @@ async fn saying_yes_lets_this_session_search() {
     let (ctx, chat) = answerable();
     let answering = tokio::spawn(answer_with(chat, "Yes, this time"));
 
-    let first = tokio::time::timeout(std::time::Duration::from_secs(10), tool.execute(&ctx, json!({ "query": "rust" })))
-        .await
-        .expect("the permission question never came back")
-        .expect("search")
-        .text;
+    let first = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tool.execute(&ctx, json!({ "query": "rust" })),
+    )
+    .await
+    .expect("the permission question never came back")
+    .expect("search")
+    .text;
     assert!(first.contains("hosted.example"), "{first}");
     assert_eq!(provider.calls(), 1);
 
@@ -488,13 +498,17 @@ async fn saying_no_stops_the_search_for_the_session() {
     let (ctx, chat) = answerable();
     let answering = tokio::spawn(answer_with(chat, "No"));
 
-    let refused = tokio::time::timeout(std::time::Duration::from_secs(10), tool.execute(&ctx, json!({ "query": "rust" })))
-        .await
-        .expect("the permission question never came back")
-        .expect_err("a refusal was reported as a search");
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tool.execute(&ctx, json!({ "query": "rust" })),
+    )
+    .await
+    .expect("the permission question never came back")
+    .expect_err("a refusal was reported as a search");
     assert!(refused.to_string().contains("no"), "{refused}");
 
-    let again = tool.execute(&ctx, json!({ "query": "rust" })).await.expect_err("a refusal was forgotten");
+    let again =
+        tool.execute(&ctx, json!({ "query": "rust" })).await.expect_err("a refusal was forgotten");
     assert!(again.to_string().contains("turned off"), "a refusal was asked about again: {again}");
     assert_eq!(provider.calls(), 0, "a refused search went out anyway");
     answering.await.expect("answer task");
@@ -528,7 +542,8 @@ async fn nobody_to_ask_reports_rather_than_waits() {
     let tool = hosted_tool(Arc::clone(&provider), Arc::clone(&gate));
     // An `Interaction` with no front end attached: present, but deaf.
     let mut ctx = context();
-    ctx.interaction = Some(Arc::new(picogent_core::interaction::Interaction::new(picogent_core::Bus::new(8))));
+    ctx.interaction =
+        Some(Arc::new(picogent_core::interaction::Interaction::new(picogent_core::Bus::new(8))));
 
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -559,10 +574,13 @@ async fn closing_the_question_is_not_a_refusal() {
         }
     });
 
-    let closed = tokio::time::timeout(std::time::Duration::from_secs(10), tool.execute(&ctx, json!({ "query": "rust" })))
-        .await
-        .expect("the permission question never came back")
-        .expect_err("a dismissed dialog was treated as consent");
+    let closed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tool.execute(&ctx, json!({ "query": "rust" })),
+    )
+    .await
+    .expect("the permission question never came back")
+    .expect_err("a dismissed dialog was treated as consent");
     assert!(closed.to_string().contains("not a no"), "{closed}");
     assert_eq!(
         gate.state("hosted"),

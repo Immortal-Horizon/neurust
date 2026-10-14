@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::prompt::ToolGuidance;
 use crate::provider::ToolDefinition;
 use futures_util::future::BoxFuture;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -112,7 +112,11 @@ pub trait Tool: Send + Sync {
         vec![]
     }
 
-    fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>>;
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>>;
 }
 
 pub struct ToolRegistry {
@@ -242,11 +246,7 @@ pub fn expand_home(path: &str) -> String {
 /// Normalizes a path for display: forward slashes and a `./`-free relative form.
 pub fn display_path(root: &std::path::Path, path: &std::path::Path) -> String {
     let text = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
-    if text.is_empty() {
-        ".".to_string()
-    } else {
-        text
-    }
+    if text.is_empty() { ".".to_string() } else { text }
 }
 
 pub fn object_schema(properties: Value, required: &[&str]) -> Value {
@@ -256,10 +256,7 @@ pub fn object_schema(properties: Value, required: &[&str]) -> Value {
         "additionalProperties": false,
     });
     if !required.is_empty() {
-        schema
-            .as_object_mut()
-            .unwrap()
-            .insert("required".to_string(), json!(required));
+        schema.as_object_mut().unwrap().insert("required".to_string(), json!(required));
     }
     schema
 }
@@ -345,7 +342,10 @@ mod tests {
     #[test]
     fn display_paths_are_relative_with_forward_slashes() {
         let root = std::path::Path::new("/workspace");
-        assert_eq!(display_path(root, std::path::Path::new("/workspace/src/main.rs")), "src/main.rs");
+        assert_eq!(
+            display_path(root, std::path::Path::new("/workspace/src/main.rs")),
+            "src/main.rs"
+        );
         assert_eq!(display_path(root, root), ".");
         assert_eq!(display_path(root, std::path::Path::new("/other/file.rs")), "/other/file.rs");
     }

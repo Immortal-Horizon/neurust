@@ -61,11 +61,7 @@ pub fn wire_messages(history: &[MessageWithParts], tool_limit: usize) -> Vec<Wir
                                 .as_deref()
                                 .and_then(|raw| serde_json::from_str(raw).ok())
                                 .unwrap_or(serde_json::Value::Object(Default::default()));
-                            content.push(WireContent::ToolUse {
-                                id: call_id.clone(),
-                                name,
-                                input,
-                            });
+                            content.push(WireContent::ToolUse { id: call_id.clone(), name, input });
                             let (text, is_error) = match (&part.tool_error, &part.tool_output) {
                                 (Some(error), _) => (error.clone(), true),
                                 (None, Some(output)) => (output.clone(), false),
@@ -104,12 +100,16 @@ pub fn estimate_tokens(history: &[MessageWithParts]) -> u64 {
         for part in &entry.parts {
             match part.kind {
                 PartKind::Text | PartKind::Reasoning => {
-                    total += crate::util::estimate_tokens(part.text.as_deref().unwrap_or_default()) as u64
+                    total += crate::util::estimate_tokens(part.text.as_deref().unwrap_or_default())
+                        as u64
                 }
                 PartKind::Tool => {
-                    total += crate::util::estimate_tokens(part.tool_output.as_deref().unwrap_or_default())
-                        as u64;
-                    total += crate::util::estimate_tokens(part.tool_error.as_deref().unwrap_or_default()) as u64;
+                    total += crate::util::estimate_tokens(
+                        part.tool_output.as_deref().unwrap_or_default(),
+                    ) as u64;
+                    total += crate::util::estimate_tokens(
+                        part.tool_error.as_deref().unwrap_or_default(),
+                    ) as u64;
                     total += 8;
                 }
             }
@@ -183,7 +183,10 @@ mod tests {
     #[test]
     fn user_and_assistant_messages_become_wire_messages() {
         let history = vec![
-            MessageWithParts { message: message("msg_1", Role::User), parts: vec![text_part("prt_1", "hi", 0)] },
+            MessageWithParts {
+                message: message("msg_1", Role::User),
+                parts: vec![text_part("prt_1", "hi", 0)],
+            },
             MessageWithParts {
                 message: message("msg_2", Role::Assistant),
                 parts: vec![text_part("prt_2", "hello", 0), tool_part("call_1", "file contents")],
@@ -193,9 +196,15 @@ mod tests {
         assert_eq!(wire.len(), 3);
         assert_eq!(wire[0].role, WireRole::User);
         assert_eq!(wire[1].role, WireRole::Assistant);
-        assert!(wire[1].content.iter().any(|content| matches!(content, WireContent::ToolUse { id, .. } if id == "call_1")));
+        assert!(
+            wire[1].content.iter().any(
+                |content| matches!(content, WireContent::ToolUse { id, .. } if id == "call_1")
+            )
+        );
         assert_eq!(wire[2].role, WireRole::User);
-        assert!(matches!(&wire[2].content[0], WireContent::ToolResult { tool_use_id, is_error, .. } if tool_use_id == "call_1" && !is_error));
+        assert!(
+            matches!(&wire[2].content[0], WireContent::ToolResult { tool_use_id, is_error, .. } if tool_use_id == "call_1" && !is_error)
+        );
     }
 
     #[test]
@@ -203,9 +212,14 @@ mod tests {
         let mut part = tool_part("call_1", "");
         part.tool_error = Some("permission denied".to_string());
         part.tool_output = None;
-        let history = vec![MessageWithParts { message: message("msg_2", Role::Assistant), parts: vec![part] }];
+        let history = vec![MessageWithParts {
+            message: message("msg_2", Role::Assistant),
+            parts: vec![part],
+        }];
         let wire = wire_messages(&history, 1000);
-        assert!(matches!(&wire[1].content[0], WireContent::ToolResult { is_error, .. } if *is_error));
+        assert!(
+            matches!(&wire[1].content[0], WireContent::ToolResult { is_error, .. } if *is_error)
+        );
     }
 
     #[test]
@@ -224,7 +238,8 @@ mod tests {
 
     #[test]
     fn empty_messages_are_skipped() {
-        let history = vec![MessageWithParts { message: message("msg_1", Role::User), parts: vec![] }];
+        let history =
+            vec![MessageWithParts { message: message("msg_1", Role::User), parts: vec![] }];
         assert!(wire_messages(&history, 1000).is_empty());
     }
 

@@ -29,11 +29,11 @@
 //! kernel and runtime vulnerabilities exist — and the tool's output says so
 //! rather than claiming an absolute.
 
-use super::{object_schema, Tool, ToolContext, ToolOutput};
+use super::{Tool, ToolContext, ToolOutput, object_schema};
 use crate::config::SandboxConfig;
 use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -64,7 +64,7 @@ fn interpreter(language: &str) -> Result<Vec<String>> {
             return Err(Error::tool(
                 "sandbox",
                 format!("unknown language `{other}`; use one of sh, python, node, ruby"),
-            ))
+            ));
         }
     };
     Ok(argv.into_iter().map(str::to_string).collect())
@@ -109,11 +109,7 @@ fn lookup(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|dir| dir.join(name))
-        .find(|candidate| {
-            std::fs::metadata(candidate)
-                .map(|meta| !meta.is_dir())
-                .unwrap_or(false)
-        })
+        .find(|candidate| std::fs::metadata(candidate).map(|meta| !meta.is_dir()).unwrap_or(false))
 }
 
 pub struct SandboxTool {
@@ -143,7 +139,9 @@ impl SandboxTool {
             .kill_on_drop(true)
             .output()
             .await
-            .map_err(|err| Error::tool("sandbox", format!("could not run `{runtime} info`: {err}")))?;
+            .map_err(|err| {
+                Error::tool("sandbox", format!("could not run `{runtime} info`: {err}"))
+            })?;
         if output.status.success() {
             return Ok(());
         }
@@ -158,7 +156,9 @@ impl SandboxTool {
         // the code is not going to run on the host instead.
         Err(Error::tool(
             "sandbox",
-            format!("{detail}. Start it and try again; this tool will not run code on the host instead."),
+            format!(
+                "{detail}. Start it and try again; this tool will not run code on the host instead."
+            ),
         ))
     }
 
@@ -174,12 +174,10 @@ impl SandboxTool {
             return Ok(false);
         }
         tracing::info!(target: "picogent::sandbox", "pulling sandbox image {image}");
-        let pull = Command::new(path)
-            .args(["pull", image])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|err| Error::tool("sandbox", format!("could not pull `{image}`: {err}")))?;
+        let pull =
+            Command::new(path).args(["pull", image]).kill_on_drop(true).output().await.map_err(
+                |err| Error::tool("sandbox", format!("could not pull `{image}`: {err}")),
+            )?;
         if !pull.status.success() {
             return Err(Error::tool(
                 "sandbox",
@@ -295,7 +293,11 @@ impl Tool for SandboxTool {
         )
     }
 
-    fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             let code = super::required_param("sandbox", &input, "code")?;
             if code.trim().is_empty() {
@@ -311,17 +313,17 @@ impl Tool for SandboxTool {
 
             let mut limits = Limits::default();
             limits.network = input.get("network").and_then(Value::as_bool).unwrap_or(false);
-            limits.read_write = input
-                .get("readWriteWorkspace")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            limits.read_write =
+                input.get("readWriteWorkspace").and_then(Value::as_bool).unwrap_or(false);
             limits.memory_mb = input
                 .get("memoryMb")
                 .and_then(Value::as_u64)
                 .unwrap_or(DEFAULT_MEMORY_MB)
                 .clamp(64, 8192);
-            limits.cpus = input.get("cpus").and_then(Value::as_f64).unwrap_or(DEFAULT_CPUS).clamp(0.1, 8.0);
-            limits.pids = input.get("pids").and_then(Value::as_u64).unwrap_or(DEFAULT_PIDS).clamp(8, 4096);
+            limits.cpus =
+                input.get("cpus").and_then(Value::as_f64).unwrap_or(DEFAULT_CPUS).clamp(0.1, 8.0);
+            limits.pids =
+                input.get("pids").and_then(Value::as_u64).unwrap_or(DEFAULT_PIDS).clamp(8, 4096);
             let timeout_ms = input
                 .get("timeout")
                 .and_then(Value::as_u64)
@@ -346,7 +348,9 @@ impl Tool for SandboxTool {
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
-                .map_err(|err| Error::tool("sandbox", format!("could not start `{runtime}`: {err}")))?;
+                .map_err(|err| {
+                    Error::tool("sandbox", format!("could not start `{runtime}`: {err}"))
+                })?;
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();

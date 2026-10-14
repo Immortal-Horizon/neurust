@@ -40,7 +40,9 @@ fn reload_fixture_server() {
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let Ok(frame) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&transcript) {
+        if let Ok(mut file) =
+            std::fs::OpenOptions::new().create(true).append(true).open(&transcript)
+        {
             writeln!(file, "{line}").ok();
         }
         let Some(id) = frame.get("id").and_then(serde_json::Value::as_u64) else { continue };
@@ -61,12 +63,8 @@ fn reload_fixture_server() {
             _ => serde_json::json!(null),
         };
         // `to_string`, never `{:?}`: Debug prints Rust syntax, not JSON.
-        writeln!(
-            stdout,
-            "{}",
-            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result})
-        )
-        .ok();
+        writeln!(stdout, "{}", serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}))
+            .ok();
         stdout.flush().ok();
     }
 }

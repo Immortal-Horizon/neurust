@@ -38,10 +38,7 @@ impl Kind {
     }
 
     pub fn is_image(&self) -> bool {
-        matches!(
-            self,
-            Kind::ImagePng | Kind::ImageJpeg | Kind::ImageGif | Kind::ImageWebp
-        )
+        matches!(self, Kind::ImagePng | Kind::ImageJpeg | Kind::ImageGif | Kind::ImageWebp)
     }
 
     pub fn is_pdf(&self) -> bool {
@@ -56,7 +53,9 @@ pub fn kind_for(path: &Path, bytes: &[u8]) -> Kind {
         [0xFF, 0xD8, 0xFF, ..] => Some(Kind::ImageJpeg),
         [b'G', b'I', b'F', b'8', ..] => Some(Kind::ImageGif),
         [b'%', b'P', b'D', b'F', ..] => Some(Kind::Pdf),
-        [b'R', b'I', b'F', b'F', ..] if bytes.len() > 12 && &bytes[8..12] == b"WEBP" => Some(Kind::ImageWebp),
+        [b'R', b'I', b'F', b'F', ..] if bytes.len() > 12 && &bytes[8..12] == b"WEBP" => {
+            Some(Kind::ImageWebp)
+        }
         _ => None,
     };
     if let Some(kind) = magic_kind {
@@ -77,14 +76,98 @@ fn is_known_text_extension(path: &Path) -> Option<bool> {
     let extension = path.extension()?.to_string_lossy().to_ascii_lowercase();
     let text = matches!(
         extension.as_str(),
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "json" | "jsonc" | "toml" | "yaml" | "yml"
-            | "md" | "markdown" | "txt" | "html" | "htm" | "css" | "scss" | "less" | "xml" | "svg" | "csv"
-            | "py" | "rb" | "go" | "java" | "kt" | "kts" | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "swift"
-            | "php" | "pl" | "lua" | "r" | "sql" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd"
-            | "dockerfile" | "makefile" | "gradle" | "ini" | "cfg" | "conf" | "env" | "gitignore" | "editorconfig"
-            | "vue" | "svelte" | "astro" | "graphql" | "gql" | "proto" | "tf" | "hcl" | "nix" | "el" | "clj"
-            | "ex" | "exs" | "erl" | "hrl" | "hs" | "ml" | "mli" | "fs" | "fsx" | "dart" | "zig" | "jl" | "d"
-            | "nim" | "cr" | "v" | "sol" | "asm" | "s" | "cmake" | "mk" | "properties" | "po" | "srt" | "vtt"
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "json"
+            | "jsonc"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "md"
+            | "markdown"
+            | "txt"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "less"
+            | "xml"
+            | "svg"
+            | "csv"
+            | "py"
+            | "rb"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "hpp"
+            | "cs"
+            | "swift"
+            | "php"
+            | "pl"
+            | "lua"
+            | "r"
+            | "sql"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "dockerfile"
+            | "makefile"
+            | "gradle"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "gitignore"
+            | "editorconfig"
+            | "vue"
+            | "svelte"
+            | "astro"
+            | "graphql"
+            | "gql"
+            | "proto"
+            | "tf"
+            | "hcl"
+            | "nix"
+            | "el"
+            | "clj"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "hrl"
+            | "hs"
+            | "ml"
+            | "mli"
+            | "fs"
+            | "fsx"
+            | "dart"
+            | "zig"
+            | "jl"
+            | "d"
+            | "nim"
+            | "cr"
+            | "v"
+            | "sol"
+            | "asm"
+            | "s"
+            | "cmake"
+            | "mk"
+            | "properties"
+            | "po"
+            | "srt"
+            | "vtt"
     );
     Some(text)
 }

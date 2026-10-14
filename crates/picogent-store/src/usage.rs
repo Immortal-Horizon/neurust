@@ -19,7 +19,7 @@
 //! one machine and two on another.
 
 use crate::model::TokenUsage;
-use crate::store::{now_ms, Result, Store};
+use crate::store::{Result, Store, now_ms};
 use serde::Serialize;
 
 /// One line of a report: a model, or a date.
@@ -100,11 +100,7 @@ impl Store {
     /// of "the next 5 days" has no honest reading.
     pub fn usage_report(&self, project_id: Option<&str>, days: u32) -> Result<UsageReport> {
         let to = now_ms();
-        let from = if days == 0 {
-            0
-        } else {
-            to - (days as i64).saturating_mul(86_400_000)
-        };
+        let from = if days == 0 { 0 } else { to - (days as i64).saturating_mul(86_400_000) };
         let project = project_id.map(str::to_string);
         let scope = project.clone().unwrap_or_else(|| "all".to_string());
 
@@ -134,20 +130,17 @@ impl Store {
                      ORDER BY {order}"
                 );
                 let mut statement = connection.prepare(&sql)?;
-                let rows = statement.query_map(
-                    rusqlite::params![from, to, project],
-                    |row| {
-                        Ok(UsageRow {
-                            key: row.get(0)?,
-                            messages: row.get::<_, i64>(1)?.max(0) as u64,
-                            input: row.get::<_, i64>(2)?.max(0) as u64,
-                            output: row.get::<_, i64>(3)?.max(0) as u64,
-                            reasoning: row.get::<_, i64>(4)?.max(0) as u64,
-                            cache_read: row.get::<_, i64>(5)?.max(0) as u64,
-                            cost: row.get::<_, f64>(6)?,
-                        })
-                    },
-                )?;
+                let rows = statement.query_map(rusqlite::params![from, to, project], |row| {
+                    Ok(UsageRow {
+                        key: row.get(0)?,
+                        messages: row.get::<_, i64>(1)?.max(0) as u64,
+                        input: row.get::<_, i64>(2)?.max(0) as u64,
+                        output: row.get::<_, i64>(3)?.max(0) as u64,
+                        reasoning: row.get::<_, i64>(4)?.max(0) as u64,
+                        cache_read: row.get::<_, i64>(5)?.max(0) as u64,
+                        cost: row.get::<_, f64>(6)?,
+                    })
+                })?;
                 let mut out = Vec::new();
                 for row in rows {
                     out.push(row?);
@@ -282,7 +275,13 @@ mod tests {
             model_ref: Some(model.to_string()),
             finish: Some("stop".to_string()),
             error: None,
-            tokens: TokenUsage { input, output: input * 2, reasoning: 0, cache_read: 5, cache_write: 0 },
+            tokens: TokenUsage {
+                input,
+                output: input * 2,
+                reasoning: 0,
+                cache_read: 5,
+                cache_write: 0,
+            },
             cost,
         };
         store.insert_message(&message).unwrap();

@@ -274,12 +274,8 @@ mod tests {
     use super::*;
 
     fn columns(connection: &Connection, table: &str) -> Vec<String> {
-        let mut stmt = connection
-            .prepare(&format!("PRAGMA table_info({table})"))
-            .expect("prepare");
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(1))
-            .expect("query");
+        let mut stmt = connection.prepare(&format!("PRAGMA table_info({table})")).expect("prepare");
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).expect("query");
         rows.map(|row| row.expect("row")).collect()
     }
 

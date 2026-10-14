@@ -1,6 +1,6 @@
 //! Message and part queries.
 
-use crate::model::{Message, MessageWithParts, Part, PartKind, Role, ToolStatus, TokenUsage};
+use crate::model::{Message, MessageWithParts, Part, PartKind, Role, TokenUsage, ToolStatus};
 use crate::store::Result;
 use rusqlite::{OptionalExtension, Row};
 
@@ -51,15 +51,15 @@ pub fn row_to_part(row: &Row<'_>) -> rusqlite::Result<Part> {
         tool_input: row.get("tool_input")?,
         tool_output: row.get("tool_output")?,
         tool_error: row.get("tool_error")?,
-        tool_status: row
-            .get::<_, Option<String>>("tool_status")?
-            .and_then(|status| match status.as_str() {
+        tool_status: row.get::<_, Option<String>>("tool_status")?.and_then(|status| {
+            match status.as_str() {
                 "pending" => Some(ToolStatus::Pending),
                 "running" => Some(ToolStatus::Running),
                 "completed" => Some(ToolStatus::Completed),
                 "error" => Some(ToolStatus::Error),
                 _ => None,
-            }),
+            }
+        }),
         tool_metadata: metadata.and_then(|text| serde_json::from_str(&text).ok()),
         created_at: row.get("created_at")?,
         completed_at: row.get("completed_at")?,
@@ -74,20 +74,13 @@ impl crate::store::Store {
     /// to set up a transcript without replaying a turn.
     pub fn insert_message(&self, message: &Message) -> Result<()> {
         let message = message.clone();
-        self.exec(move |connection| {
-            crate::project::upsert_message(connection, &message)
-        })
+        self.exec(move |connection| crate::project::upsert_message(connection, &message))
     }
 
     pub fn message(&self, id: &str) -> Result<Option<Message>> {
         let sql = format!("SELECT {MESSAGE_COLUMNS} FROM message WHERE id = ?1");
         let id = id.to_string();
-        self.exec(move |connection| {
-            connection
-                .query_row(&sql, [&id], row_to_message)
-                .optional()
-                
-        })
+        self.exec(move |connection| connection.query_row(&sql, [&id], row_to_message).optional())
     }
 
     /// Oldest-first page of messages for a session.
@@ -101,7 +94,8 @@ impl crate::store::Store {
         let session_id = session_id.to_string();
         self.exec(move |connection| {
             let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map(rusqlite::params![session_id, limit as i64], row_to_message)?;
+            let rows =
+                statement.query_map(rusqlite::params![session_id, limit as i64], row_to_message)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })
     }
@@ -113,7 +107,8 @@ impl crate::store::Store {
     }
 
     pub fn parts(&self, message_id: &str) -> Result<Vec<Part>> {
-        let sql = format!("SELECT {PART_COLUMNS} FROM part WHERE message_id = ?1 ORDER BY ordinal ASC");
+        let sql =
+            format!("SELECT {PART_COLUMNS} FROM part WHERE message_id = ?1 ORDER BY ordinal ASC");
         let message_id = message_id.to_string();
         self.exec(move |connection| {
             let mut statement = connection.prepare(&sql)?;
@@ -125,16 +120,15 @@ impl crate::store::Store {
     pub fn part(&self, id: &str) -> Result<Option<Part>> {
         let sql = format!("SELECT {PART_COLUMNS} FROM part WHERE id = ?1");
         let id = id.to_string();
-        self.exec(move |connection| {
-            connection
-                .query_row(&sql, [&id], row_to_part)
-                .optional()
-                
-        })
+        self.exec(move |connection| connection.query_row(&sql, [&id], row_to_part).optional())
     }
 
     /// Messages of a session with their parts, oldest first.
-    pub fn messages_with_parts(&self, session_id: &str, limit: usize) -> Result<Vec<MessageWithParts>> {
+    pub fn messages_with_parts(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageWithParts>> {
         let messages = self.messages(session_id, limit)?;
         self.with_parts(messages)
     }
@@ -173,39 +167,40 @@ impl crate::store::Store {
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })?;
         if let Some(boundary) = &upto {
-            let at = messages.iter().position(|message| &message.id == boundary).ok_or_else(|| {
-                crate::store::Error::NotInTranscript {
-                    session: session_id.clone(),
-                    message: boundary.clone(),
-                }
-            })?;
+            let at =
+                messages.iter().position(|message| &message.id == boundary).ok_or_else(|| {
+                    crate::store::Error::NotInTranscript {
+                        session: session_id.clone(),
+                        message: boundary.clone(),
+                    }
+                })?;
             messages.truncate(at + 1);
         }
         self.with_parts(messages)
     }
 
     /// How many messages and parts a session's transcript holds.
-///
-/// Two counts for one read, because "how much came back" is what an undo
-/// reports and fetching the rows to count them would be work for a number.
-pub fn transcript_counts(&self, session_id: &str) -> Result<(usize, usize)> {
-    let session_id = session_id.to_string();
-    self.exec(move |connection| {
-        let messages: i64 = connection.query_row(
-            "SELECT count(*) FROM message WHERE session_id = ?1",
-            [&session_id],
-            |row| row.get(0),
-        )?;
-        let parts: i64 = connection.query_row(
-            "SELECT count(*) FROM part WHERE session_id = ?1",
-            [&session_id],
-            |row| row.get(0),
-        )?;
-        Ok((messages.max(0) as usize, parts.max(0) as usize))
-    })
-}
+    ///
+    /// Two counts for one read, because "how much came back" is what an undo
+    /// reports and fetching the rows to count them would be work for a number.
+    pub fn transcript_counts(&self, session_id: &str) -> Result<(usize, usize)> {
+        let session_id = session_id.to_string();
+        self.exec(move |connection| {
+            let messages: i64 = connection.query_row(
+                "SELECT count(*) FROM message WHERE session_id = ?1",
+                [&session_id],
+                |row| row.get(0),
+            )?;
+            let parts: i64 = connection.query_row(
+                "SELECT count(*) FROM part WHERE session_id = ?1",
+                [&session_id],
+                |row| row.get(0),
+            )?;
+            Ok((messages.max(0) as usize, parts.max(0) as usize))
+        })
+    }
 
-/// Counts what a revert starting at `from` would remove, as `(messages, parts)`.
+    /// Counts what a revert starting at `from` would remove, as `(messages, parts)`.
     ///
     /// `from` is the first message to go, matching the projection exactly.
     /// Ordered by `(created_at, id)` — a total order — so the number a caller

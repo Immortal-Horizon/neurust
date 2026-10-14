@@ -24,7 +24,7 @@
 
 use crate::config::markdown;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// Frontmatter fields a skill may set.
@@ -85,11 +85,8 @@ impl Skill {
 /// stop the others loading.
 pub fn load(root: &Path) -> Vec<Skill> {
     let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
-    let mut directories: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
+    let mut directories: Vec<PathBuf> =
+        entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
     directories.sort();
 
     let mut skills = Vec::new();
@@ -125,9 +122,7 @@ pub fn load_one(directory: &Path) -> Option<Skill> {
     let name = meta
         .name
         .clone()
-        .or_else(|| {
-            directory.file_name().map(|name| name.to_string_lossy().to_string())
-        })
+        .or_else(|| directory.file_name().map(|name| name.to_string_lossy().to_string()))
         .unwrap_or_else(|| "skill".to_string());
 
     let mut files = Vec::new();
@@ -210,7 +205,11 @@ mod tests {
     fn a_skill_loads_from_a_directory() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(root, "release/SKILL.md", "---\nname: release\ndescription: Cut a release\n---\n\nBump the version, then tag.\n");
+        write(
+            root,
+            "release/SKILL.md",
+            "---\nname: release\ndescription: Cut a release\n---\n\nBump the version, then tag.\n",
+        );
         write(root, "release/checklist.md", "Run the tests first.\n");
 
         let skills = load(root);
@@ -279,7 +278,11 @@ mod tests {
     #[test]
     fn tools_are_carried_through() {
         let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "test-skill/SKILL.md", "---\ntools:\n  - shell\n  - read\n---\n\nRun them.\n");
+        write(
+            dir.path(),
+            "test-skill/SKILL.md",
+            "---\ntools:\n  - shell\n  - read\n---\n\nRun them.\n",
+        );
 
         let skill = &load(dir.path())[0];
         assert_eq!(skill.tools, vec!["shell".to_string(), "read".to_string()]);
@@ -319,7 +322,11 @@ mod tests {
     #[test]
     fn a_skill_reaches_the_system_prompt() {
         let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "audit/SKILL.md", "---\ndescription: Audit a diff\n---\n\nRead the diff before judging.\n");
+        write(
+            dir.path(),
+            "audit/SKILL.md",
+            "---\ndescription: Audit a diff\n---\n\nRead the diff before judging.\n",
+        );
 
         let skills = load(dir.path());
         assert_eq!(skills.len(), 1);
@@ -367,8 +374,16 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let nested = tempfile::tempdir().unwrap();
         // The workspace root copy, and a nested one that should win.
-        write(workspace.path(), "skills/dup/SKILL.md", "---\ndescription: from root\n---\n\nroot body\n");
-        write(nested.path(), "skills/dup/SKILL.md", "---\ndescription: from nested\n---\n\nnested body\n");
+        write(
+            workspace.path(),
+            "skills/dup/SKILL.md",
+            "---\ndescription: from root\n---\n\nroot body\n",
+        );
+        write(
+            nested.path(),
+            "skills/dup/SKILL.md",
+            "---\ndescription: from nested\n---\n\nnested body\n",
+        );
 
         let found = crate::session::discover_skills(nested.path(), workspace.path());
         let dup: Vec<&crate::skill::Skill> =

@@ -25,7 +25,9 @@ fn min_indent(lines: &[&str]) -> usize {
 fn parse_block(lines: &[&str], start: usize, indent: usize) -> (Value, usize) {
     let mut index = start;
     // Skip comments and blank lines.
-    while index < lines.len() && (lines[index].trim().is_empty() || lines[index].trim_start().starts_with('#')) {
+    while index < lines.len()
+        && (lines[index].trim().is_empty() || lines[index].trim_start().starts_with('#'))
+    {
         index += 1;
     }
     if index >= lines.len() {
@@ -192,7 +194,9 @@ fn split_key(line: &str) -> Option<(&str, &str)> {
     // Quoted keys are not supported; agent frontmatter never needs them.
     let colon = line.find(':')?;
     let key = line[..colon].trim();
-    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+    if key.is_empty()
+        || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
         return None;
     }
     let rest = line[colon + 1..].trim_start();
@@ -249,12 +253,17 @@ mod tests {
     #[test]
     fn parses_flat_maps() {
         let value = parse("model: anthropic/claude-sonnet-4-6\nmode: primary\nsteps: 40\n");
-        assert_eq!(value, json!({"model": "anthropic/claude-sonnet-4-6", "mode": "primary", "steps": 40}));
+        assert_eq!(
+            value,
+            json!({"model": "anthropic/claude-sonnet-4-6", "mode": "primary", "steps": 40})
+        );
     }
 
     #[test]
     fn parses_nested_maps_and_sequences() {
-        let value = parse("limit:\n  context: 200000\n  output: 64000\ntags:\n  - a\n  - b\ninline: [1, 2]\n");
+        let value = parse(
+            "limit:\n  context: 200000\n  output: 64000\ntags:\n  - a\n  - b\ninline: [1, 2]\n",
+        );
         assert_eq!(
             value,
             json!({"limit": {"context": 200000, "output": 64000}, "tags": ["a", "b"], "inline": [1, 2]})
@@ -264,7 +273,9 @@ mod tests {
     #[test]
     fn parses_block_scalars_and_bools() {
         // `|` clips to a single trailing newline, `|-` strips it entirely.
-        let value = parse("description: Read only agent\nrules: |\n  line one\n  line two\ndisabled: false\n");
+        let value = parse(
+            "description: Read only agent\nrules: |\n  line one\n  line two\ndisabled: false\n",
+        );
         assert_eq!(
             value,
             json!({"description": "Read only agent", "rules": "line one\nline two\n", "disabled": false})
@@ -275,7 +286,8 @@ mod tests {
 
     #[test]
     fn parses_sequence_of_maps() {
-        let value = parse("servers:\n  - name: a\n    command: node\n  - name: b\n    command: python\n");
+        let value =
+            parse("servers:\n  - name: a\n    command: node\n  - name: b\n    command: python\n");
         assert_eq!(
             value,
             json!({"servers": [{"name": "a", "command": "node"}, {"name": "b", "command": "python"}]})

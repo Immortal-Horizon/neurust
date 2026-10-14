@@ -12,7 +12,7 @@
 
 use crate::model::{Message, Part, PartKind, TokenUsage};
 use crate::store::now_ms;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// Applies one event to the read model.
 ///
@@ -33,9 +33,7 @@ pub fn project(
         Ok(value) => value,
         // A malformed payload means the producer is broken; refusing to
         // project it is better than writing a half-row.
-        Err(err) => {
-            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(err)))
-        }
+        Err(err) => return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(err))),
     };
 
     match kind {
@@ -74,11 +72,7 @@ pub fn project(
         // claim is the only evidence that something was in flight.
         "session.execution.interrupted" => {
             let shutdown = value.get("cause").and_then(|cause| cause.as_str()) == Some("shutdown");
-            if shutdown {
-                Ok(())
-            } else {
-                release_execution_claim(connection, aggregate_id)
-            }
+            if shutdown { Ok(()) } else { release_execution_claim(connection, aggregate_id) }
         }
         // Recovery has accounted for the interrupted execution; the claim has
         // done its job and would otherwise wedge the session forever.
@@ -101,22 +95,16 @@ fn project_session_updated(
     connection: &Connection,
     value: &serde_json::Value,
 ) -> rusqlite::Result<()> {
-    let Some(id) = value
-        .get("id")
-        .or_else(|| value.get("sessionID"))
-        .and_then(serde_json::Value::as_str)
+    let Some(id) =
+        value.get("id").or_else(|| value.get("sessionID")).and_then(serde_json::Value::as_str)
     else {
         return Ok(());
     };
     let title = value.get("title").and_then(serde_json::Value::as_str);
-    let agent = value
-        .get("agent")
-        .or_else(|| value.get("agent_id"))
-        .and_then(serde_json::Value::as_str);
-    let model = value
-        .get("model")
-        .or_else(|| value.get("model_ref"))
-        .and_then(serde_json::Value::as_str);
+    let agent =
+        value.get("agent").or_else(|| value.get("agent_id")).and_then(serde_json::Value::as_str);
+    let model =
+        value.get("model").or_else(|| value.get("model_ref")).and_then(serde_json::Value::as_str);
     // `null` for archived means "not archived"; absent means "leave it alone".
     // Collapsing the two would make every rename un-archive a session.
     let archived = match value.get("archived_at") {
@@ -222,10 +210,7 @@ fn project_revert_undone(
 ) -> rusqlite::Result<()> {
     // The sequence number of the revert being undone. Zero would mean "replay
     // nothing", and is refused rather than silently emptying the session.
-    let undoing = value
-        .get("undoing")
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or_default();
+    let undoing = value.get("undoing").and_then(serde_json::Value::as_i64).unwrap_or_default();
     if undoing <= 0 {
         return Ok(());
     }
@@ -309,11 +294,13 @@ fn title_from_first_prompt(
     let Some(text) = part.text.as_deref() else { return Ok(()) };
     let Some(title) = derive_title(text) else { return Ok(()) };
 
-    let untitled: i64 = connection.query_row(
-        "SELECT 1 FROM session WHERE id = ?1 AND title IS NULL",
-        [session_id],
-        |row| row.get(0),
-    ).optional()?.map(|_: i64| 1).unwrap_or(0);
+    let untitled: i64 = connection
+        .query_row("SELECT 1 FROM session WHERE id = ?1 AND title IS NULL", [session_id], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .map(|_: i64| 1)
+        .unwrap_or(0);
     if untitled == 0 {
         return Ok(());
     }
@@ -368,11 +355,7 @@ pub fn derive_title(text: &str) -> Option<String> {
         title.push_str(word);
     }
     let title = title.trim_end_matches(['.', ',', ';', ':']).to_string();
-    if title.is_empty() {
-        None
-    } else {
-        Some(title)
-    }
+    if title.is_empty() { None } else { Some(title) }
 }
 
 /// Claims the session for this execution.
@@ -580,11 +563,10 @@ pub fn clear_projection(connection: &Connection, session_id: &str) -> rusqlite::
 
 /// Reads one session's messages back, for verification.
 pub fn message_count(connection: &Connection, session_id: &str) -> rusqlite::Result<i64> {
-    connection.query_row(
-        "SELECT count(*) FROM message WHERE session_id = ?1",
-        [session_id],
-        |row| row.get(0),
-    )
-    .optional()
-    .map(|count| count.unwrap_or(0))
+    connection
+        .query_row("SELECT count(*) FROM message WHERE session_id = ?1", [session_id], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map(|count| count.unwrap_or(0))
 }

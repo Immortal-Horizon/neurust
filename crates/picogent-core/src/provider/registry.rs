@@ -4,7 +4,7 @@
 use crate::catalog::{Catalog, ModelRef};
 use crate::config::Config;
 use crate::error::Result;
-use crate::provider::{anthropic, gemini, openai, responses, ChatRequest, Dialect, ProviderStream};
+use crate::provider::{ChatRequest, Dialect, ProviderStream, anthropic, gemini, openai, responses};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -43,7 +43,11 @@ const SPECS: &[(&str, Dialect, &str)] = &[
     ("lmstudio", Dialect::OpenAiCompatible, "http://localhost:1234/v1"),
     ("vllm", Dialect::OpenAiCompatible, "http://localhost:8000/v1"),
     ("llama", Dialect::OpenAiCompatible, "https://api.llama.com/compat/v1"),
-    ("amazon-bedrock", Dialect::OpenAiCompatible, "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"),
+    (
+        "amazon-bedrock",
+        Dialect::OpenAiCompatible,
+        "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
+    ),
 ];
 
 fn spec_for(id: &str, config: &Config, catalog: &Catalog) -> (Dialect, Option<String>) {
@@ -75,7 +79,13 @@ fn spec_for(id: &str, config: &Config, catalog: &Catalog) -> (Dialect, Option<St
     }
 
     if let Some((_, dialect, base)) = SPECS.iter().find(|(spec_id, _, _)| *spec_id == id) {
-        return (*dialect, config.provider(id).and_then(|entry| entry.base()).or_else(|| Some((*base).to_string())));
+        return (
+            *dialect,
+            config
+                .provider(id)
+                .and_then(|entry| entry.base())
+                .or_else(|| Some((*base).to_string())),
+        );
     }
 
     let dialect = catalog
@@ -138,7 +148,8 @@ impl Registry {
                 return;
             }
             let (dialect, base_url) = spec_for(id, config, catalog);
-            let api_key = config.provider(id).and_then(|entry| entry.key()).or_else(|| env_key(catalog, id));
+            let api_key =
+                config.provider(id).and_then(|entry| entry.key()).or_else(|| env_key(catalog, id));
             let has_key = api_key.is_some() || base_url_is_local(base_url.as_deref());
             let headers = config.provider(id).map(|entry| entry.headers()).unwrap_or_default();
             let base_url = match base_url {
@@ -162,7 +173,8 @@ impl Registry {
                     timeout: DEFAULT_TIMEOUT,
                 }),
                 Dialect::OpenAi | Dialect::OpenAiCompatible => {
-                    let reasoning = dialect == Dialect::OpenAi && is_reasoning_family(catalog, id, None);
+                    let reasoning =
+                        dialect == Dialect::OpenAi && is_reasoning_family(catalog, id, None);
                     DialectClient::OpenAi(openai::Request {
                         client: http.clone(),
                         base_url: base_url.clone(),
@@ -224,7 +236,12 @@ impl Registry {
 
     /// Applies per-model and per-provider quirks to a request: temperature
     /// support, reasoning options, extra headers and body options.
-    pub fn prepare(&self, model: &ModelRef, request: &mut ChatRequest, headers: &mut HashMap<String, String>) {
+    pub fn prepare(
+        &self,
+        model: &ModelRef,
+        request: &mut ChatRequest,
+        headers: &mut HashMap<String, String>,
+    ) {
         if let Some(entry) = self.catalog.model(&model.provider, &model.model) {
             if entry.no_temperature {
                 request.temperature = None;
@@ -234,12 +251,19 @@ impl Registry {
                 request.tool_choice = crate::provider::ToolChoice::None;
             }
         }
-        headers.extend(self.clients.get(&model.provider).map(|client| client.headers.clone()).unwrap_or_default());
+        headers.extend(
+            self.clients
+                .get(&model.provider)
+                .map(|client| client.headers.clone())
+                .unwrap_or_default(),
+        );
     }
 }
 
 fn base_url_is_local(base: Option<&str>) -> bool {
-    base.is_some_and(|url| url.contains("localhost") || url.contains("127.0.0.1") || url.starts_with("http://"))
+    base.is_some_and(|url| {
+        url.contains("localhost") || url.contains("127.0.0.1") || url.starts_with("http://")
+    })
 }
 
 fn env_key(catalog: &Catalog, id: &str) -> Option<String> {
@@ -251,8 +275,10 @@ fn env_key(catalog: &Catalog, id: &str) -> Option<String> {
     }
     // Common conventions for gateways that are not in the catalog.
     let upper = id.to_uppercase().replace('-', "_");
-    for candidate in [format!("{upper}_API_KEY"), format!("{upper}_TOKEN"), format!("{upper}_KEY")] {
-        if let Some(value) = std::env::var(&candidate).ok().filter(|value| !value.trim().is_empty()) {
+    for candidate in [format!("{upper}_API_KEY"), format!("{upper}_TOKEN"), format!("{upper}_KEY")]
+    {
+        if let Some(value) = std::env::var(&candidate).ok().filter(|value| !value.trim().is_empty())
+        {
             return Some(value);
         }
     }
@@ -261,11 +287,13 @@ fn env_key(catalog: &Catalog, id: &str) -> Option<String> {
 
 fn is_reasoning_family(catalog: &Catalog, provider: &str, model: Option<&str>) -> bool {
     match model {
-        Some(model) => catalog.model(provider, model).map(|entry| entry.reasoning).unwrap_or(false)
-            || model.starts_with("o1")
-            || model.starts_with("o3")
-            || model.starts_with("o4")
-            || model.starts_with("gpt-5"),
+        Some(model) => {
+            catalog.model(provider, model).map(|entry| entry.reasoning).unwrap_or(false)
+                || model.starts_with("o1")
+                || model.starts_with("o3")
+                || model.starts_with("o4")
+                || model.starts_with("gpt-5")
+        }
         None => catalog
             .provider(provider)
             .map(|entry| entry.models.iter().any(|model| model.reasoning))
@@ -313,11 +341,12 @@ pub fn default_model(config: &Config, catalog: &Catalog) -> Option<ModelRef> {
             return Some(resolved);
         }
     }
-    let preference = ["anthropic", "openai", "google", "openrouter", "groq", "deepseek", "mistral", "xai"];
+    let preference =
+        ["anthropic", "openai", "google", "openrouter", "groq", "deepseek", "mistral", "xai"];
     for id in preference {
         let Some(provider) = catalog.provider(id) else { continue };
-        let key_available =
-            std::env::vars().any(|(name, value)| provider.env.contains(&name) && !value.trim().is_empty());
+        let key_available = std::env::vars()
+            .any(|(name, value)| provider.env.contains(&name) && !value.trim().is_empty());
         if !key_available && !provider.env.is_empty() {
             continue;
         }
@@ -337,7 +366,8 @@ mod tests {
 
     #[test]
     fn resolves_provider_slash_model() {
-        let reference = resolve(catalog(), &Config::default(), "anthropic/claude-sonnet-4-6").unwrap();
+        let reference =
+            resolve(catalog(), &Config::default(), "anthropic/claude-sonnet-4-6").unwrap();
         assert_eq!(reference.provider, "anthropic");
         assert_eq!(reference.model, "claude-sonnet-4-6");
     }
@@ -347,7 +377,8 @@ mod tests {
         // Bare ids are only usable when exactly one provider offers them;
         // popular models like claude-sonnet-4-6 appear in many aggregators.
         let catalog = catalog();
-        let mut offers: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+        let mut offers: std::collections::HashMap<&str, Vec<&str>> =
+            std::collections::HashMap::new();
         for provider in &catalog.providers {
             for model in &provider.models {
                 offers.entry(model.id.as_str()).or_default().push(provider.id.as_str());

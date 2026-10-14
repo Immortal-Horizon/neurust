@@ -29,8 +29,8 @@ use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-use crate::bus::{kind, Bus};
+use crate::bus::{Bus, kind};
 
 /// Default bytes returned by one read of a background job's output.
 ///
@@ -227,8 +227,7 @@ impl Shell {
 
     /// Sets how a finished job reports back to its session.
     pub fn set_notifier(&self, notify: impl Fn(String, String) + Send + Sync + 'static) {
-        *self.inner.notify.lock().unwrap_or_else(|err| err.into_inner()) =
-            Some(Arc::new(notify));
+        *self.inner.notify.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::new(notify));
     }
 
     /// Where this session's jobs spool their output.
@@ -241,7 +240,8 @@ impl Shell {
         let id = crate::id::shell();
         self.sweep_stale_files().await;
         let dir = self.spool_dir(&start.session_id);
-        std::fs::create_dir_all(&dir).map_err(|err| format!("could not create {}: {err}", dir.display()))?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("could not create {}: {err}", dir.display()))?;
         let path = dir.join(format!("{id}.out"));
 
         let file = std::fs::File::create(&path)
@@ -266,9 +266,8 @@ impl Shell {
             // something of its own — a shell backgrounding a daemon — leaves
             // that behind, and no amount of waiting on this handle reclaims it.
             .kill_on_drop(true);
-        let mut child: Child = command
-            .spawn()
-            .map_err(|err| format!("failed to start `{}`: {err}", start.command))?;
+        let mut child: Child =
+            command.spawn().map_err(|err| format!("failed to start `{}`: {err}", start.command))?;
 
         let mut pipes: Vec<Box<dyn tokio::io::AsyncRead + Send + Unpin>> = Vec::new();
         if let Some(pipe) = child.stdout.take() {
@@ -301,9 +300,7 @@ impl Shell {
                 handle: std::sync::Mutex::new(Some(Handle { stop: Arc::clone(&stop) })),
             },
         );
-        self.inner
-            .bus
-            .publish(kind::SHELL_STARTED, Some(&start.session_id), &job);
+        self.inner.bus.publish(kind::SHELL_STARTED, Some(&start.session_id), &job);
 
         let shell = self.clone();
         let wait = start.wait;
@@ -362,22 +359,12 @@ impl Shell {
         };
         self.inner.jobs.lock().await.insert(
             id.to_string(),
-            Entry {
-                job: finished.clone(),
-                handle: std::sync::Mutex::new(None),
-            },
+            Entry { job: finished.clone(), handle: std::sync::Mutex::new(None) },
         );
-        self.inner
-            .bus
-            .publish(kind::SHELL_FINISHED, Some(&finished.session_id), &finished);
+        self.inner.bus.publish(kind::SHELL_FINISHED, Some(&finished.session_id), &finished);
 
         let notice = self.notice(&finished).await;
-        let notify = self
-            .inner
-            .notify
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone();
+        let notify = self.inner.notify.lock().unwrap_or_else(|err| err.into_inner()).clone();
         if let Some(notify) = notify {
             notify(finished.session_id, notice);
         }
@@ -397,10 +384,7 @@ impl Shell {
             out.push_str(trimmed);
             out.push_str("\n```\n");
         }
-        out.push_str(&format!(
-            "Read more with the `shell` tool using id `{}`.",
-            job.id
-        ));
+        out.push_str(&format!("Read more with the `shell` tool using id `{}`.", job.id));
         out
     }
 
@@ -519,8 +503,11 @@ impl Shell {
     async fn sweep(&self) {
         let stale: Vec<Job> = {
             let jobs = self.inner.jobs.lock().await;
-            let mut done: Vec<Job> =
-                jobs.values().filter(|entry| !entry.job.running()).map(|entry| entry.job.clone()).collect();
+            let mut done: Vec<Job> = jobs
+                .values()
+                .filter(|entry| !entry.job.running())
+                .map(|entry| entry.job.clone())
+                .collect();
             done.sort_by_key(|job| job.started_at);
             let excess = done.len().saturating_sub(EXITED_LIMIT);
             done.into_iter().take(excess).collect()
@@ -543,7 +530,9 @@ impl Shell {
     /// nobody has read in a week.
     async fn sweep_stale_files(&self) {
         let last = self.inner.swept.load(Ordering::Relaxed);
-        if last > 0 && crate::time::now_ms().saturating_sub(last) < SWEEP_INTERVAL.as_millis() as u64 {
+        if last > 0
+            && crate::time::now_ms().saturating_sub(last) < SWEEP_INTERVAL.as_millis() as u64
+        {
             return;
         }
         // Set before the walk: concurrent starts then skip it rather than all of
@@ -606,11 +595,8 @@ fn starts_mid_char(bytes: &[u8]) -> bool {
 }
 
 /// Copies one pipe into the spool file, counting bytes.
-async fn copy_into<R>(
-    mut stream: R,
-    sink: Arc<Mutex<tokio::fs::File>>,
-    written: Arc<AtomicU64>,
-) where
+async fn copy_into<R>(mut stream: R, sink: Arc<Mutex<tokio::fs::File>>, written: Arc<AtomicU64>)
+where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     let mut chunk = [0u8; 8192];
@@ -637,11 +623,7 @@ mod tests {
     }
 
     fn program() -> &'static str {
-        if cfg!(windows) {
-            "powershell"
-        } else {
-            "/bin/sh"
-        }
+        if cfg!(windows) { "powershell" } else { "/bin/sh" }
     }
 
     fn args(command: &str) -> Vec<String> {
@@ -885,7 +867,8 @@ mod tests {
         std::fs::create_dir_all(&stale_dir).expect("dir");
         let stale = stale_dir.join("sh_stale.out");
         std::fs::write(&stale, b"ancient output").expect("write");
-        let ancient = std::time::SystemTime::now() - RETENTION - std::time::Duration::from_secs(3600);
+        let ancient =
+            std::time::SystemTime::now() - RETENTION - std::time::Duration::from_secs(3600);
         std::fs::File::options()
             .write(true)
             .open(&stale)
@@ -953,8 +936,7 @@ mod tests {
     #[tokio::test]
     async fn the_completion_notice_says_what_happened_and_how_to_read_more() {
         let (shell, _dir) = shell();
-        let seen: Arc<std::sync::Mutex<Vec<String>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
         shell.set_notifier(move |_session, notice| {
             sink.lock().unwrap_or_else(|err| err.into_inner()).push(notice);

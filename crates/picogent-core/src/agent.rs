@@ -68,7 +68,8 @@ impl Agent {
 /// built-ins, JSON configuration, then markdown files.
 pub fn load(config: &Config) -> Vec<Agent> {
     let mut agents: Vec<Agent> = builtins();
-    let mut index: HashMap<String, usize> = agents.iter().enumerate().map(|(i, a)| (a.id.clone(), i)).collect();
+    let mut index: HashMap<String, usize> =
+        agents.iter().enumerate().map(|(i, a)| (a.id.clone(), i)).collect();
 
     for (id, item) in &config.agent {
         if item.disabled {
@@ -213,7 +214,8 @@ pub fn default_id(config: &Config, agents: &[Agent]) -> String {
 
 fn collect_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|entry| entry.path()).collect();
+    let mut paths: Vec<PathBuf> =
+        entries.filter_map(Result::ok).map(|entry| entry.path()).collect();
     paths.sort();
     for path in paths {
         if path.is_dir() {
@@ -327,7 +329,9 @@ mod tests {
     fn builtins_are_present_and_selectable() {
         let agents = builtins();
         assert_eq!(agents.len(), 3);
-        assert!(agents.iter().all(|agent| agent.is_selectable() || agent.mode == AgentMode::Subagent));
+        assert!(
+            agents.iter().all(|agent| agent.is_selectable() || agent.mode == AgentMode::Subagent)
+        );
         assert!(get(&agents, BUILD).is_some());
     }
 
@@ -336,7 +340,11 @@ mod tests {
         let agents = builtins();
         let plan = get(&agents, PLAN).unwrap();
         let rules = plan.permissions.as_ref().unwrap().rules();
-        assert!(rules.iter().any(|rule| rule.action == "edit" && rule.effect == crate::config::Effect::Deny));
+        assert!(
+            rules
+                .iter()
+                .any(|rule| rule.action == "edit" && rule.effect == crate::config::Effect::Deny)
+        );
     }
 
     #[test]

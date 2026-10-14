@@ -1,9 +1,9 @@
 //! `shell` — run a command in the workspace.
 
-use super::{object_schema, resolve_path, Tool, ToolContext, ToolOutput};
+use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -69,7 +69,11 @@ impl Tool for ShellTool {
             .unwrap_or_default()
     }
 
-    fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             // Two modes in one tool: start something, or read what one started.
             // A model that has to pick between `shell` and `shell_output` has to
@@ -104,7 +108,9 @@ impl Tool for ShellTool {
                 .stdin(Stdio::null())
                 .kill_on_drop(true)
                 .spawn()
-                .map_err(|err| Error::tool("shell", format!("failed to start `{command}`: {err}")))?;
+                .map_err(|err| {
+                    Error::tool("shell", format!("failed to start `{command}`: {err}"))
+                })?;
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -199,11 +205,7 @@ pub fn shell_permission_resource(command: &str) -> String {
 }
 
 pub fn shell_program() -> &'static str {
-    if cfg!(windows) {
-        "powershell.exe"
-    } else {
-        "sh"
-    }
+    if cfg!(windows) { "powershell.exe" } else { "sh" }
 }
 
 pub fn shell_args(program: &str, command: &str) -> Vec<String> {
@@ -237,10 +239,8 @@ async fn start_background(
     // means "how long to wait before telling the model it is still going", not
     // "how long the work may take" — confusing the two is how a ten-minute build
     // gets killed at two minutes.
-    let wait = timeout
-        .and_then(Value::as_u64)
-        .filter(|ms| *ms > 0)
-        .map(std::time::Duration::from_millis);
+    let wait =
+        timeout.and_then(Value::as_u64).filter(|ms| *ms > 0).map(std::time::Duration::from_millis);
 
     let program = shell_program();
     let args = shell_args(program, &command);
@@ -280,7 +280,10 @@ async fn start_background(
 /// Reads a slice of a background job's output.
 async fn read_background(ctx: &ToolContext, input: &Value) -> Result<ToolOutput> {
     let Some(shell) = ctx.shell.clone() else {
-        return Err(Error::tool("shell", "reading background output needs a shell registry, and this call has none"));
+        return Err(Error::tool(
+            "shell",
+            "reading background output needs a shell registry, and this call has none",
+        ));
     };
     let id = input
         .get("id")
@@ -295,13 +298,15 @@ async fn read_background(ctx: &ToolContext, input: &Value) -> Result<ToolOutput>
             )
         })?;
     let cursor = input.get("cursor").and_then(Value::as_u64).unwrap_or(0);
-    let limit = input
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(crate::shell::READ_LIMIT as u64) as usize;
+    let limit =
+        input.get("limit").and_then(Value::as_u64).unwrap_or(crate::shell::READ_LIMIT as u64)
+            as usize;
 
     let chunk = shell.output(id, cursor, limit).await.map_err(|err| Error::tool("shell", err))?;
-    let job = shell.get(id).await.ok_or_else(|| Error::tool("shell", format!("no background job `{id}`")))?;
+    let job = shell
+        .get(id)
+        .await
+        .ok_or_else(|| Error::tool("shell", format!("no background job `{id}`")))?;
     Ok(ToolOutput {
         text: chunk.to_model_content(&job),
         attachments: Vec::new(),
@@ -359,11 +364,8 @@ mod tests {
     async fn captures_stderr() {
         let dir = tempfile::tempdir().unwrap();
         let context = ctx(dir.path());
-        let command = if cfg!(windows) {
-            "Write-Error 'boom'; exit 1"
-        } else {
-            "echo boom 1>&2; exit 1"
-        };
+        let command =
+            if cfg!(windows) { "Write-Error 'boom'; exit 1" } else { "echo boom 1>&2; exit 1" };
         let output = ShellTool.execute(&context, json!({"command": command})).await.unwrap();
         assert!(output.metadata["stderr"].as_str().unwrap().contains("boom"));
     }
@@ -387,7 +389,12 @@ mod tests {
     async fn background_execution_is_rejected_for_now() {
         let dir = tempfile::tempdir().unwrap();
         let context = ctx(dir.path());
-        assert!(ShellTool.execute(&context, json!({"command": "sleep 5", "background": true})).await.is_err());
+        assert!(
+            ShellTool
+                .execute(&context, json!({"command": "sleep 5", "background": true}))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

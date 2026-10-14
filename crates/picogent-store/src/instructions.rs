@@ -27,7 +27,7 @@
 //! where the answer mattered most. The struct is the fix: one type, and its
 //! fields cannot be read as the wrong one.
 
-use crate::store::{now_ms, Result, Store};
+use crate::store::{Result, Store, now_ms};
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 
@@ -131,7 +131,8 @@ impl Store {
     pub fn clear_instruction_state(&self, session_id: &str) -> Result<bool> {
         let session_id = session_id.to_string();
         self.exec(move |connection| {
-            let removed = connection.execute("DELETE FROM instruction_state WHERE session_id = ?1", [&session_id])?;
+            let removed = connection
+                .execute("DELETE FROM instruction_state WHERE session_id = ?1", [&session_id])?;
             Ok(removed > 0)
         })
     }
@@ -179,40 +180,45 @@ mod tests {
     use crate::store::Store;
 
     /// A store with the sessions the foreign keys need. `instruction_blob` and
-/// `instruction_state` both reference `session(id)`, and foreign keys are on —
-/// a fixture that skipped this would be testing the constraint, not the code.
-fn store() -> Store {
-    let store = Store::memory().unwrap();
-    store
-        .exec(|connection| {
-            connection.execute(
-                "INSERT INTO project (id, directory, created_at) VALUES ('prj_1', '/w', 0)",
-                [],
-            )?;
-            for id in ["ses_1", "ses_2", "ses_new"] {
+    /// `instruction_state` both reference `session(id)`, and foreign keys are on —
+    /// a fixture that skipped this would be testing the constraint, not the code.
+    fn store() -> Store {
+        let store = Store::memory().unwrap();
+        store
+            .exec(|connection| {
                 connection.execute(
-                    "INSERT INTO session (id, project_id, created_at, updated_at)
-                     VALUES (?1, 'prj_1', 0, 0)",
-                    [id],
+                    "INSERT INTO project (id, directory, created_at) VALUES ('prj_1', '/w', 0)",
+                    [],
                 )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-    store
-}
+                for id in ["ses_1", "ses_2", "ses_new"] {
+                    connection.execute(
+                        "INSERT INTO session (id, project_id, created_at, updated_at)
+                     VALUES (?1, 'prj_1', 0, 0)",
+                        [id],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store
+    }
 
     /// Stores one blob and returns its id and content hash, which are the pair a
-/// later lookup needs. Deriving the hash from the content here keeps a fixture
-/// from inventing a hash that was never stored.
-fn blob(store: &Store, session: &str, key: &str, content: &str) -> (String, String) {
-    let id = format!("blb_{key}_{}", content.len());
-    let hash = content.len().to_string();
-    store.insert_instruction_blob(&id, session, key, &hash, content, 0).unwrap();
-    (id, hash)
-}
+    /// later lookup needs. Deriving the hash from the content here keeps a fixture
+    /// from inventing a hash that was never stored.
+    fn blob(store: &Store, session: &str, key: &str, content: &str) -> (String, String) {
+        let id = format!("blb_{key}_{}", content.len());
+        let hash = content.len().to_string();
+        store.insert_instruction_blob(&id, session, key, &hash, content, 0).unwrap();
+        (id, hash)
+    }
 
-    fn state(session: &str, epoch: &str, initial: &[String], updated: &[String]) -> InstructionState {
+    fn state(
+        session: &str,
+        epoch: &str,
+        initial: &[String],
+        updated: &[String],
+    ) -> InstructionState {
         InstructionState {
             session_id: session.to_string(),
             epoch_id: epoch.to_string(),
@@ -232,7 +238,12 @@ fn blob(store: &Store, session: &str, key: &str, content: &str) -> (String, Stri
         let first = blob(&store, "ses_1", "AGENTS.md", "use tabs").0;
         let second = blob(&store, "ses_1", "ROOT.md", "be careful").0;
         store
-            .put_instruction_state(&state("ses_1", "epo_1", std::slice::from_ref(&first), std::slice::from_ref(&second)))
+            .put_instruction_state(&state(
+                "ses_1",
+                "epo_1",
+                std::slice::from_ref(&first),
+                std::slice::from_ref(&second),
+            ))
             .unwrap();
 
         let read = store.instruction_state("ses_1").unwrap().unwrap();
@@ -261,7 +272,12 @@ fn blob(store: &Store, session: &str, key: &str, content: &str) -> (String, Stri
         let first = blob(&store, "ses_1", "AGENTS.md", "one").0;
         let second = blob(&store, "ses_1", "CLAUDE.md", "two").0;
         store
-            .put_instruction_state(&state("ses_1", "epo_1", std::slice::from_ref(&first), std::slice::from_ref(&second)))
+            .put_instruction_state(&state(
+                "ses_1",
+                "epo_1",
+                std::slice::from_ref(&first),
+                std::slice::from_ref(&second),
+            ))
             .unwrap();
 
         let advanced = store
@@ -290,7 +306,9 @@ fn blob(store: &Store, session: &str, key: &str, content: &str) -> (String, Stri
     fn a_reset_forgets_the_baseline_and_keeps_the_blobs() {
         let store = store();
         let (id, hash) = blob(&store, "ses_1", "AGENTS.md", "use tabs");
-        store.put_instruction_state(&state("ses_1", "epo_1", std::slice::from_ref(&id), &[])).unwrap();
+        store
+            .put_instruction_state(&state("ses_1", "epo_1", std::slice::from_ref(&id), &[]))
+            .unwrap();
 
         assert!(store.clear_instruction_state("ses_1").unwrap());
         assert!(store.instruction_state("ses_1").unwrap().is_none());

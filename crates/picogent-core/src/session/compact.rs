@@ -2,10 +2,12 @@
 //! history is summarized into a durable marker message and the step restarts.
 
 use super::runner::Outcome;
-use super::{history, SessionActor};
+use super::{SessionActor, history};
 use crate::bus::kind;
 use crate::error::Result;
-use crate::provider::{ChatRequest, FinishReason, Role, SystemBlock, StreamEvent, Usage, WireContent, WireMessage};
+use crate::provider::{
+    ChatRequest, FinishReason, Role, StreamEvent, SystemBlock, Usage, WireContent, WireMessage,
+};
 use picogent_store::{Message, Part, PartKind, Role as StoreRole, TokenUsage};
 use serde_json::json;
 use std::sync::Arc;
@@ -30,10 +32,7 @@ pub fn should_compact(history: &[picogent_store::MessageWithParts], context_limi
     if history.len() < 6 {
         return false;
     }
-    if history
-        .last()
-        .map(|entry| entry.message.role)
-        .is_some_and(|role| role == StoreRole::System)
+    if history.last().map(|entry| entry.message.role).is_some_and(|role| role == StoreRole::System)
     {
         // The last message is already a summary; do not compact in a loop.
         return false;
@@ -51,9 +50,7 @@ impl SessionActor<'_> {
         // instruction text the model was reasoning against leaves its context.
         // Freezing it now and opening a new epoch keeps "the rules in effect"
         // from meaning two different things across the boundary.
-        let frozen = crate::instructions::render(
-            &crate::instructions::discover(&self.runtime.cwd),
-        );
+        let frozen = crate::instructions::render(&crate::instructions::discover(&self.runtime.cwd));
         if !frozen.trim().is_empty() {
             if let Err(err) =
                 crate::instructions::advance_epoch(&self.session.id, &self.runtime.store, frozen)
@@ -71,7 +68,11 @@ impl SessionActor<'_> {
             strategy.apply(&self.session.id)?;
         }
         let session_id = self.session.id.clone();
-        self.runtime.bus.publish(kind::COMPACTION_STARTED, Some(&session_id), json!({"reason": "auto"}));
+        self.runtime.bus.publish(
+            kind::COMPACTION_STARTED,
+            Some(&session_id),
+            json!({"reason": "auto"}),
+        );
 
         let history = self.runtime.store.messages_with_parts(&session_id, 400)?;
         if history.len() < 4 {

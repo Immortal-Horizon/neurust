@@ -40,9 +40,7 @@ fn context() -> ToolContext {
 
 async fn fetch(_url: &str, input: serde_json::Value) -> Result<ToolOutput, String> {
     let tool = picogent_core::tool::webfetch::WebFetchTool;
-    tool.execute(&context(), input)
-        .await
-        .map_err(|err| err.to_string())
+    tool.execute(&context(), input).await.map_err(|err| err.to_string())
 }
 
 /// Serves one canned response, repeatedly, until the test is over.
@@ -83,7 +81,11 @@ async fn a_page_arrives_with_followable_links() {
         "the relative link was not resolved:\n{}",
         out.text
     );
-    assert!(out.text.contains("https://other.example/x"), "an absolute link was rewritten:\n{}", out.text);
+    assert!(
+        out.text.contains("https://other.example/x"),
+        "an absolute link was rewritten:\n{}",
+        out.text
+    );
     assert!(out.text.contains("# Installing"), "the heading is gone:\n{}", out.text);
     assert!(out.text.contains("cargo build --release"), "the code block is gone:\n{}", out.text);
 }
@@ -182,7 +184,8 @@ async fn the_requested_format_reaches_the_server() {
 
 #[tokio::test]
 async fn a_missing_page_reports_its_status() {
-    let (base, _server) = serve("404 Not Found", "content-type: text/html\r\n", "<p>gone</p>").await;
+    let (base, _server) =
+        serve("404 Not Found", "content-type: text/html\r\n", "<p>gone</p>").await;
     let err = fetch(&base, json!({ "url": base })).await.unwrap_err();
     assert!(err.contains("404"), "{err}");
 }

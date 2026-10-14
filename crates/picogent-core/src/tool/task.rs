@@ -1,10 +1,10 @@
 //! The `task` tool: run a scoped job in a child session and hand back the answer.
 
-use super::{object_schema, required_param, Tool, ToolContext};
-use crate::session::subagent::{SubagentHost, SubagentSpec, MAX_SUBAGENT_DEPTH};
+use super::{Tool, ToolContext, object_schema, required_param};
+use crate::session::subagent::{MAX_SUBAGENT_DEPTH, SubagentHost, SubagentSpec};
 use crate::tool::ToolOutput as Output;
 use futures_util::future::BoxFuture;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// How much of a subagent's answer the parent sees.
 const MAX_RESULT_CHARS: usize = 20_000;
@@ -89,9 +89,8 @@ async fn run(host: &SubagentHost, input: Value) -> crate::Result<Output> {
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let result = host
-        .spawn(SubagentSpec { description: description.clone(), prompt, agent })
-        .await?;
+    let result =
+        host.spawn(SubagentSpec { description: description.clone(), prompt, agent }).await?;
 
     let text = if result.text.chars().count() > MAX_RESULT_CHARS {
         crate::util::truncate_bytes(&result.text, MAX_RESULT_CHARS).0
@@ -113,13 +112,12 @@ async fn run(host: &SubagentHost, input: Value) -> crate::Result<Output> {
     })
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::subagent::SubagentHost;
-    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     /// The services a host needs, with a seeded parent session.
     ///
@@ -151,7 +149,10 @@ mod tests {
         let config = crate::Config::default();
         let bus = crate::bus::Bus::new(8);
         let interaction = Arc::new(crate::interaction::Interaction::new(bus.clone()));
-        let shell = Arc::new(crate::shell::Shell::new(bus.clone(), std::path::PathBuf::from(dir).join("shell")));
+        let shell = Arc::new(crate::shell::Shell::new(
+            bus.clone(),
+            std::path::PathBuf::from(dir).join("shell"),
+        ));
         Arc::new(crate::session::SessionServices {
             config: Arc::new(config.clone()),
             store: Arc::clone(&store),
@@ -258,7 +259,12 @@ mod tests {
     #[tokio::test]
     async fn only_a_subagent_may_be_spawned() {
         let dir = tempfile::tempdir().unwrap();
-        let host = SubagentHost::new(services_with_parent(dir.path()), "ses_parent".to_string(), 0, Vec::new());
+        let host = SubagentHost::new(
+            services_with_parent(dir.path()),
+            "ses_parent".to_string(),
+            0,
+            Vec::new(),
+        );
 
         for primary in [crate::agent::BUILD, crate::agent::PLAN] {
             let error = host
@@ -278,7 +284,12 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_agent_name_falls_back_to_general() {
         let dir = tempfile::tempdir().unwrap();
-        let host = SubagentHost::new(services_with_parent(dir.path()), "ses_parent".to_string(), 0, Vec::new());
+        let host = SubagentHost::new(
+            services_with_parent(dir.path()),
+            "ses_parent".to_string(),
+            0,
+            Vec::new(),
+        );
         // No provider is configured, so the turn itself fails — but only *after*
         // an agent has been chosen, which is the thing under test.
         if let Err(err) = host
@@ -302,7 +313,12 @@ mod tests {
     #[test]
     fn a_child_records_a_parent_not_a_fork() {
         let dir = tempfile::tempdir().unwrap();
-        let host = SubagentHost::new(services_with_parent(dir.path()), "ses_parent".to_string(), 1, Vec::new());
+        let host = SubagentHost::new(
+            services_with_parent(dir.path()),
+            "ses_parent".to_string(),
+            1,
+            Vec::new(),
+        );
         assert_eq!(host.parent(), "ses_parent");
         assert_eq!(host.child_depth(), 2);
     }

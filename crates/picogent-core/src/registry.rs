@@ -184,7 +184,10 @@ impl ToolRegistry {
         search: crate::search::Registry,
         consent: Option<Arc<crate::search::consent::ConsentGate>>,
     ) -> Self {
-        use crate::tool::{browser, edit, glob, grep, question, read, sandbox, shell, task, webfetch, websearch, write};
+        use crate::tool::{
+            browser, edit, glob, grep, question, read, sandbox, shell, task, webfetch, websearch,
+            write,
+        };
         let mut base: Vec<Arc<dyn crate::tool::Tool>> = vec![
             Arc::new(read::ReadTool),
             Arc::new(write::WriteTool),
@@ -201,10 +204,7 @@ impl ToolRegistry {
         if search.enabled() {
             let registry = Arc::new(search);
             let tool = match consent {
-                Some(gate) => websearch::WebSearchTool {
-                    registry,
-                    consent: Some(gate),
-                },
+                Some(gate) => websearch::WebSearchTool { registry, consent: Some(gate) },
                 None => websearch::WebSearchTool { registry, consent: None },
             };
             base.push(Arc::new(tool));
@@ -394,7 +394,8 @@ mod tests {
     /// The core property: an edit never changes a scope somebody already holds.
     #[test]
     fn an_edit_never_moves_a_scope_in_use() {
-        let registry = ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        let registry =
+            ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
         let before = registry.scope();
         assert_eq!(before.names(), vec!["a"]);
 
@@ -412,7 +413,8 @@ mod tests {
     /// updates in place rather than stacking.
     #[test]
     fn edits_replay_in_registration_order() {
-        let registry = ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        let registry =
+            ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
         registry.register(ToolEdit::Add(named("b")));
         registry.register(ToolEdit::Remove("a"));
         registry.register(ToolEdit::Add(named("b")));
@@ -424,7 +426,8 @@ mod tests {
     /// Removing a tool that is not there is not an error.
     #[test]
     fn removing_an_absent_tool_is_a_no_op() {
-        let registry = ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        let registry =
+            ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
         registry.register(ToolEdit::Remove("nope"));
         assert_eq!(registry.scope().names(), vec!["a"]);
     }
@@ -432,8 +435,10 @@ mod tests {
     /// An arbitrary transform is the escape hatch, and it still composes.
     #[test]
     fn an_arbitrary_transform_composes_with_the_named_edits() {
-        let registry = ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
-        registry.register(ToolEdit::Apply(Arc::new(|set: &mut ToolSet| set.add(Arc::new(Named("c"))))));
+        let registry =
+            ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        registry
+            .register(ToolEdit::Apply(Arc::new(|set: &mut ToolSet| set.add(Arc::new(Named("c"))))));
         registry.register(ToolEdit::Remove("a"));
         assert_eq!(registry.scope().names(), vec!["c"]);
     }
@@ -441,7 +446,11 @@ mod tests {
     #[test]
     fn mcp_tools_are_recognised_and_removable_as_a_set() {
         let registry = ToolRegistry {
-            base: vec![named("read"), Arc::new(Named("mcp__docs__search")), Arc::new(Named("mcp__db__search"))],
+            base: vec![
+                named("read"),
+                Arc::new(Named("mcp__docs__search")),
+                Arc::new(Named("mcp__db__search")),
+            ],
             edits: Arc::new(Mutex::new(Vec::new())),
         };
         assert_eq!(registry.scope().names().len(), 3);
@@ -454,7 +463,10 @@ mod tests {
     /// tool filter still applies.
     #[test]
     fn definitions_respect_the_agents_tool_filter() {
-        let registry = ToolRegistry { base: vec![named("a"), named("b")], edits: Arc::new(Mutex::new(Vec::new())) };
+        let registry = ToolRegistry {
+            base: vec![named("a"), named("b")],
+            edits: Arc::new(Mutex::new(Vec::new())),
+        };
         let mut agent = crate::agent::Agent::fallback();
         agent.tools.insert("b".to_string(), false);
         let definitions = registry.scope().definitions(&agent);
@@ -466,7 +478,8 @@ mod tests {
     fn an_arena_scope_is_not_dead_code() {
         // The client helper is exercised indirectly: a scope with one tool in it
         // resolves that tool by name and by nothing else.
-        let registry = ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        let registry =
+            ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
         let scope = registry.scope();
         assert!(scope.get("a").is_some());
         assert!(scope.get("missing").is_none());
@@ -530,7 +543,10 @@ mod tests {
         let empty = ReloadReport::default();
         assert!(empty.is_empty(), "an empty report must say so");
 
-        let failed = ReloadReport { failed: vec![("docs".into(), "would not start".into())], ..Default::default() };
+        let failed = ReloadReport {
+            failed: vec![("docs".into(), "would not start".into())],
+            ..Default::default()
+        };
         assert!(!failed.is_empty(), "a server that would not start is a change");
     }
 }

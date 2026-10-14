@@ -39,11 +39,7 @@ pub fn discover_in(dirs: &[PathBuf]) -> Vec<Instruction> {
                 continue;
             }
             seen.push(name.to_string());
-            found.push(Instruction {
-                path,
-                content,
-                name: name.to_string(),
-            });
+            found.push(Instruction { path, content, name: name.to_string() });
             break;
         }
     }
@@ -197,10 +193,7 @@ pub fn advance_epoch(
 /// would tell the next turn that the user had already been told something they
 /// no longer have in context — which is the kind of confident, wrong claim this
 /// project treats as the worst kind of bug.
-pub fn reset_epoch(
-    session_id: &str,
-    store: &picogent_store::Store,
-) -> crate::error::Result<()> {
+pub fn reset_epoch(session_id: &str, store: &picogent_store::Store) -> crate::error::Result<()> {
     store.clear_instruction_state(session_id)?;
     Ok(())
 }
@@ -210,7 +203,11 @@ pub fn render(instructions: &[Instruction]) -> String {
     instructions
         .iter()
         .map(|instruction| {
-            format!("<instruction path=\"{}\">\n{}\n</instruction>", instruction.path.display(), instruction.content)
+            format!(
+                "<instruction path=\"{}\">\n{}\n</instruction>",
+                instruction.path.display(),
+                instruction.content
+            )
         })
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -225,10 +222,7 @@ pub fn read(path: &Path) -> Option<Instruction> {
     Some(Instruction {
         path: path.to_path_buf(),
         content,
-        name: path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default(),
+        name: path.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default(),
     })
 }
 
@@ -273,7 +267,11 @@ mod tests {
     }
 
     fn instruction(name: &str, content: &str) -> Instruction {
-        Instruction { path: std::path::PathBuf::from(name), content: content.to_string(), name: name.to_string() }
+        Instruction {
+            path: std::path::PathBuf::from(name),
+            content: content.to_string(),
+            name: name.to_string(),
+        }
     }
 
     /// A brand new session has had nothing edited. Reporting its opening
@@ -282,12 +280,16 @@ mod tests {
     #[test]
     fn a_sessions_opening_instructions_are_its_baseline() {
         let store = store();
-        let files = vec![instruction("AGENTS.md", "use tabs"), instruction("CLAUDE.md", "be careful")];
+        let files =
+            vec![instruction("AGENTS.md", "use tabs"), instruction("CLAUDE.md", "be careful")];
 
         assert!(persist_delta("ses_1", &files, &store).unwrap(), "the first delta is a change");
         let state = epoch("ses_1", &store).unwrap();
         assert_eq!(state.initial_blob_ids.len(), 2);
-        assert!(state.updated_blob_ids.is_empty(), "the opening instructions were filed as an edit");
+        assert!(
+            state.updated_blob_ids.is_empty(),
+            "the opening instructions were filed as an edit"
+        );
         assert!(state.is_unchanged());
     }
 
@@ -302,7 +304,10 @@ mod tests {
 
         let first_epoch = epoch("ses_1", &store).unwrap().epoch_id;
         for _ in 0..5 {
-            assert!(!persist_delta("ses_1", &files, &store).unwrap(), "a no-op step reported a change");
+            assert!(
+                !persist_delta("ses_1", &files, &store).unwrap(),
+                "a no-op step reported a change"
+            );
         }
         assert_eq!(
             epoch("ses_1", &store).unwrap().epoch_id,
@@ -319,11 +324,13 @@ mod tests {
     #[test]
     fn an_edit_keeps_the_untouched_file_in_the_baseline() {
         let store = store();
-        let both = vec![instruction("AGENTS.md", "use tabs"), instruction("CLAUDE.md", "be careful")];
+        let both =
+            vec![instruction("AGENTS.md", "use tabs"), instruction("CLAUDE.md", "be careful")];
         persist_delta("ses_1", &both, &store).unwrap();
 
         // One file edited, the other not.
-        let edited = vec![instruction("AGENTS.md", "use spaces"), instruction("CLAUDE.md", "be careful")];
+        let edited =
+            vec![instruction("AGENTS.md", "use spaces"), instruction("CLAUDE.md", "be careful")];
         assert!(persist_delta("ses_1", &edited, &store).unwrap());
 
         let state = epoch("ses_1", &store).unwrap();
@@ -361,7 +368,8 @@ mod tests {
     #[test]
     fn advancing_makes_the_current_text_the_new_baseline() {
         let store = store();
-        let both = vec![instruction("AGENTS.md", "use tabs"), instruction("CLAUDE.md", "be careful")];
+        let both =
+            vec![instruction("AGENTS.md", "use tabs"), instruction("CLAUDE.md", "be careful")];
         persist_delta("ses_1", &both, &store).unwrap();
         persist_delta(
             "ses_1",

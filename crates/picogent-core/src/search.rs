@@ -183,8 +183,9 @@ impl Failure {
             Failure::NotConfigured => "Web search is not configured, so nothing was searched. \
                 Set `websearch.url` in your config to a SearXNG instance."
                 .to_string(),
-            Failure::Disabled => "Web search is turned off in the config, so nothing was searched."
-                .to_string(),
+            Failure::Disabled => {
+                "Web search is turned off in the config, so nothing was searched.".to_string()
+            }
             Failure::UnknownProvider(id) => format!(
                 "No search provider named `{id}` is configured. Configured: {}.",
                 if id.is_empty() { "none".to_string() } else { "see your config".to_string() }
@@ -196,10 +197,12 @@ impl Failure {
             // The one that matters most. It is a server misconfiguration with a
             // one-line fix, and it is indistinguishable from "no results" if you
             // only look at whether any came back.
-            Failure::JsonFormatRefused => "The search instance refused the JSON format. This is not \
+            Failure::JsonFormatRefused => {
+                "The search instance refused the JSON format. This is not \
                 a failed search — the query was never run. On SearXNG it means `search.formats` in \
                 `settings.yml` lists only `html`; it needs `json` added to it."
-                .to_string(),
+                    .to_string()
+            }
             Failure::Unreachable(detail) => {
                 format!("Could not reach the search instance: {detail}. Nothing was searched.")
             }
@@ -238,7 +241,8 @@ impl Failure {
                 format!("The search instance's answer did not have the expected shape: {detail}.")
             }
             Failure::AllProvidersFailed(reasons) => {
-                let mut out = String::from("No search provider could answer. Nothing was searched:");
+                let mut out =
+                    String::from("No search provider could answer. Nothing was searched:");
                 for (provider, reason) in reasons {
                     out.push_str(&format!("\n  {provider}: {reason}"));
                 }
@@ -308,7 +312,10 @@ pub fn retry_after(header: &str) -> Option<Duration> {
     let at = http_date_seconds(value)?;
     // `now_ms` is milliseconds; the header is seconds.
     let now = (crate::time::now_ms() / 1000) as i64;
-    Some(Duration::from_secs(at.saturating_sub(now).max(0) as u64).min(Duration::from_secs(MAX_HEADER_SECONDS)))
+    Some(
+        Duration::from_secs(at.saturating_sub(now).max(0) as u64)
+            .min(Duration::from_secs(MAX_HEADER_SECONDS)),
+    )
 }
 
 /// Seconds since the epoch for an `IMF-fixdate`.
@@ -317,9 +324,8 @@ pub fn retry_after(header: &str) -> Option<Duration> {
 /// header that cannot be read is a header to fall back to the default wait on,
 /// not one to invent a date from.
 fn http_date_seconds(value: &str) -> Option<i64> {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
+    const MONTHS: [&str; 12] =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let (_, rest) = value.split_once(", ")?;
     let mut parts = rest.split_whitespace();
     let day: i64 = parts.next()?.parse().ok()?;
@@ -339,8 +345,7 @@ fn http_date_seconds(value: &str) -> Option<i64> {
     let era = year_adjusted.div_euclid(400);
     let year_of_era = year_adjusted.rem_euclid(400);
     let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era =
-        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     // `719468` is the shift that moves the calendar's day zero to 1970-01-01.
     // Without it both the builder and the parser agree with each other and are
     // 1968 years out, which is a round-trip test that passes and a real header
@@ -454,9 +459,7 @@ impl Registry {
     pub fn resolve(&self) -> Result<&Arc<dyn Provider>, Failure> {
         match self.selection.clone().unwrap_or(Selection::Any) {
             Selection::Off => Err(Failure::Disabled),
-            Selection::Provider(id) => {
-                self.providers.get(&id).ok_or(Failure::UnknownProvider(id))
-            }
+            Selection::Provider(id) => self.providers.get(&id).ok_or(Failure::UnknownProvider(id)),
             Selection::Any => {
                 // `order.first()`, not `order[0]`. An empty registry is the
                 // normal case for a config with no search in it, and `enabled`
@@ -548,7 +551,8 @@ impl Registry {
                             // one that will answer.
                             let until = Instant::now() + wait;
                             self.park(id, until, true);
-                            busy_until = Some(busy_until.map_or(until, |at: Instant| at.min(until)));
+                            busy_until =
+                                Some(busy_until.map_or(until, |at: Instant| at.min(until)));
                             busy.push((id.clone(), failure.explain()));
                             break;
                         }
@@ -645,7 +649,11 @@ mod tests {
             Self::scripted(id, vec![outcome], true)
         }
 
-        fn scripted(id: &str, outcomes: Vec<Result<Results, Failure>>, internet: bool) -> Arc<Fake> {
+        fn scripted(
+            id: &str,
+            outcomes: Vec<Result<Results, Failure>>,
+            internet: bool,
+        ) -> Arc<Fake> {
             Arc::new(Fake {
                 id: id.to_string(),
                 outcomes: std::sync::Mutex::new(outcomes.into()),
@@ -763,11 +771,7 @@ mod tests {
 
         registry.query(query()).await.expect_err("first");
         registry.query(query()).await.expect_err("second");
-        assert_eq!(
-            bad.call_count(),
-            1,
-            "a provider with a wrong key was tried twice"
-        );
+        assert_eq!(bad.call_count(), 1, "a provider with a wrong key was tried twice");
     }
 
     /// The opposite: a busy provider is the same index and the same answer, so it
@@ -870,7 +874,8 @@ mod tests {
         // eat the provider's rate limit again.
         assert_eq!(retry_after("3600"), Some(Duration::from_secs(3600)));
         // Policy: not willing to sit on a query that long.
-        let disposition = Failure::RateLimited { retry_after: Some(Duration::from_secs(3600)) }.disposition();
+        let disposition =
+            Failure::RateLimited { retry_after: Some(Duration::from_secs(3600)) }.disposition();
         assert_eq!(disposition, Some(Disposition::Busy(MAX_WAIT)));
     }
 
@@ -890,7 +895,11 @@ mod tests {
         assert_eq!(retry_after("   "), None);
         assert_eq!(retry_after("soon"), None);
         let disposition = Failure::RateLimited { retry_after: None }.disposition();
-        assert_eq!(disposition, Some(Disposition::Busy(MAX_WAIT)), "no header should mean the default wait");
+        assert_eq!(
+            disposition,
+            Some(Disposition::Busy(MAX_WAIT)),
+            "no header should mean the default wait"
+        );
     }
 
     /// A server must not be able to name a wait of centuries.
@@ -923,9 +932,8 @@ mod tests {
     /// Builds an `IMF-fixdate` `offset` seconds from now.
     fn http_date(offset: i64) -> String {
         const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
+        const MONTHS: [&str; 12] =
+            ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         let total = offset;
         let days = total.div_euclid(86_400);
         let secs = total.rem_euclid(86_400);

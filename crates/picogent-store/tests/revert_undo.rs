@@ -50,7 +50,12 @@ fn turn(store: &Store, index: u32) {
             cost: 0.0,
         };
         store
-            .append_event_and_project("ses_1", "message.updated", &json!({"info": message}).to_string(), picogent_store::project::project)
+            .append_event_and_project(
+                "ses_1",
+                "message.updated",
+                &json!({"info": message}).to_string(),
+                picogent_store::project::project,
+            )
             .unwrap();
         let part = Part {
             id: format!("prt_{suffix}{index}"),
@@ -70,7 +75,12 @@ fn turn(store: &Store, index: u32) {
             completed_at: Some(at + offset),
         };
         store
-            .append_event_and_project("ses_1", "message.part.updated", &serde_json::to_string(&part).unwrap(), picogent_store::project::project)
+            .append_event_and_project(
+                "ses_1",
+                "message.part.updated",
+                &serde_json::to_string(&part).unwrap(),
+                picogent_store::project::project,
+            )
             .unwrap();
         if role == Role::Assistant {
             store
@@ -100,7 +110,12 @@ fn revert(store: &Store, at: Option<&str>) {
         "pendingPrompts": 0,
     });
     store
-        .append_event_and_project("ses_1", "session.reverted", &payload.to_string(), picogent_store::project::project)
+        .append_event_and_project(
+            "ses_1",
+            "session.reverted",
+            &payload.to_string(),
+            picogent_store::project::project,
+        )
         .unwrap();
 }
 
@@ -108,7 +123,12 @@ fn undo(store: &Store) {
     let undoable = store.undoable_revert("ses_1").unwrap().expect("an undoable revert");
     let payload = json!({"undoing": undoable.seq, "from": undoable.from});
     store
-        .append_event_and_project("ses_1", "session.revert.undone", &payload.to_string(), picogent_store::project::project)
+        .append_event_and_project(
+            "ses_1",
+            "session.revert.undone",
+            &payload.to_string(),
+            picogent_store::project::project,
+        )
         .unwrap();
 }
 
@@ -195,7 +215,10 @@ fn a_revert_can_only_be_undone_once() {
     undo(&store);
     let restored = ids(&store);
 
-    assert!(store.undoable_revert("ses_1").unwrap().is_none(), "an undone revert is still undoable");
+    assert!(
+        store.undoable_revert("ses_1").unwrap().is_none(),
+        "an undone revert is still undoable"
+    );
 
     // A second undo attempt would be a no-op; the caller is expected to have
     // checked. Asserting the guard rather than the damage it prevents.
@@ -288,7 +311,12 @@ fn an_undo_with_no_sequence_changes_nothing() {
     turn(&store, 0);
     let before = ids(&store);
     store
-        .append_event_and_project("ses_1", "session.revert.undone", "{}", picogent_store::project::project)
+        .append_event_and_project(
+            "ses_1",
+            "session.revert.undone",
+            "{}",
+            picogent_store::project::project,
+        )
         .unwrap();
     assert_eq!(ids(&store), before, "an undo with no sequence emptied the session");
 }

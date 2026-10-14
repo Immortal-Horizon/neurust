@@ -5,15 +5,15 @@
 //! invisible in the session list, a revert that runs while a turn is in flight,
 //! a rename that the actor's stale copy silently undoes at the end of the turn.
 
+use picogent_core::Bus;
 use picogent_core::catalog::Catalog;
 use picogent_core::config::Config;
 use picogent_core::permission::{Mode, Permissions};
 use picogent_core::provider::registry::Registry;
 use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
 use picogent_core::tool::ToolRegistry;
-use picogent_core::Bus;
 use picogent_store::Session;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,7 +31,10 @@ fn sse(events: &[(&str, Value)]) -> String {
 
 fn answer(text: &str) -> String {
     sse(&[
-        ("message_start", json!({"type": "message_start", "message": {"usage": {"input_tokens": 30, "output_tokens": 0}}})),
+        (
+            "message_start",
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 30, "output_tokens": 0}}}),
+        ),
         (
             "content_block_delta",
             json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
@@ -84,14 +87,16 @@ impl Mock {
                             .unwrap_or(0);
                         let start = head_end + 4;
                         if buffer.len() >= start + length {
-                            break String::from_utf8_lossy(&buffer[start..start + length]).to_string();
+                            break String::from_utf8_lossy(&buffer[start..start + length])
+                                .to_string();
                         }
                     };
 
                     let mut index = 0;
                     if let Some(at) = body.find("mock-question-") {
                         let rest = &body[at + "mock-question-".len()..];
-                        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                        let digits: String =
+                            rest.chars().take_while(char::is_ascii_digit).collect();
                         index = digits.parse().unwrap_or(0);
                     }
                     sink.lock().unwrap().push(json!({"index": index}));
@@ -117,13 +122,12 @@ impl Mock {
 fn config_for(url: &str) -> Config {
     let mut config = Config::default();
     config.model = Some("mock/test-model".to_string());
-    config.permissions = picogent_core::config::PermissionSpec(vec![
-        picogent_core::config::PermissionRule {
+    config.permissions =
+        picogent_core::config::PermissionSpec(vec![picogent_core::config::PermissionRule {
             action: "*".to_string(),
             resource: "*".to_string(),
             effect: picogent_core::config::Effect::Allow,
-        },
-    ]);
+        }]);
     config.provider.insert(
         "mock".to_string(),
         picogent_core::config::ProviderConfig {
@@ -220,12 +224,7 @@ fn text_of(store: &picogent_store::Store, session: &str) -> Vec<String> {
         .unwrap()
         .into_iter()
         .map(|entry| {
-            entry
-                .parts
-                .iter()
-                .filter_map(|part| part.text.clone())
-                .collect::<Vec<_>>()
-                .join("")
+            entry.parts.iter().filter_map(|part| part.text.clone()).collect::<Vec<_>>().join("")
         })
         .collect()
 }
@@ -296,13 +295,8 @@ async fn a_fork_appears_in_the_session_list() {
     let (session, _) = converse(&manager, &bus, &store, 1).await;
     let fork = manager.fork(&session.id, None).await.unwrap();
 
-    let listed: Vec<String> = manager
-        .list(50)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|session| session.id)
-        .collect();
+    let listed: Vec<String> =
+        manager.list(50).await.unwrap().into_iter().map(|session| session.id).collect();
     assert!(listed.contains(&fork.id), "the fork is missing from the session list: {listed:?}");
     assert!(listed.contains(&session.id));
     assert_eq!(store.forks_of(&session.id).unwrap().len(), 1);
@@ -364,7 +358,10 @@ async fn forking_a_point_that_does_not_exist_is_an_error() {
 
     let message = manager.fork(&session.id, Some("msg_nope")).await.unwrap_err().to_string();
     assert!(message.contains("msg_nope"), "{message}");
-    assert!(store.forks_of(&session.id).unwrap().is_empty(), "a refused fork left a session behind");
+    assert!(
+        store.forks_of(&session.id).unwrap().is_empty(),
+        "a refused fork left a session behind"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -653,10 +650,7 @@ async fn the_undo_window_closes_on_the_next_message() {
 
     turn(&manager, &bus, &session.id, "actually, never mind").await;
 
-    assert!(
-        manager.undoable_revert(&session.id).is_none(),
-        "the undo survived a new message"
-    );
+    assert!(manager.undoable_revert(&session.id).is_none(), "the undo survived a new message");
     let error = manager.undo_revert(&session.id).await.unwrap_err().to_string();
     assert!(error.contains("nothing to undo"), "{error}");
     assert!(
@@ -743,10 +737,7 @@ async fn a_revert_that_can_be_taken_back_never_needs_confirming() {
     let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
     let (session, original) = converse(&manager, &bus, &store, 2).await;
 
-    assert!(
-        manager.revert_guard(&session.id).undoable,
-        "the first revert needs no confirmation"
-    );
+    assert!(manager.revert_guard(&session.id).undoable, "the first revert needs no confirmation");
 
     // Revert, and then revert again with nothing said in between: the second
     // replaces the first and is itself recoverable.

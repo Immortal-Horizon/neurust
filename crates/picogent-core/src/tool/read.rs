@@ -1,11 +1,9 @@
 //! `read` — print a file with line numbers, or list a directory.
 
-use super::{
-    display_path, object_schema, ok, resolve_path, Tool, ToolContext, ToolOutput,
-};
+use super::{Tool, ToolContext, ToolOutput, display_path, object_schema, ok, resolve_path};
 use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const MAX_LINES: usize = 2000;
@@ -39,10 +37,18 @@ impl Tool for ReadTool {
     }
 
     fn permission_resources(&self, input: &Value) -> Vec<String> {
-        input.get("path").and_then(Value::as_str).map(|path| vec![path.to_string()]).unwrap_or_default()
+        input
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|path| vec![path.to_string()])
+            .unwrap_or_default()
     }
 
-    fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             let path = super::required_param("read", &input, "path")?;
             let resolved = resolve_path(&ctx.cwd, &path);
@@ -114,12 +120,20 @@ fn attachment_text(relative: &str, kind: &crate::mime::Kind) -> String {
     format!("[{relative}: {} attached for the model to inspect]", kind.as_str())
 }
 
-fn attachment_for(path: &Path, bytes: &[u8], kind: &crate::mime::Kind) -> Option<super::Attachment> {
+fn attachment_for(
+    path: &Path,
+    bytes: &[u8],
+    kind: &crate::mime::Kind,
+) -> Option<super::Attachment> {
     let media_type = kind.media_type()?;
     if kind.is_binary() && (kind.is_image() || kind.is_pdf()) {
         use crate::base64_lite::encode_base64;
         Some(super::Attachment {
-            kind: if kind.is_image() { super::AttachmentKind::Image } else { super::AttachmentKind::File },
+            kind: if kind.is_image() {
+                super::AttachmentKind::Image
+            } else {
+                super::AttachmentKind::File
+            },
             uri: format!("data:{media_type};base64,{}", encode_base64(bytes)),
             media_type: media_type.to_string(),
             name: path.file_name().map(|name| name.to_string_lossy().to_string()),
@@ -135,10 +149,8 @@ fn list_directory(ctx: &ToolContext, path: &Path, relative: &str) -> Result<Tool
     let mut visited = 0;
     while let Some(dir) = stack.pop() {
         let Ok(read) = std::fs::read_dir(&dir) else { continue };
-        let mut items: Vec<PathBuf> = read
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .collect();
+        let mut items: Vec<PathBuf> =
+            read.filter_map(|entry| entry.ok()).map(|entry| entry.path()).collect();
         items.sort();
         for item in items {
             if visited >= DEFAULT_DIR_LIMIT {
@@ -176,7 +188,6 @@ fn list_directory(ctx: &ToolContext, path: &Path, relative: &str) -> Result<Tool
         metadata: json!({"path": relative, "entries": entries.len(), "directory": true}),
     })
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -225,10 +236,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("main.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
         let (root, context) = ctx(dir.path());
-        let output = ReadTool
-            .execute(&context, json!({"path": "main.rs"}))
-            .await
-            .unwrap();
+        let output = ReadTool.execute(&context, json!({"path": "main.rs"})).await.unwrap();
         assert!(output.text.contains("1: fn main() {"));
         assert!(output.text.contains("3: }"));
         assert_eq!(output.metadata["lines"], 3);
@@ -241,7 +249,10 @@ mod tests {
         let text: String = (1..=100).map(|n| format!("line {n}\n")).collect();
         fs::write(dir.path().join("big.txt"), &text).unwrap();
         let (_, context) = ctx(dir.path());
-        let output = ReadTool.execute(&context, json!({"path": "big.txt", "offset": 10, "limit": 3})).await.unwrap();
+        let output = ReadTool
+            .execute(&context, json!({"path": "big.txt", "offset": 10, "limit": 3}))
+            .await
+            .unwrap();
         assert!(output.text.starts_with("10: line 10"));
         assert!(output.text.contains("12: line 12"));
         assert!(!output.text.contains("13: line 13"));

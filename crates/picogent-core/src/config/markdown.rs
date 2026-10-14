@@ -11,11 +11,17 @@ pub fn parse(content: &str) -> Parsed {
     let normalized = content.strip_prefix('\u{feff}').unwrap_or(content);
     let without_leading = normalized.trim_start_matches(['\n', '\r']);
     let Some(rest) = without_leading.strip_prefix("---") else {
-        return Parsed { data: Value::Object(Default::default()), body: normalized.trim().to_string() };
+        return Parsed {
+            data: Value::Object(Default::default()),
+            body: normalized.trim().to_string(),
+        };
     };
     let rest = rest.strip_prefix(['\n', '\r']).unwrap_or(rest);
     let Some(end) = find_fence(rest) else {
-        return Parsed { data: Value::Object(Default::default()), body: normalized.trim().to_string() };
+        return Parsed {
+            data: Value::Object(Default::default()),
+            body: normalized.trim().to_string(),
+        };
     };
     let frontmatter = &rest[..end];
     let body = rest[end..].trim_start_matches('-').trim_start_matches(['\n', '\r']);
@@ -41,8 +47,13 @@ mod tests {
 
     #[test]
     fn parses_frontmatter_and_body() {
-        let parsed = parse("---\nmodel: anthropic/claude-sonnet-4-6\nmode: subagent\n---\n\nYou are a reviewer.\n");
-        assert_eq!(parsed.data, json!({"model": "anthropic/claude-sonnet-4-6", "mode": "subagent"}));
+        let parsed = parse(
+            "---\nmodel: anthropic/claude-sonnet-4-6\nmode: subagent\n---\n\nYou are a reviewer.\n",
+        );
+        assert_eq!(
+            parsed.data,
+            json!({"model": "anthropic/claude-sonnet-4-6", "mode": "subagent"})
+        );
         assert_eq!(parsed.body, "You are a reviewer.");
     }
 

@@ -1,10 +1,10 @@
 //! `glob` — find files by pattern.
 
-use super::{object_schema, resolve_path, Tool, ToolContext, ToolOutput};
+use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::error::{Error, Result};
-use crate::util::{glob_paths, GlobOptions};
+use crate::util::{GlobOptions, glob_paths};
 use futures_util::future::BoxFuture;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub struct GlobTool;
 
@@ -33,7 +33,11 @@ impl Tool for GlobTool {
         )
     }
 
-    fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             let pattern = super::required_param("glob", &input, "pattern")?;
             let root = match input.get("path").and_then(Value::as_str) {
@@ -41,9 +45,13 @@ impl Tool for GlobTool {
                 None => ctx.cwd.clone(),
             };
             if !root.exists() {
-                return Err(Error::tool("glob", format!("{} does not exist", super::display_path(&ctx.workspace_root, &root))));
+                return Err(Error::tool(
+                    "glob",
+                    format!("{} does not exist", super::display_path(&ctx.workspace_root, &root)),
+                ));
             }
-            let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000) as usize;
+            let limit =
+                input.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000) as usize;
             let mut options = GlobOptions::default();
             options.include_hidden = input.get("hidden").and_then(Value::as_bool).unwrap_or(false);
 
@@ -121,9 +129,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(".hidden.rs"), "x").unwrap();
         let context = ctx(dir.path());
-        assert_eq!(GlobTool.execute(&context, json!({"pattern": "*.rs"})).await.unwrap().metadata["count"], 0);
         assert_eq!(
-            GlobTool.execute(&context, json!({"pattern": "*.rs", "hidden": true}))
+            GlobTool.execute(&context, json!({"pattern": "*.rs"})).await.unwrap().metadata["count"],
+            0
+        );
+        assert_eq!(
+            GlobTool
+                .execute(&context, json!({"pattern": "*.rs", "hidden": true}))
                 .await
                 .unwrap()
                 .metadata["count"],

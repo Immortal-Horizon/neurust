@@ -20,10 +20,7 @@ fn next_counter() -> u64 {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 /// Creates a 26 character id. Descending ids sort newest-first.
@@ -109,10 +106,7 @@ mod tests {
             let (prefix, body) = id.split_once('_').unwrap();
             assert_eq!(prefix.len(), 3);
             assert_eq!(body.len(), 26, "{id}");
-            assert!(
-                body[..12].chars().all(|c| c.is_ascii_hexdigit()),
-                "time portion must be hex"
-            );
+            assert!(body[..12].chars().all(|c| c.is_ascii_hexdigit()), "time portion must be hex");
             assert!(body[12..].chars().all(|c| c.is_ascii_alphanumeric()));
         }
     }

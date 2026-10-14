@@ -1,7 +1,7 @@
 //! Session and project queries.
 
 use crate::model::{Project, Session, TokenUsage};
-use crate::store::{now_ms, Result, Store};
+use crate::store::{Result, Store, now_ms};
 use rusqlite::OptionalExtension;
 
 const SESSION_COLUMNS: &str = "id, parent_id, project_id, title, agent_id, model_ref, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost";
@@ -44,11 +44,9 @@ impl Store {
         let directory = directory.to_string();
         self.transaction(move |connection| {
             let existing: Option<String> = connection
-                .query_row(
-                    "SELECT id FROM project WHERE directory = ?1",
-                    [&directory],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT id FROM project WHERE directory = ?1", [&directory], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             if let Some(id) = existing {
                 return Ok(id);
@@ -78,7 +76,6 @@ impl Store {
                     },
                 )
                 .optional()
-                
         })
     }
 
@@ -193,12 +190,7 @@ impl Store {
     pub fn session(&self, id: &str) -> Result<Option<Session>> {
         let sql = format!("SELECT {SESSION_COLUMNS} FROM session WHERE id = ?1");
         let id = id.to_string();
-        self.exec(move |connection| {
-            connection
-                .query_row(&sql, [&id], row_to_session)
-                .optional()
-                
-        })
+        self.exec(move |connection| connection.query_row(&sql, [&id], row_to_session).optional())
     }
 
     /// Most recently updated first.
@@ -210,7 +202,8 @@ impl Store {
         let project_id = project_id.to_string();
         self.exec(move |connection| {
             let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map(rusqlite::params![project_id, limit as i64], row_to_session)?;
+            let rows =
+                statement.query_map(rusqlite::params![project_id, limit as i64], row_to_session)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })
     }

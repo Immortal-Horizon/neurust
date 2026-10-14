@@ -2,12 +2,12 @@
 
 use crate::error::Result;
 use crate::provider::{
-    build_request, error_from_status, sse_events, ChatRequest, FinishReason, ProviderStream, StreamEvent, SseEvent,
-    ToolChoice, Usage, WireContent,
+    ChatRequest, FinishReason, ProviderStream, SseEvent, StreamEvent, ToolChoice, Usage,
+    WireContent, build_request, error_from_status, sse_events,
 };
-use futures_util::stream::Stream;
 use futures_util::StreamExt;
-use serde_json::{json, Map, Value};
+use futures_util::stream::Stream;
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -71,11 +71,13 @@ impl Request {
             let tools: Vec<Value> = request
                 .tools
                 .iter()
-                .map(|tool| json!({
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.schema,
-                }))
+                .map(|tool| {
+                    json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.schema,
+                    })
+                })
                 .collect();
             body.insert("tools".into(), Value::Array(tools));
             body.insert("tool_choice".into(), tool_choice(&request.tool_choice));
@@ -111,11 +113,8 @@ impl Request {
         if let Some(key) = &self.api_key {
             builder = builder.header("x-api-key", key);
         }
-        let response = builder
-            .header("anthropic-version", VERSION)
-            .timeout(self.timeout)
-            .send()
-            .await?;
+        let response =
+            builder.header("anthropic-version", VERSION).timeout(self.timeout).send().await?;
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
@@ -160,7 +159,9 @@ pub fn tool_choice(choice: &ToolChoice) -> Value {
 fn reasoning_block(reasoning: &crate::provider::ReasoningOptions) -> Value {
     use crate::provider::ReasoningOptions;
     match reasoning {
-        ReasoningOptions::BudgetTokens(budget) => json!({"type": "enabled", "budget_tokens": (*budget).max(1024)}),
+        ReasoningOptions::BudgetTokens(budget) => {
+            json!({"type": "enabled", "budget_tokens": (*budget).max(1024)})
+        }
         ReasoningOptions::Effort(effort) => {
             let budget = match effort.as_str() {
                 "low" => 2048,
@@ -228,7 +229,8 @@ impl<S> Translator<S> {
                 }
             }
             "content_block_start" => {
-                if value.pointer("/content_block/type").and_then(Value::as_str) == Some("tool_use") {
+                if value.pointer("/content_block/type").and_then(Value::as_str) == Some("tool_use")
+                {
                     let Some(block) = value.pointer("/content_block") else { return };
                     let Some(id) = block.get("id").and_then(Value::as_str) else { return };
                     let Some(name) = block.get("name").and_then(Value::as_str) else { return };
@@ -250,15 +252,18 @@ impl<S> Translator<S> {
                         }
                     }
                     "thinking_delta" | "reasoning_delta" => {
-                        if let Some(text) =
-                            delta.get("thinking").or_else(|| delta.get("reasoning")).and_then(Value::as_str)
+                        if let Some(text) = delta
+                            .get("thinking")
+                            .or_else(|| delta.get("reasoning"))
+                            .and_then(Value::as_str)
                         {
                             self.pending.push(Ok(StreamEvent::ReasoningDelta(text.to_string())));
                         }
                     }
                     "input_json_delta" => {
                         if let Some(json) = delta.get("partial_json").and_then(Value::as_str) {
-                            let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let index =
+                                value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                             self.pending.push(Ok(StreamEvent::ToolCallDelta {
                                 index,
                                 json: json.to_string(),
@@ -269,14 +274,16 @@ impl<S> Translator<S> {
                 }
             }
             "content_block_stop" => {
-                if let Some(index) = value.get("index").and_then(Value::as_u64).map(|v| v as usize) {
+                if let Some(index) = value.get("index").and_then(Value::as_u64).map(|v| v as usize)
+                {
                     if self.open_tools.contains(&index) {
                         self.pending.push(Ok(StreamEvent::ToolCallEnd { index }));
                     }
                 }
             }
             "message_delta" => {
-                let finish = value.pointer("/delta/stop_reason").and_then(Value::as_str).map(map_finish);
+                let finish =
+                    value.pointer("/delta/stop_reason").and_then(Value::as_str).map(map_finish);
                 let mut usage = self.usage;
                 if let Some(delta_usage) = usage_from(value.pointer("/usage")) {
                     usage.output = delta_usage.output.max(usage.output);
@@ -321,11 +328,10 @@ where
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{parse_fixture, WireMessage};
+    use crate::provider::{WireMessage, parse_fixture};
 
     fn events(fixture: &str) -> Vec<Result<StreamEvent>> {
         let translator =
@@ -374,10 +380,15 @@ mod tests {
             StreamEvent::ToolCallStart { index: 1, id: "toolu_1".into(), name: "read".into() }
         );
         assert_eq!(events[1], StreamEvent::ToolCallDelta { index: 1, json: "{\"pa".into() });
-        assert_eq!(events[2], StreamEvent::ToolCallDelta { index: 1, json: "th\":\"a.rs\"}".into() });
+        assert_eq!(
+            events[2],
+            StreamEvent::ToolCallDelta { index: 1, json: "th\":\"a.rs\"}".into() }
+        );
         assert_eq!(events[3], StreamEvent::ToolCallEnd { index: 1 });
         match events.last().unwrap() {
-            StreamEvent::StepFinish { finish, .. } => assert_eq!(*finish, Some(FinishReason::ToolCalls)),
+            StreamEvent::StepFinish { finish, .. } => {
+                assert_eq!(*finish, Some(FinishReason::ToolCalls))
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -393,7 +404,8 @@ mod tests {
 
     #[test]
     fn surfaces_stream_errors() {
-        let fixture = "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n";
+        let fixture =
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n";
         let mut results = events(fixture);
         let error = results.remove(0);
         assert!(error.is_err());

@@ -4,10 +4,10 @@
 //! whether there is anything to convert, which is where a fetch actually goes
 //! wrong: a bot check, a binary file, a page far larger than a context window.
 
-use super::{object_schema, Tool, ToolContext, ToolOutput};
+use super::{Tool, ToolContext, ToolOutput, object_schema};
 use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub mod html;
 
@@ -74,8 +74,12 @@ fn is_binary(mime: &str) -> bool {
 fn accept_header(format: &str) -> &'static str {
     match format {
         "text" => "text/plain;q=1.0, text/markdown;q=0.9, text/html;q=0.8, */*;q=0.1",
-        "html" => "text/html;q=1.0, application/xhtml+xml;q=0.9, text/plain;q=0.8, text/markdown;q=0.7, */*;q=0.1",
-        _ => "text/markdown;q=1.0, text/x-markdown;q=0.9, text/plain;q=0.8, text/html;q=0.7, */*;q=0.1",
+        "html" => {
+            "text/html;q=1.0, application/xhtml+xml;q=0.9, text/plain;q=0.8, text/markdown;q=0.7, */*;q=0.1"
+        }
+        _ => {
+            "text/markdown;q=1.0, text/x-markdown;q=0.9, text/plain;q=0.8, text/html;q=0.7, */*;q=0.1"
+        }
     }
 }
 
@@ -153,17 +157,18 @@ impl Tool for WebFetchTool {
             .unwrap_or_default()
     }
 
-    fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             let url = super::required_param("webfetch", &input, "url")?;
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 return Err(Error::tool("webfetch", format!("unsupported URL: {url}")));
             }
-            let format = input
-                .get("format")
-                .and_then(Value::as_str)
-                .unwrap_or("markdown")
-                .to_string();
+            let format =
+                input.get("format").and_then(Value::as_str).unwrap_or("markdown").to_string();
             let timeout_ms = input
                 .get("timeout")
                 .and_then(Value::as_u64)
@@ -234,7 +239,6 @@ async fn send(
         .timeout(std::time::Duration::from_millis(timeout_ms))
         .header("user-agent", crate::USER_AGENT)
         .header("accept", accept_header(format))
-
         // A page in the wrong language is a page the model cannot use, and the
         // server has no way to guess.
         .header("accept-language", "en-US,en;q=0.9")

@@ -27,7 +27,12 @@ pub struct Environment<'a> {
     pub agents: &'a [Agent],
 }
 
-pub fn system(agent: &Agent, tools: &[ToolGuidance], env: &Environment<'_>, skills: &[crate::skill::Skill]) -> String {
+pub fn system(
+    agent: &Agent,
+    tools: &[ToolGuidance],
+    env: &Environment<'_>,
+    skills: &[crate::skill::Skill],
+) -> String {
     let mut out = String::with_capacity(4096);
 
     out.push_str("You are Picogent, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n");

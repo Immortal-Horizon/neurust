@@ -1,12 +1,12 @@
 //! `grep` — search file contents, honoring .gitignore.
 
-use super::{object_schema, resolve_path, Tool, ToolContext, ToolOutput};
+use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::error::{Error, Result};
 use crate::util::GlobOptions;
 use futures_util::future::BoxFuture;
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub struct GrepTool;
 
@@ -37,7 +37,11 @@ impl Tool for GrepTool {
         )
     }
 
-    fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             let pattern = super::required_param("grep", &input, "pattern")?;
             let root = match input.get("path").and_then(Value::as_str) {
@@ -45,26 +49,41 @@ impl Tool for GrepTool {
                 None => ctx.cwd.clone(),
             };
             if !root.exists() {
-                return Err(Error::tool("grep", format!("{} does not exist", super::display_path(&ctx.workspace_root, &root))));
+                return Err(Error::tool(
+                    "grep",
+                    format!("{} does not exist", super::display_path(&ctx.workspace_root, &root)),
+                ));
             }
 
             let literal = input.get("literal").and_then(Value::as_bool).unwrap_or(false);
-            let case_sensitive = input.get("caseSensitive").and_then(Value::as_bool).unwrap_or(true);
+            let case_sensitive =
+                input.get("caseSensitive").and_then(Value::as_bool).unwrap_or(true);
             let expression = if literal { regex::escape(&pattern) } else { pattern.clone() };
             let regex = RegexBuilder::new(&expression)
                 .case_insensitive(!case_sensitive)
                 .build()
                 .map_err(|err| Error::tool("grep", format!("invalid pattern: {err}")))?;
 
-            let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000) as usize;
+            let limit =
+                input.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000) as usize;
             let include = input.get("include").and_then(Value::as_str).map(str::to_string);
             let include_regex = include
                 .as_deref()
                 .map(|pattern| crate::util::glob::build_matcher(pattern).ok_or(()))
                 .transpose()
-                .map_err(|_| Error::tool("grep", format!("invalid include pattern: {}", include.clone().unwrap_or_default())))?;
+                .map_err(|_| {
+                    Error::tool(
+                        "grep",
+                        format!("invalid include pattern: {}", include.clone().unwrap_or_default()),
+                    )
+                })?;
 
-            let options = GlobOptions { include_hidden: false, respect_gitignore: true, follow_symlinks: false, max_depth: Some(20) };
+            let options = GlobOptions {
+                include_hidden: false,
+                respect_gitignore: true,
+                follow_symlinks: false,
+                max_depth: Some(20),
+            };
             let mut out = String::new();
             let mut matches = Vec::new();
             let mut truncated = false;
@@ -81,7 +100,12 @@ impl Tool for GrepTool {
                     .filter_map(|entry| entry.ok())
                     .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
                     .map(|entry| entry.path().to_path_buf())
-                    .filter(|path| include_regex.as_ref().map(|matcher| matcher.is_match(&super::display_path(&root, path))).unwrap_or(true))
+                    .filter(|path| {
+                        include_regex
+                            .as_ref()
+                            .map(|matcher| matcher.is_match(&super::display_path(&root, path)))
+                            .unwrap_or(true)
+                    })
                     .collect()
             };
 
@@ -161,9 +185,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "Hello World\n").unwrap();
         let context = ctx(dir.path());
-        let output = GrepTool.execute(&context, json!({"pattern": "hello", "caseSensitive": false})).await.unwrap();
+        let output = GrepTool
+            .execute(&context, json!({"pattern": "hello", "caseSensitive": false}))
+            .await
+            .unwrap();
         assert_eq!(output.metadata["count"], 1);
-        assert_eq!(GrepTool.execute(&context, json!({"pattern": "hello"})).await.unwrap().metadata["count"], 0);
+        assert_eq!(
+            GrepTool.execute(&context, json!({"pattern": "hello"})).await.unwrap().metadata["count"],
+            0
+        );
     }
 
     #[tokio::test]
@@ -172,7 +202,10 @@ mod tests {
         fs::write(dir.path().join("a.rs"), "needle").unwrap();
         fs::write(dir.path().join("a.md"), "needle").unwrap();
         let context = ctx(dir.path());
-        let output = GrepTool.execute(&context, json!({"pattern": "needle", "include": "*.rs"})).await.unwrap();
+        let output = GrepTool
+            .execute(&context, json!({"pattern": "needle", "include": "*.rs"}))
+            .await
+            .unwrap();
         assert_eq!(output.metadata["count"], 1);
         assert!(output.text.contains("a.rs"));
     }
@@ -182,7 +215,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "fn a() {}").unwrap();
         let context = ctx(dir.path());
-        let output = GrepTool.execute(&context, json!({"pattern": "fn a() {}", "literal": true})).await.unwrap();
+        let output = GrepTool
+            .execute(&context, json!({"pattern": "fn a() {}", "literal": true}))
+            .await
+            .unwrap();
         assert_eq!(output.metadata["count"], 1);
     }
 

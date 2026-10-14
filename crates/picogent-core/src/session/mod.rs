@@ -5,25 +5,24 @@ pub mod compact;
 pub mod history;
 pub mod ops;
 pub mod runner;
-pub mod subagent;
 pub mod stream;
+pub mod subagent;
 
+use crate::Config;
 use crate::agent::Agent;
-use crate::bus::{kind, Bus};
+use crate::bus::{Bus, kind};
 use crate::catalog::ModelRef;
 use crate::error::{Error, Result};
 use crate::permission::{Permissions, SessionPermissions};
 use crate::tool::ToolRegistry;
-use crate::Config;
 use picogent_store::inbox::{Delivery, InboxItem};
 use picogent_store::{EventPage, Session, Store, TokenUsage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Notify};
-
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::{Notify, mpsc};
 
 pub const DEFAULT_MAX_STEPS: u32 = 100;
 
@@ -238,7 +237,12 @@ pub struct SessionManagerRef {
 
 impl SessionManagerRef {
     /// Admits a prompt without starting a turn.
-    pub fn admit(&self, session_id: &str, input: &PromptInput, delivery: Delivery) -> Result<Option<String>> {
+    pub fn admit(
+        &self,
+        session_id: &str,
+        input: &PromptInput,
+        delivery: Delivery,
+    ) -> Result<Option<String>> {
         let id = input.id.clone().unwrap_or_else(crate::id::inbox);
         let mut record = input.clone();
         record.id = Some(id.clone());
@@ -348,9 +352,7 @@ impl SessionManager {
     }
 
     pub async fn get(&self, id: &str) -> Result<Session> {
-        self.store
-            .session(id)?
-            .ok_or_else(|| Error::SessionNotFound { session: id.to_string() })
+        self.store.session(id)?.ok_or_else(|| Error::SessionNotFound { session: id.to_string() })
     }
 
     pub async fn list(&self, limit: usize) -> Result<Vec<Session>> {
@@ -377,7 +379,12 @@ impl SessionManager {
         self.submit(session_id, &input, Delivery::Queue).await
     }
 
-    async fn submit(&self, session_id: &str, input: &PromptInput, delivery: Delivery) -> Result<()> {
+    async fn submit(
+        &self,
+        session_id: &str,
+        input: &PromptInput,
+        delivery: Delivery,
+    ) -> Result<()> {
         if !self.bus.is_durable() {
             return Err(Error::msg(
                 "the session bus has no store: the prompt would not be persisted",
@@ -391,7 +398,12 @@ impl SessionManager {
     ///
     /// Returns the durable inbox id, or `None` when this id was already
     /// admitted — re-submitting is a no-op, not a duplicate.
-    pub fn admit(&self, session_id: &str, input: &PromptInput, delivery: Delivery) -> Result<Option<String>> {
+    pub fn admit(
+        &self,
+        session_id: &str,
+        input: &PromptInput,
+        delivery: Delivery,
+    ) -> Result<Option<String>> {
         let id = input.id.clone().unwrap_or_else(crate::id::inbox);
         let mut record = input.clone();
         record.id = Some(id.clone());
@@ -485,10 +497,7 @@ impl SessionManager {
     /// submission, recovery, tests that need to line the session up first.
     pub async fn resume(&self, session_id: &str) -> Result<()> {
         let handle = self.actor(session_id).await?;
-        handle
-            .tx
-            .send(Command::Run)
-            .map_err(|_| Error::msg("session is no longer running"))
+        handle.tx.send(Command::Run).map_err(|_| Error::msg("session is no longer running"))
     }
 
     pub async fn interrupt(&self, session_id: &str) -> Result<()> {
@@ -537,33 +546,31 @@ impl SessionManager {
     }
 
     /// Reads the durable event log for a session.
-///
-/// `after` is a sequence cursor, not a timestamp. The returned `cursor` is the
-/// position to resume from; passing it back yields only what is new, which is
-/// how a follower bridges the gap between a replay and the live stream.
-///
-/// Synchronous on purpose: this is a store read, and making it `async` forces
-/// every caller into a runtime context it may not have.
-pub fn replay(&self, session_id: &str, after: i64) -> Result<EventPage> {
-    self.store
-        .events_after(session_id, after, 1000)
-        .map_err(Error::from)
-}
+    ///
+    /// `after` is a sequence cursor, not a timestamp. The returned `cursor` is the
+    /// position to resume from; passing it back yields only what is new, which is
+    /// how a follower bridges the gap between a replay and the live stream.
+    ///
+    /// Synchronous on purpose: this is a store read, and making it `async` forces
+    /// every caller into a runtime context it may not have.
+    pub fn replay(&self, session_id: &str, after: i64) -> Result<EventPage> {
+        self.store.events_after(session_id, after, 1000).map_err(Error::from)
+    }
 
-/// The highest sequence written for a session; `0` when it has no history.
-pub fn replay_cursor(&self, session_id: &str) -> Result<i64> {
-    self.store.event_cursor(session_id).map_err(Error::from)
-}
+    /// The highest sequence written for a session; `0` when it has no history.
+    pub fn replay_cursor(&self, session_id: &str) -> Result<i64> {
+        self.store.event_cursor(session_id).map_err(Error::from)
+    }
 
-/// Rebuilds a session's read model from its durable log.
-///
-/// This is the recovery path. It clears the projection and replays every event
-/// through the same projector a live subscriber would have seen, so the result
-/// is byte-for-byte what the read model was before — which is the property
-/// that makes the log authoritative.
-pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
-    self.store.rebuild_projection(session_id).map_err(Error::from)
-}
+    /// Rebuilds a session's read model from its durable log.
+    ///
+    /// This is the recovery path. It clears the projection and replays every event
+    /// through the same projector a live subscriber would have seen, so the result
+    /// is byte-for-byte what the read model was before — which is the property
+    /// that makes the log authoritative.
+    pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
+        self.store.rebuild_projection(session_id).map_err(Error::from)
+    }
 
     /// Stops every session.
     ///
@@ -661,7 +668,12 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
                     Some(&session.id),
                     json!({"outcome": "failed", "error": reason, "recovered": false}),
                 );
-                out.push(Recovery { session: session.id, attempt: claim.attempt, resumed: false, reason });
+                out.push(Recovery {
+                    session: session.id,
+                    attempt: claim.attempt,
+                    resumed: false,
+                    reason,
+                });
                 continue;
             }
 
@@ -717,10 +729,7 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
         //
         // Set once per session, and safe to set repeatedly: the notifier is a
         // process-wide service holding a handle to the same store and bus.
-        let manager = SessionManagerRef {
-            store: Arc::clone(&self.store),
-            bus: self.bus.clone(),
-        };
+        let manager = SessionManagerRef { store: Arc::clone(&self.store), bus: self.bus.clone() };
         self.shell.set_notifier(move |session_id, notice| {
             let input = PromptInput::queued(notice);
             // A failed admit costs the *notice*, not the result: the outcome
@@ -735,11 +744,8 @@ pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
             .entry(session.id.clone())
             .or_insert_with(|| Arc::new(IdleSignal::default()))
             .clone();
-        let handle = SessionHandle {
-            id: session.id.clone(),
-            tx,
-            interrupted: Arc::clone(&interrupted),
-        };
+        let handle =
+            SessionHandle { id: session.id.clone(), tx, interrupted: Arc::clone(&interrupted) };
         // A std mutex is fine here: the lock is held only for a hash insert.
         self.live.lock().unwrap().insert(session.id.clone(), handle.clone());
 
@@ -794,7 +800,10 @@ pub struct Recovery {
 /// `cwd` first, then up from the workspace root, so a marker in the working
 /// directory wins and a shared one still applies. Duplicates by name keep the
 /// first, which is the closest.
-pub fn discover_skills(cwd: &std::path::Path, workspace_root: &std::path::Path) -> Vec<crate::skill::Skill> {
+pub fn discover_skills(
+    cwd: &std::path::Path,
+    workspace_root: &std::path::Path,
+) -> Vec<crate::skill::Skill> {
     let mut roots = vec![cwd.to_path_buf(), workspace_root.to_path_buf()];
     // Their parents, so `.opencode/skills` next to the project still applies.
     if let Some(parent) = cwd.parent() {
@@ -823,13 +832,9 @@ pub fn discover_skills(cwd: &std::path::Path, workspace_root: &std::path::Path) 
 
 /// Conventional locations a skill directory can live in.
 fn skill_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    [
-        root.join("skills"),
-        root.join(".picogent/skills"),
-        root.join(".opencode/skills"),
-    ]
-    .into_iter()
-    .collect()
+    [root.join("skills"), root.join(".picogent/skills"), root.join(".opencode/skills")]
+        .into_iter()
+        .collect()
 }
 
 /// Everything a turn needs that a child session inherits unchanged.
@@ -944,7 +949,9 @@ impl SessionRuntime {
                     .and_then(|text| ModelRef::parse(&text))
             })
             .or_else(|| self.config.model.as_deref().and_then(ModelRef::parse))
-            .or_else(|| crate::provider::registry::default_model(&self.config, self.providers.catalog()))
+            .or_else(|| {
+                crate::provider::registry::default_model(&self.config, self.providers.catalog())
+            })
             .unwrap_or_else(|| ModelRef {
                 provider: "anthropic".to_string(),
                 model: "claude-sonnet-4-6".to_string(),
@@ -1051,7 +1058,11 @@ impl SessionActor<'_> {
         Ok(Some(item))
     }
 
-    pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Command>, interrupted: Arc<AtomicBool>) {
+    pub async fn run(
+        mut self,
+        mut rx: mpsc::UnboundedReceiver<Command>,
+        interrupted: Arc<AtomicBool>,
+    ) {
         while let Some(command) = rx.recv().await {
             match command {
                 // `run_prompt` is awaited here, so the actor never reaches the
@@ -1127,16 +1138,10 @@ mod tests {
 
         let session = manager.create(CreateOptions::default()).await.unwrap();
         let error = manager
-            .prompt(
-                &session.id,
-                PromptInput::new("hi"),
-            )
+            .prompt(&session.id, PromptInput::new("hi"))
             .await
             .expect_err("a non-durable bus must refuse");
-        assert!(
-            error.to_string().contains("not be persisted"),
-            "unhelpful error: {error}"
-        );
+        assert!(error.to_string().contains("not be persisted"), "unhelpful error: {error}");
     }
 }
 

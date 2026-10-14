@@ -2,11 +2,11 @@
 
 use crate::error::Result;
 use crate::provider::{
-    build_request, error_from_status, sse_events, ChatRequest, FinishReason, ProviderStream, StreamEvent, SseEvent,
-    ToolChoice, Usage, WireContent, WireMessage,
+    ChatRequest, FinishReason, ProviderStream, SseEvent, StreamEvent, ToolChoice, Usage,
+    WireContent, WireMessage, build_request, error_from_status, sse_events,
 };
 use futures_util::stream::Stream;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -23,26 +23,24 @@ pub struct Request {
 
 impl Request {
     pub fn url(&self, model: &str) -> String {
-        format!("{}/models/{}:streamGenerateContent?alt=sse", self.base_url.trim_end_matches('/'), model)
+        format!(
+            "{}/models/{}:streamGenerateContent?alt=sse",
+            self.base_url.trim_end_matches('/'),
+            model
+        )
     }
 
     pub fn body(&self, request: &ChatRequest) -> Value {
         let mut body = Map::new();
 
         if !request.system.is_empty() {
-            let parts: Vec<Value> = request
-                .system
-                .iter()
-                .map(|block| json!({"text": block.text}))
-                .collect();
+            let parts: Vec<Value> =
+                request.system.iter().map(|block| json!({"text": block.text})).collect();
             body.insert("systemInstruction".into(), json!({"parts": parts}));
         }
 
-        let contents: Vec<Value> = request
-            .messages
-            .iter()
-            .filter_map(|message| contents_entry(message))
-            .collect();
+        let contents: Vec<Value> =
+            request.messages.iter().filter_map(|message| contents_entry(message)).collect();
         body.insert("contents".into(), Value::Array(contents));
 
         if !request.tools.is_empty() {
@@ -142,11 +140,8 @@ fn contents_entry(message: &WireMessage) -> Option<Value> {
             }
             WireContent::ToolResult { tool_use_id: _, content, is_error } => {
                 // Gemini function responses carry a structured response object.
-                let response = if *is_error {
-                    json!({"error": content})
-                } else {
-                    json!({"result": content})
-                };
+                let response =
+                    if *is_error { json!({"error": content}) } else { json!({"result": content}) };
                 parts.push(json!({"functionResponse": {"response": response}}));
             }
         }
@@ -175,7 +170,9 @@ pub fn map_finish(reason: &str) -> FinishReason {
     match reason {
         "STOP" => FinishReason::Stop,
         "MAX_TOKENS" => FinishReason::Length,
-        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => FinishReason::ContentFilter,
+        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
+            FinishReason::ContentFilter
+        }
         "MALFORMED_FUNCTION_CALL" => FinishReason::Error,
         _ => FinishReason::Other,
     }
@@ -236,11 +233,8 @@ impl<S> Translator<S> {
                     self.finish = Some(map_finish(reason));
                 }
             }
-            for part in candidate
-                .pointer("/content/parts")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
+            for part in
+                candidate.pointer("/content/parts").and_then(Value::as_array).into_iter().flatten()
             {
                 if !self.started {
                     self.started = true;
@@ -255,9 +249,11 @@ impl<S> Translator<S> {
                     }
                 }
                 if let Some(call) = part.get("functionCall") {
-                    let name = call.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let name =
+                        call.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
                     let args = call.get("args").cloned().unwrap_or(Value::Null);
-                    let key = format!("{name}:{}", serde_json::to_string(&args).unwrap_or_default());
+                    let key =
+                        format!("{name}:{}", serde_json::to_string(&args).unwrap_or_default());
                     let index = match self.active_calls.get(&key) {
                         Some(index) => *index,
                         None => {
@@ -378,7 +374,10 @@ mod tests {
             events[0],
             StreamEvent::ToolCallStart { index: 0, id: "gemini_0".into(), name: "read".into() }
         );
-        assert_eq!(events[1], StreamEvent::ToolCallDelta { index: 0, json: "{\"path\":\"a.rs\"}".into() });
+        assert_eq!(
+            events[1],
+            StreamEvent::ToolCallDelta { index: 0, json: "{\"path\":\"a.rs\"}".into() }
+        );
         assert_eq!(events[2], StreamEvent::ToolCallEnd { index: 0 });
     }
 

@@ -85,9 +85,7 @@ pub struct StdioTransport {
 
 impl std::fmt::Debug for StdioTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StdioTransport")
-            .field("command", &self.description)
-            .finish_non_exhaustive()
+        f.debug_struct("StdioTransport").field("command", &self.description).finish_non_exhaustive()
     }
 }
 
@@ -115,9 +113,8 @@ impl StdioTransport {
         for (key, value) in env {
             builder.env(key, value);
         }
-        let mut child = builder
-            .spawn()
-            .map_err(|err| format!("could not start `{program}`: {err}"))?;
+        let mut child =
+            builder.spawn().map_err(|err| format!("could not start `{program}`: {err}"))?;
         let stdin = child.stdin.take().ok_or("no stdin pipe")?;
         let stdout = child.stdout.take().ok_or("no stdout pipe")?;
         let stderr = child.stderr.take();
@@ -266,17 +263,12 @@ impl HttpTransport {
             request = request.header("mcp-session-id", session);
         }
 
-        let response = request
-            .send()
-            .await
-            .map_err(|err| format!("{}: {err}", self.url))?;
+        let response = request.send().await.map_err(|err| format!("{}: {err}", self.url))?;
         let status = response.status();
         // The server assigns a session id on initialize; every later call must
         // present it, or the server treats each request as a new client.
-        if let Some(session) = response
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|value| value.to_str().ok())
+        if let Some(session) =
+            response.headers().get("mcp-session-id").and_then(|value| value.to_str().ok())
         {
             *self.session.lock().await = Some(session.to_string());
         }
@@ -384,10 +376,9 @@ pub fn transport_for(
         // `$EXA_API_KEY` would produce a request that looks authenticated and
         // is not. Only headers, only here; config elsewhere is left alone so a
         // prompt or a shell snippet keeps its dollar signs.
-        let headers = crate::credential::build_headers(&config.headers, |name| {
-            std::env::var(name).ok()
-        })
-        .map_err(|unresolved| unresolved.to_string())?;
+        let headers =
+            crate::credential::build_headers(&config.headers, |name| std::env::var(name).ok())
+                .map_err(|unresolved| unresolved.to_string())?;
         return Ok(Box::pin(async move {
             Ok(Box::new(HttpTransport::new(url, headers, default_timeout)) as Box<dyn Transport>)
         }));
@@ -398,7 +389,8 @@ pub fn transport_for(
         let env = config.environment.clone();
         let description = command.join(" ");
         return Ok(Box::pin(async move {
-            let transport = StdioTransport::spawn(&command, cwd.as_deref(), &env, description).await?;
+            let transport =
+                StdioTransport::spawn(&command, cwd.as_deref(), &env, description).await?;
             Ok(Box::new(transport) as Box<dyn Transport>)
         }));
     }
@@ -539,7 +531,10 @@ mod tests {
     fn an_unset_credential_variable_stops_the_server_starting() {
         let config = McpServerConfig {
             server_url: Some("http://mcp.exa.invalid/mcp".into()),
-            headers: HashMap::from([("Authorization".into(), "Bearer ${PICO_TEST_NOT_SET}".into())]),
+            headers: HashMap::from([(
+                "Authorization".into(),
+                "Bearer ${PICO_TEST_NOT_SET}".into(),
+            )]),
             ..Default::default()
         };
         let failure = match transport_for(&config, Duration::from_secs(1)) {

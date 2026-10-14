@@ -67,14 +67,18 @@ impl PermissionSpec {
 }
 
 impl<'de> Deserialize<'de> for PermissionSpec {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
         let mut rules = Vec::new();
         match value {
             Value::Array(items) => {
                 for item in items {
-                    let action = item.get("action").and_then(Value::as_str).unwrap_or("*").to_string();
-                    let resource = item.get("resource").and_then(Value::as_str).unwrap_or("*").to_string();
+                    let action =
+                        item.get("action").and_then(Value::as_str).unwrap_or("*").to_string();
+                    let resource =
+                        item.get("resource").and_then(Value::as_str).unwrap_or("*").to_string();
                     let effect = item
                         .get("effect")
                         .and_then(Value::as_str)
@@ -96,7 +100,10 @@ impl<'de> Deserialize<'de> for PermissionSpec {
                                 rules.push(PermissionRule {
                                     action: action.clone(),
                                     resource,
-                                    effect: effect.as_str().and_then(|text| text.parse().ok()).unwrap_or_default(),
+                                    effect: effect
+                                        .as_str()
+                                        .and_then(|text| text.parse().ok())
+                                        .unwrap_or_default(),
                                 });
                             }
                         }
@@ -111,7 +118,10 @@ impl<'de> Deserialize<'de> for PermissionSpec {
 }
 
 impl Serialize for PermissionSpec {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for rule in &self.0 {
@@ -582,10 +592,7 @@ pub fn project_dirs(cwd: &Path) -> Vec<PathBuf> {
         .find(|dir| dir.join(".git").exists())
         .cloned()
         .unwrap_or_else(|| cwd.to_path_buf());
-    let start = ancestors
-        .iter()
-        .position(|dir| dir == &root)
-        .unwrap_or(ancestors.len() - 1);
+    let start = ancestors.iter().position(|dir| dir == &root).unwrap_or(ancestors.len() - 1);
     ancestors[start.min(ancestors.len() - 1)..].to_vec()
 }
 
@@ -593,8 +600,10 @@ fn read_document(path: &Path) -> Result<Option<Value>, String> {
     if !path.is_file() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    let value = crate::jsonc::from_str::<Value>(&text).map_err(|err| format!("{}: {err}", path.display()))?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let value = crate::jsonc::from_str::<Value>(&text)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
     if !value.is_object() {
         return Err(format!("{}: configuration must be a JSON object", path.display()));
     }
@@ -605,7 +614,9 @@ pub fn merge_into(base: &mut Map<String, Value>, overlay: Value) {
     let Value::Object(overlay) = overlay else { return };
     for (key, value) in overlay {
         match (base.get_mut(&key), value) {
-            (Some(Value::Object(target)), Value::Object(source)) => merge_into(target, Value::Object(source)),
+            (Some(Value::Object(target)), Value::Object(source)) => {
+                merge_into(target, Value::Object(source))
+            }
             (Some(Value::Array(target)), Value::Array(source)) => *target = source,
             (Some(slot), value) => *slot = value,
             (None, value) => {
@@ -637,7 +648,10 @@ mod tests {
         );
         assert_eq!(config.model.as_deref(), Some("anthropic/claude-sonnet-4-6"));
         assert_eq!(config.provider("anthropic").unwrap().key().as_deref(), Some("test-key"));
-        assert_eq!(config.provider("anthropic").unwrap().headers().get("X-Test").map(String::as_str), Some("1"));
+        assert_eq!(
+            config.provider("anthropic").unwrap().headers().get("X-Test").map(String::as_str),
+            Some("1")
+        );
         assert_eq!(config.agent["review"].model.as_deref(), Some("openai/gpt-5"));
         assert_eq!(config.agent["review"].mode, Some(AgentMode::Subagent));
         assert_eq!(config.permissions.rules().len(), 3);
@@ -655,7 +669,9 @@ mod tests {
 
     #[test]
     fn parses_explicit_permission_lists() {
-        let config = config_from(r#"{"permissions": [{"action": "edit", "resource": "*.env", "effect": "deny"}]}"#);
+        let config = config_from(
+            r#"{"permissions": [{"action": "edit", "resource": "*.env", "effect": "deny"}]}"#,
+        );
         assert_eq!(
             config.permissions.rules(),
             &[PermissionRule {
@@ -668,7 +684,9 @@ mod tests {
 
     #[test]
     fn deep_merges_objects_and_replaces_arrays() {
-        let mut base = serde_json::from_str::<Map<String, Value>>(r#"{"a": {"x": 1, "y": 2}, "l": [1, 2]}"#).unwrap();
+        let mut base =
+            serde_json::from_str::<Map<String, Value>>(r#"{"a": {"x": 1, "y": 2}, "l": [1, 2]}"#)
+                .unwrap();
         merge_into(&mut base, serde_json::from_str(r#"{"a": {"y": 3}, "l": [9]}"#).unwrap());
         assert_eq!(base["a"], serde_json::json!({"x": 1, "y": 3}));
         assert_eq!(base["l"], serde_json::json!([9]));
@@ -683,8 +701,13 @@ mod tests {
         std::fs::create_dir_all(project.join(".git")).unwrap();
         std::fs::create_dir_all(project.join(".opencode")).unwrap();
 
-        std::fs::write(global.join("picogent.json"), r#"{"model": "a/b", "theme": "nord"}"#).unwrap();
-        std::fs::write(project.join(".opencode").join("picogent.jsonc"), r#"{"model": "c/d"} // comment"#).unwrap();
+        std::fs::write(global.join("picogent.json"), r#"{"model": "a/b", "theme": "nord"}"#)
+            .unwrap();
+        std::fs::write(
+            project.join(".opencode").join("picogent.jsonc"),
+            r#"{"model": "c/d"} // comment"#,
+        )
+        .unwrap();
 
         let config = Config::load_with_global(&global, &project).unwrap();
         assert_eq!(config.model.as_deref(), Some("c/d"));

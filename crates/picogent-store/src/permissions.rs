@@ -1,7 +1,7 @@
 //! Saved permissions ("always allow") and generic key/value storage.
 
 use crate::model::SavedPermission;
-use crate::store::{bool_int, now_ms, Result, Store};
+use crate::store::{Result, Store, bool_int, now_ms};
 use rusqlite::{OptionalExtension, Row};
 
 pub fn row_to_saved(row: &Row<'_>) -> rusqlite::Result<SavedPermission> {
@@ -15,7 +15,12 @@ pub fn row_to_saved(row: &Row<'_>) -> rusqlite::Result<SavedPermission> {
 }
 
 impl Store {
-    pub fn save_permission(&self, project_id: &str, action: &str, resources: &[String]) -> Result<()> {
+    pub fn save_permission(
+        &self,
+        project_id: &str,
+        action: &str,
+        resources: &[String],
+    ) -> Result<()> {
         let project_id = project_id.to_string();
         let action = action.to_string();
         let resources = resources.to_vec();
@@ -59,7 +64,9 @@ impl Store {
         let key = key.to_string();
         self.exec(move |connection| {
             connection
-                .query_row("SELECT value FROM kv WHERE key = ?1", [&key], |row| row.get::<_, String>(0))
+                .query_row("SELECT value FROM kv WHERE key = ?1", [&key], |row| {
+                    row.get::<_, String>(0)
+                })
                 .optional()
                 .map_err(Into::into)
                 .and_then(|value| match value {

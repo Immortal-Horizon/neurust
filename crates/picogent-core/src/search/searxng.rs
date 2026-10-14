@@ -122,10 +122,7 @@ impl Provider for Searxng {
 /// point is that it is reported as one.
 /// Reads a `Retry-After` header off a response.
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    headers
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(super::retry_after)
+    headers.get("retry-after").and_then(|value| value.to_str().ok()).and_then(super::retry_after)
 }
 
 pub fn classify(status: u16, headers: &reqwest::header::HeaderMap) -> Result<(), Failure> {
@@ -194,10 +191,9 @@ fn failed_engines(json: &Value) -> Vec<String> {
             // `["google", "timeout"]`
             Value::Array(pair) => pair.first().and_then(Value::as_str),
             // `{"name": "google", "error": "timeout"}`
-            Value::Object(map) => map
-                .get("name")
-                .or_else(|| map.get("engine"))
-                .and_then(Value::as_str),
+            Value::Object(map) => {
+                map.get("name").or_else(|| map.get("engine")).and_then(Value::as_str)
+            }
             _ => None,
         };
         if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
@@ -229,12 +225,7 @@ fn text(value: Option<&Value>) -> Option<String> {
 fn strings(value: Option<&Value>) -> Vec<String> {
     value
         .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
+        .map(|list| list.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default()
 }
 
@@ -334,7 +325,10 @@ async fn bounded(mut response: reqwest::Response) -> Result<Vec<u8>, reqwest::Er
 /// Separate from the provider so the wiring — which ids exist, which is
 /// selected, whether the tool is offered at all — is testable without a
 /// network.
-pub fn build(selection: Option<super::Selection>, configs: &HashMap<String, Config>) -> super::Registry {
+pub fn build(
+    selection: Option<super::Selection>,
+    configs: &HashMap<String, Config>,
+) -> super::Registry {
     let mut registry = super::Registry::new();
     let mut ceiling = 0usize;
     for config in configs.values() {
@@ -365,7 +359,10 @@ mod tests {
     /// the server rather than a failed search.
     #[test]
     fn a_403_is_the_json_format_and_says_which_setting() {
-        assert_eq!(classify(403, &reqwest::header::HeaderMap::new()), Err(Failure::JsonFormatRefused));
+        assert_eq!(
+            classify(403, &reqwest::header::HeaderMap::new()),
+            Err(Failure::JsonFormatRefused)
+        );
         let reason = Failure::JsonFormatRefused.explain();
         assert!(reason.contains("search.formats") && reason.contains("json"), "{reason}");
     }
@@ -376,12 +373,18 @@ mod tests {
     /// one-line fix as a vague "check the URL". The body proves nothing here.
     #[test]
     fn a_403_stays_the_json_format_even_when_the_body_is_html() {
-        assert_eq!(classify(403, &reqwest::header::HeaderMap::new()), Err(Failure::JsonFormatRefused));
+        assert_eq!(
+            classify(403, &reqwest::header::HeaderMap::new()),
+            Err(Failure::JsonFormatRefused)
+        );
     }
 
     #[test]
     fn a_limiter_block_is_named_as_such() {
-        assert_eq!(classify(429, &reqwest::header::HeaderMap::new()), Err(Failure::RateLimited { retry_after: None }));
+        assert_eq!(
+            classify(429, &reqwest::header::HeaderMap::new()),
+            Err(Failure::RateLimited { retry_after: None })
+        );
         assert!(Failure::RateLimited { retry_after: None }.explain().contains("rate limiter"));
     }
 
@@ -452,7 +455,8 @@ mod tests {
 
     #[test]
     fn a_non_http_url_is_refused_before_any_request() {
-        let failure = Config { url: Some("ftp://x".into()), ..Config::default() }.endpoint().unwrap_err();
+        let failure =
+            Config { url: Some("ftp://x".into()), ..Config::default() }.endpoint().unwrap_err();
         assert!(matches!(failure, Failure::Malformed(_)), "{failure:?}");
     }
 
@@ -510,7 +514,8 @@ mod tests {
     /// Tolerating the other shape is not free: if both appear, both count.
     #[test]
     fn the_object_form_is_also_understood() {
-        let body = r#"{"results": [], "unresponsive_engines": [{"name": "brave", "error": "timeout"}]}"#;
+        let body =
+            r#"{"results": [], "unresponsive_engines": [{"name": "brave", "error": "timeout"}]}"#;
         let results = parse(body, 8).expect("parse");
         assert_eq!(results.failed_engines, vec!["brave"]);
     }
@@ -531,7 +536,8 @@ mod tests {
 
     #[test]
     fn a_result_without_a_url_is_skipped_not_fatal() {
-        let body = r#"{"results": [{"title": "no url"}, {"url": "https://ok.example/"}, {"url": ""}]}"#;
+        let body =
+            r#"{"results": [{"title": "no url"}, {"url": "https://ok.example/"}, {"url": ""}]}"#;
         let results = parse(body, 8).expect("parse");
         assert_eq!(results.hits.len(), 1);
         assert_eq!(results.hits[0].url, "https://ok.example/");

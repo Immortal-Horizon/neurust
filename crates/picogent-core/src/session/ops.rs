@@ -78,11 +78,15 @@ impl SessionManager {
             cost: 0.0,
         };
         self.store.create_session(&fork)?;
-        self.bus.publish(kind::SESSION_FORKED, Some(&fork.id), json!({
-            "source": source.id,
-            "from": at,
-            "messages": prefix.len(),
-        }));
+        self.bus.publish(
+            kind::SESSION_FORKED,
+            Some(&fork.id),
+            json!({
+                "source": source.id,
+                "from": at,
+                "messages": prefix.len(),
+            }),
+        );
 
         // Copy the prefix into the fork's own log. Fresh ids throughout: a
         // message belongs to exactly one session, and sharing ids would make
@@ -225,10 +229,7 @@ impl SessionManager {
         // revert to take back, which is false right after you take it back. This
         // asks whether a *new* revert would be recoverable, which is true in
         // exactly that case.
-        let said_since = self
-            .store
-            .anything_said_since_last_revert(session_id)
-            .unwrap_or(true);
+        let said_since = self.store.anything_said_since_last_revert(session_id).unwrap_or(true);
         RevertGuard { undoable: previous_reverts == 0 || !said_since, previous_reverts }
     }
 

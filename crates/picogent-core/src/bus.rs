@@ -296,11 +296,7 @@ mod tests {
         assert!(!first.durable);
         assert_eq!(first.seq, None, "an ephemeral event has no position");
         rx.try_recv().unwrap();
-        assert_eq!(
-            store.count_events(None).unwrap(),
-            0,
-            "text deltas must never reach the log"
-        );
+        assert_eq!(store.count_events(None).unwrap(), 0, "text deltas must never reach the log");
     }
 
     /// The classification must cover every declared kind, and the two sets must
@@ -308,20 +304,39 @@ mod tests {
     #[test]
     fn the_two_event_sets_are_disjoint() {
         let all = [
-            kind::SESSION_CREATED, kind::SESSION_UPDATED, kind::SESSION_DELETED,
-            kind::SESSION_FORKED, kind::SESSION_REVERTED, kind::SESSION_REVERT_UNDONE,
-            kind::SESSION_EXECUTION_STARTED, kind::SESSION_EXECUTION_SUCCEEDED,
-            kind::SESSION_EXECUTION_FAILED, kind::SESSION_EXECUTION_INTERRUPTED,
-            kind::MESSAGE_UPDATED, kind::MESSAGE_PART_UPDATED,
-            kind::STEP_STARTED, kind::STEP_ENDED, kind::STEP_FAILED,
-            kind::TOOL_CALLED, kind::TOOL_UPDATED, kind::RETRY_SCHEDULED,
-            kind::PERMISSION_ASKED, kind::PERMISSION_REPLIED,
-            kind::QUESTION_ASKED, kind::QUESTION_ANSWERED,
-            kind::COMPACTION_STARTED, kind::COMPACTION_ENDED,
-            kind::SESSION_INBOX_ENQUEUED, kind::SESSION_INBOX_DELIVERED,
+            kind::SESSION_CREATED,
+            kind::SESSION_UPDATED,
+            kind::SESSION_DELETED,
+            kind::SESSION_FORKED,
+            kind::SESSION_REVERTED,
+            kind::SESSION_REVERT_UNDONE,
+            kind::SESSION_EXECUTION_STARTED,
+            kind::SESSION_EXECUTION_SUCCEEDED,
+            kind::SESSION_EXECUTION_FAILED,
+            kind::SESSION_EXECUTION_INTERRUPTED,
+            kind::MESSAGE_UPDATED,
+            kind::MESSAGE_PART_UPDATED,
+            kind::STEP_STARTED,
+            kind::STEP_ENDED,
+            kind::STEP_FAILED,
+            kind::TOOL_CALLED,
+            kind::TOOL_UPDATED,
+            kind::RETRY_SCHEDULED,
+            kind::PERMISSION_ASKED,
+            kind::PERMISSION_REPLIED,
+            kind::QUESTION_ASKED,
+            kind::QUESTION_ANSWERED,
+            kind::COMPACTION_STARTED,
+            kind::COMPACTION_ENDED,
+            kind::SESSION_INBOX_ENQUEUED,
+            kind::SESSION_INBOX_DELIVERED,
             kind::SESSION_INSTRUCTIONS_UPDATED,
-            kind::TEXT_DELTA, kind::REASONING_DELTA, kind::TOOL_PROGRESS,
-            kind::MESSAGE_PART_DELTA, kind::SERVER_CONNECTED, kind::TOAST,
+            kind::TEXT_DELTA,
+            kind::REASONING_DELTA,
+            kind::TOOL_PROGRESS,
+            kind::MESSAGE_PART_DELTA,
+            kind::SERVER_CONNECTED,
+            kind::TOAST,
         ];
         for event_kind in all {
             let durable = kind::is_durable(event_kind);

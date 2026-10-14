@@ -27,10 +27,7 @@ impl Store {
                 "SELECT session_id, attempt FROM execution_claim ORDER BY claimed_at ASC",
             )?;
             let rows = statement.query_map([], |row| {
-                Ok(ExecutionClaim {
-                    session_id: row.get(0)?,
-                    attempt: row.get(1)?,
-                })
+                Ok(ExecutionClaim { session_id: row.get(0)?, attempt: row.get(1)? })
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })
@@ -40,16 +37,17 @@ impl Store {
     pub fn has_execution_claim(&self, session_id: &str) -> Result<bool> {
         let session_id = session_id.to_string();
         self.exec(move |connection| {
-            connection.query_row(
-                "SELECT 1 FROM execution_claim WHERE session_id = ?1",
-                [&session_id],
-                |_| Ok(()),
-            )
-            .map(|()| true)
-            .or_else(|err| match err {
-                rusqlite::Error::QueryReturnedNoRows => Ok(false),
-                other => Err(other),
-            })
+            connection
+                .query_row(
+                    "SELECT 1 FROM execution_claim WHERE session_id = ?1",
+                    [&session_id],
+                    |_| Ok(()),
+                )
+                .map(|()| true)
+                .or_else(|err| match err {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(false),
+                    other => Err(other),
+                })
         })
     }
 
@@ -63,7 +61,6 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()
-                
         })
     }
 }
@@ -101,13 +98,23 @@ mod tests {
         assert!(!store.has_execution_claim("ses_1").unwrap());
 
         store
-            .append_event_and_project("ses_1", "session.execution.started", "{}", crate::project::project)
+            .append_event_and_project(
+                "ses_1",
+                "session.execution.started",
+                "{}",
+                crate::project::project,
+            )
             .unwrap();
         assert!(store.has_execution_claim("ses_1").unwrap());
         assert_eq!(store.execution_claim_attempt("ses_1").unwrap(), Some(1));
 
         store
-            .append_event_and_project("ses_1", "session.execution.succeeded", "{}", crate::project::project)
+            .append_event_and_project(
+                "ses_1",
+                "session.execution.succeeded",
+                "{}",
+                crate::project::project,
+            )
             .unwrap();
         assert!(!store.has_execution_claim("ses_1").unwrap());
     }
@@ -118,7 +125,12 @@ mod tests {
         let store = seeded();
         for _ in 0..3 {
             store
-                .append_event_and_project("ses_1", "session.execution.started", "{}", crate::project::project)
+                .append_event_and_project(
+                    "ses_1",
+                    "session.execution.started",
+                    "{}",
+                    crate::project::project,
+                )
                 .unwrap();
         }
         assert_eq!(store.execution_claim_attempt("ses_1").unwrap(), Some(3));
@@ -130,7 +142,12 @@ mod tests {
     fn a_shutdown_interrupt_preserves_the_claim() {
         let store = seeded();
         store
-            .append_event_and_project("ses_1", "session.execution.started", "{}", crate::project::project)
+            .append_event_and_project(
+                "ses_1",
+                "session.execution.started",
+                "{}",
+                crate::project::project,
+            )
             .unwrap();
         store
             .append_event_and_project(
@@ -148,7 +165,12 @@ mod tests {
     fn a_user_interrupt_releases_the_claim() {
         let store = seeded();
         store
-            .append_event_and_project("ses_1", "session.execution.started", "{}", crate::project::project)
+            .append_event_and_project(
+                "ses_1",
+                "session.execution.started",
+                "{}",
+                crate::project::project,
+            )
             .unwrap();
         store
             .append_event_and_project(
@@ -167,10 +189,20 @@ mod tests {
     fn recovery_discharges_the_claim() {
         let store = seeded();
         store
-            .append_event_and_project("ses_1", "session.execution.started", "{}", crate::project::project)
+            .append_event_and_project(
+                "ses_1",
+                "session.execution.started",
+                "{}",
+                crate::project::project,
+            )
             .unwrap();
         store
-            .append_event_and_project("ses_1", "session.execution.recovered", "{}", crate::project::project)
+            .append_event_and_project(
+                "ses_1",
+                "session.execution.recovered",
+                "{}",
+                crate::project::project,
+            )
             .unwrap();
         assert!(!store.has_execution_claim("ses_1").unwrap());
     }
@@ -179,7 +211,12 @@ mod tests {
     fn claims_are_scoped_to_their_session() {
         let store = seeded();
         store
-            .append_event_and_project("ses_1", "session.execution.started", "{}", crate::project::project)
+            .append_event_and_project(
+                "ses_1",
+                "session.execution.started",
+                "{}",
+                crate::project::project,
+            )
             .unwrap();
         let claims = store.execution_claims().unwrap();
         assert_eq!(claims, vec![ExecutionClaim { session_id: "ses_1".into(), attempt: 1 }]);

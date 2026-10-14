@@ -84,7 +84,8 @@ impl Catalog {
     /// The embedded snapshot, parsed once.
     pub fn bundled() -> &'static Catalog {
         BUNDLED.get_or_init(|| {
-            serde_json::from_str(SNAPSHOT).unwrap_or_else(|_| Catalog { generated: String::new(), providers: vec![] })
+            serde_json::from_str(SNAPSHOT)
+                .unwrap_or_else(|_| Catalog { generated: String::new(), providers: vec![] })
         })
     }
 
@@ -141,10 +142,8 @@ impl Catalog {
         if !response.status().is_success() {
             return Err(crate::Error::provider(url, format!("HTTP {}", response.status())));
         }
-        let body = response
-            .text()
-            .await
-            .map_err(|err| crate::Error::provider(url, err.to_string()))?;
+        let body =
+            response.text().await.map_err(|err| crate::Error::provider(url, err.to_string()))?;
         normalize(&body)
     }
 }
@@ -162,8 +161,8 @@ pub fn cache_path(cache_dir: &Path) -> PathBuf {
 /// Converts a models.dev document (provider id → { name, env, npm, api, models })
 /// into the compact catalog shape.
 pub fn normalize(body: &str) -> Result<Catalog> {
-    let raw: HashMap<String, RawProvider> =
-        serde_json::from_str(body).map_err(|err| crate::Error::provider("catalog", err.to_string()))?;
+    let raw: HashMap<String, RawProvider> = serde_json::from_str(body)
+        .map_err(|err| crate::Error::provider("catalog", err.to_string()))?;
     let mut providers = Vec::new();
     for (id, provider) in raw {
         if id == "opencode" || provider.models.is_empty() {
@@ -173,22 +172,20 @@ pub fn normalize(body: &str) -> Result<Catalog> {
         let mut models: Vec<ModelEntry> = provider
             .models
             .into_iter()
-            .map(|(model_id, model)| {
-                ModelEntry {
-                    id: model_id,
-                    name: model.name.unwrap_or_default(),
-                    tools: model.tool_call.unwrap_or(false),
-                    reasoning: model.reasoning.unwrap_or(false),
-                    attachment: model.attachment.unwrap_or(false),
-                    no_temperature: model.temperature == Some(false),
-                    limit: model.limit.map(|limit| Limit { ctx: limit.context, out: limit.output }),
-                    cost: model.cost.map(|cost| Cost {
-                        input: cost.input,
-                        output: cost.output,
-                        cache_read: cost.cache_read,
-                        cache_write: cost.cache_write,
-                    }),
-                }
+            .map(|(model_id, model)| ModelEntry {
+                id: model_id,
+                name: model.name.unwrap_or_default(),
+                tools: model.tool_call.unwrap_or(false),
+                reasoning: model.reasoning.unwrap_or(false),
+                attachment: model.attachment.unwrap_or(false),
+                no_temperature: model.temperature == Some(false),
+                limit: model.limit.map(|limit| Limit { ctx: limit.context, out: limit.output }),
+                cost: model.cost.map(|cost| Cost {
+                    input: cost.input,
+                    output: cost.output,
+                    cache_read: cost.cache_read,
+                    cache_write: cost.cache_write,
+                }),
             })
             .collect();
         models.sort_by(|a, b| a.id.cmp(&b.id));

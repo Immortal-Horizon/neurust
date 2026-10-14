@@ -6,10 +6,10 @@
 //! banner before it speaks, and shuts the process down on close.
 
 use picogent_core::config::McpServerConfig;
-use picogent_core::mcp::transport::{StdioTransport, Transport};
 use picogent_core::mcp::McpRegistry;
+use picogent_core::mcp::transport::{StdioTransport, Transport};
 use picogent_core::tool::{ToolContext, ToolRegistry};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -78,10 +78,8 @@ fn mcp_fixture_server() {
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue };
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&transcript)
+        if let Ok(mut file) =
+            std::fs::OpenOptions::new().create(true).append(true).open(&transcript)
         {
             writeln!(file, "{line}").ok();
         }
@@ -104,10 +102,8 @@ fn mcp_fixture_server() {
                 }],
             }),
             "tools/call" => {
-                let text = frame
-                    .pointer("/params/arguments/text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let text =
+                    frame.pointer("/params/arguments/text").and_then(Value::as_str).unwrap_or("");
                 json!({"content": [{"type": "text", "text": text}], "isError": false})
             }
             other => json!({"error": {"code": -32601, "message": format!("no method {other}")}}),
@@ -130,24 +126,28 @@ async fn a_real_subprocess_server_is_discovered_and_called() {
     let transport = StdioTransport::spawn(
         &fixture_command(),
         None,
-        &HashMap::from([("PICOGENT_MCP_FIXTURE_TRANSCRIPT".to_string(), transcript.to_string_lossy().to_string())]),
+        &HashMap::from([(
+            "PICOGENT_MCP_FIXTURE_TRANSCRIPT".to_string(),
+            transcript.to_string_lossy().to_string(),
+        )]),
         "fixture".to_string(),
     )
     .await
     .expect("the fixture server should start");
 
-    let client = picogent_core::mcp::McpClient::connect("fixture", Box::new(transport), Duration::from_secs(10))
-        .await
-        .expect("the handshake should complete");
+    let client = picogent_core::mcp::McpClient::connect(
+        "fixture",
+        Box::new(transport),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("the handshake should complete");
     let tools = client.list_tools().await.expect("tools/list");
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "echo");
 
     // The server answered a real `tools/call`, not something the client invented.
-    let called = client
-        .call_tool("echo", json!({"text": "round trip"}))
-        .await
-        .expect("tools/call");
+    let called = client.call_tool("echo", json!({"text": "round trip"})).await.expect("tools/call");
     let text = called
         .content
         .iter()
@@ -183,7 +183,10 @@ async fn a_banner_on_stdout_does_not_break_the_exchange() {
     let transport = StdioTransport::spawn(
         &fixture_command(),
         None,
-        &HashMap::from([("PICOGENT_MCP_FIXTURE_TRANSCRIPT".to_string(), transcript.to_string_lossy().to_string())]),
+        &HashMap::from([(
+            "PICOGENT_MCP_FIXTURE_TRANSCRIPT".to_string(),
+            transcript.to_string_lossy().to_string(),
+        )]),
         "fixture".to_string(),
     )
     .await
@@ -243,7 +246,11 @@ async fn an_mcp_tool_joins_the_registry_and_works() {
     servers.insert("fixture".to_string(), McpServerConfig { environment, ..config() });
     let registry = McpRegistry::connect_all(&servers).await;
 
-    assert!(registry.failures().is_empty(), "the fixture server should have started: {:?}", registry.failures());
+    assert!(
+        registry.failures().is_empty(),
+        "the fixture server should have started: {:?}",
+        registry.failures()
+    );
     assert_eq!(registry.server_count(), 1);
 
     let tools = ToolRegistry::builtin();

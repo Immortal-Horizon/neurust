@@ -5,9 +5,7 @@
 //! inserts rows and then projects nothing proves nothing about replay.
 
 use picogent_store::store::now_ms;
-use picogent_store::{
-    Message, Part, PartKind, Role, Store, TokenUsage,
-};
+use picogent_store::{Message, Part, PartKind, Role, Store, TokenUsage};
 
 fn store() -> Store {
     let store = Store::memory().unwrap();
@@ -145,7 +143,12 @@ fn publish_turn(store: &Store, index: u32, prompt: &str, answer: &str, input: u6
 }
 
 fn message_ids(store: &Store) -> Vec<String> {
-    store.transcript("ses_1", None, 100).unwrap().into_iter().map(|entry| entry.message.id).collect()
+    store
+        .transcript("ses_1", None, 100)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.message.id)
+        .collect()
 }
 
 fn title(store: &Store) -> Option<String> {
@@ -164,7 +167,10 @@ fn a_revert_deletes_the_named_message_and_everything_after_it() {
     for index in 0..3 {
         publish_turn(&store, index, "what now", "an answer", 10, 0.5);
     }
-    assert_eq!(message_ids(&store), vec!["msg_u0", "msg_a0", "msg_u1", "msg_a1", "msg_u2", "msg_a2"]);
+    assert_eq!(
+        message_ids(&store),
+        vec!["msg_u0", "msg_a0", "msg_u1", "msg_a1", "msg_u2", "msg_a2"]
+    );
 
     store
         .append_event_and_project(
@@ -211,7 +217,10 @@ fn a_revert_recomputes_the_bill() {
     // And the two views of the same truth agree again.
     let report = store.usage_report(Some("prj_1"), 30).unwrap();
     let (rolled, rolled_cost) = store.rolled_up_totals(Some("prj_1")).unwrap();
-    assert_eq!(report.input, rolled.input, "message totals and session totals disagree after a revert");
+    assert_eq!(
+        report.input, rolled.input,
+        "message totals and session totals disagree after a revert"
+    );
     assert!((report.cost - rolled_cost).abs() < 1e-9);
 }
 
@@ -495,7 +504,11 @@ fn a_title_is_one_line_and_stops_at_the_length_limit() {
     assert_eq!(derive("# Fix the build").as_deref(), Some("Fix the build"));
     assert_eq!(derive("- a bullet point").as_deref(), Some("a bullet point"));
     assert_eq!(derive("what is this?").as_deref(), Some("what is this?"), "a trailing ? is kept");
-    assert_eq!(derive("it works now.").as_deref(), Some("it works now"), "trailing punctuation is dropped");
+    assert_eq!(
+        derive("it works now.").as_deref(),
+        Some("it works now"),
+        "trailing punctuation is dropped"
+    );
 
     let long = "word ".repeat(40);
     let title = derive(&long).expect("a long prompt still has a title");

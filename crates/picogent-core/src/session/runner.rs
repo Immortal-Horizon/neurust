@@ -1,7 +1,9 @@
 //! One turn: admit a prompt, then step until the model stops calling tools.
 
 use super::stream::StreamCollector;
-use super::{history, session_permissions, PromptInput, SessionActor, SessionRuntime, DEFAULT_MAX_STEPS};
+use super::{
+    DEFAULT_MAX_STEPS, PromptInput, SessionActor, SessionRuntime, history, session_permissions,
+};
 use crate::agent::Agent;
 use crate::bus::kind;
 use crate::catalog::ModelRef;
@@ -17,9 +19,9 @@ use crate::retry::MAX_ATTEMPTS;
 use crate::tool::{Tool, ToolContext};
 use picogent_store::inbox::InboxItem;
 use picogent_store::{Message, Part, PartKind, Role as StoreRole, Session, TokenUsage, ToolStatus};
-use serde_json::{json, Map, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// What the runner should do after a step.
@@ -60,10 +62,7 @@ impl SessionRuntime {
 
         // The claim is projected from this event in the same transaction, so an
         // execution can never be recorded without one.
-        actor
-            .runtime
-            .bus
-            .publish(kind::SESSION_EXECUTION_STARTED, Some(&session_id), json!({}));
+        actor.runtime.bus.publish(kind::SESSION_EXECUTION_STARTED, Some(&session_id), json!({}));
 
         let mut failure: Option<String> = None;
         let mut interrupted = false;
@@ -274,9 +273,7 @@ impl SessionActor<'_> {
             json!({"info": message}),
         );
         for part in &parts {
-            self.runtime
-                .bus
-                .publish(kind::MESSAGE_PART_UPDATED, Some(&session_id), part);
+            self.runtime.bus.publish(kind::MESSAGE_PART_UPDATED, Some(&session_id), part);
         }
         Ok(())
     }
@@ -345,9 +342,11 @@ impl SessionActor<'_> {
                 "maxAttempts": MAX_ATTEMPTS,
             }),
         );
-        self.runtime
-            .bus
-            .publish(kind::MESSAGE_UPDATED, Some(&session_id), json!({"info": assistant}));
+        self.runtime.bus.publish(
+            kind::MESSAGE_UPDATED,
+            Some(&session_id),
+            json!({"info": assistant}),
+        );
 
         let started = Instant::now();
         let mut collector = StreamCollector::new(
@@ -502,11 +501,7 @@ impl SessionActor<'_> {
             model: self.model.model.clone(),
             system: Vec::new(),
             messages: history::wire_messages(history, TOOL_HISTORY_LIMIT),
-            tools: if force_no_tools {
-                Vec::new()
-            } else {
-                self.runtime.tools.definitions(agent)
-            },
+            tools: if force_no_tools { Vec::new() } else { self.runtime.tools.definitions(agent) },
             tool_choice: if force_no_tools { ToolChoice::None } else { ToolChoice::Auto },
             max_tokens: self.max_output_tokens(),
             temperature: agent.temperature.map(|value| value as f32),
@@ -543,9 +538,14 @@ impl SessionActor<'_> {
 
         let file_attachments = attachment_contents(history);
         if !file_attachments.is_empty() {
-            if let Some(WireContent::Text(text)) = request.messages.first_mut().and_then(|message| {
-                message.content.first_mut().filter(|content| matches!(content, WireContent::Text(_)))
-            }) {
+            if let Some(WireContent::Text(text)) =
+                request.messages.first_mut().and_then(|message| {
+                    message
+                        .content
+                        .first_mut()
+                        .filter(|content| matches!(content, WireContent::Text(_)))
+                })
+            {
                 let mut combined = std::mem::take(text);
                 for attachment in file_attachments {
                     combined.push('\n');
@@ -600,7 +600,9 @@ impl SessionActor<'_> {
                 StreamEvent::StepStart => {}
                 StreamEvent::TextDelta(text) => collector.text_delta(&text),
                 StreamEvent::ReasoningDelta(text) => collector.reasoning_delta(&text),
-                StreamEvent::ToolCallStart { index, id, name } => collector.tool_start(index, id, name),
+                StreamEvent::ToolCallStart { index, id, name } => {
+                    collector.tool_start(index, id, name)
+                }
                 StreamEvent::ToolCallDelta { index, json } => collector.tool_delta(index, &json),
                 StreamEvent::ToolCallEnd { index } => collector.tool_end(index),
                 StreamEvent::StepFinish { usage: stepped, finish: stepped_finish } => {
@@ -719,7 +721,14 @@ async fn run_tool(
     let ordinal = ordinal as u32;
     let Some(tool) = tool else {
         let error = Error::tool(call.name.clone(), format!("unknown tool `{}`", call.name));
-        return collector.finish_tool(&call, ordinal, ToolStatus::Error, None, Some(error.to_string()), Some(json!({"denied": false})));
+        return collector.finish_tool(
+            &call,
+            ordinal,
+            ToolStatus::Error,
+            None,
+            Some(error.to_string()),
+            Some(json!({"denied": false})),
+        );
     };
 
     // Gated only when the tool says so. `question` opts out: asking the user
@@ -727,9 +736,8 @@ async fn run_tool(
     // every question is a prompt people stop reading.
     if tool.requires_permission() {
         let resources = tool.permission_resources(&call.input);
-        if let Err(err) = permissions
-            .check(tool.permission_action(), &resources, &collector.session_id)
-            .await
+        if let Err(err) =
+            permissions.check(tool.permission_action(), &resources, &collector.session_id).await
         {
             let denied = matches!(err, Error::PermissionDenied { .. });
             return collector.finish_tool(
@@ -807,12 +815,8 @@ async fn run_tool(
 
 /// USD cost of one step, from catalog pricing.
 pub fn cost_of(catalog: &crate::catalog::Catalog, model: &ModelRef, usage: TokenUsage) -> f64 {
-    let Some(entry) = catalog.model(&model.provider, &model.model) else {
-        return 0.0
-    };
-    let Some(cost) = entry.cost else {
-        return 0.0
-    };
+    let Some(entry) = catalog.model(&model.provider, &model.model) else { return 0.0 };
+    let Some(cost) = entry.cost else { return 0.0 };
     let million = 1_000_000.0;
     let input = usage.input as f64 * cost.input.unwrap_or(0.0) / million;
     let output = usage.output as f64 * cost.output.unwrap_or(0.0) / million;

@@ -14,10 +14,10 @@ use crate::error::{Error, Result};
 use crate::tool::{Attachment, AttachmentKind, Tool, ToolContext, ToolOutput};
 use futures_util::future::BoxFuture;
 use protocol::{CallResult, Content, ToolSpec};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use transport::Transport;
 
@@ -48,7 +48,13 @@ impl McpClient {
         let client = McpClient { name, transport, next_id: AtomicU64::new(1), call_timeout };
 
         let result = client
-            .request("initialize", Some(protocol::initialize_params(crate::USER_AGENT.trim_start_matches("picogent/"), env!("CARGO_PKG_VERSION"))))
+            .request(
+                "initialize",
+                Some(protocol::initialize_params(
+                    crate::USER_AGENT.trim_start_matches("picogent/"),
+                    env!("CARGO_PKG_VERSION"),
+                )),
+            )
             .await?;
         client.notify("notifications/initialized", None).await;
 
@@ -69,15 +75,18 @@ impl McpClient {
         self.next_id.fetch_add(1, Ordering::SeqCst)
     }
 
-    async fn request(&self, method: &str, params: Option<Value>) -> std::result::Result<Value, String> {
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+    ) -> std::result::Result<Value, String> {
         let id = self.next_id();
         let call = self.transport.request(id, method, params);
         match tokio::time::timeout(self.call_timeout, call).await {
             Ok(result) => result,
-            Err(_) => Err(format!(
-                "`{method}` did not answer within {}s",
-                self.call_timeout.as_secs()
-            )),
+            Err(_) => {
+                Err(format!("`{method}` did not answer within {}s", self.call_timeout.as_secs()))
+            }
         }
     }
 
@@ -96,7 +105,9 @@ impl McpClient {
             .and_then(|tools| {
                 tools
                     .into_iter()
-                    .map(|tool| serde_json::from_value::<ToolSpec>(tool).map_err(|err| err.to_string()))
+                    .map(|tool| {
+                        serde_json::from_value::<ToolSpec>(tool).map_err(|err| err.to_string())
+                    })
                     .collect()
             })
     }
@@ -105,10 +116,13 @@ impl McpClient {
     ///
     /// A server-reported failure is returned as an error, not as text. The
     /// model has to be able to tell "the tool failed" from "the tool said this".
-    pub async fn call_tool(&self, name: &str, arguments: Value) -> std::result::Result<CallResult, String> {
-        let result = self
-            .request("tools/call", Some(json!({"name": name, "arguments": arguments})))
-            .await?;
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> std::result::Result<CallResult, String> {
+        let result =
+            self.request("tools/call", Some(json!({"name": name, "arguments": arguments}))).await?;
         // MCP servers wrap the payload in `content`, but the spec allows a bare
         // result with structuredContent. Accept both rather than failing on a
         // shape a server is allowed to send.
@@ -202,7 +216,9 @@ impl McpRegistry {
                             )
                             .await
                             {
-                                Err(_) => Some("did not complete the handshake in time".to_string()),
+                                Err(_) => {
+                                    Some("did not complete the handshake in time".to_string())
+                                }
                                 Ok(Err(err)) => Some(err),
                                 Ok(Ok(client)) => return Ok((name, Arc::new(client))),
                             }
@@ -225,7 +241,11 @@ impl McpRegistry {
                         }
                     };
                     for spec in specs {
-                        registry.tools.push(Arc::new(McpTool::new(name.clone(), client.clone(), spec)));
+                        registry.tools.push(Arc::new(McpTool::new(
+                            name.clone(),
+                            client.clone(),
+                            spec,
+                        )));
                     }
                     registry.clients.push(client);
                 }
@@ -250,10 +270,7 @@ impl McpRegistry {
 
     /// Names of the servers that connected.
     pub fn server_names(&self) -> Vec<String> {
-        self.clients
-            .iter()
-            .map(|client| client.name.clone())
-            .collect()
+        self.clients.iter().map(|client| client.name.clone()).collect()
     }
 }
 
@@ -316,7 +333,11 @@ impl Tool for McpTool {
         ""
     }
 
-    fn execute<'a>(&'a self, _ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             let result = self
                 .client
@@ -371,7 +392,12 @@ impl Tool for McpTool {
             if result.is_error {
                 return Err(Error::tool(
                     "mcp",
-                    format!("`{}` on server `{}` failed: {}", self.remote_name, self.server, text.trim()),
+                    format!(
+                        "`{}` on server `{}` failed: {}",
+                        self.remote_name,
+                        self.server,
+                        text.trim()
+                    ),
                 ));
             }
 
@@ -411,12 +437,7 @@ mod tests {
         fn new(tools: &[&str]) -> Self {
             FakeTransport {
                 protocol: Mutex::new(protocol::PROTOCOL_VERSION.to_string()),
-                tools: Mutex::new(
-                    tools
-                        .iter()
-                        .map(|name| spec(name))
-                        .collect(),
-                ),
+                tools: Mutex::new(tools.iter().map(|name| spec(name)).collect()),
                 ..Default::default()
             }
         }
@@ -424,8 +445,6 @@ mod tests {
         async fn set_protocol(&self, version: &str) {
             *self.protocol.lock().await = version.to_string();
         }
-
-
     }
 
     fn spec(name: &str) -> ToolSpec {
@@ -437,9 +456,7 @@ mod tests {
     }
 
     async fn connect(transport: Arc<FakeTransport>) -> std::result::Result<Arc<McpClient>, String> {
-        Ok(Arc::new(
-            McpClient::connect("fake", Box::new(transport), Duration::from_secs(5)).await?,
-        ))
+        Ok(Arc::new(McpClient::connect("fake", Box::new(transport), Duration::from_secs(5)).await?))
     }
 
     fn context() -> ToolContext {
@@ -484,7 +501,8 @@ mod tests {
                     }
                     "tools/call" => {
                         let params = params.unwrap_or(json!({}));
-                        let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                        let name =
+                            params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                         let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
                         self.calls.lock().await.push((name.clone(), arguments));
                         if self.fail.load(Ordering::SeqCst) {
@@ -531,10 +549,11 @@ mod tests {
     async fn a_protocol_mismatch_is_refused_at_the_handshake() {
         let transport = FakeTransport::new(&[]);
         transport.set_protocol("1999-01-01").await;
-        let err = match McpClient::connect("fake", Box::new(transport), Duration::from_secs(5)).await {
-            Ok(_) => panic!("a protocol mismatch must be refused"),
-            Err(err) => err,
-        };
+        let err =
+            match McpClient::connect("fake", Box::new(transport), Duration::from_secs(5)).await {
+                Ok(_) => panic!("a protocol mismatch must be refused"),
+                Err(err) => err,
+            };
         assert!(err.contains("1999-01-01"), "unhelpful error: {err}");
         assert!(err.contains(protocol::PROTOCOL_VERSION), "unhelpful error: {err}");
     }
@@ -548,10 +567,8 @@ mod tests {
         let tool = McpTool::new("docs".into(), Arc::clone(&client), spec("search"));
 
         assert_eq!(tool.name(), "mcp__docs__search");
-        let output = tool
-            .execute(&context(), json!({"q": "rust"}))
-            .await
-            .expect("the call should succeed");
+        let output =
+            tool.execute(&context(), json!({"q": "rust"})).await.expect("the call should succeed");
         assert_eq!(output.text, "ran search");
 
         // Read back from the fake's own record of what it was sent, so the
@@ -569,7 +586,8 @@ mod tests {
         let client = connect(Arc::new(transport)).await.unwrap();
         let tool = McpTool::new("docs".into(), Arc::clone(&client), spec("search"));
 
-        let err = tool.execute(&context(), json!({})).await.expect_err("must not look like success");
+        let err =
+            tool.execute(&context(), json!({})).await.expect_err("must not look like success");
         assert!(err.to_string().contains("the server refused"), "{err}");
         assert!(err.to_string().contains("mcp"), "the error must name the tool: {err}");
     }

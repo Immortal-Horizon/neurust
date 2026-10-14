@@ -1,9 +1,9 @@
 //! `write` — create or overwrite a file.
 
-use super::{object_schema, resolve_path, Tool, ToolContext, ToolOutput};
+use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 pub struct WriteTool;
@@ -32,10 +32,18 @@ impl Tool for WriteTool {
     }
 
     fn permission_resources(&self, input: &Value) -> Vec<String> {
-        input.get("path").and_then(Value::as_str).map(|path| vec![path.to_string()]).unwrap_or_default()
+        input
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|path| vec![path.to_string()])
+            .unwrap_or_default()
     }
 
-    fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             let path = super::required_param("write", &input, "path")?;
             let content = super::required_param("write", &input, "content")?;
@@ -49,11 +57,18 @@ impl Tool for WriteTool {
 
             if let Some(parent) = resolved.parent() {
                 std::fs::create_dir_all(parent).map_err(|err| {
-                    Error::tool("write", format!("{}: {err}", super::display_path(&ctx.workspace_root, parent)))
+                    Error::tool(
+                        "write",
+                        format!("{}: {err}", super::display_path(&ctx.workspace_root, parent)),
+                    )
                 })?;
             }
-            std::fs::write(&resolved, content.as_bytes())
-                .map_err(|err| Error::tool("write", format!("{}: {err}", super::display_path(&ctx.workspace_root, &resolved))))?;
+            std::fs::write(&resolved, content.as_bytes()).map_err(|err| {
+                Error::tool(
+                    "write",
+                    format!("{}: {err}", super::display_path(&ctx.workspace_root, &resolved)),
+                )
+            })?;
 
             Ok(ToolOutput {
                 text: format!(

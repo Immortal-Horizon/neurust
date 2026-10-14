@@ -15,7 +15,7 @@ use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
 use picogent_core::tool::{ToolContext, ToolOutput, ToolRegistry};
 use picogent_core::{Catalog, Config};
 use picogent_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 struct Harness {
     manager: SessionManager,
@@ -64,11 +64,8 @@ async fn harness() -> Harness {
     // Creating the session starts its actor, which is what registers the
     // completion notifier. A notifier that was never registered is indistinguishable
     // from one that dropped the notice on the floor.
-    let session = manager
-        .create(CreateOptions::default())
-        .await
-        .expect("a session should be creatable")
-        .id;
+    let session =
+        manager.create(CreateOptions::default()).await.expect("a session should be creatable").id;
     Harness { manager, bus, shell, _dir: dir, cwd, session }
 }
 
@@ -152,11 +149,21 @@ async fn a_background_call_returns_before_the_work_finishes() {
     .await
     .expect("the background call should succeed");
 
-    assert!(output.text.contains("NOT finished"), "the result implies it finished:\n{}", output.text);
+    assert!(
+        output.text.contains("NOT finished"),
+        "the result implies it finished:\n{}",
+        output.text
+    );
     assert!(output.text.contains("background"), "{}", output.text);
     let id = output.metadata["shellId"].as_str().expect("no id in the result").to_string();
-    assert!(output.metadata["running"].as_bool().unwrap_or(false), "the metadata does not say it is running");
-    assert!(harness.shell.get(&id).await.expect("job").running(), "the job finished before the call returned");
+    assert!(
+        output.metadata["running"].as_bool().unwrap_or(false),
+        "the metadata does not say it is running"
+    );
+    assert!(
+        harness.shell.get(&id).await.expect("job").running(),
+        "the job finished before the call returned"
+    );
 }
 
 /// Reading a job's output has to work while it is still running, and has to say
@@ -179,7 +186,11 @@ async fn a_running_job_reads_as_running() {
 
     settle(&harness, &id).await;
     let after = call(&harness, json!({ "id": id, "cursor": 0 })).await.expect("read again");
-    assert!(after.text.contains("later"), "output written after the first read was lost:\n{}", after.text);
+    assert!(
+        after.text.contains("later"),
+        "output written after the first read was lost:\n{}",
+        after.text
+    );
     assert_eq!(after.metadata["running"], json!(false));
 }
 
@@ -188,9 +199,8 @@ async fn a_running_job_reads_as_running() {
 #[tokio::test]
 async fn a_failing_background_job_says_so() {
     let harness = harness().await;
-    let output = call(&harness, json!({ "command": "exit 4", "background": true }))
-        .await
-        .expect("start");
+    let output =
+        call(&harness, json!({ "command": "exit 4", "background": true })).await.expect("start");
     let id = output.metadata["shellId"].as_str().expect("id").to_string();
 
     let job = settle(&harness, &id).await;
@@ -208,15 +218,15 @@ async fn reading_by_cursor_keeps_its_place() {
     } else {
         "echo one && echo two && echo three"
     };
-    let output = call(&harness, json!({ "command": chain, "background": true })).await.expect("start");
+    let output =
+        call(&harness, json!({ "command": chain, "background": true })).await.expect("start");
     let id = output.metadata["shellId"].as_str().expect("id").to_string();
     settle(&harness, &id).await;
 
     let first = call(&harness, json!({ "id": id, "limit": 8 })).await.expect("first");
     let cursor = first.metadata["cursor"].as_u64().expect("cursor");
-    let second = call(&harness, json!({ "id": id, "cursor": cursor, "limit": 4096 }))
-        .await
-        .expect("second");
+    let second =
+        call(&harness, json!({ "id": id, "cursor": cursor, "limit": 4096 })).await.expect("second");
 
     for word in ["one", "two", "three"] {
         assert!(
@@ -258,7 +268,9 @@ async fn neither_a_command_nor_an_id_is_refused() {
 async fn finishing_is_announced_and_lands_in_the_inbox() {
     let harness = harness().await;
 
-    let output = call(&harness, json!({ "command": "echo built", "background": true })).await.expect("start");
+    let output = call(&harness, json!({ "command": "echo built", "background": true }))
+        .await
+        .expect("start");
     let id = output.metadata["shellId"].as_str().expect("id").to_string();
     settle(&harness, &id).await;
 
@@ -276,8 +288,12 @@ async fn finishing_is_announced_and_lands_in_the_inbox() {
 async fn two_finishing_jobs_produce_two_notices() {
     let harness = harness().await;
 
-    let first = call(&harness, json!({ "command": "echo alpha-done", "background": true })).await.expect("a");
-    let second = call(&harness, json!({ "command": "echo bravo-done", "background": true })).await.expect("b");
+    let first = call(&harness, json!({ "command": "echo alpha-done", "background": true }))
+        .await
+        .expect("a");
+    let second = call(&harness, json!({ "command": "echo bravo-done", "background": true }))
+        .await
+        .expect("b");
     settle(&harness, first.metadata["shellId"].as_str().expect("id")).await;
     settle(&harness, second.metadata["shellId"].as_str().expect("id")).await;
 
@@ -311,7 +327,8 @@ async fn interrupting_stops_the_session_s_background_jobs() {
 #[tokio::test]
 async fn one_session_cannot_read_another_sessions_job_list() {
     let harness = harness().await;
-    let mine = call(&harness, json!({ "command": "echo mine", "background": true })).await.expect("start");
+    let mine =
+        call(&harness, json!({ "command": "echo mine", "background": true })).await.expect("start");
     let id = mine.metadata["shellId"].as_str().expect("id").to_string();
     settle(&harness, &id).await;
 

@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use picogent_core::bus::{kind, Bus};
+use picogent_core::bus::{Bus, kind};
 use picogent_core::interaction::{Interaction, Outcome};
 use picogent_core::permission::{Mode, Permissions};
 use picogent_core::provider::registry::Registry;
@@ -17,7 +17,7 @@ use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
 use picogent_core::tool::ToolRegistry;
 use picogent_core::{Catalog, Config};
 use picogent_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 // ---------------------------------------------------------------------------
@@ -35,7 +35,10 @@ fn sse(events: &[(&str, Value)]) -> String {
 /// A plain text answer, for the step that finishes the turn.
 fn says(text: &str) -> String {
     sse(&[
-        ("message_start", json!({"type": "message_start", "message": {"usage": {"input_tokens": 30, "output_tokens": 0}}})),
+        (
+            "message_start",
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 30, "output_tokens": 0}}}),
+        ),
         (
             "content_block_delta",
             json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
@@ -65,7 +68,10 @@ fn asks(question: &str) -> String {
     .to_string();
 
     sse(&[
-        ("message_start", json!({"type": "message_start", "message": {"usage": {"input_tokens": 30, "output_tokens": 0}}})),
+        (
+            "message_start",
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 30, "output_tokens": 0}}}),
+        ),
         (
             "content_block_start",
             json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_q", "name": "question", "input": {}}}),
@@ -123,7 +129,8 @@ impl Mock {
                             .unwrap_or(0);
                         let start = head_end + 4;
                         if buffer.len() >= start + length {
-                            break String::from_utf8_lossy(&buffer[start..start + length]).to_string();
+                            break String::from_utf8_lossy(&buffer[start..start + length])
+                                .to_string();
                         }
                     };
 
@@ -242,12 +249,7 @@ fn text_of(store: &Store, session: &str) -> String {
         .unwrap()
         .into_iter()
         .map(|entry| {
-            entry
-                .parts
-                .iter()
-                .filter_map(|part| part.text.clone())
-                .collect::<Vec<_>>()
-                .join("")
+            entry.parts.iter().filter_map(|part| part.text.clone()).collect::<Vec<_>>().join("")
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -261,7 +263,8 @@ fn text_of(store: &Store, session: &str) -> String {
 /// the model continues on it.
 #[tokio::test]
 async fn a_turn_continues_on_the_answer_to_a_question() {
-    let mock = Mock::start(asks("Which database should this use?"), "using postgres as you said").await;
+    let mock =
+        Mock::start(asks("Which database should this use?"), "using postgres as you said").await;
     let harness = harness(&mock.url);
     let session = harness.manager.create(CreateOptions::default()).await.expect("create").id;
 
@@ -366,11 +369,7 @@ async fn interrupting_a_pending_question_ends_the_turn() {
     assert_eq!(harness.chat.list().await.len(), 1, "nothing is waiting to be answered");
 
     // Stop the turn the way `Esc` does.
-    harness
-        .manager
-        .interrupt(&session)
-        .await
-        .expect("interrupt should be accepted");
+    harness.manager.interrupt(&session).await.expect("interrupt should be accepted");
 
     // The turn must end on its own, unanswered.
     let ended = tokio::time::timeout(Duration::from_secs(20), async {
@@ -385,7 +384,7 @@ async fn interrupting_a_pending_question_ends_the_turn() {
                                 || k == kind::SESSION_EXECUTION_INTERRUPTED
                         ) =>
                 {
-                    return true
+                    return true;
                 }
                 Ok(_) => {}
                 Err(_) => return false,
@@ -398,10 +397,7 @@ async fn interrupting_a_pending_question_ends_the_turn() {
         matches!(ended, Ok(true)),
         "a turn waiting on a question could not be stopped: {ended:?}"
     );
-    assert!(
-        harness.chat.list().await.is_empty(),
-        "the stopped question was left waiting"
-    );
+    assert!(harness.chat.list().await.is_empty(), "the stopped question was left waiting");
 }
 
 /// A question nobody can answer must not hang the turn, and must say so.
@@ -446,10 +442,7 @@ async fn a_headless_run_reports_that_nobody_was_there() {
     })
     .await;
 
-    assert!(
-        matches!(finished, Ok(true)),
-        "a headless run hung on a question nobody could answer"
-    );
+    assert!(matches!(finished, Ok(true)), "a headless run hung on a question nobody could answer");
 
     // And the model is told the question went unanswered, so it does not invent
     // an answer and carry on as though it had been given one.
@@ -475,10 +468,7 @@ async fn a_headless_run_reports_that_nobody_was_there() {
 fn the_tool_is_offered_and_ungated() {
     let registry = ToolRegistry::builtin();
     let tool = registry.get("question").expect("`question` is not in the builtin registry");
-    assert!(
-        !tool.requires_permission(),
-        "`question` is gated by a permission prompt"
-    );
+    assert!(!tool.requires_permission(), "`question` is gated by a permission prompt");
     assert!(!tool.description().is_empty(), "the model has nothing to read");
     let schema = tool.schema();
     assert_eq!(schema["properties"]["questions"]["minItems"], 1);

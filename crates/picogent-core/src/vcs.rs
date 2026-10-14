@@ -34,10 +34,7 @@ impl Change {
     /// The path a human would name.
     pub fn path(&self) -> &str {
         match self {
-            Change::Modified(p)
-            | Change::Added(p)
-            | Change::Deleted(p)
-            | Change::Untracked(p) => p,
+            Change::Modified(p) | Change::Added(p) | Change::Deleted(p) | Change::Untracked(p) => p,
             Change::Renamed { to, .. } => to,
         }
     }
@@ -110,7 +107,9 @@ pub const CHANGE_LIMIT: usize = 40;
 pub fn discover(start: &Path, stop: &Path) -> RepoState {
     match find_root(start, stop) {
         Some(root) => read_at(&root),
-        None => RepoState { is_repo: false, cleanliness: Cleanliness::Unknown, ..Default::default() },
+        None => {
+            RepoState { is_repo: false, cleanliness: Cleanliness::Unknown, ..Default::default() }
+        }
     }
 }
 
@@ -119,7 +118,11 @@ pub fn discover(start: &Path, stop: &Path) -> RepoState {
 /// [`discover`] is the one to call unless the root is already known.
 pub fn read_at(root: &Path) -> RepoState {
     let Some(git_dir) = git_dir(root) else {
-        return RepoState { is_repo: false, cleanliness: Cleanliness::Unknown, ..Default::default() };
+        return RepoState {
+            is_repo: false,
+            cleanliness: Cleanliness::Unknown,
+            ..Default::default()
+        };
     };
     let (branch, detached) = read_head(&git_dir);
     let mut state = RepoState {
@@ -138,16 +141,11 @@ pub fn read_at(root: &Path) -> RepoState {
         }
         Some(lines) => {
             state.changed_total = lines.len();
-            state.changes = lines
-                .into_iter()
-                .take(CHANGE_LIMIT)
-                .map(|line| parse_line(&line))
-                .collect();
+            state.changes =
+                lines.into_iter().take(CHANGE_LIMIT).map(|line| parse_line(&line)).collect();
             state.cleanliness = match state.changed_total {
                 0 => Cleanliness::Clean,
-                _ => Cleanliness::Dirty {
-                    truncated: state.changed_total > CHANGE_LIMIT,
-                },
+                _ => Cleanliness::Dirty { truncated: state.changed_total > CHANGE_LIMIT },
             };
             state
         }
@@ -298,11 +296,7 @@ impl Fingerprint {
         };
         let mtime = |path: PathBuf| std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
         let (branch, _) = read_head(&git_dir);
-        Self {
-            head: mtime(git_dir.join("HEAD")),
-            index: mtime(git_dir.join("index")),
-            branch,
-        }
+        Self { head: mtime(git_dir.join("HEAD")), index: mtime(git_dir.join("index")), branch }
     }
 }
 
@@ -400,14 +394,8 @@ mod tests {
         let dir = temp();
         let root = dir.path().join("wt");
         // Real git writes `gitdir: <path>` with no space after the colon.
-        write(
-            &root.join(".git"),
-            "gitdir: ../.git/worktrees/wt\n",
-        );
-        write(
-            &dir.path().join(".git/worktrees/wt/HEAD"),
-            "ref: refs/heads/feature\n",
-        );
+        write(&root.join(".git"), "gitdir: ../.git/worktrees/wt\n");
+        write(&dir.path().join(".git/worktrees/wt/HEAD"), "ref: refs/heads/feature\n");
 
         let state = read(&root);
         assert!(state.is_repo, "a worktree was reported as not a repository");
@@ -500,7 +488,10 @@ mod tests {
     fn a_rename_is_one_change_not_two() {
         let out = split_porcelain("R  new.rs\0old.rs\0 M other.rs\0");
         assert_eq!(out.len(), 2, "expected the rename and one modification: {out:?}");
-        assert_eq!(parse_line(&out[0]), Change::Renamed { from: "old.rs".into(), to: "new.rs".into() });
+        assert_eq!(
+            parse_line(&out[0]),
+            Change::Renamed { from: "old.rs".into(), to: "new.rs".into() }
+        );
         assert_eq!(parse_line(&out[1]), Change::Modified("other.rs".into()));
     }
 
@@ -512,10 +503,7 @@ mod tests {
             cleanliness: Cleanliness::Clean,
             ..Default::default()
         };
-        assert_eq!(
-            state.summary(5).as_deref(),
-            Some(" on branch `main`, working tree clean")
-        );
+        assert_eq!(state.summary(5).as_deref(), Some(" on branch `main`, working tree clean"));
     }
 
     #[test]
@@ -554,7 +542,8 @@ mod tests {
             changed_total: 1,
             ..Default::default()
         };
-        let whole = RepoState { cleanliness: Cleanliness::Dirty { truncated: false }, ..base.clone() };
+        let whole =
+            RepoState { cleanliness: Cleanliness::Dirty { truncated: false }, ..base.clone() };
         // Exactly, because "1 uncommitted changes" is the kind of thing that
         // ships. Equality rather than `contains` so a stray letter cannot slip past.
         assert_eq!(

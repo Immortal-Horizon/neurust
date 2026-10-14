@@ -2,6 +2,7 @@
 //! server speaks real SSE so the whole stack is exercised: provider streaming,
 //! tool execution, permission gating, persistence and event publication.
 
+use picogent_core::Bus;
 use picogent_core::catalog::Catalog;
 use picogent_core::config::Config;
 use picogent_core::permission::{Mode, Permissions};
@@ -9,8 +10,7 @@ use picogent_core::provider::registry::Registry;
 use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
 use picogent_core::tool::ToolRegistry;
 use picogent_store::inbox::Delivery;
-use picogent_core::Bus;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -66,8 +66,7 @@ impl MockServer {
     /// Holds the response to request `index` until the returned notify fires.
     fn hold(&self, index: usize) -> Arc<tokio::sync::Notify> {
         let release = Arc::new(tokio::sync::Notify::new());
-        *self.gate.lock().unwrap() =
-            Some(RequestGate { index, release: Arc::clone(&release) });
+        *self.gate.lock().unwrap() = Some(RequestGate { index, release: Arc::clone(&release) });
         release
     }
 
@@ -130,14 +129,17 @@ impl MockServer {
                             }
                             buffer.extend_from_slice(&chunk[..read]);
                         }
-                        let body = String::from_utf8_lossy(&buffer[body_start..body_start + length]).to_string();
+                        let body =
+                            String::from_utf8_lossy(&buffer[body_start..body_start + length])
+                                .to_string();
                         let path = head
                             .lines()
                             .next()
                             .and_then(|line| line.split_whitespace().nth(1).map(str::to_string))
                             .unwrap_or_default();
                         if path != "/v1/messages" {
-                            write_stub(&mut stream, &Stub::from((404, "not found".to_string()))).await;
+                            write_stub(&mut stream, &Stub::from((404, "not found".to_string())))
+                                .await;
                             return;
                         }
                         let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
@@ -153,7 +155,9 @@ impl MockServer {
                         let held = {
                             let guard = gate.lock().unwrap();
                             match guard.as_ref() {
-                                Some(gate) if gate.index == index => Some(Arc::clone(&gate.release)),
+                                Some(gate) if gate.index == index => {
+                                    Some(Arc::clone(&gate.release))
+                                }
                                 _ => None,
                             }
                         };
@@ -224,7 +228,10 @@ fn sse(frames: &[(&str, Value)]) -> String {
 
 fn stream_with_tool_call(tool_name: &str, input: &Value) -> String {
     sse(&[
-        ("message_start", json!({"type": "message_start", "message": {"usage": {"input_tokens": 20, "output_tokens": 0}}})),
+        (
+            "message_start",
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 20, "output_tokens": 0}}}),
+        ),
         (
             "content_block_start",
             json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": tool_name}}),
@@ -234,19 +241,28 @@ fn stream_with_tool_call(tool_name: &str, input: &Value) -> String {
             json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
         ),
         ("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
-        ("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 12}})),
+        (
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 12}}),
+        ),
         ("message_stop", json!({"type": "message_stop"})),
     ])
 }
 
 fn stream_with_text(text: &str) -> String {
     sse(&[
-        ("message_start", json!({"type": "message_start", "message": {"usage": {"input_tokens": 30, "output_tokens": 0}}})),
+        (
+            "message_start",
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 30, "output_tokens": 0}}}),
+        ),
         (
             "content_block_delta",
             json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
         ),
-        ("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 8}})),
+        (
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 8}}),
+        ),
         ("message_stop", json!({"type": "message_stop"})),
     ])
 }
@@ -268,13 +284,12 @@ async fn wait_for_event(bus: &Bus, session_id: &str, kind: &str) -> Value {
 fn config_for(url: &str) -> Config {
     let mut config = Config::default();
     config.model = Some("mock/test-model".to_string());
-    config.permissions = picogent_core::config::PermissionSpec(vec![
-        picogent_core::config::PermissionRule {
+    config.permissions =
+        picogent_core::config::PermissionSpec(vec![picogent_core::config::PermissionRule {
             action: "*".to_string(),
             resource: "*".to_string(),
             effect: picogent_core::config::Effect::Allow,
-        },
-    ]);
+        }]);
     config.provider.insert(
         "mock".to_string(),
         picogent_core::config::ProviderConfig {
@@ -290,7 +305,10 @@ fn config_for(url: &str) -> Config {
 ///
 /// The bus must be durable: persistence now happens by projection, so a
 /// non-durable bus would broadcast events and write nothing.
-fn manager(config: Config, workspace: &std::path::Path) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
+fn manager(
+    config: Config,
+    workspace: &std::path::Path,
+) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
     let catalog = Catalog::bundled().clone();
     let registry = Registry::build(&config, &catalog);
     let store = Arc::new(picogent_store::Store::memory().unwrap());
@@ -324,7 +342,9 @@ async fn runs_a_tool_and_reports_the_result() {
         0 => {
             // The first step must offer the built-in tools.
             assert!(request["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "read"));
-            assert!(request["messages"][0]["content"][0]["text"].as_str().unwrap().contains("read it"));
+            assert!(
+                request["messages"][0]["content"][0]["text"].as_str().unwrap().contains("read it")
+            );
             (200, stream_with_tool_call("read", &json!({"path": "target.txt"})))
         }
         _ => {
@@ -342,13 +362,7 @@ async fn runs_a_tool_and_reports_the_result() {
 
     let (manager, bus, _store) = manager(config_for(&server.url), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    manager
-        .prompt(
-            &session.id,
-            PromptInput::new("read it".to_string()),
-        )
-        .await
-        .unwrap();
+    manager.prompt(&session.id, PromptInput::new("read it".to_string())).await.unwrap();
 
     let data = wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
     assert_eq!(data["outcome"], "succeeded");
@@ -391,19 +405,15 @@ async fn denied_permissions_surface_as_tool_errors() {
 
     let mut config = config_for(&server.url);
     // Only reads are permitted.
-    config.permissions = picogent_core::config::PermissionSpec(vec![
-        picogent_core::config::PermissionRule {
+    config.permissions =
+        picogent_core::config::PermissionSpec(vec![picogent_core::config::PermissionRule {
             action: "read".to_string(),
             resource: "*".to_string(),
             effect: picogent_core::config::Effect::Allow,
-        },
-    ]);
+        }]);
     let (manager, bus, _store) = manager(config, dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    manager
-        .prompt(&session.id, PromptInput::new("run it".to_string()))
-        .await
-        .unwrap();
+    manager.prompt(&session.id, PromptInput::new("run it".to_string())).await.unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
 
     let history = manager_history(&manager, &session.id).await;
@@ -429,10 +439,7 @@ async fn unknown_tools_are_reported_to_the_model() {
 
     let (manager, bus, _store) = manager(config_for(&server.url), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    manager
-        .prompt(&session.id, PromptInput::new("go".to_string()))
-        .await
-        .unwrap();
+    manager.prompt(&session.id, PromptInput::new("go".to_string())).await.unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
 
     let history = manager_history(&manager, &session.id).await;
@@ -451,10 +458,7 @@ async fn provider_failures_fail_the_turn() {
     let server = MockServer::start(|_, _| (500, "boom".to_string())).await;
     let (manager, bus, _store) = manager(config_for(&server.url), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    manager
-        .prompt(&session.id, PromptInput::new("go".to_string()))
-        .await
-        .unwrap();
+    manager.prompt(&session.id, PromptInput::new("go".to_string())).await.unwrap();
     let data = wait_for_event(&bus, &session.id, "session.execution.failed").await;
     assert_eq!(data["outcome"], "failed");
     assert!(data["error"].as_str().unwrap().contains("boom"));
@@ -470,10 +474,7 @@ async fn interrupts_stop_the_loop() {
     .await;
     let (manager, bus, _store) = manager(config_for(&server.url), dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    manager
-        .prompt(&session.id, PromptInput::new("loop".to_string()))
-        .await
-        .unwrap();
+    manager.prompt(&session.id, PromptInput::new("loop".to_string())).await.unwrap();
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     manager.interrupt(&session.id).await.unwrap();
@@ -481,7 +482,10 @@ async fn interrupts_stop_the_loop() {
     assert_eq!(data["outcome"], "interrupted");
 }
 
-async fn manager_history(manager: &SessionManager, session_id: &str) -> Vec<picogent_store::MessageWithParts> {
+async fn manager_history(
+    manager: &SessionManager,
+    session_id: &str,
+) -> Vec<picogent_store::MessageWithParts> {
     // The manager owns the store; read through a fresh session fetch.
     let session = manager.get(session_id).await.unwrap();
     assert!(!session.id.is_empty());
@@ -550,10 +554,7 @@ async fn a_turn_is_recorded_in_the_durable_log() {
     let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    manager
-        .prompt(&session.id, PromptInput::new("read it"))
-        .await
-        .unwrap();
+    manager.prompt(&session.id, PromptInput::new("read it")).await.unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
 
     let kinds = logged_kinds(&store, &session.id);
@@ -611,10 +612,7 @@ async fn streaming_deltas_never_reach_the_log() {
     let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    manager
-        .prompt(&session.id, PromptInput::new("hi"))
-        .await
-        .unwrap();
+    manager.prompt(&session.id, PromptInput::new("hi")).await.unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
 
     assert_eq!(
@@ -641,10 +639,7 @@ async fn the_log_survives_reopening_the_database() {
     {
         let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
         let session = manager.create(CreateOptions::default()).await.unwrap();
-        manager
-            .prompt(&session.id, PromptInput::new("hi"))
-            .await
-            .unwrap();
+        manager.prompt(&session.id, PromptInput::new("hi")).await.unwrap();
         wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
         session_id = session.id.clone();
         before = logged_kinds(&store, &session.id);
@@ -672,10 +667,7 @@ async fn replay_resumes_from_a_cursor() {
     let (manager, bus, _store) = durable_manager(config_for(&server.url), &db, dir.path());
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    manager
-        .prompt(&session.id, PromptInput::new("read it"))
-        .await
-        .unwrap();
+    manager.prompt(&session.id, PromptInput::new("read it")).await.unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
 
     let full = manager.replay(&session.id, 0).unwrap();
@@ -709,13 +701,7 @@ async fn the_transcript_rebuilds_from_the_log_alone() {
     let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    manager
-        .prompt(
-            &session.id,
-            PromptInput::new("read it"),
-        )
-        .await
-        .unwrap();
+    manager.prompt(&session.id, PromptInput::new("read it")).await.unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
 
     let before = store.messages_with_parts(&session.id, 100).unwrap();
@@ -734,11 +720,7 @@ async fn the_transcript_rebuilds_from_the_log_alone() {
     assert!(applied > 0, "rebuild applied no events");
 
     let after = store.messages_with_parts(&session.id, 100).unwrap();
-    assert_eq!(
-        before.len(),
-        after.len(),
-        "rebuilt transcript has a different message count"
-    );
+    assert_eq!(before.len(), after.len(), "rebuilt transcript has a different message count");
 
     // Compare the shapes, not the ids' incidental ordering.
     let shape = |history: &[picogent_store::MessageWithParts]| -> Vec<(String, String, Option<String>, Option<String>)> {
@@ -781,10 +763,7 @@ async fn rebuilding_twice_is_idempotent() {
     let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    manager
-        .prompt(&session.id, PromptInput::new("hi"))
-        .await
-        .unwrap();
+    manager.prompt(&session.id, PromptInput::new("hi")).await.unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
 
     manager.rebuild_from_log(&session.id).unwrap();
@@ -961,7 +940,12 @@ async fn a_pending_prompt_can_be_re_routed() {
     server.wait_for_request(0).await;
     manager.queue(&session.id, PromptInput::queued("promote me")).await.unwrap();
 
-    let item = store.inbox_items(&session.id).unwrap().into_iter().find(|item| item.payload.contains("promote me")).unwrap();
+    let item = store
+        .inbox_items(&session.id)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.payload.contains("promote me"))
+        .unwrap();
     assert_eq!(item.delivery, Delivery::Queue);
     assert!(manager.set_inbox_delivery(&session.id, &item.id, Delivery::Steer).unwrap());
 
@@ -980,7 +964,8 @@ async fn resubmitting_a_prompt_id_does_not_duplicate_it() {
     let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    let input = PromptInput { id: Some("ib_once".into()), text: "only once".into(), ..Default::default() };
+    let input =
+        PromptInput { id: Some("ib_once".into()), text: "only once".into(), ..Default::default() };
     assert!(manager.admit(&session.id, &input, Delivery::Steer).unwrap().is_some());
     assert!(
         manager.admit(&session.id, &input, Delivery::Steer).unwrap().is_none(),
@@ -1010,10 +995,9 @@ async fn resubmitting_a_prompt_id_does_not_duplicate_it() {
 #[tokio::test]
 async fn an_unauthorized_provider_is_not_retried() {
     let dir = tempfile::tempdir().unwrap();
-    let server = MockServer::start(|_, _| {
-        (401, r#"{"error":{"message":"invalid api key"}}"#.to_string())
-    })
-    .await;
+    let server =
+        MockServer::start(|_, _| (401, r#"{"error":{"message":"invalid api key"}}"#.to_string()))
+            .await;
     let db = dir.path().join("picogent.db");
     let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
 
@@ -1021,11 +1005,7 @@ async fn an_unauthorized_provider_is_not_retried() {
     manager.prompt(&session.id, PromptInput::new("hello")).await.unwrap();
     let failed = wait_for_event(&bus, &session.id, "session.execution.failed").await;
 
-    assert_eq!(
-        server.request_count(),
-        1,
-        "a 401 must be reported immediately, not retried"
-    );
+    assert_eq!(server.request_count(), 1, "a 401 must be reported immediately, not retried");
     assert_eq!(
         store.count_events_of_kind(&session.id, "session.retry.scheduled").unwrap(),
         0,
@@ -1054,10 +1034,7 @@ async fn a_rate_limited_provider_is_retried() {
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
 
     assert_eq!(server.request_count(), 2, "a 429 must be retried once");
-    assert_eq!(
-        store.count_events_of_kind(&session.id, "session.retry.scheduled").unwrap(),
-        1
-    );
+    assert_eq!(store.count_events_of_kind(&session.id, "session.retry.scheduled").unwrap(), 1);
     let page = store.events_after(&session.id, 0, 1000).unwrap();
     let retry = page
         .events
@@ -1207,11 +1184,8 @@ async fn a_shutdown_preserves_the_execution_claim() {
         "a shutdown must leave the claim for recovery"
     );
     let page = store.events_after(&session.id, 0, 1000).unwrap();
-    let interrupted = page
-        .events
-        .iter()
-        .find(|event| event.kind == "session.execution.interrupted")
-        .unwrap();
+    let interrupted =
+        page.events.iter().find(|event| event.kind == "session.execution.interrupted").unwrap();
     let payload: Value = serde_json::from_str(&interrupted.payload).unwrap();
     assert_eq!(payload["cause"], "shutdown");
 }
@@ -1301,7 +1275,10 @@ async fn an_interrupted_session_is_reopened() {
     );
     assert_eq!(
         store
-            .count_events_of_kind(&session.id, picogent_core::bus::kind::SESSION_EXECUTION_RECOVERED)
+            .count_events_of_kind(
+                &session.id,
+                picogent_core::bus::kind::SESSION_EXECUTION_RECOVERED
+            )
             .unwrap(),
         1
     );
@@ -1357,10 +1334,7 @@ async fn log_sequences_are_dense() {
     let (manager, bus, _store) = durable_manager(config_for(&server.url), &db, dir.path());
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    manager
-        .prompt(&session.id, PromptInput::new("hi"))
-        .await
-        .unwrap();
+    manager.prompt(&session.id, PromptInput::new("hi")).await.unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
 
     let page = manager.replay(&session.id, 0).unwrap();
@@ -1368,8 +1342,5 @@ async fn log_sequences_are_dense() {
     for (index, seq) in seqs.iter().enumerate() {
         assert_eq!(*seq, index as i64 + 1, "sequence gap at position {index}: {seqs:?}");
     }
-    assert_eq!(
-        manager.replay_cursor(&session.id).unwrap(),
-        *seqs.last().unwrap_or(&0)
-    );
+    assert_eq!(manager.replay_cursor(&session.id).unwrap(), *seqs.last().unwrap_or(&0));
 }

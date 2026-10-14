@@ -5,7 +5,7 @@
 //! general-purpose client.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Protocol revision this client speaks. Servers report theirs in
 /// `initialize`; a mismatch is reported rather than silently ignored, because
@@ -159,7 +159,8 @@ mod tests {
 
     #[test]
     fn params_are_omitted_rather_than_null() {
-        let encoded = serde_json::to_string(&Request::new(1, "ping", Some(json!({"a": 1})))).unwrap();
+        let encoded =
+            serde_json::to_string(&Request::new(1, "ping", Some(json!({"a": 1})))).unwrap();
         assert!(encoded.contains(r#""params":{"a":1}"#));
         assert!(!encoded.contains("null"));
     }

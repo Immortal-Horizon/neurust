@@ -26,14 +26,14 @@
 //! would be told the turn stopped while work was still in flight.
 
 use super::{
-    CreateOptions, IdleSignal, SessionActor, SessionRuntime, SessionServices, SessionManager,
+    CreateOptions, IdleSignal, SessionActor, SessionManager, SessionRuntime, SessionServices,
 };
 use crate::error::{Error, Result};
 use picogent_store::{Message, Role, Session, TokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How deep a chain of subagents may go.
 ///
@@ -207,10 +207,7 @@ impl SubagentHost {
         let runtime = SessionRuntime {
             services: Arc::clone(&self.services),
             idle: Arc::new(IdleSignal::default()),
-            skills: super::discover_skills(
-                &self.services.cwd,
-                &self.services.workspace_root,
-            ),
+            skills: super::discover_skills(&self.services.cwd, &self.services.workspace_root),
         };
 
         let mut actor = runtime.actor_with_ancestors(child.clone(), self.ancestors.clone());
@@ -276,11 +273,7 @@ impl SessionManager {
     /// telling apart: creating a session can fail because the parent is gone,
     /// while running one can fail because the model did. A caller that wants the
     /// transcript and nothing else should not have to unwind a turn.
-    pub async fn spawn_session(
-        &self,
-        parent: &str,
-        mut options: CreateOptions,
-    ) -> Result<Session> {
+    pub async fn spawn_session(&self, parent: &str, mut options: CreateOptions) -> Result<Session> {
         options.parent_id.get_or_insert_with(|| parent.to_string());
         self.create(options).await
     }

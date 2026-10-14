@@ -82,8 +82,7 @@ impl InboxItem {
     }
 }
 
-const COLUMNS: &str =
-    "id, type, payload, delivery, enqueued_at, delivered_at, cancelled_at";
+const COLUMNS: &str = "id, type, payload, delivery, enqueued_at, delivered_at, cancelled_at";
 
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxItem> {
     Ok(InboxItem {
@@ -136,9 +135,8 @@ impl Store {
 
     /// Every item for a session, in admission order.
     pub fn inbox_items(&self, session_id: &str) -> Result<Vec<InboxItem>> {
-        let sql = format!(
-            "SELECT {COLUMNS} FROM session_inbox WHERE session_id = ?1 ORDER BY rowid ASC"
-        );
+        let sql =
+            format!("SELECT {COLUMNS} FROM session_inbox WHERE session_id = ?1 ORDER BY rowid ASC");
         let session_id = session_id.to_string();
         self.exec(move |connection| {
             let mut statement = connection.prepare(&sql)?;
@@ -152,10 +150,7 @@ impl Store {
         let id = id.to_string();
         let session_id = session_id.to_string();
         self.exec(move |connection| {
-            connection
-                .query_row(&sql, rusqlite::params![id, session_id], row_to_item)
-                .optional()
-                
+            connection.query_row(&sql, rusqlite::params![id, session_id], row_to_item).optional()
         })
     }
 
@@ -174,10 +169,7 @@ impl Store {
         );
         let session_id = session_id.to_string();
         self.exec(move |connection| {
-            connection
-                .query_row(&sql, rusqlite::params![session_id, mode], row_to_item)
-                .optional()
-                
+            connection.query_row(&sql, rusqlite::params![session_id, mode], row_to_item).optional()
         })
     }
 
@@ -192,13 +184,7 @@ impl Store {
         self.finish_inbox(id, session_id, "cancelled_at", cancelled_at)
     }
 
-    fn finish_inbox(
-        &self,
-        id: &str,
-        session_id: &str,
-        column: &str,
-        at: i64,
-    ) -> Result<bool> {
+    fn finish_inbox(&self, id: &str, session_id: &str, column: &str, at: i64) -> Result<bool> {
         // `column` is a literal from this module, never caller input.
         let sql = format!(
             "UPDATE session_inbox SET {column} = ?1
@@ -206,10 +192,8 @@ impl Store {
         );
         let id = id.to_string();
         let session_id = session_id.to_string();
-        self.exec(move |connection| {
-            connection.execute(&sql, rusqlite::params![at, id, session_id])
-        })
-        .map(|updated| updated > 0)
+        self.exec(move |connection| connection.execute(&sql, rusqlite::params![at, id, session_id]))
+            .map(|updated| updated > 0)
     }
 
     /// Changes a pending item's delivery mode.
@@ -273,9 +257,7 @@ mod tests {
     }
 
     fn admit(store: &Store, session_id: &str, id: &str, delivery: Delivery) {
-        store
-            .admit_inbox(id, session_id, "prompt", "{}", None, delivery, now_ms())
-            .unwrap();
+        store.admit_inbox(id, session_id, "prompt", "{}", None, delivery, now_ms()).unwrap();
     }
 
     /// The documented order: steers first, then queued items, each oldest
@@ -293,9 +275,7 @@ mod tests {
             ("q2", Delivery::Queue),
             ("s2", Delivery::Steer),
         ] {
-            store
-                .admit_inbox(id, &session_id, "prompt", "{}", None, delivery, at)
-                .unwrap();
+            store.admit_inbox(id, &session_id, "prompt", "{}", None, delivery, at).unwrap();
         }
 
         let mut delivered = Vec::new();
@@ -331,12 +311,32 @@ mod tests {
     fn readmitting_the_same_id_is_a_no_op() {
         let store = Store::memory().unwrap();
         let session_id = session(&store);
-        assert!(store
-            .admit_inbox("ib_1", &session_id, "prompt", "{\"text\":\"a\"}", None, Delivery::Steer, now_ms())
-            .unwrap());
-        assert!(!store
-            .admit_inbox("ib_1", &session_id, "prompt", "{\"text\":\"b\"}", None, Delivery::Queue, now_ms())
-            .unwrap());
+        assert!(
+            store
+                .admit_inbox(
+                    "ib_1",
+                    &session_id,
+                    "prompt",
+                    "{\"text\":\"a\"}",
+                    None,
+                    Delivery::Steer,
+                    now_ms()
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .admit_inbox(
+                    "ib_1",
+                    &session_id,
+                    "prompt",
+                    "{\"text\":\"b\"}",
+                    None,
+                    Delivery::Queue,
+                    now_ms()
+                )
+                .unwrap()
+        );
 
         let items = store.inbox_items(&session_id).unwrap();
         assert_eq!(items.len(), 1);
@@ -375,13 +375,8 @@ mod tests {
         admit(&store, &session_id, "s1", Delivery::Queue);
         assert!(store.next_inbox(&session_id, true).unwrap().is_none());
 
-        assert!(store
-            .set_inbox_delivery("s1", &session_id, Delivery::Steer)
-            .unwrap());
-        assert_eq!(
-            store.next_inbox(&session_id, true).unwrap().unwrap().id,
-            "s1"
-        );
+        assert!(store.set_inbox_delivery("s1", &session_id, Delivery::Steer).unwrap());
+        assert_eq!(store.next_inbox(&session_id, true).unwrap().unwrap().id, "s1");
     }
 
     /// A delivered item's mode is settled; changing it would rewrite history.
@@ -392,9 +387,7 @@ mod tests {
         admit(&store, &session_id, "s1", Delivery::Steer);
         store.deliver_inbox("s1", &session_id, 10).unwrap();
 
-        assert!(!store
-            .set_inbox_delivery("s1", &session_id, Delivery::Queue)
-            .unwrap());
+        assert!(!store.set_inbox_delivery("s1", &session_id, Delivery::Queue).unwrap());
         assert_eq!(store.inbox_item("s1", &session_id).unwrap().unwrap().delivery, Delivery::Steer);
     }
 

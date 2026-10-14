@@ -1,9 +1,9 @@
 //! `edit` — exact string replacement inside a file.
 
-use super::{object_schema, resolve_path, Tool, ToolContext, ToolOutput};
+use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub struct EditTool;
 
@@ -39,10 +39,18 @@ impl Tool for EditTool {
     }
 
     fn permission_resources(&self, input: &Value) -> Vec<String> {
-        input.get("path").and_then(Value::as_str).map(|path| vec![path.to_string()]).unwrap_or_default()
+        input
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|path| vec![path.to_string()])
+            .unwrap_or_default()
     }
 
-    fn execute<'a>(&'a self, ctx: &'a ToolContext, input: Value) -> BoxFuture<'a, Result<ToolOutput>> {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             let path = super::required_param("edit", &input, "path")?;
             let old = super::required_param("edit", &input, "oldString")?;
@@ -60,7 +68,9 @@ impl Tool for EditTool {
             if matches.is_empty() {
                 return Err(Error::tool(
                     "edit",
-                    format!("{relative}: `oldString` not found; it must match the file exactly, including indentation"),
+                    format!(
+                        "{relative}: `oldString` not found; it must match the file exactly, including indentation"
+                    ),
                 ));
             }
             if matches.len() > 1 && !replace_all {
@@ -86,7 +96,11 @@ impl Tool for EditTool {
 
             let line = before[..matches[0].start].matches('\n').count() + 1;
             Ok(ToolOutput {
-                text: format!("Edited {relative} ({} replacement{})", matches.len(), if matches.len() == 1 { "" } else { "s" }),
+                text: format!(
+                    "Edited {relative} ({} replacement{})",
+                    matches.len(),
+                    if matches.len() == 1 { "" } else { "s" }
+                ),
                 attachments: Vec::new(),
                 metadata: json!({
                     "path": relative,
@@ -137,7 +151,11 @@ fn line_tolerant(haystack: &str, needle: &str) -> Vec<Match> {
             let start_offset = haystack_lines[start].0;
             let end_index = start + needle_lines.len() - 1;
             let end_offset = haystack_lines[end_index].0 + haystack_lines[end_index].1.len();
-            matches.push(Match { start: start_offset, end: end_offset, _matched: needle.to_string() });
+            matches.push(Match {
+                start: start_offset,
+                end: end_offset,
+                _matched: needle.to_string(),
+            });
         }
     }
     matches
@@ -157,8 +175,8 @@ fn line_offsets(text: &str) -> Vec<(usize, &str)> {
 mod tests {
     use super::*;
     use crate::tool::ToolContext;
-    use std::path::Path;
     use std::fs;
+    use std::path::Path;
 
     fn ctx(cwd: &Path) -> ToolContext {
         ToolContext {
@@ -189,7 +207,10 @@ mod tests {
         let output = edit(dir.path(), "main.rs", "let x = 1;", "let x = 2;").await.unwrap();
         assert!(output.text.contains("Edited"));
         assert!(output.metadata["line"] == 2);
-        assert_eq!(fs::read_to_string(dir.path().join("main.rs")).unwrap(), "fn main() {\n    let x = 2;\n}\n");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("main.rs")).unwrap(),
+            "fn main() {\n    let x = 2;\n}\n"
+        );
     }
 
     #[tokio::test]
@@ -229,7 +250,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.rs"), "fn a() {\n    let x = 1;\n}\n").unwrap();
         let output = edit(dir.path(), "a.rs", "let x = 1;", "let x = 2;").await.unwrap();
-        assert_eq!(fs::read_to_string(dir.path().join("a.rs")).unwrap(), "fn a() {\n    let x = 2;\n}\n");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+            "fn a() {\n    let x = 2;\n}\n"
+        );
         assert_eq!(output.metadata["line"], 2);
     }
 

@@ -157,7 +157,10 @@ pub fn build_headers(
                 out.insert(key.clone(), expanded);
             }
             Err(Some(variable)) => {
-                return Err(Unresolved { what: format!("the `{key}` header"), variable: Some(variable) });
+                return Err(Unresolved {
+                    what: format!("the `{key}` header"),
+                    variable: Some(variable),
+                });
             }
             Err(None) => {
                 out.insert(key.clone(), value.clone());
@@ -168,7 +171,8 @@ pub fn build_headers(
 }
 
 /// How many bytes the UTF-8 character starting with `first` occupies.
-fn utf8_width(first: u8) -> usize {    match first {
+fn utf8_width(first: u8) -> usize {
+    match first {
         0x00..=0x7f => 1,
         0xc0..=0xdf => 2,
         0xe0..=0xef => 3,
@@ -195,7 +199,10 @@ mod tests {
     #[test]
     fn a_braced_variable_is_replaced() {
         let pairs = [("PICO_TEST_KEY", "secret-value")];
-        assert_eq!(expand_in("Bearer ${PICO_TEST_KEY}", &pairs).expect("expand"), "Bearer secret-value");
+        assert_eq!(
+            expand_in("Bearer ${PICO_TEST_KEY}", &pairs).expect("expand"),
+            "Bearer secret-value"
+        );
     }
 
     /// Braces are required. A config file is not a shell, and `a$b` in a header

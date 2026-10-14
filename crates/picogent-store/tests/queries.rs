@@ -1,8 +1,6 @@
 //! Round-trip tests for the store's queries.
 
-use picogent_store::{
-    Message, Part, PartKind, Role, Session, Store, TokenUsage, ToolStatus,
-};
+use picogent_store::{Message, Part, PartKind, Role, Session, Store, TokenUsage, ToolStatus};
 
 fn now() -> i64 {
     picogent_store::store::now_ms()
@@ -115,10 +113,18 @@ fn usage_accumulates_on_sessions() {
     let project = store.ensure_project("/repo").unwrap();
     store.create_session(&session("ses_1", &project)).unwrap();
     store
-        .add_session_usage("ses_1", TokenUsage { input: 10, output: 5, reasoning: 2, cache_read: 4, cache_write: 0 }, 0.01)
+        .add_session_usage(
+            "ses_1",
+            TokenUsage { input: 10, output: 5, reasoning: 2, cache_read: 4, cache_write: 0 },
+            0.01,
+        )
         .unwrap();
     store
-        .add_session_usage("ses_1", TokenUsage { input: 1, output: 1, reasoning: 0, cache_read: 0, cache_write: 0 }, 0.005)
+        .add_session_usage(
+            "ses_1",
+            TokenUsage { input: 1, output: 1, reasoning: 0, cache_read: 0, cache_write: 0 },
+            0.005,
+        )
         .unwrap();
     let loaded = store.session("ses_1").unwrap().unwrap();
     assert_eq!(loaded.tokens.input, 11);
@@ -194,9 +200,7 @@ fn parts_are_upserted_by_id() {
 fn saved_permissions_deduplicate() {
     let store = store();
     let project = store.ensure_project("/repo").unwrap();
-    store
-        .save_permission(&project, "edit", &["*.rs".to_string(), "*.md".to_string()])
-        .unwrap();
+    store.save_permission(&project, "edit", &["*.rs".to_string(), "*.md".to_string()]).unwrap();
     store.save_permission(&project, "edit", &["*.rs".to_string()]).unwrap();
 
     let saved = store.saved_permissions(&project).unwrap();

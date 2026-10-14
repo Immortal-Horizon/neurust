@@ -40,9 +40,40 @@ const SKIPPED: &[&str] = &[
 /// Not every one of these is rendered specially; they are here so that
 /// `</div>` between two paragraphs does not leave them glued together.
 const BLOCKS: &[&str] = &[
-    "address", "article", "aside", "blockquote", "details", "div", "dl", "dd", "dt", "fieldset",
-    "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main",
-    "nav", "p", "section", "summary", "ul", "ol", "li", "table", "thead", "tbody", "tfoot", "tr",
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "details",
+    "div",
+    "dl",
+    "dd",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "main",
+    "nav",
+    "p",
+    "section",
+    "summary",
+    "ul",
+    "ol",
+    "li",
+    "table",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
 ];
 
 /// The document's title, which is worth keeping even though `<head>` is skipped.
@@ -52,11 +83,7 @@ pub fn title_of(html: &str) -> Option<String> {
     let open = html[start..].find('>')? + start + 1;
     let close = html[open..].find("</title")? + open;
     let raw = html[open..close].trim();
-    if raw.is_empty() {
-        None
-    } else {
-        Some(decode(raw))
-    }
+    if raw.is_empty() { None } else { Some(decode(raw)) }
 }
 
 /// Turns a page into markdown.
@@ -520,10 +547,7 @@ fn attr(body: &str, name: &str) -> String {
             || lower.as_bytes()[at - 1] == b'/';
         let after = at + name.len();
         let after_ok = lower[after..].starts_with('=')
-            || lower[after..]
-                .chars()
-                .next()
-                .is_some_and(char::is_whitespace);
+            || lower[after..].chars().next().is_some_and(char::is_whitespace);
         if before_ok && after_ok {
             let mut rest = body[after..].trim_start();
             if let Some(stripped) = rest.strip_prefix('=') {
@@ -688,7 +712,8 @@ mod tests {
     /// advertised three.
     #[test]
     fn text_and_markdown_are_different_formats() {
-        let html = r#"<p>See <a href="https://example.com/x">this page</a>.</p><ul><li>one</li></ul>"#;
+        let html =
+            r#"<p>See <a href="https://example.com/x">this page</a>.</p><ul><li>one</li></ul>"#;
         let markdown = to_markdown(html, None);
         let text = to_text(html);
         assert_ne!(markdown, text, "the two formats are identical");
@@ -774,7 +799,9 @@ mod tests {
     /// they are unreadable.
     #[test]
     fn tables_become_pipe_tables_with_a_header() {
-        let out = md("<table><tr><th>Name</th><th>Type</th></tr><tr><td>id</td><td>string</td></tr></table>");
+        let out = md(
+            "<table><tr><th>Name</th><th>Type</th></tr><tr><td>id</td><td>string</td></tr></table>",
+        );
         assert!(out.contains("| Name | Type |"), "{out}");
         assert!(out.contains("| --- | --- |"), "no header separator:\n{out}");
         assert!(out.contains("| id | string |"), "{out}");
@@ -788,7 +815,8 @@ mod tests {
 
     #[test]
     fn scripts_and_styles_are_not_text() {
-        let out = md("<head><style>x{}</style></head><body><script>evil()</script><p>real</p></body>");
+        let out =
+            md("<head><style>x{}</style></head><body><script>evil()</script><p>real</p></body>");
         assert!(!out.contains("evil()"), "{out}");
         assert!(out.contains("real"), "{out}");
     }
@@ -799,13 +827,15 @@ mod tests {
     /// thing the tool cannot give back.
     #[test]
     fn relative_links_resolve_against_the_page() {
-        let out = to_markdown(r#"<a href="/docs/guide">guide</a>"#, Some("https://example.com/a/b"));
+        let out =
+            to_markdown(r#"<a href="/docs/guide">guide</a>"#, Some("https://example.com/a/b"));
         assert!(out.contains("https://example.com/docs/guide"), "{out}");
     }
 
     #[test]
     fn absolute_links_are_left_alone() {
-        let out = to_markdown(r#"<a href="https://other.org/x">x</a>"#, Some("https://example.com/"));
+        let out =
+            to_markdown(r#"<a href="https://other.org/x">x</a>"#, Some("https://example.com/"));
         assert!(out.contains("https://other.org/x"), "{out}");
     }
 
@@ -869,7 +899,10 @@ mod tests {
 
     #[test]
     fn the_title_is_kept_even_though_head_is_skipped() {
-        assert_eq!(title_of("<html><head><title> Docs </title></head></html>").as_deref(), Some("Docs"));
+        assert_eq!(
+            title_of("<html><head><title> Docs </title></head></html>").as_deref(),
+            Some("Docs")
+        );
         assert_eq!(title_of("<p>none</p>"), None);
         assert_eq!(title_of("<title></title>"), None);
     }

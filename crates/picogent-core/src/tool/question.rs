@@ -21,7 +21,7 @@
 //! of silently proceeding as though it had been told something.
 
 use futures_util::future::BoxFuture;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::{Tool, ToolContext, ToolOutput};
 use crate::error::Result;
@@ -134,19 +134,18 @@ fn say(text: String) -> Result<ToolOutput> {
 }
 
 async fn run(ctx: &ToolContext, input: Value) -> Result<ToolOutput> {
-    let questions = parse(input).map_err(|message| crate::error::Error::tool("question", message))?;
+    let questions =
+        parse(input).map_err(|message| crate::error::Error::tool("question", message))?;
 
     // Reported, never silently skipped. A model told "no questions here" can
     // say what it needed; a model told nothing at all invents an answer.
     let Some(interaction) = ctx.interaction.clone() else {
-        return say(
-            Outcome::Unanswered {
-                reason: "this run has nobody to ask — it is not attached to an \
+        return say(Outcome::Unanswered {
+            reason: "this run has nobody to ask — it is not attached to an \
                          interactive front end"
-                    .to_string(),
-            }
-            .to_model_content(),
-        );
+                .to_string(),
+        }
+        .to_model_content());
     };
 
     let asked = Asked {
@@ -166,10 +165,8 @@ async fn run(ctx: &ToolContext, input: Value) -> Result<ToolOutput> {
 /// Validation here rather than at the point of use because a malformed question
 /// reaches the user as an empty prompt with no way to tell what was meant.
 fn parse(input: Value) -> std::result::Result<Vec<Prompt>, String> {
-    let raw = input
-        .get("questions")
-        .and_then(Value::as_array)
-        .ok_or("`questions` must be an array")?;
+    let raw =
+        input.get("questions").and_then(Value::as_array).ok_or("`questions` must be an array")?;
     if raw.is_empty() {
         return Err("`questions` must not be empty: asking nothing wastes a turn".to_string());
     }
@@ -191,10 +188,9 @@ fn parse_one(value: &Value) -> std::result::Result<Prompt, String> {
         .ok_or("every question needs a non-empty `question`")?
         .to_string();
     let options = match value.get("options") {
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(parse_choice)
-            .collect::<std::result::Result<Vec<_>, String>>()?,
+        Some(Value::Array(items)) => {
+            items.iter().map(parse_choice).collect::<std::result::Result<Vec<_>, String>>()?
+        }
         Some(Value::Null) | None => Vec::new(),
         Some(_) => return Err("`options` must be an array".to_string()),
     };
@@ -301,10 +297,12 @@ mod tests {
     /// Blank options are dropped rather than rendered as empty rows.
     #[test]
     fn blank_options_are_refused() {
-        assert!(parsed(json!({
-            "questions": [{ "question": "q", "options": [{ "label": "  " }] }]
-        }))
-        .is_err());
+        assert!(
+            parsed(json!({
+                "questions": [{ "question": "q", "options": [{ "label": "  " }] }]
+            }))
+            .is_err()
+        );
     }
 
     /// Five is the cap because a wall of prompts is how you lose the user.
@@ -316,7 +314,10 @@ mod tests {
         assert!(err.contains("too many"), "{err}");
 
         let at_cap: Vec<_> = (0..MAX_QUESTIONS).map(|_| one.clone()).collect();
-        assert_eq!(parsed(json!({ "questions": at_cap })).expect("at the cap is fine").len(), MAX_QUESTIONS);
+        assert_eq!(
+            parsed(json!({ "questions": at_cap })).expect("at the cap is fine").len(),
+            MAX_QUESTIONS
+        );
     }
 
     /// The description is the only thing the model has to go on, so the two
@@ -325,7 +326,10 @@ mod tests {
     fn the_description_says_the_two_things_the_model_needs() {
         let text = QuestionTool.description();
         assert!(text.contains("own answer"), "the model is not told options are optional:\n{text}");
-        assert!(text.contains("(Recommended)"), "the recommendation convention is undocumented:\n{text}");
+        assert!(
+            text.contains("(Recommended)"),
+            "the recommendation convention is undocumented:\n{text}"
+        );
         assert!(
             text.contains("Do not use it for anything you can determine"),
             "nothing tells the model when *not* to ask:\n{text}"
@@ -334,14 +338,14 @@ mod tests {
 
     /// Asking is not gated by a permission, and no other tool opts out — so a
     /// regression here would put a prompt in front of every question.
-#[test]
-fn asking_is_not_gated_by_a_permission() {
-    assert!(!QuestionTool.requires_permission());
-    assert!(
-        QuestionTool.permission_action() == QuestionTool.name(),
-        "the action should still be nameable, just not checked"
-    );
-}
+    #[test]
+    fn asking_is_not_gated_by_a_permission() {
+        assert!(!QuestionTool.requires_permission());
+        assert!(
+            QuestionTool.permission_action() == QuestionTool.name(),
+            "the action should still be nameable, just not checked"
+        );
+    }
 
     /// Nothing is persisted, because a question's answer changes every time.
     #[test]

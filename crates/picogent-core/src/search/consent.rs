@@ -104,7 +104,11 @@ impl ConsentGate {
         if let Some(decided) = session.get(provider) {
             return *decided;
         }
-        match self.store.as_ref().and_then(|store| store.kv_get(&Self::key(provider)).ok().flatten()) {
+        match self
+            .store
+            .as_ref()
+            .and_then(|store| store.kv_get(&Self::key(provider)).ok().flatten())
+        {
             Some(value) if value.as_bool() == Some(true) => Consent::Granted,
             Some(value) if value.as_bool() == Some(false) => Consent::Denied,
             _ => Consent::Unknown,
@@ -190,11 +194,7 @@ mod tests {
         let gate = gate(None, false);
         gate.record("tavily", Answer::once(true)).expect("record");
         assert_eq!(gate.state("tavily"), Consent::Granted);
-        assert_eq!(
-            gate.state("exa"),
-            Consent::Unknown,
-            "granting one provider granted another"
-        );
+        assert_eq!(gate.state("exa"), Consent::Unknown, "granting one provider granted another");
     }
 
     /// Config is the "I have already decided" path.
@@ -209,14 +209,18 @@ mod tests {
     #[test]
     fn always_survives_a_new_process() {
         let store = Arc::new(Store::memory().expect("store"));
-        gate(Some(Arc::clone(&store)), false).record(provider(), Answer::always(true)).expect("record");
+        gate(Some(Arc::clone(&store)), false)
+            .record(provider(), Answer::always(true))
+            .expect("record");
         assert_eq!(gate(Some(store), false).state(provider()), Consent::Granted);
     }
 
     #[test]
     fn a_refusal_can_also_be_made_durable() {
         let store = Arc::new(Store::memory().expect("store"));
-        gate(Some(Arc::clone(&store)), false).record(provider(), Answer::always(false)).expect("record");
+        gate(Some(Arc::clone(&store)), false)
+            .record(provider(), Answer::always(false))
+            .expect("record");
         assert_eq!(gate(Some(store), false).state(provider()), Consent::Denied);
     }
 
@@ -227,10 +231,6 @@ mod tests {
         let gate = gate(None, false);
         gate.mark_asked_now(provider());
         assert!(gate.has_asked(provider()));
-        assert_eq!(
-            gate.state(provider()),
-            Consent::Unknown,
-            "being asked recorded as an answer"
-        );
+        assert_eq!(gate.state(provider()), Consent::Unknown, "being asked recorded as an answer");
     }
 }

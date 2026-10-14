@@ -11,7 +11,7 @@
 //! mode this tool exists to avoid.
 
 use picogent_core::config::SandboxConfig;
-use picogent_core::tool::{sandbox::Limits, sandbox::SandboxTool, Tool, ToolContext};
+use picogent_core::tool::{Tool, ToolContext, sandbox::Limits, sandbox::SandboxTool};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -39,9 +39,8 @@ fn tool() -> SandboxTool {
 /// The container runtime on this machine, if any.
 fn runtime_on_path() -> Option<&'static str> {
     ["docker", "podman"].into_iter().find(|name| {
-        std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|dir| dir.join(name).is_file())
-        })
+        std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
     })
 }
 
@@ -97,10 +96,13 @@ async fn a_real_sandbox_run_is_contained() {
             );
 
             // No network unless asked for.
-            let net = match run(dir.path(), "wget -q -T 5 -O- http://example.com || echo no-network").await {
-                Ok(text) => text,
-                Err(err) => err,
-            };
+            let net =
+                match run(dir.path(), "wget -q -T 5 -O- http://example.com || echo no-network")
+                    .await
+                {
+                    Ok(text) => text,
+                    Err(err) => err,
+                };
             assert!(
                 net.contains("no-network") || net.contains("exit code"),
                 "sandboxed code reached the network: {net}"
@@ -114,12 +116,8 @@ async fn a_real_sandbox_run_is_contained() {
 #[tokio::test]
 async fn the_network_flag_is_the_only_way_to_get_network() {
     let dir = tempfile::tempdir().unwrap();
-    let without = tool()
-        .execute(
-            &context(dir.path()),
-            json!({"code": "echo hi", "timeout": 45_000}),
-        )
-        .await;
+    let without =
+        tool().execute(&context(dir.path()), json!({"code": "echo hi", "timeout": 45_000})).await;
     let with = tool()
         .execute(
             &context(dir.path()),
@@ -243,7 +241,8 @@ fn the_workspace_path_is_the_one_mounted() {
     let tool = SandboxTool::default();
     let argv = vec!["/bin/sh".into(), "-c".into(), "pwd".into()];
     let workspace: PathBuf = PathBuf::from("/workspace/project");
-    let args = tool.build_run("docker", "img", &workspace.to_string_lossy(), &argv, &Limits::default());
+    let args =
+        tool.build_run("docker", "img", &workspace.to_string_lossy(), &argv, &Limits::default());
     assert!(args.contains(&format!("{}:/workspace:ro", workspace.to_string_lossy())));
     assert!(args.contains(&"-w".to_string()));
     assert!(args.contains(&"/workspace".to_string()));
@@ -255,10 +254,7 @@ fn the_workspace_path_is_the_one_mounted() {
 async fn a_typo_in_a_flag_does_not_silently_change_containment() {
     let dir = tempfile::tempdir().unwrap();
     let output = tool()
-        .execute(
-            &context(dir.path()),
-            json!({"code": "echo hi", "networkAccess": true}),
-        )
+        .execute(&context(dir.path()), json!({"code": "echo hi", "networkAccess": true}))
         .await;
     if let Ok(output) = output {
         assert_eq!(

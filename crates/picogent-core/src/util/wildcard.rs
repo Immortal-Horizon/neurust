@@ -82,7 +82,6 @@ mod tests {
         assert!(!m(".env.example", "*.env"));
     }
 
-
     #[test]
     fn recursive_patterns_cross_segments() {
         assert!(m("apps/web/index.tsx", "**/*.tsx"));

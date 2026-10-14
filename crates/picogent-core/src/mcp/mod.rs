@@ -356,6 +356,26 @@ impl Tool for McpTool {
         ""
     }
 
+    /// No workspace boundary, stated rather than inherited.
+    ///
+    /// The default already returns `None`, so this override changes no
+    /// behaviour — it exists so the one tool in the tree that *knowingly* sits
+    /// outside the boundary says so at the definition, instead of a reader
+    /// having to infer silence from an absent method.
+    ///
+    /// An MCP server's arguments are whatever the server declared, and no
+    /// general way exists to tell which of them are paths. Guessing would either
+    /// miss the ones that are paths or refuse calls that never touch the disk.
+    ///
+    /// What does hold is the permission gate: `permission_action` is the
+    /// server's tool name and `permission_resources` defaults to `["*"]`, so an
+    /// MCP call is `ask` unless the user has written a rule for it by name. The
+    /// boundary is not enforced for a server the user configured themselves and
+    /// already agreed to run; forgetting to ask is the failure this does guard.
+    fn boundary_path(&self, _ctx: &ToolContext, _input: &Value) -> Option<std::path::PathBuf> {
+        None
+    }
+
     fn execute<'a>(
         &'a self,
         _ctx: &'a ToolContext,

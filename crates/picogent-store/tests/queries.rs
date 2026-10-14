@@ -107,25 +107,44 @@ fn sessions_carry_child_sessions_separately() {
     assert_eq!(list[0].id, "ses_1");
 }
 
+/// Usage accumulates onto the session through the projector.
+///
+/// Driven by a real `session.step.ended` event rather than a store method,
+/// because `add_session_usage` was a **second** writer to the very counters
+/// that `update_session` was fixed to stop touching. It had no production
+/// callers, so "exactly one writer" held only because the second one was
+/// unreachable — which is how the original defect came back twice. The method is
+/// gone; the invariant is now structural rather than a fact about reachability.
 #[test]
 fn usage_accumulates_on_sessions() {
     let store = store();
     let project = store.ensure_project("/repo").unwrap();
     store.create_session(&session("ses_1", &project)).unwrap();
-    store
-        .add_session_usage(
-            "ses_1",
-            TokenUsage { input: 10, output: 5, reasoning: 2, cache_read: 4, cache_write: 0 },
-            0.01,
-        )
-        .unwrap();
-    store
-        .add_session_usage(
-            "ses_1",
-            TokenUsage { input: 1, output: 1, reasoning: 0, cache_read: 0, cache_write: 0 },
-            0.005,
-        )
-        .unwrap();
+
+    for (input, output, reasoning, cache_read, cost) in [(10, 5, 2, 4, 0.01), (1, 1, 0, 0, 0.005)] {
+        let payload = serde_json::json!({
+            "sessionID": "ses_1",
+            "assistantMessageID": "msg_1",
+            "finish": "stop",
+            "cost": cost,
+            "tokens": {
+                "input": input,
+                "output": output,
+                "reasoning": reasoning,
+                "cacheRead": cache_read,
+                "cacheWrite": 0,
+            },
+        });
+        store
+            .append_event_and_project(
+                "ses_1",
+                "session.step.ended",
+                &payload.to_string(),
+                picogent_store::project::project,
+            )
+            .unwrap();
+    }
+
     let loaded = store.session("ses_1").unwrap().unwrap();
     assert_eq!(loaded.tokens.input, 11);
     assert_eq!(loaded.tokens.output, 6);

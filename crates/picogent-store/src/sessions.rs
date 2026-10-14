@@ -227,28 +227,6 @@ impl Store {
             Ok(())
         })
     }
-
-    pub fn add_session_usage(&self, session_id: &str, usage: TokenUsage, cost: f64) -> Result<()> {
-        let session_id = session_id.to_string();
-        self.exec(move |connection| {
-            connection.execute(
-                "UPDATE session SET tokens_input = tokens_input + ?2, tokens_output = tokens_output + ?3,
-                    tokens_reasoning = tokens_reasoning + ?4, tokens_cache_read = tokens_cache_read + ?5,
-                    cost = cost + ?6, updated_at = ?7
-                 WHERE id = ?1",
-                rusqlite::params![
-                    session_id,
-                    usage.input,
-                    usage.output,
-                    usage.reasoning,
-                    usage.cache_read,
-                    cost,
-                    now_ms(),
-                ],
-            )?;
-            Ok(())
-        })
-    }
 }
 
 /// Deterministic-enough unique suffix for synthetic ids.
@@ -295,13 +273,46 @@ mod usage_tests {
     /// Its own doc comment said the counters were "deliberately absent" and
     /// warned that "a rename carrying a stale copy of the counters would
     /// overwrite the running totals". The SQL did the opposite of the comment.
+    /// Seeds usage through the event log, which is the only path that writes
+    /// the counters now that `add_session_usage` is gone.
+    fn record_usage(
+        store: &Store,
+        input: u64,
+        output: u64,
+        reasoning: u64,
+        cache_read: u64,
+        cost: f64,
+    ) {
+        let payload = serde_json::json!({
+            "sessionID": "ses_1",
+            "assistantMessageID": "msg_1",
+            "finish": "stop",
+            "cost": cost,
+            "tokens": {
+                "input": input,
+                "output": output,
+                "reasoning": reasoning,
+                "cacheRead": cache_read,
+                "cacheWrite": 0,
+            },
+        });
+        store
+            .append_event_and_project(
+                "ses_1",
+                "session.step.ended",
+                &payload.to_string(),
+                crate::project::project,
+            )
+            .unwrap();
+    }
+
     #[test]
     fn a_rename_does_not_overwrite_running_usage_totals() {
         let store = Store::memory().unwrap();
         seeded_session(&store);
+        record_usage(&store, 100, 200, 50, 25, 1.5);
         let usage =
             TokenUsage { input: 100, output: 200, reasoning: 50, cache_read: 25, cache_write: 0 };
-        store.add_session_usage("ses_1", usage, 1.5).unwrap();
 
         // A caller holding a stale copy, as a session loaded before any step
         // would have.
@@ -322,10 +333,8 @@ mod usage_tests {
     fn usage_still_accumulates_across_many_steps() {
         let store = Store::memory().unwrap();
         seeded_session(&store);
-        let usage =
-            TokenUsage { input: 10, output: 20, reasoning: 5, cache_read: 1, cache_write: 0 };
         for _ in 0..5 {
-            store.add_session_usage("ses_1", usage, 0.25).unwrap();
+            record_usage(&store, 10, 20, 5, 1, 0.25);
         }
         let session = store.session("ses_1").unwrap().unwrap();
         assert_eq!(session.tokens.input, 50);

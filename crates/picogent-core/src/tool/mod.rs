@@ -128,6 +128,12 @@ pub trait Tool: Send + Sync + std::any::Any {
     /// Declared here rather than checked inside the tool so the boundary cannot
     /// be forgotten: `resolve` is a trait method every path tool gets for free,
     /// and the runner applies the check to whatever comes back.
+    ///
+    /// Returning `None` means **no boundary is enforced for this tool**, so it
+    /// is not the neutral answer — it is a decision. A tool that takes a path
+    /// must override this, and a tool that knowingly does not (MCP, whose
+    /// arguments are whatever the server declared) must say so in the override,
+    /// so that "forgot" and "decided" do not look the same.
     fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<PathBuf> {
         let _ = (ctx, input);
         None

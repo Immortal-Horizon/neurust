@@ -72,10 +72,10 @@ impl Request {
         if let Some(top_p) = request.top_p {
             body.insert("top_p".into(), json!(top_p));
         }
-        if let Some(reasoning) = &request.reasoning {
-            if let Some(effort) = reasoning_effort(reasoning) {
-                body.insert("reasoning".into(), json!({"effort": effort, "summary": "auto"}));
-            }
+        if let Some(reasoning) = &request.reasoning
+            && let Some(effort) = reasoning_effort(reasoning)
+        {
+            body.insert("reasoning".into(), json!({"effort": effort, "summary": "auto"}));
         }
         for (key, value) in &request.extra_body {
             body.insert(key.clone(), value.clone());
@@ -110,7 +110,9 @@ fn input_items(message: &WireMessage) -> Vec<(&'static str, Vec<(String, Value)>
     for content in &message.content {
         match content {
             WireContent::Text(text) => items.push((
-                if message.role == Role::Assistant { "message" } else { "message" },
+                // The role decides the *content* type below, not the item type; this used
+                // to be a two-armed `if` whose arms were the same string.
+                "message",
                 vec![
                     ("role".to_string(), json!(if message.role == Role::User { "user" } else { "assistant" })),
                     (
@@ -216,10 +218,10 @@ impl<S> Translator<S> {
         if let Some(index) = self.by_call_id.get(call_id) {
             return *index;
         }
-        if let Some(output_index) = output_index {
-            if let Some(index) = self.by_output_index.get(&output_index) {
-                return *index;
-            }
+        if let Some(output_index) = output_index
+            && let Some(index) = self.by_output_index.get(&output_index)
+        {
+            return *index;
         }
         let index = self.next_index;
         self.next_index += 1;
@@ -453,8 +455,7 @@ mod tests {
                 _ => None,
             })
             .collect::<std::collections::HashMap<_, _>>()
-            .into_iter()
-            .map(|(_, name)| name)
+            .into_values()
             .collect();
         assert_eq!(names.len(), 2);
         assert!(names.contains(&&"read".to_string()));

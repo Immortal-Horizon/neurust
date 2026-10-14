@@ -184,6 +184,24 @@ impl Store {
         self.finish_inbox(id, session_id, "cancelled_at", cancelled_at)
     }
 
+    /// Takes back a delivery that did not happen.
+    ///
+    /// The claim is what makes a delivery real, so an item that was claimed and
+    /// then never applied — the apply failed, or the turn ended first — would
+    /// otherwise be invisible to `next_inbox` and `pending_inbox_count`
+    /// forever, with nothing to show for it. The user's prompt simply disappears.
+    ///
+    /// Only a delivered, unapplied row can be released: anything else is left
+    /// alone, so this cannot resurrect a prompt that really was sent.
+    pub fn release_inbox(&self, id: &str, session_id: &str) -> Result<bool> {
+        let sql = "UPDATE session_inbox SET delivered_at = NULL
+                   WHERE id = ?1 AND session_id = ?2 AND delivered_at IS NOT NULL AND cancelled_at IS NULL";
+        let id = id.to_string();
+        let session_id = session_id.to_string();
+        self.exec(move |connection| connection.execute(sql, rusqlite::params![id, session_id]))
+            .map(|updated| updated > 0)
+    }
+
     fn finish_inbox(&self, id: &str, session_id: &str, column: &str, at: i64) -> Result<bool> {
         // `column` is a literal from this module, never caller input.
         let sql = format!(
@@ -396,5 +414,52 @@ mod tests {
     fn an_unknown_stored_mode_still_delivers() {
         assert_eq!(Delivery::parse("nonsense"), Delivery::Steer);
         assert_eq!(Delivery::parse("queue"), Delivery::Queue);
+    }
+
+    /// A claim written but never acted on must not strand the prompt.
+    ///
+    /// The claim is what makes a delivery real, so it is written before the
+    /// item is applied. If the apply then fails — or the turn ends first — the
+    /// item is stamped delivered, `next_inbox` skips it, the pending count does
+    /// not include it, and the user's prompt is gone with nothing to show for
+    /// it. Releasing puts it back.
+    #[test]
+    fn a_claimed_but_unapplied_item_is_delivered_again_after_release() {
+        let store = Store::memory().unwrap();
+        let session_id = session(&store);
+        admit(&store, &session_id, "q1", Delivery::Queue);
+
+        store.deliver_inbox("q1", &session_id, 10).unwrap();
+        assert!(store.next_inbox(&session_id, false).unwrap().is_none(), "a claim hides the item");
+        assert_eq!(store.pending_inbox_count(&session_id).unwrap(), 0);
+
+        assert!(store.release_inbox("q1", &session_id).unwrap());
+        let recovered = store.next_inbox(&session_id, false).unwrap().expect("the item is back");
+        assert_eq!(recovered.id, "q1");
+        assert_eq!(store.pending_inbox_count(&session_id).unwrap(), 1);
+    }
+
+    /// Releasing must not resurrect a prompt that really was sent, or one the
+    /// user cancelled. Both are terminal.
+    #[test]
+    fn release_refuses_an_item_that_was_actually_delivered_or_cancelled() {
+        let store = Store::memory().unwrap();
+        let session_id = session(&store);
+        admit(&store, &session_id, "sent", Delivery::Queue);
+        admit(&store, &session_id, "cancelled", Delivery::Queue);
+
+        store.deliver_inbox("sent", &session_id, 10).unwrap();
+        store.cancel_inbox("cancelled", &session_id, 11).unwrap();
+
+        // `sent` is indistinguishable from an unapplied claim by timestamp, so
+        // what protects it is that it was already applied — the runner only
+        // releases what it did not apply. A double release must be a no-op, and
+        // a cancelled item must never come back either way.
+        assert!(!store.release_inbox("cancelled", &session_id).unwrap());
+        assert!(!store.release_inbox("cancelled", &session_id).unwrap(), "cancelled came back");
+        assert!(store.next_inbox(&session_id, false).unwrap().is_none());
+
+        // Releasing an item that was never claimed changes nothing.
+        assert!(!store.release_inbox("never-existed", &session_id).unwrap());
     }
 }

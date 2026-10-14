@@ -15,6 +15,8 @@ use std::sync::Arc;
 pub const COMPACTION_THRESHOLD: f64 = 0.82;
 const COMPACTION_KEEP_RATIO: f64 = 0.28;
 const SUMMARY_MIN_OUTPUT: usize = 200;
+/// Room left for the response, subtracted from the ceiling.
+const OUTPUT_ALLOWANCE: u64 = 16_384;
 
 const SUMMARY_PROMPT: &str = r#"Summarize the conversation so far so it can replace the earlier messages.
 
@@ -38,9 +40,42 @@ pub fn should_compact(history: &[picogent_store::MessageWithParts], context_limi
         return false;
     }
     let estimated = history::estimate_tokens(history);
-    let output_allowance = 16_384u64;
-    let ceiling = (context_limit as f64 * COMPACTION_THRESHOLD) as u64 - output_allowance;
+    // `saturating_sub`, not `-`: the bundled catalog contains models whose
+    // context is smaller than the output allowance alone, and the arithmetic
+    // underflowed — a panic in debug, and in release a ceiling near 1.8e19, so
+    // `should_compact` never fired and the history grew without bound.
+    let ceiling =
+        ((context_limit as f64 * COMPACTION_THRESHOLD) as u64).saturating_sub(OUTPUT_ALLOWANCE);
     estimated > ceiling
+}
+
+/// The slice of history a request should actually carry.
+///
+/// Everything before the most recent compaction marker is represented by that
+/// marker's summary, so sending it again spends context on something the model
+/// has already been told. The stored transcript is untouched — the user can
+/// still scroll back through everything — but the *request* is bounded.
+///
+/// This is what makes compaction do its job. The summary used to be appended
+/// at the end as an additional message, which added to the request rather than
+/// replacing anything: the step that triggered the compaction hit the same
+/// context limit on the next turn.
+pub fn window(history: &[picogent_store::MessageWithParts]) -> &[picogent_store::MessageWithParts] {
+    let Some(start) = history.iter().rposition(is_marker) else {
+        return history;
+    };
+    &history[start..]
+}
+
+/// True when this message is a compaction marker.
+fn is_marker(entry: &picogent_store::MessageWithParts) -> bool {
+    entry.parts.iter().any(|part| {
+        part.tool_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("compaction"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    })
 }
 
 impl SessionActor<'_> {
@@ -51,15 +86,14 @@ impl SessionActor<'_> {
         // Freezing it now and opening a new epoch keeps "the rules in effect"
         // from meaning two different things across the boundary.
         let frozen = crate::instructions::render(&crate::instructions::discover(&self.runtime.cwd));
-        if !frozen.trim().is_empty() {
-            if let Err(err) =
+        if !frozen.trim().is_empty()
+            && let Err(err) =
                 crate::instructions::advance_epoch(&self.session.id, &self.runtime.store, frozen)
-            {
-                // A record that could not be written must not stop the
-                // compaction: the summary is the work that matters, and the
-                // epoch is bookkeeping about it.
-                tracing::warn!("could not advance the instruction epoch: {err}");
-            }
+        {
+            // A record that could not be written must not stop the
+            // compaction: the summary is the work that matters, and the
+            // epoch is bookkeeping about it.
+            tracing::warn!("could not advance the instruction epoch: {err}");
         }
 
         // Phase 2 full: native plugin compaction hook applied with SessionCompaction editor analog.
@@ -115,13 +149,22 @@ impl SessionActor<'_> {
         };
 
         let summary = summarize(self.runtime, &self.model, request).await?;
+        // Backdated to just before the oldest retained message, so the marker
+        // *replaces* the history it summarizes rather than being appended after
+        // it. That makes the window a contiguous slice starting at the marker —
+        // `window()` is a slice, not a rebuilt list — and puts the summary in
+        // the transcript where the conversation it replaces used to be.
         let now = picogent_store::store::now_ms();
+        let marker_at = recent
+            .first()
+            .map(|entry| entry.message.created_at.saturating_sub(1).min(now))
+            .unwrap_or(now);
         let marker = Message {
             id: crate::id::message(),
             session_id: session_id.clone(),
             role: StoreRole::System,
-            created_at: now,
-            completed_at: Some(now),
+            created_at: marker_at,
+            completed_at: Some(marker_at),
             agent_id: Some(self.agent_id.clone()),
             model_ref: Some(self.model.model.clone()),
             finish: None,
@@ -143,10 +186,12 @@ impl SessionActor<'_> {
             tool_error: None,
             tool_status: None,
             tool_metadata: Some(json!({"compaction": true})),
-            created_at: now,
-            completed_at: Some(now),
+            created_at: marker_at,
+            completed_at: Some(marker_at),
         };
-        let _ = recent;
+        // `recent` is retained in full: the marker stands in for `older`, not
+        // for the tail. It used to be discarded here, which is why nothing was
+        // ever actually replaced.
         self.runtime.bus.publish(
             kind::COMPACTION_ENDED,
             Some(&session_id),
@@ -279,3 +324,163 @@ async fn summarize(
 
 /// Arc is re-exported for callers building requests.
 pub type SharedRef<T> = Arc<T>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use picogent_store::TokenUsage;
+
+    fn message(id: &str, role: StoreRole, created_at: i64) -> Message {
+        Message {
+            id: id.to_string(),
+            session_id: "ses_1".to_string(),
+            role,
+            created_at,
+            completed_at: Some(created_at),
+            agent_id: None,
+            model_ref: None,
+            finish: None,
+            error: None,
+            tokens: TokenUsage::default(),
+            cost: 0.0,
+        }
+    }
+
+    fn entry(
+        id: &str,
+        role: StoreRole,
+        created_at: i64,
+        text: &str,
+    ) -> picogent_store::MessageWithParts {
+        picogent_store::MessageWithParts {
+            message: message(id, role, created_at),
+            parts: vec![Part {
+                id: format!("prt_{id}"),
+                message_id: id.to_string(),
+                session_id: "ses_1".to_string(),
+                ordinal: 0,
+                kind: PartKind::Text,
+                text: Some(text.to_string()),
+                tool_call_id: None,
+                tool_name: None,
+                tool_input: None,
+                tool_output: None,
+                tool_error: None,
+                tool_status: None,
+                tool_metadata: None,
+                created_at,
+                completed_at: Some(created_at),
+            }],
+        }
+    }
+
+    fn marker(id: &str, created_at: i64) -> picogent_store::MessageWithParts {
+        let mut entry = entry(id, StoreRole::System, created_at, "## Summary\n…");
+        entry.parts[0].tool_metadata = Some(json!({"compaction": true}));
+        entry
+    }
+
+    /// The point of the whole mechanism: a compacted request does not carry the
+    /// history the summary already stands for. It used to — the summary was
+    /// appended as another message, so the step that triggered a compaction hit
+    /// the same context limit on the next turn.
+    #[test]
+    fn the_window_starts_at_the_most_recent_marker() {
+        let history = vec![
+            entry("m1", StoreRole::User, 1, "old one"),
+            entry("m2", StoreRole::Assistant, 2, "old two"),
+            marker("mk", 3),
+            entry("m4", StoreRole::User, 4, "kept one"),
+            entry("m5", StoreRole::Assistant, 5, "kept two"),
+        ];
+        let windowed = window(&history);
+        let ids: Vec<&str> = windowed.iter().map(|e| e.message.id.as_str()).collect();
+        assert_eq!(ids, ["mk", "m4", "m5"], "the summarized history is still being sent");
+    }
+
+    /// A transcript that has never been compacted is passed through whole.
+    #[test]
+    fn the_window_is_the_whole_history_when_nothing_was_compacted() {
+        let history = vec![
+            entry("m1", StoreRole::User, 1, "one"),
+            entry("m2", StoreRole::Assistant, 2, "two"),
+        ];
+        assert_eq!(window(&history).len(), 2);
+        assert!(window(&[]).is_empty());
+    }
+
+    /// A second compaction supersedes the first: the older marker is itself
+    /// summarized, so the window must start at the newer one.
+    #[test]
+    fn the_newest_marker_wins() {
+        let history = vec![
+            marker("mk1", 1),
+            entry("m2", StoreRole::User, 2, "between"),
+            marker("mk2", 3),
+            entry("m4", StoreRole::User, 4, "after"),
+        ];
+        let ids: Vec<&str> = window(&history).iter().map(|e| e.message.id.as_str()).collect();
+        assert_eq!(ids, ["mk2", "m4"]);
+    }
+
+    /// A plain system message is not a marker — instruction text must not be
+    /// mistaken for a compaction boundary.
+    #[test]
+    fn an_ordinary_system_message_is_not_a_boundary() {
+        let history = vec![
+            entry("m1", StoreRole::User, 1, "one"),
+            entry("s1", StoreRole::System, 2, "project instructions"),
+            entry("m3", StoreRole::User, 3, "two"),
+        ];
+        assert_eq!(window(&history).len(), 3);
+    }
+
+    /// Compaction that never reclaims context is worse than none, so the request
+    /// after a compaction must actually be smaller than the one before it.
+    #[test]
+    fn compacting_shrinks_what_the_next_step_sends() {
+        let long = "x".repeat(4_000);
+        let mut history: Vec<picogent_store::MessageWithParts> =
+            (0..20).map(|i| entry(&format!("m{i}"), StoreRole::User, i, &long)).collect();
+        let before = history::estimate_tokens(&history);
+        assert!(should_compact(&history, 8_000), "this history should be over the ceiling");
+
+        // What compaction does: a summary marker replaces everything before the
+        // retained tail, dated to sit where that history used to be.
+        history.insert(12, marker("mk", 12));
+        let after = history::estimate_tokens(window(&history));
+        assert!(after < before, "compaction did not shrink the request: {before} -> {after}");
+        // And it does not compact again immediately, so it cannot loop.
+        assert!(!should_compact(window(&history), 128_000));
+    }
+
+    /// The bundled catalog contains models whose whole context is smaller than
+    /// the output allowance. That arithmetic used to be a plain subtraction: a
+    /// panic in debug, and in release a ceiling near 1.8e19 — so `should_compact`
+    /// never fired and the history grew without bound.
+    #[test]
+    fn a_context_smaller_than_the_output_allowance_does_not_underflow() {
+        for limit in [1u64, 77, 150, 1_000, 16_383, 16_384] {
+            let history = vec![
+                entry("m1", StoreRole::User, 1, "one"),
+                entry("m2", StoreRole::Assistant, 2, "two"),
+                entry("m3", StoreRole::User, 3, "three"),
+                entry("m4", StoreRole::Assistant, 4, "four"),
+                entry("m5", StoreRole::User, 5, "five"),
+                entry("m6", StoreRole::Assistant, 6, "six"),
+            ];
+            // The assertion is that this returns at all: in debug it panicked.
+            let _ = should_compact(&history, limit);
+        }
+    }
+
+    #[test]
+    fn split_point_keeps_a_tail_and_leaves_something_to_summarize() {
+        let history: Vec<picogent_store::MessageWithParts> = (0..10)
+            .map(|i| entry(&format!("m{i}"), StoreRole::User, i, &"y".repeat(200)))
+            .collect();
+        let split = split_point(&history, 400);
+        assert!(split > 0, "there must be something to summarize");
+        assert!(split < history.len(), "the retained tail must not be empty");
+    }
+}

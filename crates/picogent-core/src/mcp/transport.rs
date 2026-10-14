@@ -236,10 +236,27 @@ pub struct HttpTransport {
     session: Mutex<Option<String>>,
 }
 
+/// Builds a client that honours the configured timeout.
+///
+/// It used to take `_timeout` and build `reqwest::Client::new()`, which has no
+/// timeout and no connect timeout. The only limit anywhere was the caller's
+/// `tokio::time::timeout` around `request`, which covers a request but not a
+/// notification — and a notification to a server that never answers hung
+/// forever, silently, with the error swallowed at `debug` level.
+pub fn client_with_timeout(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        // The total timeout covers the response body too, so a server that
+        // streams headers promptly and then stalls still ends.
+        .connect_timeout(timeout)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 impl HttpTransport {
-    pub fn new(url: String, headers: HashMap<String, String>, _timeout: Duration) -> Self {
+    pub fn new(url: String, headers: HashMap<String, String>, timeout: Duration) -> Self {
         HttpTransport {
-            client: reqwest::Client::new(),
+            client: client_with_timeout(timeout),
             description: url.clone(),
             url,
             headers,
@@ -281,7 +298,7 @@ impl HttpTransport {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/json")
             .to_string();
-        let text = response.text().await.map_err(|err| format!("{}: {err}", self.url))?;
+        let text = read_capped(response, MAX_RESPONSE_BYTES).await?;
 
         if content_type.contains("text/event-stream") {
             parse_sse(&text)
@@ -291,20 +308,81 @@ impl HttpTransport {
     }
 }
 
+/// Largest HTTP body read from an MCP server.
+///
+/// `response.text()` buffers the whole body before anything can look at it, and
+/// `MAX_FRAMES_PER_RESPONSE` bounds the *number* of frames rather than their
+/// size — so a server that answers with one enormous frame, or one long line
+/// with no blank line in it, was able to allocate without limit. The caller's
+/// timeout bounds duration; this bounds bytes.
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// How long a fire-and-forget notification may take.
+///
+/// A notification is fire-and-forget by protocol and its failure is only logged,
+/// so this is not a correctness deadline — it exists so that giving up is a
+/// decision the code makes rather than something the caller waits forever for.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Reads at most `limit` bytes of a response body, saying whether there was more.
+///
+/// The alternative — `text()` then check — is the shape of defect this replaces:
+/// it rejects an oversized body only after the whole of it has been downloaded.
+async fn read_capped(mut response: reqwest::Response, limit: usize) -> Result<String, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut over = false;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if out.len() + chunk.len() > limit {
+                    out.extend_from_slice(&chunk[..limit.saturating_sub(out.len())]);
+                    over = true;
+                    break;
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    if over {
+        return Err(format!(
+            "response body exceeded {limit} bytes and was refused; \
+             an MCP server that answers with more than that is not one to trust"
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
 /// Pulls the JSON-RPC response out of an SSE body.
 ///
 /// SSE frames are separated by a blank line, and a stream may carry progress
 /// notifications before the answer. Concatenating every `data:` line would
 /// splice two JSON documents together, so frames are taken one at a time and
 /// the first one that is a response wins.
+///
+/// Frames are examined as they complete rather than collected first: the answer
+/// is whatever comes first, so holding every later frame is work whose result is
+/// thrown away.
 fn parse_sse(body: &str) -> Result<Value, String> {
     let mut data = String::new();
-    let mut frames: Vec<String> = Vec::new();
+    let mut frames = 0usize;
+
+    let mut consider = |frame: &str| -> Option<Value> {
+        frames += 1;
+        let Ok(value) = serde_json::from_str::<Value>(frame) else { return None };
+        // A notification has no `id`; only a response answers a request.
+        value.get("id").is_some().then_some(value)
+    };
+
     for line in body.lines() {
         let trimmed = line.trim_end_matches('\r');
         if trimmed.is_empty() {
             if !data.is_empty() {
-                frames.push(std::mem::take(&mut data));
+                if let Some(found) = consider(&data) {
+                    return Ok(found);
+                }
+                data.clear();
             }
             continue;
         }
@@ -314,18 +392,13 @@ fn parse_sse(body: &str) -> Result<Value, String> {
         }
         data.push_str(rest.trim_start());
     }
-    if !data.is_empty() {
-        frames.push(data);
+    if !data.is_empty()
+        && let Some(found) = consider(&data)
+    {
+        return Ok(found);
     }
 
-    for frame in &frames {
-        let Ok(value) = serde_json::from_str::<Value>(frame) else { continue };
-        // A notification has no `id`; only a response answers a request.
-        if value.get("id").is_some() {
-            return Ok(value);
-        }
-    }
-    Err("the event stream carried no response".to_string())
+    Err(format!("no JSON-RPC response in {frames} SSE frame(s)"))
 }
 
 impl Transport for HttpTransport {
@@ -349,8 +422,23 @@ impl Transport for HttpTransport {
     fn notify<'a>(&'a self, method: &'a str, params: Option<Value>) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let frame = super::protocol::Notification::new(method, params);
-            if let Err(err) = self.post(&frame).await {
-                tracing::debug!(target: "picogent::mcp", "could not notify `{method}`: {err}");
+            // Bounded, so a server that accepts the connection and then never
+            // answers cannot park the caller indefinitely. A notification is
+            // fire-and-forget by protocol, so giving up on it is the only
+            // correct outcome — but it has to *end*.
+            let posted = self.post(&frame);
+            match tokio::time::timeout(NOTIFY_TIMEOUT, posted).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!(target: "picogent::mcp", "could not notify `{method}`: {err}");
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        target: "picogent::mcp",
+                        "`{method}` notification did not answer within {}s; dropping it",
+                        NOTIFY_TIMEOUT.as_secs()
+                    );
+                }
             }
         })
     }
@@ -364,11 +452,14 @@ impl Transport for HttpTransport {
     }
 }
 
+/// A transport future: the boxed future `Transport` methods return.
+pub type TransportFuture = BoxFuture<'static, Result<Box<dyn Transport>, String>>;
+
 /// Builds the transport a server configuration asks for.
 pub fn transport_for(
     config: &crate::config::McpServerConfig,
     default_timeout: Duration,
-) -> Result<BoxFuture<'static, Result<Box<dyn Transport>, String>>, String> {
+) -> Result<TransportFuture, String> {
     if let Some(url) = &config.server_url {
         let url = url.clone();
         // Header values carry credentials, so this is the one place a `${VAR}`

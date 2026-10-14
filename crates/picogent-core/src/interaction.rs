@@ -268,7 +268,7 @@ impl Interaction {
         self.inner.bus.publish(
             kind::QUESTION_ANSWERED,
             Some(&pending.asked.session_id),
-            &serde_json::json!({ "id": id }),
+            serde_json::json!({ "id": id }),
         );
         true
     }
@@ -376,7 +376,6 @@ mod tests {
     }
 
     /// Pressing stop must end a turn that is waiting for an answer.
-
     ///
     /// This started as a test for "the process died mid-question", and it
     /// failed - because `Arc<Inner>` means dropping one handle does not drop
@@ -495,10 +494,10 @@ mod tests {
         };
         let seen = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if let Ok(event) = events.recv().await {
-                    if event.kind == kind::QUESTION_ASKED {
-                        break event;
-                    }
+                if let Ok(event) = events.recv().await
+                    && event.kind == kind::QUESTION_ASKED
+                {
+                    break event;
                 }
             }
         })

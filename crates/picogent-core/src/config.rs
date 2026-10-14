@@ -479,15 +479,10 @@ impl Default for Config {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 pub struct ShellConfig {
     pub path: Option<String>,
     pub args: Vec<String>,
-}
-
-impl Default for ShellConfig {
-    fn default() -> Self {
-        ShellConfig { path: None, args: Vec::new() }
-    }
 }
 
 impl Config {
@@ -540,10 +535,10 @@ impl Config {
     /// Rule list for a session: global rules plus per-agent rules.
     pub fn permission_rules(&self, agent: Option<&crate::agent::Agent>) -> Vec<PermissionRule> {
         let mut rules = self.permissions.rules().to_vec();
-        if let Some(agent) = agent {
-            if let Some(spec) = &agent.permissions {
-                rules.extend(spec.rules().iter().cloned());
-            }
+        if let Some(agent) = agent
+            && let Some(spec) = &agent.permissions
+        {
+            rules.extend(spec.rules().iter().cloned());
         }
         rules
     }

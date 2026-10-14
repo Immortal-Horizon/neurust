@@ -65,12 +65,16 @@ fn spec_for(id: &str, config: &Config, catalog: &Catalog) -> (Dialect, Option<St
             return (dialect, base);
         }
         if let Some(npm) = &configured.npm {
+            // Every npm package maps to the *compatible* dialect, never to
+            // `Dialect::OpenAi`. The distinction that matters upstream is the
+            // reasoning-family handling, and an npm package is not one of ours.
+            // A `contains("openai")` arm used to sit here and return the same
+            // thing as the fallback, which read as a distinction that was not
+            // there.
             let dialect = if npm.contains("anthropic") {
                 Dialect::Anthropic
             } else if npm.contains("google") {
                 Dialect::Google
-            } else if npm.contains("openai") {
-                Dialect::OpenAiCompatible
             } else {
                 Dialect::OpenAiCompatible
             };
@@ -260,10 +264,30 @@ impl Registry {
     }
 }
 
+/// Is this base URL the user's own machine?
+///
+/// Used only to decide whether a provider with no configured key is still worth
+/// offering — a self-hosted gateway usually needs no credential. So the failure
+/// that matters is claiming *someone else's* host is local, because that offers
+/// a provider whose requests would be sent to a third party with no key
+/// configured and no indication that it is remote.
+///
+/// Parsed, not substring-matched. `url.contains("localhost")` matched
+/// `https://attacker.example/localhost`, and `url.starts_with("http://")`
+/// matched *every* plain-HTTP host on the internet, which is most of them.
 fn base_url_is_local(base: Option<&str>) -> bool {
-    base.is_some_and(|url| {
-        url.contains("localhost") || url.contains("127.0.0.1") || url.starts_with("http://")
-    })
+    let Some(base) = base else { return false };
+    let Ok(url) = reqwest::Url::parse(base) else { return false };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host_str() {
+        // The loopback names and the whole 127.0.0.0/8 block.
+        Some("localhost") => true,
+        Some("::1") | Some("[::1]") => true,
+        Some(host) => host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
 }
 
 fn env_key(catalog: &Catalog, id: &str) -> Option<String> {
@@ -336,10 +360,10 @@ pub fn resolve(catalog: &Catalog, config: &Config, text: &str) -> Option<ModelRe
 /// The default model: configured, then the first credentialed provider that
 /// has a tool-capable model.
 pub fn default_model(config: &Config, catalog: &Catalog) -> Option<ModelRef> {
-    if let Some(configured) = &config.model {
-        if let Some(resolved) = resolve(catalog, config, configured) {
-            return Some(resolved);
-        }
+    if let Some(configured) = &config.model
+        && let Some(resolved) = resolve(catalog, config, configured)
+    {
+        return Some(resolved);
     }
     let preference =
         ["anthropic", "openai", "google", "openrouter", "groq", "deepseek", "mistral", "xai"];
@@ -354,6 +378,42 @@ pub fn default_model(config: &Config, catalog: &Catalog) -> Option<ModelRef> {
         return Some(ModelRef { provider: id.to_string(), model: model.id.clone(), variant: None });
     }
     None
+}
+
+#[cfg(test)]
+/// Deciding "local" wrongly in this direction offers the user a provider whose
+/// requests go to somebody else's host, with no key configured and nothing on
+/// screen to say it is remote.
+#[test]
+fn local_detection_looks_at_the_host_not_at_the_url_text() {
+    for local in [
+        "http://localhost:8080",
+        "https://localhost/v1",
+        "http://127.0.0.1:11434",
+        "http://127.0.0.5:8080",
+        "http://[::1]:8080",
+    ] {
+        assert!(base_url_is_local(Some(local)), "{local} is local");
+    }
+
+    for remote in [
+        // The substring match this replaces: a path segment reading `localhost`.
+        "https://attacker.example/localhost",
+        "https://evil.com/127.0.0.1",
+        "https://notlocalhost.example",
+        // Plain HTTP is most of the internet, not a signal of locality.
+        "http://api.example.com",
+        "http://192.168.1.10:8080",
+        // Not a URL at all, and not an address scheme we serve.
+        "ftp://localhost",
+        "file:///localhost",
+        "not a url at all",
+        "",
+    ] {
+        assert!(!base_url_is_local(Some(remote)), "{remote} must not be treated as local");
+    }
+
+    assert!(!base_url_is_local(None), "no base URL is not local");
 }
 
 #[cfg(test)]

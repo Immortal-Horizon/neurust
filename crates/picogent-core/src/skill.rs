@@ -297,9 +297,9 @@ mod tests {
         let skill = &load(dir.path())[0];
 
         let mut agent = crate::agent::Agent::fallback();
-        assert!(applies_to(&skill, &agent), "an enabled tool should let it apply");
+        assert!(applies_to(skill, &agent), "an enabled tool should let it apply");
         agent.tools.insert("shell".to_string(), false);
-        assert!(!applies_to(&skill, &agent), "a disabled gate should stop it applying");
+        assert!(!applies_to(skill, &agent), "a disabled gate should stop it applying");
     }
 
     /// Concurrent directories must not race. Sorted order means the result is

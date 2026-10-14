@@ -110,15 +110,20 @@ impl Store {
     /// Writes the mutable attributes of a session.
     ///
     /// `forked_from` and the token counters are deliberately absent: provenance
-    /// is fixed at creation and usage belongs to the step that spent it. A
-    /// rename carrying a stale copy of the counters would overwrite the running
-    /// totals.
+    /// is fixed at creation, and usage belongs to the projector, which
+    /// accumulates them from each step's `StepFinished` event.
+    ///
+    /// This was not what the code did. The `UPDATE` listed
+    /// `tokens_input = ?7, … cost = ?11`, writing whatever the caller's in-memory
+    /// `Session` happened to hold. Every caller was a rename or a switch carrying
+    /// a snapshot, so a stale copy overwrote running totals — and `.ok()` at the
+    /// call sites meant the user never learned. The counters now have exactly
+    /// one writer.
     pub fn update_session(&self, session: &Session) -> Result<()> {
         let session = session.clone();
         self.exec(move |connection| {
             connection.execute(
-                "UPDATE session SET title = ?2, agent_id = ?3, model_ref = ?4, updated_at = ?5, archived_at = ?6,
-                    tokens_input = ?7, tokens_output = ?8, tokens_reasoning = ?9, tokens_cache_read = ?10, cost = ?11
+                "UPDATE session SET title = ?2, agent_id = ?3, model_ref = ?4, updated_at = ?5, archived_at = ?6
                  WHERE id = ?1",
                 rusqlite::params![
                     session.id,
@@ -127,11 +132,6 @@ impl Store {
                     session.model_ref,
                     session.updated_at,
                     session.archived_at,
-                    session.tokens.input,
-                    session.tokens.output,
-                    session.tokens.reasoning,
-                    session.tokens.cache_read,
-                    session.cost,
                 ],
             )?;
             Ok(())
@@ -259,4 +259,77 @@ fn ulid_ish() -> String {
         .unwrap_or_default();
     let random: u32 = rand::random();
     format!("{nanos:x}{random:08x}")
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use crate::store::Store;
+
+    fn seeded_session(store: &Store) -> String {
+        store
+            .exec(|connection| {
+                connection.execute(
+                    "INSERT INTO project (id, directory, created_at) VALUES ('prj_1', '/w', 0)",
+                    [],
+                )?;
+                connection.execute(
+                    "INSERT INTO session (id, project_id, created_at, updated_at)
+                     VALUES ('ses_1', 'prj_1', 0, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        "ses_1".to_string()
+    }
+
+    /// Usage totals have exactly one writer.
+    ///
+    /// `update_session` used to write `tokens_input = ?7, ... cost = ?11` -
+    /// whatever the caller's in-memory copy held - while `add_session_usage`
+    /// accumulated the same columns additively. A rename or an agent switch
+    /// carries a snapshot, so each of those writes overwrote the running total
+    /// with a stale one, and `.ok()` at the call sites hid it.
+    ///
+    /// Its own doc comment said the counters were "deliberately absent" and
+    /// warned that "a rename carrying a stale copy of the counters would
+    /// overwrite the running totals". The SQL did the opposite of the comment.
+    #[test]
+    fn a_rename_does_not_overwrite_running_usage_totals() {
+        let store = Store::memory().unwrap();
+        seeded_session(&store);
+        let usage =
+            TokenUsage { input: 100, output: 200, reasoning: 50, cache_read: 25, cache_write: 0 };
+        store.add_session_usage("ses_1", usage, 1.5).unwrap();
+
+        // A caller holding a stale copy, as a session loaded before any step
+        // would have.
+        let mut stale = store.session("ses_1").unwrap().unwrap();
+        assert_eq!(stale.tokens.input, 100, "the projector accumulates into the row");
+        stale.title = Some("renamed".into());
+        stale.tokens = TokenUsage::default();
+        stale.cost = 0.0;
+        store.update_session(&stale).unwrap();
+
+        let after = store.session("ses_1").unwrap().unwrap();
+        assert_eq!(after.title.as_deref(), Some("renamed"), "the rename must still land");
+        assert_eq!(after.tokens, usage, "a rename carrying a stale copy overwrote the totals");
+        assert_eq!(after.cost, 1.5, "a rename must not reset the spend");
+    }
+
+    #[test]
+    fn usage_still_accumulates_across_many_steps() {
+        let store = Store::memory().unwrap();
+        seeded_session(&store);
+        let usage =
+            TokenUsage { input: 10, output: 20, reasoning: 5, cache_read: 1, cache_write: 0 };
+        for _ in 0..5 {
+            store.add_session_usage("ses_1", usage, 0.25).unwrap();
+        }
+        let session = store.session("ses_1").unwrap().unwrap();
+        assert_eq!(session.tokens.input, 50);
+        assert_eq!(session.tokens.output, 100);
+        assert_eq!(session.cost, 1.25);
+    }
 }

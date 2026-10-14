@@ -48,8 +48,7 @@ impl Store {
             let mut statement =
                 connection.prepare("SELECT id, project_id, action, resource, created_at FROM permission WHERE project_id = ?1 ORDER BY created_at ASC")?;
             let rows = statement.query_map([&project_id], row_to_saved)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
-        })
+            rows.collect::<rusqlite::Result<Vec<_>>>()})
     }
 
     pub fn delete_saved_permission(&self, id: &str) -> Result<()> {
@@ -68,7 +67,6 @@ impl Store {
                     row.get::<_, String>(0)
                 })
                 .optional()
-                .map_err(Into::into)
                 .and_then(|value| match value {
                     Some(value) => serde_json::from_str(&value).map(Some).map_err(|err| {
                         rusqlite::Error::FromSqlConversionFailure(

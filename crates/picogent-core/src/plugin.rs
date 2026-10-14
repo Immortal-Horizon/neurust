@@ -46,17 +46,16 @@ impl PluginRegistry {
         }
         // Basic plugin scanning: load any `.so` / `.dll` or module descriptors in the plugins dir.
         // This is a minimal analog to the reference plugin lifecycle scanning.
-        for entry in
-            std::fs::read_dir(&plugin_dir).unwrap_or_else(|_| std::fs::read_dir(".").unwrap())
+        for entry in std::fs::read_dir(&plugin_dir)
+            .unwrap_or_else(|_| std::fs::read_dir(".").unwrap())
+            .flatten()
         {
-            if let Ok(entry) = entry {
-                let name = entry.file_name();
-                if let Some(name_str) = name.to_str() {
-                    tracing::info!(
-                        "plugin discovered: {} (not fully loaded in basic framework)",
-                        name_str
-                    );
-                }
+            let name = entry.file_name();
+            if let Some(name_str) = name.to_str() {
+                tracing::info!(
+                    "plugin discovered: {} (not fully loaded in basic framework)",
+                    name_str
+                );
             }
         }
         Ok(())

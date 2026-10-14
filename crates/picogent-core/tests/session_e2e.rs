@@ -270,12 +270,12 @@ fn stream_with_text(text: &str) -> String {
 async fn wait_for_event(bus: &Bus, session_id: &str, kind: &str) -> Value {
     let mut rx = bus.subscribe();
     for _ in 0..600 {
-        if let Ok(event) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
-            if let Ok(event) = event {
-                if event.kind == kind && event.session_id.as_deref() == Some(session_id) {
-                    return event.data;
-                }
-            }
+        if let Ok(event) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && let Ok(event) = event
+            && event.kind == kind
+            && event.session_id.as_deref() == Some(session_id)
+        {
+            return event.data;
         }
     }
     panic!("timed out waiting for {kind}");
@@ -1343,4 +1343,122 @@ async fn log_sequences_are_dense() {
         assert_eq!(*seq, index as i64 + 1, "sequence gap at position {index}: {seqs:?}");
     }
     assert_eq!(manager.replay_cursor(&session.id).unwrap(), *seqs.last().unwrap_or(&0));
+}
+
+/// Seeding helper: a text message plus its text part.
+fn seed_message(
+    store: &picogent_store::Store,
+    session_id: &str,
+    id: &str,
+    role: picogent_store::Role,
+    created_at: i64,
+    text: &str,
+    marker: bool,
+) {
+    let message = picogent_store::Message {
+        id: id.to_string(),
+        session_id: session_id.to_string(),
+        role,
+        created_at,
+        completed_at: Some(created_at),
+        agent_id: None,
+        model_ref: None,
+        finish: None,
+        error: None,
+        tokens: Default::default(),
+        cost: 0.0,
+    };
+    store.insert_message(&message).unwrap();
+    let mut part = picogent_store::Part {
+        id: format!("part_{id}"),
+        message_id: id.to_string(),
+        session_id: session_id.to_string(),
+        ordinal: 0,
+        kind: picogent_store::PartKind::Text,
+        text: Some(text.to_string()),
+        tool_call_id: None,
+        tool_name: None,
+        tool_input: None,
+        tool_output: None,
+        tool_error: None,
+        tool_status: None,
+        tool_metadata: None,
+        created_at,
+        completed_at: Some(created_at),
+    };
+    if marker {
+        part.tool_metadata = Some(json!({"compaction": true}));
+    }
+    store.insert_part(&part).unwrap();
+}
+
+/// The request must not carry the history a compaction marker already summarizes.
+///
+/// This is the wiring, not the window. `compact::window()` had a passing unit
+/// test and was still never applied: the page was read twice, the windowed copy
+/// fed the compaction *decision* and the request was built from the raw page, so
+/// the model kept receiving everything the summary stood for. Asserting on the
+/// real request body is the only thing that distinguishes "the window works"
+/// from "the window is called somewhere".
+#[tokio::test]
+async fn a_compacted_transcript_is_not_sent_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|request, _| {
+        let sent = request["messages"].to_string();
+        assert!(!sent.contains("ancient"), "history the summary replaced was sent again: {sent}");
+        assert!(sent.contains("THE-SUMMARY"), "the summary itself was dropped: {sent}");
+        assert!(sent.contains("recent-two"), "the retained tail was dropped: {sent}");
+        (200, stream_with_text("ok"))
+    })
+    .await;
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    let t = 1_700_000_000_000;
+    for (index, role) in
+        [picogent_store::Role::User, picogent_store::Role::Assistant, picogent_store::Role::User]
+            .into_iter()
+            .enumerate()
+    {
+        seed_message(
+            &store,
+            &session.id,
+            &format!("msg_old_{index}"),
+            role,
+            t + index as i64,
+            "ancient history",
+            false,
+        );
+    }
+    seed_message(
+        &store,
+        &session.id,
+        "msg_marker",
+        picogent_store::Role::System,
+        t + 100,
+        "THE-SUMMARY",
+        true,
+    );
+    seed_message(
+        &store,
+        &session.id,
+        "msg_new_0",
+        picogent_store::Role::User,
+        t + 200,
+        "recent-one",
+        false,
+    );
+    seed_message(
+        &store,
+        &session.id,
+        "msg_new_1",
+        picogent_store::Role::Assistant,
+        t + 201,
+        "recent-two",
+        false,
+    );
+
+    manager.prompt(&session.id, PromptInput::new("carry on")).await.unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
 }

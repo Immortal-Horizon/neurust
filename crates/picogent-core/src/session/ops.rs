@@ -41,12 +41,12 @@ impl SessionManager {
     /// eventually add up and find wrong.
     pub async fn fork(&self, session_id: &str, at: Option<&str>) -> Result<Session> {
         let source = self.get(session_id).await?;
-        if let Some(at) = at {
-            if !self.store.message_exists(session_id, at)? {
-                return Err(Error::msg(format!(
-                    "`{at}` is not a message of session {session_id}, so there is nothing to fork up to"
-                )));
-            }
+        if let Some(at) = at
+            && !self.store.message_exists(session_id, at)?
+        {
+            return Err(Error::msg(format!(
+                "`{at}` is not a message of session {session_id}, so there is nothing to fork up to"
+            )));
         }
 
         let prefix = self.store.transcript(session_id, at, MAX_FORK_MESSAGES)?;
@@ -65,10 +65,7 @@ impl SessionManager {
             parent_id: None,
             forked_from: Some(source.id.clone()),
             project_id: source.project_id.clone(),
-            title: match &source.title {
-                Some(title) => Some(format!("{title} (fork)")),
-                None => None,
-            },
+            title: source.title.as_ref().map(|title| format!("{title} (fork)")),
             agent_id: source.agent_id.clone(),
             model_ref: source.model_ref.clone(),
             created_at: now,
@@ -127,16 +124,16 @@ impl SessionManager {
                 "session {session_id} is mid-turn; interrupt it before reverting"
             )));
         }
-        if let Some(from) = from {
-            if !self.store.message_exists(session_id, from)? {
-                return Err(Error::msg(format!(
-                    "`{from}` is not a message of session {session_id}, so there is nothing to revert from"
-                )));
-            }
+        if let Some(from) = from
+            && !self.store.message_exists(session_id, from)?
+        {
+            return Err(Error::msg(format!(
+                "`{from}` is not a message of session {session_id}, so there is nothing to revert from"
+            )));
         }
 
         let (removed_messages, removed_parts) = self.store.count_from(session_id, from)?;
-        let pending_prompts = self.store.pending_inbox_count(session_id)? as usize;
+        let pending_prompts = self.store.pending_inbox_count(session_id)?;
         // Read *before* the revert, because the revert is what opens the window.
         let undoable = self.revert_guard(session_id).undoable;
 

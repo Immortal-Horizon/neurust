@@ -200,10 +200,25 @@ impl Bus {
             seq,
             durable: durable && seq.is_some(),
         };
-        // A lagging subscriber only loses UI smoothness, never correctness:
-        // durable events are still in the log and replayable.
-        let _ = self.tx.send(event);
+        // A lagging subscriber is told about it by `try_recv`, not here — see
+        // `emit`. Durable events are in the log either way; the receiver is what
+        // decides whether that is enough.
+        self.emit(event);
         seq.unwrap_or_default()
+    }
+
+    /// Broadcasts an event.
+    ///
+    /// A full ring is deliberately *not* detected or counted here. tokio's
+    /// `broadcast` overwrites the oldest slot and reports nothing to the
+    /// publisher — the subscriber is told via `RecvError::Lagged(n)`. The loss
+    /// is therefore only observable where it happens, on the receiving side, and
+    /// counting it here would mean inventing a second, disagreeing count.
+    ///
+    /// A caller that must not miss events handles `Lagged`; the TUI drain loop
+    /// in `picogent-tui/src/loop_.rs` is the one that does.
+    fn emit(&self, event: Event) {
+        let _ = self.tx.send(event);
     }
 
     /// Publishes a live-only event. Never touches the log.
@@ -218,7 +233,7 @@ impl Bus {
             seq: None,
             durable: false,
         };
-        let _ = self.tx.send(event);
+        self.emit(event);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {

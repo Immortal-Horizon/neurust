@@ -34,9 +34,8 @@ use crate::config::SandboxConfig;
 use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
@@ -46,8 +45,27 @@ const DEFAULT_CPUS: f64 = 1.0;
 const DEFAULT_PIDS: u64 = 128;
 const CONTAINER_WORKDIR: &str = "/workspace";
 
+/// How long the preflight steps may take.
+///
+/// `kill_on_drop` stops the *process*, not a runtime that has already hung on a
+/// socket. `docker info` against a daemon that is starting, and `docker pull` of
+/// a large image, both blocked here indefinitely with no error and no output.
+const RUNTIME_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(300);
+const CONTAINER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Runtimes we will use, in preference order.
 const KNOWN_RUNTIMES: &[&str] = &["docker", "podman"];
+
+/// Permission actions for the two escalations, so each is its own decision
+/// rather than something folded into a blanket allow on the tool.
+pub const ACTION_SANDBOX_NETWORK: &str = "sandbox_network";
+pub const ACTION_SANDBOX_READ_WRITE_WORKSPACE: &str = "sandbox_read_write_workspace";
+
+/// Resources for the same two escalations, so a rule can be about one of them
+/// without naming the other.
+pub const RESOURCE_NETWORK: &str = "network";
+pub const RESOURCE_READ_WRITE_WORKSPACE: &str = "readWriteWorkspace";
 
 /// The one interpreter invocation, per language, inside the container.
 ///
@@ -112,14 +130,9 @@ fn lookup(name: &str) -> Option<PathBuf> {
         .find(|candidate| std::fs::metadata(candidate).map(|meta| !meta.is_dir()).unwrap_or(false))
 }
 
+#[derive(Default)]
 pub struct SandboxTool {
     config: SandboxConfig,
-}
-
-impl Default for SandboxTool {
-    fn default() -> Self {
-        SandboxTool { config: SandboxConfig::default() }
-    }
 }
 
 impl SandboxTool {
@@ -131,17 +144,13 @@ impl SandboxTool {
     /// binary exists. Docker installed with the daemon stopped is the common
     /// case, and "cannot connect to the Docker daemon" is not an isolation
     /// failure the model can do anything about.
-    async fn check_runtime(runtime: &str, path: &PathBuf) -> Result<()> {
-        let output = Command::new(path)
-            .arg("info")
-            .arg("--format")
-            .arg("{{.ServerVersion}}")
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|err| {
-                Error::tool("sandbox", format!("could not run `{runtime} info`: {err}"))
-            })?;
+    async fn check_runtime(runtime: &str, path: &Path) -> Result<()> {
+        let output =
+            run_bounded(path, ["info", "--format", "{{.ServerVersion}}"], RUNTIME_CHECK_TIMEOUT)
+                .await
+                .map_err(|err| {
+                    Error::tool("sandbox", format!("could not run `{runtime} info`: {err}"))
+                })?;
         if output.status.success() {
             return Ok(());
         }
@@ -163,21 +172,18 @@ impl SandboxTool {
     }
 
     /// Ensures the image exists locally, pulling it once and saying so.
-    async fn ensure_image(path: &PathBuf, image: &str) -> Result<bool> {
-        let present = Command::new(path)
-            .args(["image", "inspect", image])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|err| Error::tool("sandbox", format!("could not inspect `{image}`: {err}")))?;
+    async fn ensure_image(path: &Path, image: &str) -> Result<bool> {
+        let present =
+            run_bounded(path, ["image", "inspect", image], RUNTIME_CHECK_TIMEOUT).await.map_err(
+                |err| Error::tool("sandbox", format!("could not inspect `{image}`: {err}")),
+            )?;
         if present.status.success() {
             return Ok(false);
         }
         tracing::info!(target: "picogent::sandbox", "pulling sandbox image {image}");
-        let pull =
-            Command::new(path).args(["pull", image]).kill_on_drop(true).output().await.map_err(
-                |err| Error::tool("sandbox", format!("could not pull `{image}`: {err}")),
-            )?;
+        let pull = run_bounded(path, ["pull", image], IMAGE_PULL_TIMEOUT)
+            .await
+            .map_err(|err| Error::tool("sandbox", format!("could not pull `{image}`: {err}")))?;
         if !pull.status.success() {
             return Err(Error::tool(
                 "sandbox",
@@ -201,6 +207,7 @@ impl SandboxTool {
         workspace: &str,
         argv: &[String],
         limits: &Limits,
+        container: &str,
     ) -> Vec<String> {
         let mut args: Vec<String> = vec!["run".into(), "--rm".into()];
         if !limits.network {
@@ -209,6 +216,11 @@ impl SandboxTool {
             args.push("--network".into());
             args.push("none".into());
         }
+        // So a timeout can stop the container, not just the client talking to it.
+        args.push("--name".into());
+        args.push(container.into());
+        args.push("--label".into());
+        args.push("picogent.sandbox=true".into());
         args.push("--read-only".into());
         args.push("--cap-drop".into());
         args.push("ALL".into());
@@ -237,6 +249,59 @@ impl SandboxTool {
         args.extend(argv.iter().cloned());
         let _ = runtime;
         args
+    }
+}
+
+/// Runs a container-runtime command with a deadline.
+///
+/// Every preflight step goes through here. `kill_on_drop` reaps the process we
+/// spawned, but a runtime blocked on a daemon socket just stops responding, and
+/// a caller waiting on `output()` waits forever with no error and no output.
+async fn run_bounded<const N: usize>(
+    path: &Path,
+    args: [&str; N],
+    limit: Duration,
+) -> std::io::Result<std::process::Output> {
+    match tokio::time::timeout(limit, Command::new(path).args(args).kill_on_drop(true).output())
+        .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("`{}` did not finish within {}s", path.display(), limit.as_secs()),
+        )),
+    }
+}
+
+/// Kills and removes a container by name.
+///
+/// `rm -f` rather than `kill`: a timed-out run must not leave the container
+/// running, and must not leave a stopped one either.
+///
+/// The failure is reported rather than swallowed. This call is the only thing
+/// standing between a timed-out run and a container still executing with
+/// whatever network and mounts it was given, so discarding the outcome meant the
+/// tool could report a bare timeout while the thing it exists to contain kept
+/// running — and a bare timeout reads, to both the model and the user, as
+/// "stopped". A runtime that will not remove it is not a reason to relabel the
+/// failure as something other than a timeout, but it is a reason to say so.
+async fn remove_container(runtime: &Path, container: &str) -> std::result::Result<(), String> {
+    let attempt = tokio::time::timeout(
+        CONTAINER_CLEANUP_TIMEOUT,
+        Command::new(runtime).args(["rm", "-f", container]).kill_on_drop(true).output(),
+    )
+    .await;
+    match attempt {
+        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) => Err(format!(
+            "`{container}` is still running: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Ok(Err(err)) => Err(format!("could not run `rm -f {container}`: {err}")),
+        Err(_) => Err(format!(
+            "`{container}` was not removed within {}s",
+            CONTAINER_CLEANUP_TIMEOUT.as_secs()
+        )),
     }
 }
 
@@ -274,7 +339,9 @@ impl Tool for SandboxTool {
 
     fn guidance(&self) -> &'static str {
         "Run code in a container: no network, read-only root, memory/cpu/pid limits, workspace \
-         mounted read-only. Use `shell` instead for ordinary commands in the workspace."
+         mounted read-only. Use `shell` instead for ordinary commands in the workspace. \
+         Asking for `network` or `readWriteWorkspace` relaxes containment and is the user's \
+         decision to make, not yours."
     }
 
     fn schema(&self) -> Value {
@@ -291,6 +358,34 @@ impl Tool for SandboxTool {
             }),
             &["code"],
         )
+    }
+
+    /// Network and a writable workspace are the two things that turn a sandbox
+    /// into an ordinary shell, and both used to arrive as ordinary tool
+    /// arguments: the model set them and the permission check saw a single
+    /// resource, `"*"`. A rule written as `("sandbox", "*", Allow)` — "the
+    /// sandbox tool is fine" — therefore waved through a container with no
+    /// network namespace and the workspace mounted read-write.
+    ///
+    /// They are **separate actions**, not extra resources. A resource would not
+    /// have helped: `*` matches every resource, so a wildcard rule on the tool
+    /// stays as permissive as it was. The action is what a rule is matched
+    /// against, so `("sandbox", "*", Allow)` no longer reaches either escalation.
+    ///
+    /// Nothing changes for a run that leaves the defaults alone; a run that asks
+    /// for either has to be allowed that specifically.
+    fn escalation_checks(&self, _ctx: &ToolContext, input: &Value) -> Vec<(String, Vec<String>)> {
+        let mut checks = Vec::new();
+        if input.get("network").and_then(Value::as_bool).unwrap_or(false) {
+            checks.push((ACTION_SANDBOX_NETWORK.to_string(), vec![RESOURCE_NETWORK.to_string()]));
+        }
+        if input.get("readWriteWorkspace").and_then(Value::as_bool).unwrap_or(false) {
+            checks.push((
+                ACTION_SANDBOX_READ_WRITE_WORKSPACE.to_string(),
+                vec![RESOURCE_READ_WRITE_WORKSPACE.to_string()],
+            ));
+        }
+        checks
     }
 
     fn execute<'a>(
@@ -311,19 +406,28 @@ impl Tool for SandboxTool {
             let mut argv = interpreter(&language)?;
             argv.push(code);
 
-            let mut limits = Limits::default();
-            limits.network = input.get("network").and_then(Value::as_bool).unwrap_or(false);
-            limits.read_write =
-                input.get("readWriteWorkspace").and_then(Value::as_bool).unwrap_or(false);
-            limits.memory_mb = input
-                .get("memoryMb")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_MEMORY_MB)
-                .clamp(64, 8192);
-            limits.cpus =
-                input.get("cpus").and_then(Value::as_f64).unwrap_or(DEFAULT_CPUS).clamp(0.1, 8.0);
-            limits.pids =
-                input.get("pids").and_then(Value::as_u64).unwrap_or(DEFAULT_PIDS).clamp(8, 4096);
+            let limits = Limits {
+                network: input.get("network").and_then(Value::as_bool).unwrap_or(false),
+                read_write: input
+                    .get("readWriteWorkspace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                memory_mb: input
+                    .get("memoryMb")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_MEMORY_MB)
+                    .clamp(64, 8192),
+                cpus: input
+                    .get("cpus")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(DEFAULT_CPUS)
+                    .clamp(0.1, 8.0),
+                pids: input
+                    .get("pids")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_PIDS)
+                    .clamp(8, 4096),
+            };
             let timeout_ms = input
                 .get("timeout")
                 .and_then(Value::as_u64)
@@ -335,7 +439,18 @@ impl Tool for SandboxTool {
             let pulled = SandboxTool::ensure_image(&path, &self.config.image).await?;
 
             let workspace = ctx.workspace_root.to_string_lossy().to_string();
-            let args = self.build_run(&runtime, &self.config.image, &workspace, &argv, &limits);
+            // Named so a timeout can reach the container itself. `docker run`
+            // only stops what it started when the *client* asks; killing the
+            // client leaves the container running.
+            let container = format!("picogent-{}", crate::id::shell());
+            let args = self.build_run(
+                &runtime,
+                &self.config.image,
+                &workspace,
+                &argv,
+                &limits,
+                &container,
+            );
 
             let started = std::time::Instant::now();
             let mut child = Command::new(&path)
@@ -361,29 +476,41 @@ impl Tool for SandboxTool {
                 let (out, err_out) = tokio::join!(
                     async {
                         match stdout {
-                            Some(stream) => collect(stream).await,
-                            None => String::new(),
+                            Some(stream) => super::collect_capped(stream, MAX_OUTPUT_BYTES).await,
+                            None => super::CappedBuffer::new(MAX_OUTPUT_BYTES),
                         }
                     },
                     async {
                         match stderr {
-                            Some(stream) => collect(stream).await,
-                            None => String::new(),
+                            Some(stream) => super::collect_capped(stream, MAX_OUTPUT_BYTES).await,
+                            None => super::CappedBuffer::new(MAX_OUTPUT_BYTES),
                         }
                     }
                 );
                 (out, err_out)
             };
-            let (stdout_text, stderr_text) = tokio::select! {
+            let mut cleanup: Option<String> = None;
+            let (stdout_buf, stderr_buf) = tokio::select! {
                 result = read => result,
                 _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
                     let _ = child.kill().await;
+                    // Killing the client does not stop the container. `docker run`
+                    // only tears it down when the client asks, so a timed-out run
+                    // kept executing with its containment intact but nobody
+                    // watching. Remove it by name — the one operation that
+                    // reaches the container rather than the CLI.
+                    if let Err(err) = remove_container(&path, &container).await {
+                        tracing::warn!(target: "picogent::sandbox", "{err}");
+                        cleanup = Some(err);
+                    }
                     (
-                        String::new(),
-                        format!("sandboxed code timed out after {timeout_ms}ms"),
+                        super::CappedBuffer::new(MAX_OUTPUT_BYTES),
+                        super::CappedBuffer::new(MAX_OUTPUT_BYTES),
                     )
                 }
             };
+            let stdout_text = stdout_buf.finish();
+            let stderr_text = stderr_buf.finish();
             let status = child.wait().await.ok();
             let exit_code = status.and_then(|status| status.code());
             let elapsed = started.elapsed().as_millis() as u64;
@@ -421,6 +548,18 @@ impl Tool for SandboxTool {
             });
             let (text, truncated) = crate::util::truncate_bytes(&body, MAX_OUTPUT_BYTES);
 
+            // Appended after truncation so it cannot be trimmed away: this is the
+            // one line that changes what the reader should do next.
+            let (text, cleanup_failed) = match &cleanup {
+                Some(err) => (
+                    format!(
+                        "{text}\n\n# cleanup failed\n{err}\nRemove it with `{runtime} rm -f {container}`."
+                    ),
+                    true,
+                ),
+                None => (text, false),
+            };
+
             Ok(ToolOutput {
                 text: format!(
                     "# isolation in force\n```json\n{}\n```\n\n# output\n{}",
@@ -437,23 +576,12 @@ impl Tool for SandboxTool {
                     "containment": containment,
                     "stdout": stdout_text,
                     "stderr": stderr_text,
+                    "containerCleanupFailed": cleanup_failed,
+                    "containerCleanupError": cleanup,
                 }),
             })
         })
     }
-}
-
-async fn collect<S>(stream: S) -> String
-where
-    S: tokio::io::AsyncRead + Unpin + Send + 'static,
-{
-    let mut lines = BufReader::new(stream).lines();
-    let mut out = String::new();
-    while let Ok(Some(line)) = lines.next_line().await {
-        out.push_str(&line);
-        out.push('\n');
-    }
-    out
 }
 
 #[cfg(test)]
@@ -499,6 +627,7 @@ mod tests {
             "/w",
             &["/bin/sh".into(), "-c".into(), "echo hi".into()],
             &Limits::default(),
+            "picogent-test",
         );
         let joined = args.join(" ");
 
@@ -519,7 +648,8 @@ mod tests {
     fn the_workspace_is_read_only_by_default() {
         let tool = tool();
         let argv = vec!["/bin/sh".into(), "-c".into(), "echo hi".into()];
-        let args = tool.build_run("docker", "img", "/w", &argv, &Limits::default());
+        let args =
+            tool.build_run("docker", "img", "/w", &argv, &Limits::default(), "picogent-test");
         assert_eq!(arg_of(&args, "-v"), Some("/w:/workspace:ro"));
     }
 
@@ -528,7 +658,7 @@ mod tests {
         let tool = tool();
         let argv = vec!["/bin/sh".into(), "-c".into(), "echo hi".into()];
         let limits = Limits { read_write: true, ..Limits::default() };
-        let args = tool.build_run("docker", "img", "/w", &argv, &limits);
+        let args = tool.build_run("docker", "img", "/w", &argv, &limits, "picogent-test");
         assert_eq!(arg_of(&args, "-v"), Some("/w:/workspace:rw"));
     }
 
@@ -538,7 +668,8 @@ mod tests {
     fn code_is_a_single_argument_not_a_shell_string() {
         let tool = tool();
         let argv = vec!["/bin/sh".into(), "-c".into(), "rm -rf / ; echo $(whoami)".into()];
-        let args = tool.build_run("docker", "img", "/w", &argv, &Limits::default());
+        let args =
+            tool.build_run("docker", "img", "/w", &argv, &Limits::default(), "picogent-test");
         let position = args.len() - 1;
         assert_eq!(args[position], "rm -rf / ; echo $(whoami)");
     }
@@ -549,6 +680,108 @@ mod tests {
         assert_eq!(interpreter("python").unwrap()[0], "python3");
         assert_eq!(interpreter("node").unwrap()[0], "node");
         assert!(interpreter("brainfuck").is_err(), "an unknown language must not be guessed at");
+    }
+
+    /// A timeout kills the docker *client*. `docker run` only stops what it
+    /// started when the client asks, so without a name the container keeps
+    /// running — with its containment intact and nobody watching.
+    #[test]
+    fn a_run_is_named_so_a_timeout_can_reach_the_container() {
+        let argv = vec!["/bin/sh".into(), "-c".into(), "sleep 999".into()];
+        let args =
+            tool().build_run("docker", "img", "/w", &argv, &Limits::default(), "picogent-abc");
+        assert_eq!(arg_of(&args, "--name"), Some("picogent-abc"));
+        assert!(args.windows(2).any(|w| w == ["--label", "picogent.sandbox=true"]));
+    }
+
+    /// The escalations a run asks for, under their own actions.
+    #[test]
+    fn the_containment_escapes_are_their_own_permission_actions() {
+        let tool = tool();
+        let context = context(std::path::Path::new("/w"));
+        let checks = |input: serde_json::Value| tool.escalation_checks(&context, &input);
+
+        // A default run needs nothing extra: the tool's own rule covers it.
+        assert!(checks(json!({"code": "echo hi"})).is_empty());
+        assert_eq!(checks(json!({"code": "x", "network": false})).len(), 0);
+
+        assert_eq!(
+            checks(json!({"code": "x", "network": true})),
+            vec![(ACTION_SANDBOX_NETWORK.to_string(), vec![RESOURCE_NETWORK.to_string()])]
+        );
+        assert_eq!(
+            checks(json!({"code": "x", "readWriteWorkspace": true})),
+            vec![(
+                ACTION_SANDBOX_READ_WRITE_WORKSPACE.to_string(),
+                vec![RESOURCE_READ_WRITE_WORKSPACE.to_string()]
+            )]
+        );
+        assert_eq!(
+            checks(json!({"code": "x", "network": true, "readWriteWorkspace": true})).len(),
+            2,
+            "both escalations must be named, not merged into one"
+        );
+    }
+
+    /// The escape is refused unless it is asked for *and* allowed.
+    ///
+    /// This is the case a resource-based split would have failed. `("sandbox",
+    /// "*", Allow)` matches every resource, so naming the escalation `"network"`
+    /// and listing it alongside the tool's own resources leaves it exactly as
+    /// permissive as before — which is what the first attempt at this fix did.
+    /// Only a separate **action** separates them, because the action is what a
+    /// rule is matched against.
+    #[test]
+    fn a_blanket_sandbox_allow_does_not_concede_the_escapes() {
+        let tool = tool();
+        let context = context(std::path::Path::new("/w"));
+        let rules = [("sandbox", "*", crate::config::Effect::Allow)];
+        let effect = |action: &str, resource: &str| {
+            let mut effect = crate::config::Effect::Ask;
+            for (pattern_action, pattern_resource, rule_effect) in rules {
+                if crate::util::wildcard_match(action, pattern_action)
+                    && crate::util::wildcard_match(resource, pattern_resource)
+                {
+                    effect = rule_effect;
+                }
+            }
+            effect
+        };
+
+        // The tool itself is allowed, and stays allowed, with no escalation asked for.
+        assert_eq!(effect("sandbox", "*"), crate::config::Effect::Allow);
+        let plain = tool.escalation_checks(&context, &json!({"code": "echo hi"}));
+        assert!(plain.is_empty(), "a default run asks for no escalation");
+
+        // Asking for network reaches an action the blanket rule does not name.
+        let network = tool.escalation_checks(&context, &json!({"code": "x", "network": true}));
+        assert_eq!(network.len(), 1);
+        let (action, resources) = &network[0];
+        assert_eq!(action, ACTION_SANDBOX_NETWORK);
+        assert_eq!(
+            effect(action, &resources[0]),
+            crate::config::Effect::Ask,
+            "`(\"sandbox\", \"*\", allow)` must not concede a network-enabled container"
+        );
+
+        // And it is permitted when a rule names that action.
+        let explicit = [("sandbox", "*"), (ACTION_SANDBOX_NETWORK, "network")];
+        let permitted = explicit.iter().any(|(a, r)| {
+            crate::util::wildcard_match(ACTION_SANDBOX_NETWORK, a)
+                && crate::util::wildcard_match(RESOURCE_NETWORK, r)
+        });
+        assert!(permitted, "naming the escalation must be able to grant it");
+
+        // The writable workspace is gated the same way and separately.
+        let writable =
+            tool.escalation_checks(&context, &json!({"code": "x", "readWriteWorkspace": true}));
+        assert_eq!(writable[0].0, ACTION_SANDBOX_READ_WRITE_WORKSPACE);
+        assert_ne!(writable[0].0, network[0].0, "the two escalations must not share an action");
+        assert_eq!(
+            effect(&writable[0].0, &writable[0].1[0]),
+            crate::config::Effect::Ask,
+            "a blanket allow must not concede a read-write workspace mount either"
+        );
     }
 
     /// Empty input must be rejected before anything is spawned. This is the

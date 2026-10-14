@@ -60,13 +60,13 @@ impl McpClient {
 
         // A server speaking a different revision may not have the methods we
         // are about to call. Say so rather than failing later on a missing one.
-        if let Some(version) = result.get("protocolVersion").and_then(Value::as_str) {
-            if version != protocol::PROTOCOL_VERSION {
-                return Err(format!(
-                    "server speaks protocol {version}, this client speaks {}",
-                    protocol::PROTOCOL_VERSION
-                ));
-            }
+        if let Some(version) = result.get("protocolVersion").and_then(Value::as_str)
+            && version != protocol::PROTOCOL_VERSION
+        {
+            return Err(format!(
+                "server speaks protocol {version}, this client speaks {}",
+                protocol::PROTOCOL_VERSION
+            ));
         }
         Ok(client)
     }
@@ -279,9 +279,17 @@ impl McpRegistry {
 /// The name is namespaced `mcp__<server>__<tool>`: two servers may both offer
 /// `search`, and the model has to be able to tell which one it is calling.
 pub struct McpTool {
-    /// Interned so the trait's `&'static str` contract holds. Names are created
-    /// once at startup for a bounded set of tools, so this is a fixed, tiny
-    /// amount of memory rather than a leak that grows.
+    /// Owned, then handed out as `&'static str` because the trait contract
+    /// asks for one.
+    ///
+    /// This was `Box::leak`, on the reasoning that names are "created once at
+    /// startup for a bounded set of tools". They are not created once: `/reload`
+    /// calls `connect_all` again and interns every name and description from
+    /// every connected server, so each reload permanently leaked all of them.
+    ///
+    /// Interning behind a cache keyed on the text fixes that — one copy per
+    /// distinct string, however many times it is interned — and the old
+    /// justification becomes true.
     name: &'static str,
     description: &'static str,
     server: String,
@@ -307,8 +315,23 @@ impl McpTool {
     }
 }
 
+/// Process-lifetime store of interned strings, keyed on the text.
+///
+/// Bounded by the number of *distinct* tool names and descriptions, not by how
+/// many times they are interned — which is the distinction `Box::leak` missed.
 fn intern(text: String) -> &'static str {
-    Box::leak(text.into_boxed_str())
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static POOL: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(HashSet::new()));
+
+    let mut pool = pool.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(existing) = pool.get(text.as_str()) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(text.into_boxed_str());
+    pool.insert(leaked);
+    leaked
 }
 
 impl Tool for McpTool {
@@ -346,7 +369,11 @@ impl Tool for McpTool {
                 .map_err(|err| transport::transport_error(&self.server, err))?;
 
             let mut text = String::new();
-            let mut attachments = Vec::new();
+            let mut attachments: Vec<Attachment> = Vec::new();
+            let mut attachments_bytes = 0usize;
+            // Counted as they are kept, so the note can say how many were left
+            // out rather than the model silently seeing a short list.
+            let mut dropped_attachments = 0usize;
             for block in &result.content {
                 match block {
                     Content::Text { text: part } => {
@@ -356,18 +383,29 @@ impl Tool for McpTool {
                         text.push_str(part);
                     }
                     Content::Image { data, mime_type } => {
-                        if !data.is_empty() {
-                            attachments.push(Attachment {
-                                kind: AttachmentKind::Image,
-                                uri: format!("data:{mime_type};base64,{data}"),
-                                media_type: if mime_type.is_empty() {
-                                    "image/png".to_string()
-                                } else {
-                                    mime_type.clone()
-                                },
-                                name: None,
-                            });
+                        // Images bypassed the text cap entirely: `text` was
+                        // truncated at the end, but every image block was
+                        // materialised as a base64 data URI first, so a server
+                        // returning N large images allocated all of them.
+                        if data.is_empty() {
+                            continue;
                         }
+                        let size = data.len() + mime_type.len();
+                        if !keep_attachment(attachments.len(), attachments_bytes, size) {
+                            dropped_attachments += 1;
+                            continue;
+                        }
+                        attachments_bytes += size;
+                        attachments.push(Attachment {
+                            kind: AttachmentKind::Image,
+                            uri: format!("data:{mime_type};base64,{data}"),
+                            media_type: if mime_type.is_empty() {
+                                "image/png".to_string()
+                            } else {
+                                mime_type.clone()
+                            },
+                            name: None,
+                        });
                     }
                     Content::Resource { resource } => {
                         // An embedded resource is real content. Serialising it is
@@ -385,7 +423,17 @@ impl Tool for McpTool {
                     }
                 }
             }
-            let (text, truncated) = crate::util::truncate_bytes(&text, MAX_TOOL_TEXT_BYTES);
+            let (mut text, truncated) = crate::util::truncate_bytes(&text, MAX_TOOL_TEXT_BYTES);
+
+            // Silence about an omission is how a model concludes the server
+            // returned three images rather than the one it was handed.
+            if dropped_attachments > 0 {
+                text.push_str(&format!(
+                    "\n\n[{dropped_attachments} further attachment(s) were omitted: \
+                     this tool returns at most {MAX_ATTACHMENTS} attachments \
+                     totalling {MAX_ATTACHMENT_BYTES} bytes of image data.]"
+                ));
+            }
 
             // The server said it failed. Reporting that as output would hand the
             // model a failure wearing the costume of an answer.
@@ -404,7 +452,12 @@ impl Tool for McpTool {
             Ok(ToolOutput {
                 text,
                 attachments,
-                metadata: json!({"server": self.server, "tool": self.remote_name, "truncated": truncated}),
+                metadata: json!({
+                    "server": self.server,
+                    "tool": self.remote_name,
+                    "truncated": truncated,
+                    "attachmentsDropped": dropped_attachments,
+                }),
             })
         })
     }
@@ -412,7 +465,66 @@ impl Tool for McpTool {
 
 const MAX_TOOL_TEXT_BYTES: usize = 256 * 1024;
 
+/// Ceilings on image blocks in one MCP tool result.
+///
+/// Text was already truncated, but attachments bypassed that entirely: every
+/// `Content::Image` became a base64 data URI and all of them were materialised
+/// before anything looked at the total. A server answering with a handful of
+/// large images therefore allocated all of it.
+const MAX_ATTACHMENTS: usize = 8;
+const MAX_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decides which image blocks survive the ceilings, so the rule is testable
+/// without standing up a server.
+fn keep_attachment(kept: usize, kept_bytes: usize, size: usize) -> bool {
+    kept < MAX_ATTACHMENTS && kept_bytes + size <= MAX_ATTACHMENT_BYTES
+}
+
 #[cfg(test)]
+mod attachment_tests {
+    use super::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, keep_attachment};
+
+    /// Attachments bypassed the text cap entirely: every image became a base64
+    /// data URI and all of them were materialised before anything looked at the
+    /// total, so N large images allocated all of them.
+    #[test]
+    fn the_number_of_attachments_is_capped() {
+        let mut kept = 0;
+        for _ in 0..(MAX_ATTACHMENTS * 3) {
+            if keep_attachment(kept, 0, 10) {
+                kept += 1;
+            }
+        }
+        assert_eq!(kept, MAX_ATTACHMENTS);
+    }
+
+    #[test]
+    fn the_total_attachment_size_is_capped() {
+        // One byte under the ceiling fits; one over does not.
+        assert!(keep_attachment(0, 0, MAX_ATTACHMENT_BYTES));
+        assert!(!keep_attachment(0, 1, MAX_ATTACHMENT_BYTES));
+        // And it stops adding rather than exceeding.
+        let chunk = MAX_ATTACHMENT_BYTES / 4;
+        let (mut kept, mut bytes) = (0usize, 0usize);
+        for _ in 0..10 {
+            if keep_attachment(kept, bytes, chunk) {
+                kept += 1;
+                bytes += chunk;
+            }
+        }
+        assert!(bytes <= MAX_ATTACHMENT_BYTES, "{bytes} exceeded the ceiling");
+        assert!(kept < 10, "every chunk was accepted, so the cap never bound");
+    }
+
+    /// Small results are unaffected — the cap is a ceiling, not a quota.
+    #[test]
+    fn a_small_result_is_untouched() {
+        for kept in 0..MAX_ATTACHMENTS {
+            assert!(keep_attachment(kept, 1024, 1024));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +532,25 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Mutex;
+
+    /// `intern` was a bare `Box::leak`, justified as "created once at startup
+    /// for a bounded set of tools". `/reload` calls `connect_all` again, so each
+    /// reload leaked every name and description again. The pool makes the growth
+    /// bounded by *distinct* strings instead.
+    #[test]
+    fn interning_the_same_string_twice_returns_the_same_pointer() {
+        let first = intern("mcp__srv__tool".to_string());
+        let second = intern("mcp__srv__tool".to_string());
+        assert_eq!(
+            first as *const str, second as *const str,
+            "a repeated intern must not allocate again"
+        );
+        // Distinct strings still get distinct storage.
+        assert_ne!(
+            intern("mcp__a__one".to_string()) as *const str,
+            intern("mcp__a__two".to_string()) as *const str
+        );
+    }
 
     /// An in-process transport. Lets the client and the tool wrapper be tested
     /// without spawning anything; `tests/mcp_servers.rs` covers the subprocess.

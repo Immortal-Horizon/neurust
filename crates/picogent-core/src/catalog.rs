@@ -95,7 +95,7 @@ impl Catalog {
 
     pub fn model(&self, provider_id: &str, model_id: &str) -> Option<&ModelEntry> {
         let provider = self.provider(provider_id)?;
-        provider.models.iter().find(|model| model.id == model_id).map(|model| model)
+        provider.models.iter().find(|model| model.id == model_id)
     }
 
     pub fn context_limit(&self, provider_id: &str, model_id: &str) -> Option<u64> {
@@ -114,12 +114,12 @@ impl Catalog {
     /// snapshot.
     pub fn load_cached(cache_dir: &Path, max_age_secs: u64) -> Catalog {
         let path = cache_path(cache_dir);
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(cached) = serde_json::from_str::<CachedCatalog>(&text) {
-                let age = crate::time::now_secs().saturating_sub(cached.fetched_at);
-                if age < max_age_secs {
-                    return cached.catalog;
-                }
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(cached) = serde_json::from_str::<CachedCatalog>(&text)
+        {
+            let age = crate::time::now_secs().saturating_sub(cached.fetched_at);
+            if age < max_age_secs {
+                return cached.catalog;
             }
         }
         Self::bundled().clone()

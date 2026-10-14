@@ -43,10 +43,10 @@ pub fn wire_messages(history: &[MessageWithParts], tool_limit: usize) -> Vec<Wir
                 for part in &entry.parts {
                     match part.kind {
                         PartKind::Text => {
-                            if let Some(text) = &part.text {
-                                if !text.is_empty() {
-                                    content.push(WireContent::Text(text.clone()));
-                                }
+                            if let Some(text) = &part.text
+                                && !text.is_empty()
+                            {
+                                content.push(WireContent::Text(text.clone()));
                             }
                         }
                         PartKind::Reasoning => {}

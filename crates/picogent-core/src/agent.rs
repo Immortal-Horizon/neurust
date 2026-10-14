@@ -197,10 +197,10 @@ pub fn get<'a>(agents: &'a [Agent], id: &str) -> Option<&'a Agent> {
 }
 
 pub fn default_id(config: &Config, agents: &[Agent]) -> String {
-    if let Some(id) = &config.default_agent {
-        if get(agents, id).is_some_and(|agent| agent.is_selectable()) {
-            return id.clone();
-        }
+    if let Some(id) = &config.default_agent
+        && get(agents, id).is_some_and(|agent| agent.is_selectable())
+    {
+        return id.clone();
     }
     if get(agents, BUILD).is_some_and(|agent| agent.is_selectable()) {
         return BUILD.to_string();
@@ -368,8 +368,7 @@ mod tests {
             "---\nmodel: anthropic/claude-sonnet-4-6\nmode: subagent\n---\nYou review code.\n",
         )
         .unwrap();
-        let mut config = Config::default();
-        config.dirs = vec![dir.path().to_path_buf()];
+        let config = Config { dirs: vec![dir.path().to_path_buf()], ..Config::default() };
         let agents = load(&config);
         let reviewer = agents.iter().find(|agent| agent.id == "reviewer").unwrap();
         assert_eq!(reviewer.mode, AgentMode::Subagent);

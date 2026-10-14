@@ -6,6 +6,7 @@
 //! to the model carries the answer — so the agent continues on it rather than
 //! asking again or carrying on as though it had been told something.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -165,18 +166,18 @@ struct Harness {
 }
 
 fn harness(url: &str) -> Harness {
-    let mut config = Config::default();
     // A named provider rather than a `provider/model@url` suffix: the Anthropic
     // dialect requires an auth header, and a bare base_url does not add one.
-    config.model = Some("mock/test-model".to_string());
-    config.provider.insert(
-        "mock".to_string(),
-        picogent_core::config::ProviderConfig {
-            api: Some("anthropic".to_string()),
-            base_url: Some(url.to_string()),
-            ..Default::default()
-        },
-    );
+    let provider = picogent_core::config::ProviderConfig {
+        api: Some("anthropic".to_string()),
+        base_url: Some(url.to_string()),
+        ..Default::default()
+    };
+    let config = Config {
+        model: Some("mock/test-model".to_string()),
+        provider: HashMap::from([("mock".to_string(), provider)]),
+        ..Config::default()
+    };
     let config = Arc::new(config);
     let store = Arc::new(Store::memory().unwrap());
     let bus = Bus::with_store(1024, Arc::clone(&store));
@@ -193,7 +194,7 @@ fn harness(url: &str) -> Harness {
         Arc::clone(&config),
         Arc::clone(&store),
         bus.clone(),
-        Arc::new(Registry::build(&config, &Catalog::bundled())),
+        Arc::new(Registry::build(&config, Catalog::bundled())),
         Arc::new(ToolRegistry::builtin()),
         permissions,
         std::path::PathBuf::from("/w"),
@@ -357,10 +358,10 @@ async fn interrupting_a_pending_question_ends_the_turn() {
     // Wait until the question is genuinely up, then stop the turn.
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if let Ok(event) = events.recv().await {
-                if event.kind == kind::QUESTION_ASKED {
-                    break;
-                }
+            if let Ok(event) = events.recv().await
+                && event.kind == kind::QUESTION_ASKED
+            {
+                break;
             }
         }
     })

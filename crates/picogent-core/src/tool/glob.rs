@@ -33,6 +33,22 @@ impl Tool for GlobTool {
         )
     }
 
+    fn permission_resources(&self, ctx: &ToolContext, input: &Value) -> Vec<String> {
+        // The search root is the boundary; the pattern is matched, not opened.
+        input
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|path| vec![super::path_resource(ctx, path)])
+            .unwrap_or_default()
+    }
+
+    fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<std::path::PathBuf> {
+        Some(match input.get("path").and_then(Value::as_str) {
+            Some(path) => super::resolve_path(&ctx.cwd, path),
+            None => super::normalize(&ctx.cwd),
+        })
+    }
+
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolContext,
@@ -52,8 +68,10 @@ impl Tool for GlobTool {
             }
             let limit =
                 input.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000) as usize;
-            let mut options = GlobOptions::default();
-            options.include_hidden = input.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+            let options = GlobOptions {
+                include_hidden: input.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+                ..GlobOptions::default()
+            };
 
             let found = glob_paths(&root, &pattern, limit, &options);
             let mut out = String::new();

@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 // ---------------------------------------------------------------------------
 
 /// One change to the tool set.
+#[derive(Clone)]
 pub enum ToolEdit {
     /// Add a tool. A tool with the same name is replaced in place, so a reload
     /// updates rather than accumulating duplicates that shadow each other.
@@ -140,6 +141,12 @@ impl ToolSet {
 pub struct ToolRegistry {
     base: Vec<Arc<dyn crate::tool::Tool>>,
     edits: Arc<Mutex<Vec<ToolEdit>>>,
+    /// Last computed view and the edit count it was built from.
+    ///
+    /// `scope` is called several times per step, and every reload appends
+    /// edits, so replaying the whole log on every read made a long-lived
+    /// process slower for as long as it ran.
+    cache: Arc<Mutex<Option<(usize, ToolSet)>>>,
 }
 
 impl Default for ToolRegistry {
@@ -209,19 +216,47 @@ impl ToolRegistry {
             };
             base.push(Arc::new(tool));
         }
-        ToolRegistry { base, edits: Arc::new(Mutex::new(Vec::new())) }
+        ToolRegistry {
+            base,
+            edits: Arc::new(Mutex::new(Vec::new())),
+            cache: Arc::new(Mutex::new(None)),
+        }
     }
 
     /// Registers a change. Appending is all it does — existing readers are
+    /// Registers a change. Appending is all it does - existing readers are
     /// unaffected, and the next read sees it.
     pub fn register(&self, edit: ToolEdit) {
         let mut edits = self.edits.lock().unwrap_or_else(|err| err.into_inner());
         edits.push(edit);
+        drop(edits);
+        // Invalidate after the append is visible, so a reader that recomputed in
+        // between cannot cache a view that is missing this edit.
+        *self.cache.lock().unwrap_or_else(|err| err.into_inner()) = None;
     }
 
     /// The current view, derived by replaying every edit over the base.
+    ///
+    /// The replay runs with **no lock held**. `ToolEdit::Apply` is an arbitrary
+    /// caller-supplied closure, and a `std::sync::Mutex` is not reentrant - one
+    /// that called `register` on this registry deadlocked, taking the process
+    /// with it rather than failing. Copying the edit log out is cheap (it is all
+    /// `Arc`s), and the closure then runs unconstrained.
+    ///
+    /// Cached against the edit count: this runs several times per step, and each
+    /// reload appends to the log, so replaying the whole thing on every read made
+    /// a long-lived process slower for as long as it ran.
     pub fn scope(&self) -> ToolSet {
-        let edits = self.edits.lock().unwrap_or_else(|err| err.into_inner());
+        let edits = self.edits.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        let generation = edits.len();
+
+        if let Some((cached, set)) =
+            self.cache.lock().unwrap_or_else(|err| err.into_inner()).as_ref()
+            && *cached == generation
+        {
+            return set.clone();
+        }
+
         let mut set = ToolSet::new(self.base.clone());
         for edit in edits.iter() {
             match edit {
@@ -230,6 +265,7 @@ impl ToolRegistry {
                 ToolEdit::Apply(transform) => transform(&mut set),
             }
         }
+        *self.cache.lock().unwrap_or_else(|err| err.into_inner()) = Some((generation, set.clone()));
         set
     }
 
@@ -394,8 +430,11 @@ mod tests {
     /// The core property: an edit never changes a scope somebody already holds.
     #[test]
     fn an_edit_never_moves_a_scope_in_use() {
-        let registry =
-            ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        let registry = ToolRegistry {
+            base: vec![named("a")],
+            edits: Arc::new(Mutex::new(Vec::new())),
+            cache: Arc::new(Mutex::new(None)),
+        };
         let before = registry.scope();
         assert_eq!(before.names(), vec!["a"]);
 
@@ -413,8 +452,11 @@ mod tests {
     /// updates in place rather than stacking.
     #[test]
     fn edits_replay_in_registration_order() {
-        let registry =
-            ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        let registry = ToolRegistry {
+            base: vec![named("a")],
+            edits: Arc::new(Mutex::new(Vec::new())),
+            cache: Arc::new(Mutex::new(None)),
+        };
         registry.register(ToolEdit::Add(named("b")));
         registry.register(ToolEdit::Remove("a"));
         registry.register(ToolEdit::Add(named("b")));
@@ -426,8 +468,11 @@ mod tests {
     /// Removing a tool that is not there is not an error.
     #[test]
     fn removing_an_absent_tool_is_a_no_op() {
-        let registry =
-            ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        let registry = ToolRegistry {
+            base: vec![named("a")],
+            edits: Arc::new(Mutex::new(Vec::new())),
+            cache: Arc::new(Mutex::new(None)),
+        };
         registry.register(ToolEdit::Remove("nope"));
         assert_eq!(registry.scope().names(), vec!["a"]);
     }
@@ -435,8 +480,11 @@ mod tests {
     /// An arbitrary transform is the escape hatch, and it still composes.
     #[test]
     fn an_arbitrary_transform_composes_with_the_named_edits() {
-        let registry =
-            ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        let registry = ToolRegistry {
+            base: vec![named("a")],
+            edits: Arc::new(Mutex::new(Vec::new())),
+            cache: Arc::new(Mutex::new(None)),
+        };
         registry
             .register(ToolEdit::Apply(Arc::new(|set: &mut ToolSet| set.add(Arc::new(Named("c"))))));
         registry.register(ToolEdit::Remove("a"));
@@ -452,6 +500,7 @@ mod tests {
                 Arc::new(Named("mcp__db__search")),
             ],
             edits: Arc::new(Mutex::new(Vec::new())),
+            cache: Arc::new(Mutex::new(None)),
         };
         assert_eq!(registry.scope().names().len(), 3);
 
@@ -466,6 +515,7 @@ mod tests {
         let registry = ToolRegistry {
             base: vec![named("a"), named("b")],
             edits: Arc::new(Mutex::new(Vec::new())),
+            cache: Arc::new(Mutex::new(None)),
         };
         let mut agent = crate::agent::Agent::fallback();
         agent.tools.insert("b".to_string(), false);
@@ -478,8 +528,11 @@ mod tests {
     fn an_arena_scope_is_not_dead_code() {
         // The client helper is exercised indirectly: a scope with one tool in it
         // resolves that tool by name and by nothing else.
-        let registry =
-            ToolRegistry { base: vec![named("a")], edits: Arc::new(Mutex::new(Vec::new())) };
+        let registry = ToolRegistry {
+            base: vec![named("a")],
+            edits: Arc::new(Mutex::new(Vec::new())),
+            cache: Arc::new(Mutex::new(None)),
+        };
         let scope = registry.scope();
         assert!(scope.get("a").is_some());
         assert!(scope.get("missing").is_none());
@@ -495,6 +548,7 @@ mod tests {
         let registry = ToolRegistry {
             base: vec![named("read"), Arc::new(Named("mcp__docs__search"))],
             edits: Arc::new(Mutex::new(Vec::new())),
+            cache: Arc::new(Mutex::new(None)),
         };
         // The definitions a step sends to the model.
         let scope = registry.scope();
@@ -521,6 +575,7 @@ mod tests {
         let registry = std::sync::Arc::new(ToolRegistry {
             base: vec![named("a")],
             edits: Arc::new(Mutex::new(Vec::new())),
+            cache: Arc::new(Mutex::new(None)),
         });
         let before = registry.scope();
 
@@ -548,5 +603,75 @@ mod tests {
             ..Default::default()
         };
         assert!(!failed.is_empty(), "a server that would not start is a change");
+    }
+
+    /// A transform that registers an edit used to deadlock the whole process.
+    ///
+    /// `ToolEdit::Apply` is an arbitrary caller closure and `std::sync::Mutex`
+    /// is not reentrant, so `scope` holding the guard while replaying meant a
+    /// transform calling `register` on the same registry hung forever — not an
+    /// error, not a panic, a hang. Run on a thread with a timeout so a
+    /// regression fails the test instead of wedging the suite.
+    #[test]
+    fn a_transform_may_register_without_deadlocking() {
+        let registry = std::sync::Arc::new(ToolRegistry::builtin());
+        let outer = Arc::clone(&registry);
+        let for_transform = Arc::clone(&registry);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            outer.register(ToolEdit::Apply(Arc::new(move |_set: &mut ToolSet| {
+                // The reentrant call the old shape could not survive.
+                for_transform.register(ToolEdit::Remove("glob"));
+            })));
+            let during = registry.scope().names();
+            let after = registry.scope().names();
+            let _ = tx.send((during, after));
+        });
+
+        // A channel rather than `join`, because `join` has no timeout and a
+        // deadlock would hang the suite instead of failing it. The thread is
+        // detached and leaked if it wedges; the test still fails, by name.
+        let (during, after) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("scope() deadlocked while replaying edits with the lock held");
+
+        assert!(during.contains(&"glob"), "the base set should be intact: {during:?}");
+        assert!(
+            !after.contains(&"glob"),
+            "the edit registered from inside the transform must land on the next read: {after:?}"
+        );
+        assert!(after.contains(&"read"), "the rest of the set is intact: {after:?}");
+
+        // The reentrant edit is *not* visible to the read that was in flight.
+        // That is the point: a scope is a snapshot, and it cannot move
+        // underneath a step that is already reading it.
+    }
+
+    /// Repeated reads must not get slower as edits accumulate.
+    ///
+    /// `scope` runs several times per step and every reload appends to the log,
+    /// so replaying the whole log on each read made a long-lived process
+    /// degrade for as long as it ran.
+    #[test]
+    fn repeated_reads_are_cached_until_something_changes() {
+        let registry = ToolRegistry::builtin();
+        let baseline = registry.scope().names();
+
+        // Register, then read many times. The cache is keyed on the edit count,
+        // so a read with nothing new must not replay — and must stay correct.
+        for _ in 0..20 {
+            registry.register(ToolEdit::Apply(Arc::new(remove_mcp_tools)));
+        }
+        for _ in 0..100 {
+            assert_eq!(registry.scope().names(), baseline, "the view drifted between reads");
+        }
+
+        // And a real change is still seen immediately.
+        registry.register(ToolEdit::Remove("glob"));
+        assert!(
+            !registry.scope().names().contains(&"glob"),
+            "a new edit must invalidate the cache"
+        );
     }
 }

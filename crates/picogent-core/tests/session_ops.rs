@@ -384,12 +384,11 @@ async fn a_rename_during_a_turn_is_not_undone_when_the_turn_ends() {
     // the prompt, so waiting for the terminal event below cannot race.
     manager.rename(&session.id, "the name I typed").await.unwrap();
     for _ in 0..600 {
-        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
-            if event.kind == "session.execution.succeeded"
-                && event.session_id.as_deref() == Some(session.id.as_str())
-            {
-                break;
-            }
+        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && event.kind == "session.execution.succeeded"
+            && event.session_id.as_deref() == Some(session.id.as_str())
+        {
+            break;
         }
     }
 
@@ -686,12 +685,11 @@ async fn undoing_mid_turn_is_refused() {
     let mut rx = bus.subscribe();
     manager.prompt(&session.id, PromptInput::new("mock-question-9")).await.unwrap();
     for _ in 0..600 {
-        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
-            if event.kind == "session.execution.succeeded"
-                && event.session_id.as_deref() == Some(session.id.as_str())
-            {
-                break;
-            }
+        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && event.kind == "session.execution.succeeded"
+            && event.session_id.as_deref() == Some(session.id.as_str())
+        {
+            break;
         }
     }
     // By the time the turn ended the window is closed anyway, so assert the

@@ -7,7 +7,7 @@ pub mod openai;
 pub mod registry;
 pub mod responses;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use serde_json::{Map, Value};
@@ -121,8 +121,13 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Saturating, because every field comes from provider JSON.
+    ///
+    /// A gateway reporting `u64::MAX` tokens is not a thing that happens
+    /// legitimately, and it should not be able to make the process panic in a
+    /// debug build or wrap around in a release one.
     pub fn total(&self) -> u64 {
-        self.input + self.output
+        self.input.saturating_add(self.output)
     }
 }
 
@@ -192,6 +197,15 @@ impl ChatRequest {
 // SSE
 // ---------------------------------------------------------------------------
 
+/// Largest single SSE frame that will be buffered while waiting for its
+/// terminator.
+///
+/// A frame is only complete at a blank line, so a peer that never sends one
+/// makes the buffer grow for the life of the connection. `reqwest`'s timeout
+/// bounds *duration*; nothing bounded *bytes*, which meant a single event
+/// could take the process out.
+const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Clone, Debug, Default)]
 pub struct SseParser {
     buffer: String,
@@ -209,8 +223,25 @@ impl SseParser {
     }
 
     /// Feeds a chunk and returns every complete event it completed.
-    pub fn push(&mut self, chunk: &str) -> Vec<SseEvent> {
+    ///
+    /// Fails when one frame passes [`MAX_SSE_FRAME_BYTES`]. At that point the
+    /// frame has no terminator and so cannot be recovered — the only honest
+    /// outcome is to drop it and say so, rather than keep growing. Dropping the
+    /// buffer also resynchronises: the next blank line ends whatever the peer
+    /// sends next.
+    pub fn push(&mut self, chunk: &str) -> Result<Vec<SseEvent>> {
         self.buffer.push_str(chunk);
+        if self.buffer.len() > MAX_SSE_FRAME_BYTES {
+            let size = self.buffer.len();
+            self.buffer.clear();
+            return Err(Error::provider(
+                "stream",
+                format!(
+                    "one server-sent event reached {size} bytes without a terminator; \
+                     refusing to buffer more than {MAX_SSE_FRAME_BYTES}"
+                ),
+            ));
+        }
         let mut events = Vec::new();
         while let Some(boundary) = find_boundary(&self.buffer) {
             let block: String = self.buffer.drain(..=boundary).collect();
@@ -218,7 +249,7 @@ impl SseParser {
                 events.push(event);
             }
         }
-        events
+        Ok(events)
     }
 
     pub fn finish(mut self) -> Vec<SseEvent> {
@@ -230,13 +261,24 @@ impl SseParser {
     }
 }
 
+/// Index of the last byte of the first terminator, whatever it is spelled.
+///
+/// Returns the byte the caller should `drain(..=)` to: the `\n` of `\n\n`, or
+/// the final `\n` of `\r\n\r\n`.
+///
+/// It used to return `b + 1` for the CRLF case, which is the second byte, not
+/// the last — so draining `..=b + 1` left `\r\n` behind. That was invisible
+/// because `parse_block` skips blank lines, so the leftover parsed as one. The
+/// two spellings were also mixed before being compared: an LF index was compared
+/// against a CRLF index offset by one, so the `min` could pick the wrong
+/// boundary. Returning the end index directly makes both consistent.
 fn find_boundary(buffer: &str) -> Option<usize> {
-    let lf = buffer.find("\n\n");
-    let crlf = buffer.find("\r\n\r\n");
+    let lf = buffer.find("\n\n").map(|at| at + 1);
+    let crlf = buffer.find("\r\n\r\n").map(|at| at + 3);
     match (lf, crlf) {
-        (Some(a), Some(b)) => Some(a.min(b + 1)),
+        (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b + 1),
+        (None, Some(b)) => Some(b),
         (None, None) => None,
     }
 }
@@ -274,14 +316,20 @@ pub fn sse_events(response: reqwest::Response) -> BoxStream<'static, Result<SseE
             match bytes.next().await {
                 Some(Ok(chunk)) => {
                     let text = String::from_utf8_lossy(&chunk).to_string();
-                    let events = parser
-                        .as_mut()
-                        .map(|parser| parser.push(&text))
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(Ok)
-                        .collect::<Vec<_>>();
-                    Some((events, (bytes, parser, false)))
+                    let parsed = match parser.as_mut() {
+                        Some(parser) => parser.push(&text),
+                        None => Ok(Vec::new()),
+                    };
+                    match parsed {
+                        Ok(events) => {
+                            let events = events.into_iter().map(Ok).collect::<Vec<_>>();
+                            Some((events, (bytes, parser, false)))
+                        }
+                        Err(err) => {
+                            let _ = parser.take();
+                            Some((vec![Err(err)], (bytes, parser, true)))
+                        }
+                    }
                 }
                 Some(Err(err)) => Some((vec![Err(err.into())], (bytes, parser, true))),
                 None => {
@@ -338,7 +386,7 @@ pub fn error_from_status(
         401 | 403 => " (check your API key)",
         404 => " (unknown model or endpoint)",
         429 => " (rate limited, try again shortly)",
-        529 | 500..=599 => " (provider error)",
+        500..=599 => " (provider error)",
         _ => "",
     };
     crate::Error::provider_status(
@@ -370,19 +418,22 @@ pub fn extract_error_message(body: &str) -> Option<String> {
         value.pointer("/error/msg"),
     ];
     for candidate in candidates.into_iter().flatten() {
-        if let Some(text) = candidate.as_str() {
-            if !text.is_empty() {
-                return Some(text.to_string());
-            }
+        if let Some(text) = candidate.as_str()
+            && !text.is_empty()
+        {
+            return Some(text.to_string());
         }
     }
     None
 }
 
 /// Helper for tests: maps a complete SSE document through the parser.
+///
+/// Panics on a frame past the cap rather than returning nothing: a fixture that
+/// trips the limit is a fixture that no longer tests what it was written for.
 pub fn parse_fixture(text: &str) -> Vec<SseEvent> {
     let mut parser = SseParser::new();
-    let mut events = parser.push(text);
+    let mut events = parser.push(text).expect("fixture within the frame cap");
     events.extend(parser.finish());
     events
 }
@@ -420,11 +471,97 @@ mod tests {
     #[test]
     fn handles_chunked_delivery() {
         let mut parser = SseParser::new();
-        assert!(parser.push("data: {\"a\"").is_empty());
-        assert!(parser.push(":1}\n").is_empty());
-        let events = parser.push("\n");
+        assert!(parser.push("data: {\"a\"").expect("partial").is_empty());
+        assert!(parser.push(":1}\n").expect("partial").is_empty());
+        let events = parser.push("\n").expect("complete");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "{\"a\":1}");
+    }
+
+    /// A frame is only finished at a blank line, so a peer that never sends one
+    /// grew the buffer for the life of the connection. `reqwest`'s timeout
+    /// bounds duration; nothing bounded bytes.
+    #[test]
+    fn a_frame_without_a_terminator_is_refused_rather_than_buffered() {
+        let mut parser = SseParser::new();
+        let chunk = "x".repeat(64 * 1024);
+        let mut err = None;
+        // No blank line, ever.
+        // One iteration past the cap: `MAX / chunk` fills it exactly, which is
+        // still under the limit.
+        for _ in 0..=(MAX_SSE_FRAME_BYTES / chunk.len()) {
+            match parser.push(&chunk) {
+                Ok(_) => {}
+                Err(found) => {
+                    err = Some(found);
+                    break;
+                }
+            }
+        }
+        let err = err.expect("an unterminated frame must be refused, not buffered");
+        assert!(err.to_string().contains("terminator"), "{err}");
+    }
+
+    /// A CRLF terminator must be consumed whole.
+    ///
+    /// It returned `b + 1` — the second byte of `\r\n\r\n` — so draining `..=` left
+    /// `\r\n` in the buffer. Invisible only because `parse_block` skips blank lines;
+    /// any tightening of that tolerance would have started splicing frames.
+    #[test]
+    fn a_crlf_terminator_is_fully_consumed() {
+        let mut parser = SseParser::new();
+        // One push per frame, so anything left over from the previous frame splices
+        // visibly into the next.
+        let mut payloads: Vec<String> = Vec::new();
+        for chunk in ["data: one\r\n\r\n", "data: two\r\n\r\n", "data: three\r\n\r\n"] {
+            for event in parser.push(chunk).expect("complete frame") {
+                payloads.push(event.data);
+            }
+        }
+        assert_eq!(payloads, ["one", "two", "three"], "frame contents drifted: {payloads:?}");
+    }
+
+    #[test]
+    fn a_crlf_stream_is_parsed_exactly_like_an_lf_one() {
+        let lf = parse_fixture("event: x\ndata: {\"a\":1}\n\n");
+        let crlf = parse_fixture("event: x\r\ndata: {\"a\":1}\r\n\r\n");
+        assert_eq!(lf.len(), 1);
+        assert_eq!(crlf.len(), 1);
+        assert_eq!(lf[0].name, crlf[0].name);
+        assert_eq!(lf[0].data, crlf[0].data);
+    }
+
+    /// Usage totals come from provider JSON, so they cannot be trusted to be in
+    /// range. A debug build panicked; a release build wrapped to zero.
+    #[test]
+    fn usage_totals_saturate_instead_of_overflowing() {
+        let usage =
+            Usage { input: u64::MAX, output: 2, cache_read: 0, cache_write: 0, reasoning: 0 };
+        assert_eq!(usage.total(), u64::MAX, "the total must saturate, not wrap");
+        assert_eq!(Usage::default().total(), 0);
+    }
+
+    /// Refusing must also leave the parser usable — the buffer is dropped so the
+    /// next blank line ends whatever the peer sends next.
+    #[test]
+    fn the_parser_resynchronises_after_refusing_an_oversized_frame() {
+        let mut parser = SseParser::new();
+        assert!(parser.push(&"x".repeat(MAX_SSE_FRAME_BYTES + 1)).is_err());
+        let events = parser.push("data: {\"ok\":1}\n\n").expect("resynchronised");
+        assert_eq!(events.len(), 1, "the parser must not be wedged");
+        assert_eq!(events[0].data, "{\"ok\":1}");
+    }
+
+    #[test]
+    fn a_large_but_terminated_frame_is_accepted() {
+        // Exactly at the cap, with its terminator. The limit bounds an
+        // unterminated frame, not the size of a frame.
+        let payload = "y".repeat(MAX_SSE_FRAME_BYTES - 32);
+        let mut parser = SseParser::new();
+        let events = parser
+            .push(&format!("data: {payload}\n\n"))
+            .expect("a terminated frame is fine however large");
+        assert_eq!(events.len(), 1);
     }
 
     #[test]

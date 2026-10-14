@@ -107,9 +107,38 @@ pub trait Tool: Send + Sync {
         ""
     }
     /// Resources the permission check applies to. Empty means "any".
-    fn permission_resources(&self, input: &Value) -> Vec<String> {
-        let _ = input;
+    ///
+    /// Takes the context because a path resource is only meaningful once it has
+    /// been resolved: the rules are written against paths *relative to the
+    /// workspace* (`src/main.rs`), and the model supplies whatever it likes
+    /// (`./src/main.rs`, `src/../src/main.rs`, `/home/u/work/app/src/main.rs`).
+    /// Without this the ruleset is matching the model's wording of a path
+    /// rather than the path itself.
+    fn permission_resources(&self, ctx: &ToolContext, input: &Value) -> Vec<String> {
+        let _ = (ctx, input);
         vec![]
+    }
+
+    /// The filesystem path this call acts on, if it takes one.
+    ///
+    /// Declared here rather than checked inside the tool so the boundary cannot
+    /// be forgotten: `resolve` is a trait method every path tool gets for free,
+    /// and the runner applies the check to whatever comes back.
+    fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<PathBuf> {
+        let _ = (ctx, input);
+        None
+    }
+
+    /// Extra permission checks this call needs, beyond its own action.
+    ///
+    /// For an escalation that must not ride along on a blanket allow. A
+    /// *resource* cannot express this: a rule of `("sandbox", "*", Allow)`
+    /// matches every resource, so naming the escalation `"network"` and putting
+    /// it in the same list leaves the escalation exactly as permissive as before.
+    /// A separate **action** is what separates them, because a rule's action is
+    /// matched against the action actually taken.
+    fn escalation_checks(&self, _ctx: &ToolContext, _input: &Value) -> Vec<(String, Vec<String>)> {
+        Vec::new()
     }
 
     fn execute<'a>(
@@ -205,7 +234,7 @@ pub fn aliases(name: &'static str) -> &'static [&'static str] {
     }
 }
 
-/// Helpers shared by tools -------------------------------------------------
+// Helpers shared by tools ---------------------------------------------------
 
 pub fn ok(text: impl Into<String>) -> Result<ToolOutput> {
     Ok(ToolOutput { text: text.into(), attachments: Vec::new(), metadata: Value::Null })
@@ -221,13 +250,70 @@ pub fn required_param(tool: &str, input: &Value, key: &str) -> Result<String> {
 }
 
 /// Expands `~` and resolves a possibly relative path against `cwd`.
+///
+/// The result is **lexically normalized**: `.` and `..` are folded away, so
+/// what comes back is the path the filesystem will actually act on.
+///
+/// This is the single choke point every path-taking tool goes through, which is
+/// the only reason normalizing here is enough. The permission rules used to be
+/// matched against the raw string the model supplied, so `src/../../etc/passwd`
+/// matched a rule scoped to `src/**` and then opened `/etc/passwd`. Nothing
+/// downstream re-derived the real path, so normalizing at the one place a path
+/// enters is what closes that.
+///
+/// Lexical rather than `canonicalize`, deliberately: `write` is routinely
+/// called for a file that does not exist yet, and resolving symlinks answers a
+/// different question (where the file really lives) than the one being asked
+/// here (where this path points).
 pub fn resolve_path(cwd: &std::path::Path, path: &str) -> PathBuf {
     let expanded = expand_home(path);
     let candidate = PathBuf::from(expanded);
-    if candidate.is_absolute() {
-        return candidate;
+    let joined = if candidate.is_absolute() { candidate } else { cwd.join(candidate) };
+    normalize(&joined)
+}
+
+/// Folds `.` and `..` out of a path without touching the filesystem.
+///
+/// `..` above the root of an absolute path is dropped rather than escaping it —
+/// `/..` is `/`, and treating it as anything else would let a crafted path
+/// claim a location that does not exist.
+pub fn normalize(path: &std::path::Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                // Only a `..` directly on top of a real name cancels it. On top
+                // of a root, a prefix, or `..` itself there is nothing to pop,
+                // and the `..` must not survive.
+                let cancels =
+                    matches!(out.components().next_back(), Some(std::path::Component::Normal(_)));
+                if cancels {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
     }
-    cwd.join(candidate)
+    if out.as_os_str().is_empty() { PathBuf::from(".") } else { out }
+}
+
+/// The permission resource for a path: relative to the workspace when it is
+/// inside it, absolute when it is not.
+///
+/// Relative is what makes a rule like `src/**` mean something — and it is only
+/// safe because the path has already been normalized. An escaping path keeps
+/// its absolute form, so it cannot quietly match a rule scoped to a subtree.
+pub fn path_resource(ctx: &ToolContext, path: &str) -> String {
+    let resolved = resolve_path(&ctx.cwd, path);
+    let root = normalize(&ctx.workspace_root);
+    let text = resolved
+        .strip_prefix(&root)
+        .map(|inside| inside.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| resolved.to_string_lossy().replace('\\', "/"));
+    if text.is_empty() { ".".to_string() } else { text }
 }
 
 pub fn expand_home(path: &str) -> String {
@@ -241,6 +327,135 @@ pub fn expand_home(path: &str) -> String {
         return crate::paths::home().join(rest).to_string_lossy().to_string();
     }
     path.to_string()
+}
+
+/// Accumulates command output up to a limit, keeping both ends.
+///
+/// Two separate defects, one type. The old shape read every line into a
+/// `String` and called `truncate_bytes` at the *end*, which bounds what the model
+/// sees but not what the process allocated — a command writing without bound grew
+/// the buffer until it took the machine down. And truncating the tail away throws
+/// away the part that matters: the error at the end of a build.
+///
+/// Once the limit is reached the buffer keeps a reserved head and a rolling
+/// tail, so the last thing the command said survives.
+pub struct CappedBuffer {
+    /// The first `head` bytes of the output, never dropped.
+    head_bytes: Vec<u8>,
+    /// A rolling window of everything after that.
+    tail: Vec<u8>,
+    head: usize,
+    tail_cap: usize,
+    dropped: usize,
+}
+
+impl CappedBuffer {
+    /// `limit` bytes total, of which the first quarter is reserved for the
+    /// beginning of the output.
+    pub fn new(limit: usize) -> Self {
+        let head = limit / 4;
+        CappedBuffer {
+            head_bytes: Vec::with_capacity(head),
+            tail: Vec::with_capacity((limit - head).min(64 * 1024)),
+            head,
+            tail_cap: limit - head,
+            dropped: 0,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) {
+        // Fill the reserved head first, then everything else rolls.
+        let into_head = self.head.saturating_sub(self.head_bytes.len()).min(chunk.len());
+        self.head_bytes.extend_from_slice(&chunk[..into_head]);
+        self.tail.extend_from_slice(&chunk[into_head..]);
+        if self.tail.len() > self.tail_cap {
+            let excess = self.tail.len() - self.tail_cap;
+            self.tail.drain(..excess);
+            self.dropped += excess;
+        }
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.dropped > 0
+    }
+
+    /// The kept text, with a marker where the middle went.
+    ///
+    /// Each half is trimmed on the edge that was actually cut — `head_bytes` at
+    /// its end, `tail` at its start — and trimmed *before* decoding, because
+    /// `from_utf8_lossy` on a split character yields a replacement character and
+    /// the partial is then indistinguishable from content. Applying the trim to
+    /// the already-decoded string cannot work: index 0 and `len()` are always
+    /// character boundaries on a valid `&str`, so both loops never ran.
+    pub fn finish(&self) -> String {
+        if !self.truncated() {
+            return String::from_utf8_lossy(&self.head_bytes).into_owned()
+                + &String::from_utf8_lossy(&self.tail);
+        }
+        let mut out = String::new();
+        out.push_str(&String::from_utf8_lossy(trim_incomplete_end(&self.head_bytes)));
+        out.push_str(&format!("\n... [{} bytes omitted] ...\n", self.dropped));
+        out.push_str(&String::from_utf8_lossy(trim_incomplete_start(&self.tail)));
+        out
+    }
+
+    /// Only meaningful in tests.
+    #[cfg(test)]
+    fn kept_len(&self) -> usize {
+        self.head_bytes.len() + self.tail.len()
+    }
+}
+
+/// Drops a trailing partial character left by the cut.
+///
+/// Trimming bytes rather than rounding up to the next boundary: the byte after
+/// the cut belongs to the omitted region, and including it would mean reporting
+/// output that was dropped.
+///
+/// Bytes that are *genuinely* invalid rather than merely incomplete are left
+/// alone — there is no boundary to find, and dropping them would hide a real
+/// encoding problem behind a silently shorter output.
+fn trim_incomplete_end(bytes: &[u8]) -> &[u8] {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes,
+        Err(err) if err.error_len().is_none() => &bytes[..err.valid_up_to()],
+        Err(_) => bytes,
+    }
+}
+
+/// Drops a leading partial character left by the cut.
+///
+/// Every byte of a UTF-8 continuation is `10xxxxxx`, so the first byte that is
+/// not one is the start of a whole character. A slice that is nothing but
+/// continuation bytes has no complete character and is dropped entirely.
+fn trim_incomplete_start(bytes: &[u8]) -> &[u8] {
+    let start =
+        bytes.iter().position(|byte| (*byte & 0b1100_0000) != 0b1000_0000).unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
+/// Reads a child process stream into a [`CappedBuffer`].
+///
+/// Byte-oriented on purpose. The previous version used `AsyncBufReadExt::lines`,
+/// whose iterator **ends** on the first invalid UTF-8 sequence — so a command
+/// writing a single stray byte in the middle of its output had everything after
+/// that point silently dropped, with no error and no marker.
+pub async fn collect_capped<S>(stream: S, limit: usize) -> CappedBuffer
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut out = CappedBuffer::new(limit);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => out.push(&line),
+        }
+    }
+    out
 }
 
 /// Normalizes a path for display: forward slashes and a `./`-free relative form.
@@ -259,6 +474,161 @@ pub fn object_schema(properties: Value, required: &[&str]) -> Value {
         schema.as_object_mut().unwrap().insert("required".to_string(), json!(required));
     }
     schema
+}
+
+#[cfg(test)]
+mod capped_output {
+    use super::{CappedBuffer, collect_capped};
+
+    /// The defect: output was read into a `String` in full and truncated at the
+    /// end, so the cap bounded what the model *saw* but not what the process
+    /// allocated. A command writing without bound grew the buffer until it took
+    /// the machine down.
+    #[tokio::test]
+    async fn a_command_writing_without_bound_stays_bounded() {
+        // 8 MiB through a 64 KiB window: the old shape held all of it.
+        let noise = vec![b'x'; 64 * 1024];
+        let body = noise.repeat(128);
+        let buffer = collect_capped(&body[..], 64 * 1024).await;
+
+        assert!(buffer.truncated(), "8 MiB through a 64 KiB cap must report truncation");
+        assert!(
+            buffer.finish().len() <= 64 * 1024 + 64,
+            "the kept output exceeded its ceiling: {}",
+            buffer.finish().len()
+        );
+    }
+
+    /// Truncating the tail away throws away the part that matters: the error at
+    /// the end of a build. Both ends have to survive.
+    #[tokio::test]
+    async fn both_the_beginning_and_the_end_survive() {
+        let mut body = String::from("BEGIN-MARKER\n");
+        for i in 0..4_000 {
+            body.push_str(&format!("filler line {i} ................................\n"));
+        }
+        body.push_str("END-MARKER: error[E0433]: the actual failure\n");
+
+        let buffer = collect_capped(body.as_bytes(), 16 * 1024).await;
+        let text = buffer.finish();
+
+        assert!(buffer.truncated(), "this input should exceed the cap");
+        assert!(
+            buffer.kept_len() <= 16 * 1024,
+            "kept {} bytes over a 16 KiB cap",
+            buffer.kept_len()
+        );
+        assert!(text.contains("BEGIN-MARKER"), "the head was dropped:\n{text}");
+        assert!(
+            text.contains("error[E0433]: the actual failure"),
+            "the failure at the end was dropped:\n{text}"
+        );
+    }
+
+    /// The old reader used `AsyncBufReadExt::lines`, whose iterator **ends** at
+    /// the first invalid UTF-8 sequence — one stray byte and everything after it
+    /// was dropped silently, with no error and no marker.
+    #[tokio::test]
+    async fn invalid_utf8_does_not_silently_end_the_output() {
+        let mut bytes = b"before\n".to_vec();
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        bytes.extend_from_slice(b"after\n");
+        let text = collect_capped(&bytes[..], 16 * 1024).await.finish();
+
+        assert!(text.contains("before"), "lost the prefix");
+        assert!(text.contains("after"), "everything after a stray byte was dropped: {text:?}");
+    }
+
+    #[test]
+    fn output_under_the_cap_is_untouched() {
+        let mut buffer = CappedBuffer::new(1024);
+        buffer.push(b"hello\nworld\n");
+        assert!(!buffer.truncated());
+        assert_eq!(buffer.finish(), "hello\nworld\n");
+    }
+
+    #[test]
+    fn an_empty_stream_is_empty() {
+        assert_eq!(CappedBuffer::new(1024).finish(), "");
+        assert!(!CappedBuffer::new(1024).truncated());
+    }
+
+    /// A multi-byte character must not be cut in half by the cap.
+    ///
+    /// The limit is chosen so the reserved head is an **odd** number of bytes.
+    /// `é` is two bytes, so an even head lands exactly on a boundary and the
+    /// split this is meant to cover never happens — the original test used a
+    /// 64-byte cap (head 16) and passed without exercising anything.
+    #[test]
+    fn truncation_never_splits_a_character() {
+        for limit in [60, 61, 62, 63] {
+            let mut buffer = CappedBuffer::new(limit);
+            buffer.push("é".repeat(200).as_bytes());
+            let text = buffer.finish();
+            assert!(
+                !text.contains('\u{FFFD}'),
+                "a character was cut in half at limit {limit}: {text:?}"
+            );
+            assert!(text.chars().filter(|c| *c == 'é').count() > 0);
+        }
+    }
+
+    /// The cut edge is the *end* of the head and the *start* of the tail; each
+    /// has to be trimmed on the edge it was actually cut at.
+    #[test]
+    fn a_three_byte_character_is_trimmed_on_the_head_edge() {
+        // "€" is three bytes; head = 1 leaves a bare lead byte in the head.
+        let mut buffer = CappedBuffer::new(4);
+        buffer.push("€€€€".repeat(50).as_bytes());
+        assert!(buffer.truncated());
+        assert!(
+            !buffer.finish().contains('\u{FFFD}'),
+            "the head edge must be trimmed: {:?}",
+            buffer.finish()
+        );
+    }
+
+    /// A tail that begins mid-character must start at a whole character.
+    #[test]
+    fn a_tail_starting_mid_character_still_decodes() {
+        let mut buffer = CappedBuffer::new(8);
+        buffer.push("é".repeat(200).as_bytes());
+        assert!(buffer.truncated());
+        assert!(
+            !buffer.finish().contains('\u{FFFD}'),
+            "the tail edge must be trimmed: {:?}",
+            buffer.finish()
+        );
+    }
+
+    /// Genuinely invalid bytes are output, not swallowed.
+    ///
+    /// A trimmer that dropped everything it could not decode would turn a real
+    /// encoding problem into quietly shorter output.
+    #[test]
+    fn invalid_bytes_are_reported_not_hidden() {
+        let mut buffer = CappedBuffer::new(8);
+        buffer.push(b"\xff\xfe".iter().copied().cycle().take(400).collect::<Vec<u8>>().as_slice());
+        assert!(buffer.finish().contains('\u{FFFD}'));
+    }
+
+    /// A cap smaller than a single line still terminates and still reports it.
+    #[test]
+    fn a_cap_smaller_than_the_output_still_terminates() {
+        let mut buffer = CappedBuffer::new(8);
+        buffer.push(b"a line far longer than eight bytes\n");
+        assert!(buffer.truncated());
+        assert!(buffer.kept_len() <= 8, "kept {} bytes over an 8 byte cap", buffer.kept_len());
+    }
+
+    /// Exactly at the cap: nothing dropped, so no marker.
+    #[test]
+    fn landing_exactly_on_the_cap_is_not_truncation() {
+        let mut buffer = CappedBuffer::new(16);
+        buffer.push(b"0123456789abcde\n");
+        assert!(!buffer.truncated());
+        assert_eq!(buffer.finish(), "0123456789abcde\n");
+    }
 }
 
 #[cfg(test)]
@@ -329,7 +699,45 @@ mod tests {
         let cwd = std::path::Path::new("/workspace");
         assert_eq!(resolve_path(cwd, "src/main.rs"), PathBuf::from("/workspace/src/main.rs"));
         assert_eq!(resolve_path(cwd, "/etc/hosts"), PathBuf::from("/etc/hosts"));
-        assert_eq!(resolve_path(cwd, "./src/main.rs"), PathBuf::from("/workspace/./src/main.rs"));
+        // Normalized: `./` and the duplicate separator are folded away, so the
+        // ruleset sees one spelling of a path rather than several.
+        assert_eq!(resolve_path(cwd, "./src/main.rs"), PathBuf::from("/workspace/src/main.rs"));
+    }
+
+    /// `..` is the whole defect: a rule scoped to `src/**` used to match
+    /// `src/../../etc/passwd`, and then the tool opened `/etc/passwd`.
+    #[test]
+    fn dot_dot_is_folded_away() {
+        let cwd = std::path::Path::new("/workspace/app");
+        assert_eq!(
+            resolve_path(cwd, "src/../../etc/passwd"),
+            PathBuf::from("/workspace/etc/passwd")
+        );
+        assert_eq!(resolve_path(cwd, "src/./a/../b.rs"), PathBuf::from("/workspace/app/src/b.rs"));
+        assert_eq!(resolve_path(cwd, "../sibling/x"), PathBuf::from("/workspace/sibling/x"));
+        // Above the root is dropped, not honoured — `/..` is `/`.
+        assert_eq!(
+            resolve_path(std::path::Path::new("/"), "../../etc/passwd"),
+            PathBuf::from("/etc/passwd")
+        );
+        // A `..` that survives is a genuinely relative one.
+        assert_eq!(normalize(std::path::Path::new("a/../../b")), PathBuf::from("../b"));
+    }
+
+    /// The permission resource is relative to the workspace when it can be, so a
+    /// rule is written against `src/main.rs` rather than against an absolute
+    /// path that changes per machine.
+    #[test]
+    fn path_resources_are_relative_inside_and_absolute_outside() {
+        let ctx = context(std::path::Path::new("/workspace/app"));
+        assert_eq!(path_resource(&ctx, "src/main.rs"), "src/main.rs");
+        assert_eq!(path_resource(&ctx, "./src/../src/main.rs"), "src/main.rs");
+        assert_eq!(path_resource(&ctx, "/workspace/app/src/main.rs"), "src/main.rs");
+        // Escaping keeps the absolute form, so it cannot match a subtree rule.
+        assert_eq!(path_resource(&ctx, "src/../../etc/passwd"), "/workspace/etc/passwd");
+        assert_eq!(path_resource(&ctx, "/etc/passwd"), "/etc/passwd");
+        // The root itself is `.`, not the empty string.
+        assert_eq!(path_resource(&ctx, "."), ".");
     }
 
     #[test]
@@ -360,6 +768,6 @@ mod tests {
     #[test]
     fn aliases_cover_legacy_names() {
         assert!(aliases("shell").contains(&"bash"));
-        assert!(aliases("read").is_empty() == false);
+        assert!(!aliases("read").is_empty());
     }
 }

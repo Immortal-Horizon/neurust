@@ -31,12 +31,16 @@ impl Tool for WriteTool {
         )
     }
 
-    fn permission_resources(&self, input: &Value) -> Vec<String> {
+    fn permission_resources(&self, ctx: &ToolContext, input: &Value) -> Vec<String> {
         input
             .get("path")
             .and_then(Value::as_str)
-            .map(|path| vec![path.to_string()])
+            .map(|path| vec![super::path_resource(ctx, path)])
             .unwrap_or_default()
+    }
+
+    fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<PathBuf> {
+        input.get("path").and_then(Value::as_str).map(|path| super::resolve_path(&ctx.cwd, path))
     }
 
     fn execute<'a>(

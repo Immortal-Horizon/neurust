@@ -66,7 +66,7 @@ pub fn from_config(config: &Config) -> Vec<Instruction> {
             continue;
         }
         if entry.contains('*') {
-            for path in crate::util::glob_files(&PathBuf::from("."), entry, 200) {
+            for path in crate::util::glob_files(PathBuf::from("."), entry, 200) {
                 if let Some(instruction) = read(&path) {
                     found.push(instruction);
                 }
@@ -373,7 +373,7 @@ mod tests {
         persist_delta("ses_1", &both, &store).unwrap();
         persist_delta(
             "ses_1",
-            &vec![instruction("AGENTS.md", "use spaces"), instruction("CLAUDE.md", "be careful")],
+            &[instruction("AGENTS.md", "use spaces"), instruction("CLAUDE.md", "be careful")],
             &store,
         )
         .unwrap();

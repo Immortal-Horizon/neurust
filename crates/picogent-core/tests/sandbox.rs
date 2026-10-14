@@ -241,8 +241,14 @@ fn the_workspace_path_is_the_one_mounted() {
     let tool = SandboxTool::default();
     let argv = vec!["/bin/sh".into(), "-c".into(), "pwd".into()];
     let workspace: PathBuf = PathBuf::from("/workspace/project");
-    let args =
-        tool.build_run("docker", "img", &workspace.to_string_lossy(), &argv, &Limits::default());
+    let args = tool.build_run(
+        "docker",
+        "img",
+        &workspace.to_string_lossy(),
+        &argv,
+        &Limits::default(),
+        "picogent-test",
+    );
     assert!(args.contains(&format!("{}:/workspace:ro", workspace.to_string_lossy())));
     assert!(args.contains(&"-w".to_string()));
     assert!(args.contains(&"/workspace".to_string()));

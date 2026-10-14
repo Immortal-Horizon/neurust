@@ -93,12 +93,20 @@ impl SessionRuntime {
             if batch.is_empty() && !stepped {
                 break;
             }
+            // Everything is claimed as it is drained, and applied afterwards. A failure
+            // part-way through used to `break`, leaving the rest of the batch
+            // stamped delivered — invisible to `next_inbox` and not counted by
+            // `pending_inbox_count`, so those prompts were gone for good. Each
+            // unapplied item is released back into the queue instead.
+            let mut applied = 0usize;
             for item in &batch {
                 if let Err(err) = actor.apply_inbox_item(item).await {
                     failure = Some(err.to_string());
                     break;
                 }
+                applied += 1;
             }
+            actor.release_unapplied(&batch[applied..]);
             if failure.is_some() {
                 break;
             }
@@ -144,14 +152,30 @@ impl SessionRuntime {
         // The actor's copy is what it held when the turn started. Re-read before
         // writing: a rename, an agent switch or a model switch made from another
         // thread during this turn is in the row, not here, and writing the
-        // actor's stale copy back would silently undo it. The usage counters
-        // come back from the same read, which is also where the projector has
-        // been accumulating them.
-        if let Ok(Some(current)) = actor.runtime.store.session(&session_id) {
-            actor.session = current;
+        // actor's stale copy back would silently undo it.
+        //
+        // The re-read also refreshes the usage counters, which the projector has
+        // been accumulating while this turn ran.
+        //
+        // A failed read leaves the actor's copy in place, and the write then
+        // carries a stale title — which is why this is not `if let`: a store
+        // hiccup should not quietly undo a rename the user just made. The write
+        // is skipped instead, and said out loud rather than swallowed by `.ok()`.
+        match actor.runtime.store.session(&session_id) {
+            Ok(Some(current)) => actor.session = current,
+            Ok(None) => {}
+            Err(err) => tracing::warn!(
+                target: "picogent::session",
+                "could not re-read session {session_id}; leaving its metadata unwritten this turn: {err}"
+            ),
         }
         actor.session.updated_at = picogent_store::store::now_ms();
-        actor.runtime.store.update_session(&actor.session).ok();
+        if let Err(err) = actor.runtime.store.update_session(&actor.session) {
+            tracing::warn!(
+                target: "picogent::session",
+                "could not update session {session_id}: {err}"
+            );
+        }
 
         let event = if interrupted {
             kind::SESSION_EXECUTION_INTERRUPTED
@@ -278,6 +302,23 @@ impl SessionActor<'_> {
         Ok(())
     }
 
+    /// The transcript a step should work from: the stored page, narrowed to the
+    /// last compaction marker.
+    ///
+    /// One function, because reading the page directly happened in two places
+    /// and only one of them narrowed it. The windowed copy fed the *compaction
+    /// decision* while the request was built from the raw page, so the summary
+    /// never replaced the history it stood for and the request was still the
+    /// full 400 messages — the exact defect compaction exists to fix, with a
+    /// passing unit test that called the window directly and never built a
+    /// request.
+    ///
+    /// Owned, because callers hold it across an await.
+    fn request_history(&self, session_id: &str) -> Result<Vec<picogent_store::MessageWithParts>> {
+        let stored = self.runtime.store.messages_with_parts(session_id, 400)?;
+        Ok(super::compact::window(&stored).to_vec())
+    }
+
     /// One logical model call plus the tools it requested.
     pub async fn run_step(&mut self) -> Result<Outcome> {
         self.step += 1;
@@ -292,7 +333,7 @@ impl SessionActor<'_> {
             )));
         }
 
-        let history = self.runtime.store.messages_with_parts(&session_id, 400)?;
+        let history = self.request_history(&session_id)?;
         let context_limit = self
             .runtime
             .providers
@@ -357,10 +398,16 @@ impl SessionActor<'_> {
         let mut usage = Usage::default();
         let mut finish = None;
         let mut stream_error = None;
+        // Tracked separately from `stream_error` because being stopped is not a
+        // failure. It used to be written into `stream_error`, so pressing Esc
+        // during a retry backoff published `step.failed`, returned `Err`, and
+        // the turn ended as `SESSION_EXECUTION_FAILED` — the user asked it to
+        // stop and was told it had broken.
+        let mut stream_interrupted = false;
 
         for attempt in 0..MAX_ATTEMPTS {
             if self.stop_requested() {
-                stream_error = Some("interrupted before the attempt completed".to_string());
+                stream_interrupted = true;
                 break;
             }
             // Each physical attempt starts from a clean slate and a freshly read
@@ -368,7 +415,11 @@ impl SessionActor<'_> {
             // during a backoff wait, and the model must see it on this attempt
             // rather than one that already failed.
             collector.reset_attempt();
-            let attempt_history = self.runtime.store.messages_with_parts(&session_id, 400)?;
+            // Re-read through the same window the step decision used. A retry that
+            // rebuilt the request from the raw page would put back exactly the
+            // history the summary replaced, undoing compaction on any transient
+            // provider error.
+            let attempt_history = self.request_history(&session_id)?;
             let request = self.build_request(&agent, &attempt_history, force_no_tools).await?;
 
             match self.stream_step(&request, &mut collector).await {
@@ -407,6 +458,14 @@ impl SessionActor<'_> {
                     tokio::time::sleep(delay).await;
                 }
             }
+        }
+
+        if stream_interrupted {
+            // The same shape as an interrupt caught anywhere else in the step:
+            // flush what streamed, publish no failure, and let the turn end as an
+            // interruption.
+            collector.flush();
+            return Ok(Outcome::Interrupted);
         }
 
         if let Some(error) = stream_error {
@@ -537,22 +596,21 @@ impl SessionActor<'_> {
         }];
 
         let file_attachments = attachment_contents(history);
-        if !file_attachments.is_empty() {
-            if let Some(WireContent::Text(text)) =
+        if !file_attachments.is_empty()
+            && let Some(WireContent::Text(text)) =
                 request.messages.first_mut().and_then(|message| {
                     message
                         .content
                         .first_mut()
                         .filter(|content| matches!(content, WireContent::Text(_)))
                 })
-            {
-                let mut combined = std::mem::take(text);
-                for attachment in file_attachments {
-                    combined.push('\n');
-                    combined.push_str(&attachment);
-                }
-                *text = combined;
+        {
+            let mut combined = std::mem::take(text);
+            for attachment in file_attachments {
+                combined.push('\n');
+                combined.push_str(&attachment);
             }
+            *text = combined;
         }
         Ok(request)
     }
@@ -627,23 +685,25 @@ impl SessionActor<'_> {
         collector: &StreamCollector,
     ) {
         let mut futures = Vec::new();
-        let depth = self.depth;
-        let ancestors = crate::session::subagent::inherited_flags(self);
+        let nesting = Nesting {
+            depth: self.depth,
+            ancestors: crate::session::subagent::inherited_flags(self),
+        };
         for (ordinal, call) in calls.iter().enumerate() {
-            let tool = self.runtime.tools.get(&call.name);
             let permissions = permissions.clone();
             let agent = agent.clone();
             let collector = collector.clone();
             futures.push(run_tool(
                 self.runtime,
-                tool,
-                call.clone(),
+                ToolCallSite {
+                    tool: self.runtime.tools.get(&call.name),
+                    call: call.clone(),
+                    ordinal: ordinal as u32,
+                },
                 permissions,
                 agent,
                 collector,
-                ordinal,
-                depth,
-                ancestors.clone(),
+                nesting.clone(),
                 Arc::clone(&self.interrupted),
             ));
         }
@@ -663,7 +723,7 @@ impl SessionActor<'_> {
         self.agent_id = agent_id.to_string();
         self.session.agent_id = Some(agent_id.to_string());
         self.session.updated_at = picogent_store::store::now_ms();
-        self.runtime.store.update_session(&self.session).ok();
+        self.persist_session();
         self.runtime.bus.publish(
             kind::SESSION_UPDATED,
             Some(&self.session.id),
@@ -671,12 +731,26 @@ impl SessionActor<'_> {
         );
     }
 
+    /// Writes the session row, saying so when it does not land.
+    ///
+    /// Not `.ok()`. A switch that silently failed to persist leaves the row
+    /// claiming the old agent, and the next turn reports it as the current one.
+    fn persist_session(&mut self) {
+        if let Err(err) = self.runtime.store.update_session(&self.session) {
+            tracing::warn!(
+                target: "picogent::session",
+                "could not update session {}: {err}",
+                self.session.id
+            );
+        }
+    }
+
     pub async fn switch_model(&mut self, model: &str) {
         if let Some(reference) = ModelRef::parse(model) {
             self.model = reference.clone();
             self.session.model_ref = Some(reference.to_string_ref());
             self.session.updated_at = picogent_store::store::now_ms();
-            self.runtime.store.update_session(&self.session).ok();
+            self.persist_session();
             self.runtime.bus.publish(
                 kind::SESSION_UPDATED,
                 Some(&self.session.id),
@@ -706,19 +780,40 @@ fn attachment_contents(history: &[picogent_store::MessageWithParts]) -> Vec<Stri
     out
 }
 
-async fn run_tool(
-    runtime: &SessionRuntime,
+/// Which tool call is being run, and where in the step it sits.
+///
+/// The three were separate parameters, and `ordinal` — which tool of the step —
+/// is not a free-standing fact: it is meaningless without the call it numbers.
+#[derive(Clone)]
+struct ToolCallSite {
     tool: Option<Arc<dyn Tool>>,
     call: super::stream::ToolCall,
+    ordinal: u32,
+}
+
+/// Where in the subagent tree a call sits.
+///
+/// `depth` and `ancestors` are one fact rather than two — how deep this is, and
+/// the stop flags of everything above it. Passing them apart invited one being
+/// dropped at a call site, and they are only ever consumed together, by
+/// `SubagentHost::new`.
+#[derive(Clone)]
+struct Nesting {
+    depth: u32,
+    ancestors: Vec<Arc<AtomicBool>>,
+}
+
+async fn run_tool(
+    runtime: &SessionRuntime,
+    site: ToolCallSite,
     permissions: SessionPermissions,
     agent: Agent,
     collector: StreamCollector,
-    ordinal: usize,
-    depth: u32,
-    ancestors: Vec<Arc<AtomicBool>>,
+    nesting: Nesting,
     interrupt: Arc<AtomicBool>,
 ) -> Result<()> {
-    let ordinal = ordinal as u32;
+    let ToolCallSite { tool, call, ordinal } = site;
+    let Nesting { depth, ancestors } = nesting;
     let Some(tool) = tool else {
         let error = Error::tool(call.name.clone(), format!("unknown tool `{}`", call.name));
         return collector.finish_tool(
@@ -731,28 +826,10 @@ async fn run_tool(
         );
     };
 
-    // Gated only when the tool says so. `question` opts out: asking the user
-    // something is not a privileged act, and a permission prompt in front of
-    // every question is a prompt people stop reading.
-    if tool.requires_permission() {
-        let resources = tool.permission_resources(&call.input);
-        if let Err(err) =
-            permissions.check(tool.permission_action(), &resources, &collector.session_id).await
-        {
-            let denied = matches!(err, Error::PermissionDenied { .. });
-            return collector.finish_tool(
-                &call,
-                ordinal,
-                ToolStatus::Error,
-                None,
-                Some(err.to_string()),
-                Some(json!({"denied": denied})),
-            );
-        }
-    }
-
-    collector.tool_started(&call, ordinal as u32);
-
+    // Built before the gate, not after: resolving a path into a permission
+    // resource needs the cwd and the workspace root, so a rule can be written
+    // against `src/main.rs` rather than against whatever wording of it the model
+    // happened to send.
     let context = ToolContext {
         session_id: collector.session_id.clone(),
         message_id: collector.message_id.clone(),
@@ -774,6 +851,72 @@ async fn run_tool(
         interrupt: Some(interrupt),
         shell: Some(Arc::clone(&runtime.shell)),
     };
+
+    // Gated only when the tool says so. `question` opts out: asking the user
+    // something is not a privileged act, and a permission prompt in front of
+    // every question is a prompt people stop reading.
+    if tool.requires_permission() {
+        let resources = tool.permission_resources(&context, &call.input);
+        if let Err(err) =
+            permissions.check(tool.permission_action(), &resources, &collector.session_id).await
+        {
+            let denied = matches!(err, Error::PermissionDenied { .. });
+            return collector.finish_tool(
+                &call,
+                ordinal,
+                ToolStatus::Error,
+                None,
+                Some(err.to_string()),
+                Some(json!({"denied": denied})),
+            );
+        }
+
+        // Escalations the tool takes under their own action, so a blanket allow
+        // on the tool itself does not carry them. Checked after the tool's own
+        // gate: there is no point asking about a relaxed sandbox for a call that
+        // was never going to run.
+        for (action, resources) in tool.escalation_checks(&context, &call.input) {
+            if let Err(err) = permissions.check(&action, &resources, &collector.session_id).await {
+                let denied = matches!(err, Error::PermissionDenied { .. });
+                return collector.finish_tool(
+                    &call,
+                    ordinal,
+                    ToolStatus::Error,
+                    None,
+                    Some(err.to_string()),
+                    Some(json!({"denied": denied, "escalation": action})),
+                );
+            }
+        }
+
+        // The workspace boundary, checked separately and afterwards. A tool
+        // declares the path it acts on and this decides whether that path is
+        // inside the workspace, so no tool can forget to ask — the check does
+        // not live in the tool.
+        if let Some(path) = tool.boundary_path(&context, &call.input)
+            && let Some(external) = permissions.external_directory(&path)
+            && let Err(err) = permissions
+                .check(
+                    crate::permission::ACTION_EXTERNAL_DIRECTORY,
+                    std::slice::from_ref(&external),
+                    &collector.session_id,
+                )
+                .await
+        {
+            let denied = matches!(err, Error::PermissionDenied { .. });
+            return collector.finish_tool(
+                &call,
+                ordinal,
+                ToolStatus::Error,
+                None,
+                Some(err.to_string()),
+                Some(json!({"denied": denied, "outsideWorkspace": true})),
+            );
+        }
+    }
+
+    collector.tool_started(&call, ordinal);
+
     let started = Instant::now();
     let result = tool.execute(&context, call.input.clone()).await;
     let elapsed = started.elapsed().as_millis() as u64;

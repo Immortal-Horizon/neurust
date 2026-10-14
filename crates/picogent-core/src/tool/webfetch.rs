@@ -149,7 +149,7 @@ impl Tool for WebFetchTool {
         )
     }
 
-    fn permission_resources(&self, input: &Value) -> Vec<String> {
+    fn permission_resources(&self, _ctx: &ToolContext, input: &Value) -> Vec<String> {
         input
             .get("url")
             .and_then(Value::as_str)

@@ -132,8 +132,7 @@ mod tests {
     #[test]
     fn globs_can_include_hidden() {
         let dir = tree();
-        let mut options = GlobOptions::default();
-        options.include_hidden = true;
+        let options = GlobOptions { include_hidden: true, ..GlobOptions::default() };
         let found = glob_paths(dir.path(), "*.rs", 50, &options);
         assert!(found.iter().any(|p| p.ends_with(".hidden.rs")));
     }

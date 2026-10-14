@@ -61,10 +61,10 @@ pub fn kind_for(path: &Path, bytes: &[u8]) -> Kind {
     if let Some(kind) = magic_kind {
         return kind;
     }
-    if bytes.contains(&0) || is_known_text_extension(path) == Some(false) {
-        if !is_known_text_extension(path).unwrap_or(false) {
-            return Kind::OtherBinary;
-        }
+    if (bytes.contains(&0) || is_known_text_extension(path) == Some(false))
+        && !is_known_text_extension(path).unwrap_or(false)
+    {
+        return Kind::OtherBinary;
     }
     match is_known_text_extension(path) {
         Some(true) => Kind::Text,

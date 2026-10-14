@@ -45,7 +45,7 @@ pub fn strip_comments(input: &str) -> String {
                     chars.next();
                     let mut previous = ' ';
                     let mut spanned_lines = false;
-                    while let Some(inner) = chars.next() {
+                    for inner in chars.by_ref() {
                         if inner == '\n' {
                             spanned_lines = true;
                         }

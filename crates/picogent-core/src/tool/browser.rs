@@ -200,7 +200,7 @@ impl Tool for BrowserTool {
         )
     }
 
-    fn permission_resources(&self, input: &Value) -> Vec<String> {
+    fn permission_resources(&self, _ctx: &ToolContext, input: &Value) -> Vec<String> {
         input
             .get("url")
             .and_then(Value::as_str)
@@ -235,7 +235,7 @@ impl Tool for BrowserTool {
 
             let started = std::time::Instant::now();
             #[cfg(test)]
-            eprintln!("browser argv: {:?}", &args);
+            eprintln!("browser argv: {:?}", args);
             let mut child = Command::new(&path)
                 .args(&args)
                 .stdin(std::process::Stdio::null())

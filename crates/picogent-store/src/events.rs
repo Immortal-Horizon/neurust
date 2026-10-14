@@ -248,8 +248,7 @@ impl Store {
                     [&aggregate_id],
                     |row| row.get::<_, i64>(0),
                 )
-                .optional()
-                .map_err(rusqlite::Error::from)?;
+                .optional()?;
             Ok(seq.unwrap_or(0))
         })
     }

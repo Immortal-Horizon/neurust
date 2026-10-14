@@ -78,10 +78,10 @@ impl Request {
         if let Some(top_p) = request.top_p {
             body.insert("top_p".into(), json!(top_p));
         }
-        if let Some(reasoning) = &request.reasoning {
-            if let Some(effort) = reasoning_effort(reasoning) {
-                body.insert("reasoning_effort".into(), json!(effort));
-            }
+        if let Some(reasoning) = &request.reasoning
+            && let Some(effort) = reasoning_effort(reasoning)
+        {
+            body.insert("reasoning_effort".into(), json!(effort));
         }
         for (key, value) in &request.extra_body {
             body.insert(key.clone(), value.clone());
@@ -277,10 +277,10 @@ impl<S> Translator<S> {
         }
 
         for choice in value.get("choices").and_then(Value::as_array).into_iter().flatten() {
-            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-                if !reason.is_empty() {
-                    self.finish = Some(map_finish(reason));
-                }
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
+                && !reason.is_empty()
+            {
+                self.finish = Some(map_finish(reason));
             }
             let Some(delta) = choice.get("delta") else { continue };
             if !self.started {

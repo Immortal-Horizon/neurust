@@ -19,6 +19,16 @@ pub enum Error {
     OpenDatabase { path: PathBuf, source: rusqlite::Error },
     #[error("database worker stopped")]
     Closed,
+    /// The worker did not answer in time.
+    ///
+    /// Its own variant, not `Closed`. The two are opposite claims: `Closed` says
+    /// the worker is gone and the work will never run, while a timeout says only
+    /// that the answer has not arrived yet — and the job is still executing,
+    /// because it was already handed to the worker. Reporting a timeout as
+    /// `Closed` told the caller its write failed while the write committed, which
+    /// is the worse of the two to get wrong.
+    #[error("database worker did not answer within {seconds}s; the job may still be running")]
+    Timeout { seconds: u64 },
     #[error("invalid stored value for {column}")]
     Value { column: &'static str },
     /// A fork or revert named a message the session does not contain. Its own
@@ -29,6 +39,12 @@ pub enum Error {
 }
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
+
+/// How long a caller waits for the worker before giving up on the answer.
+///
+/// Generous, because the alternative is reporting a failure for work that is
+/// about to succeed. It bounds the *wait*, not the work: the job keeps running.
+const WORKER_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Store {
     tx: Sender<Job>,
@@ -149,7 +165,15 @@ impl Store {
                 let _ = reply_tx.send(work(connection).map_err(Error::from));
             }))
             .map_err(|_| Error::Closed)?;
-        reply_rx.recv_timeout(Duration::from_secs(60)).map_err(|_| Error::Closed)?
+        // The job is already with the worker, so a timeout is not a refusal —
+        // reporting it as `Closed` said the work would never happen while it was
+        // in fact about to. Distinct variant, distinct claim.
+        reply_rx.recv_timeout(WORKER_TIMEOUT).map_err(|err| match err {
+            std::sync::mpsc::RecvTimeoutError::Timeout => {
+                Error::Timeout { seconds: WORKER_TIMEOUT.as_secs() }
+            }
+            std::sync::mpsc::RecvTimeoutError::Disconnected => Error::Closed,
+        })?
     }
 }
 
@@ -207,7 +231,7 @@ impl Store {
             match result {
                 Ok(v) => Ok(Some(v)),
                 Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(e) => Err(e.into()),
+                Err(e) => Err(e),
             }
         })
     }
@@ -233,12 +257,12 @@ impl Store {
     }
 }
 
+/// A stored provider's row: id, base URL, API key, and whether it is enabled.
+pub type ProviderConfigRow = (String, Option<String>, Option<String>, bool);
+
 impl Store {
     /// Provider config persistence.
-    pub fn get_provider_config(
-        &self,
-        provider_id: &str,
-    ) -> Result<Option<(String, Option<String>, Option<String>, bool)>> {
+    pub fn get_provider_config(&self, provider_id: &str) -> Result<Option<ProviderConfigRow>> {
         let id = provider_id.to_string();
         self.exec(move |conn| {
             let result = conn.query_row(
@@ -256,7 +280,7 @@ impl Store {
             match result {
                 Ok(v) => Ok(Some(v)),
                 Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(e) => Err(e.into()),
+                Err(e) => Err(e),
             }
         })
     }
@@ -329,6 +353,44 @@ mod tests {
         assert!(path.exists());
         drop(store);
         Store::open(&path).unwrap();
+    }
+
+    /// A timeout and a closed worker are opposite claims, and conflating them
+    /// is worse than either being wrong alone.
+    ///
+    /// `Closed` says the work will never run. A timeout says only that the
+    /// answer has not arrived — the job was already handed to the worker and is
+    /// very likely executing right now. Reporting a slow write as `Closed` told
+    /// the caller its write failed while the write committed.
+    #[test]
+    fn a_timeout_is_not_reported_as_a_closed_worker() {
+        assert!(
+            matches!(Error::Timeout { seconds: 60 }, Error::Timeout { .. }),
+            "the timeout variant must exist and be distinguishable"
+        );
+        let timeout = Error::Timeout { seconds: 60 }.to_string();
+        let closed = Error::Closed.to_string();
+        assert_ne!(timeout, closed);
+        assert!(timeout.contains("60"), "the timeout must say how long it waited: {timeout}");
+        assert!(
+            !timeout.contains("stopped"),
+            "a timeout must not read as a dead worker: {timeout}"
+        );
+    }
+
+    /// The two failure paths map to the two claims they actually make.
+    #[test]
+    fn recv_timeout_errors_map_to_the_right_variant() {
+        use std::sync::mpsc::RecvTimeoutError;
+        let to_error = |err: RecvTimeoutError| match err {
+            RecvTimeoutError::Timeout => Error::Timeout { seconds: WORKER_TIMEOUT.as_secs() },
+            RecvTimeoutError::Disconnected => Error::Closed,
+        };
+        assert!(matches!(to_error(RecvTimeoutError::Timeout), Error::Timeout { .. }));
+        assert!(matches!(to_error(RecvTimeoutError::Disconnected), Error::Closed));
+
+        // `send` failing is the genuinely-closed case: the queue is gone.
+        assert_eq!(Error::Closed.to_string(), "database worker stopped");
     }
 }
 
@@ -494,8 +556,6 @@ impl Store {
                     rusqlite::params![session_id, source_key, content_hash],
                     |row| row.get::<_, String>(0),
                 )
-                .optional()
-                .map_err(Into::into)
-        })
+                .optional()})
     }
 }

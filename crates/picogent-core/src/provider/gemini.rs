@@ -39,8 +39,7 @@ impl Request {
             body.insert("systemInstruction".into(), json!({"parts": parts}));
         }
 
-        let contents: Vec<Value> =
-            request.messages.iter().filter_map(|message| contents_entry(message)).collect();
+        let contents: Vec<Value> = request.messages.iter().filter_map(contents_entry).collect();
         body.insert("contents".into(), Value::Array(contents));
 
         if !request.tools.is_empty() {
@@ -228,10 +227,10 @@ impl<S> Translator<S> {
         }
 
         for candidate in value.get("candidates").and_then(Value::as_array).into_iter().flatten() {
-            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
-                if !reason.is_empty() {
-                    self.finish = Some(map_finish(reason));
-                }
+            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str)
+                && !reason.is_empty()
+            {
+                self.finish = Some(map_finish(reason));
             }
             for part in
                 candidate.pointer("/content/parts").and_then(Value::as_array).into_iter().flatten()
@@ -362,9 +361,7 @@ mod tests {
 
     #[test]
     fn translates_function_calls() {
-        let fixture = concat!(
-            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"a.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n",
-        );
+        let fixture = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"a.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n";
         let events: Vec<StreamEvent> = events(fixture)
             .into_iter()
             .map(ok)
@@ -383,9 +380,7 @@ mod tests {
 
     #[test]
     fn translates_thoughts_as_reasoning() {
-        let fixture = concat!(
-            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"considering\",\"thought\":true}]}}]}\n\n",
-        );
+        let fixture = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"considering\",\"thought\":true}]}}]}\n\n";
         let events: Vec<StreamEvent> = events(fixture).into_iter().map(ok).collect();
         assert_eq!(events[1], StreamEvent::ReasoningDelta("considering".into()));
     }

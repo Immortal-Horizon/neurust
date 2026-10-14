@@ -129,10 +129,10 @@ impl StreamCollector {
 
     /// Drains any deltas that arrived before their block was announced.
     fn drain_buffered(&mut self, index: usize) {
-        if let Some(buffered) = self.buffered.remove(&index) {
-            if let Some(&position) = self.positions.get(&index) {
-                self.tools[position].raw_input.push_str(&buffered);
-            }
+        if let Some(buffered) = self.buffered.remove(&index)
+            && let Some(&position) = self.positions.get(&index)
+        {
+            self.tools[position].raw_input.push_str(&buffered);
         }
     }
 

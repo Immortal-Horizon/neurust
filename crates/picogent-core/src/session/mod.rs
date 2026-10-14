@@ -1058,6 +1058,38 @@ impl SessionActor<'_> {
         Ok(Some(item))
     }
 
+    /// Hands back items that were claimed but never applied.
+    ///
+    /// A claim is written before the item is applied, because that is what makes
+    /// delivery real — but it means a failure between the two leaves an item
+    /// marked delivered that the model never saw. Nothing would ever return it:
+    /// `next_inbox` filters on `delivered_at IS NULL` and the pending count does
+    /// not include it, so the user's prompt is gone with no trace.
+    ///
+    /// Best-effort per item. A release that fails must not mask the failure that
+    /// caused it, so it is logged rather than propagated.
+    fn release_unapplied(&mut self, items: &[InboxItem]) {
+        for item in items {
+            match self.runtime.store.release_inbox(&item.id, &self.session.id) {
+                Ok(true) => {
+                    tracing::debug!(
+                        target: "picogent::session",
+                        "released inbox item {} that was claimed but not applied",
+                        item.id
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        target: "picogent::session",
+                        "could not release inbox item {}: {err}; it will not be delivered again",
+                        item.id
+                    );
+                }
+            }
+        }
+    }
+
     pub async fn run(
         mut self,
         mut rx: mpsc::UnboundedReceiver<Command>,
@@ -1103,6 +1135,8 @@ pub(crate) fn session_permissions(
     )
 }
 
+use serde_json::json;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1144,5 +1178,3 @@ mod tests {
         assert!(error.to_string().contains("not be persisted"), "unhelpful error: {error}");
     }
 }
-
-use serde_json::json;

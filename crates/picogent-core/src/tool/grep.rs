@@ -37,6 +37,22 @@ impl Tool for GrepTool {
         )
     }
 
+    fn permission_resources(&self, ctx: &ToolContext, input: &Value) -> Vec<String> {
+        // The search root is the boundary; the pattern is matched, not opened.
+        input
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|path| vec![super::path_resource(ctx, path)])
+            .unwrap_or_default()
+    }
+
+    fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<std::path::PathBuf> {
+        Some(match input.get("path").and_then(Value::as_str) {
+            Some(path) => super::resolve_path(&ctx.cwd, path),
+            None => super::normalize(&ctx.cwd),
+        })
+    }
+
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolContext,
@@ -103,7 +119,7 @@ impl Tool for GrepTool {
                     .filter(|path| {
                         include_regex
                             .as_ref()
-                            .map(|matcher| matcher.is_match(&super::display_path(&root, path)))
+                            .map(|matcher| matcher.is_match(super::display_path(&root, path)))
                             .unwrap_or(true)
                     })
                     .collect()

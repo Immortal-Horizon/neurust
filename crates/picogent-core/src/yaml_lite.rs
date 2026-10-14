@@ -225,7 +225,7 @@ fn scalar(raw: &str) -> Value {
         if inner.trim().is_empty() {
             return Value::Array(vec![]);
         }
-        return Value::Array(inner.split(',').map(|item| scalar(item)).collect());
+        return Value::Array(inner.split(',').map(scalar).collect());
     }
     match raw {
         "true" | "True" | "yes" => return Value::Bool(true),

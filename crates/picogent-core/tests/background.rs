@@ -54,7 +54,7 @@ async fn harness() -> Harness {
         Arc::clone(&config),
         Arc::clone(&store),
         bus.clone(),
-        Arc::new(Registry::build(&config, &Catalog::bundled())),
+        Arc::new(Registry::build(&config, Catalog::bundled())),
         Arc::new(ToolRegistry::builtin()),
         permissions,
         cwd.clone(),

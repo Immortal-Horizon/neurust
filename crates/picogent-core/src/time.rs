@@ -21,7 +21,7 @@ pub fn utc_date(ms: u64) -> String {
 
 /// UTC calendar date and time for an epoch-milliseconds timestamp.
 pub fn utc_datetime(ms: u64) -> String {
-    let day_ms = (ms % 86_400_000) as u64;
+    let day_ms = ms % 86_400_000;
     let (h, mi, s) = (day_ms / 3_600_000, day_ms / 60_000 % 60, day_ms / 1000 % 60);
     format!("{} {h:02}:{mi:02}:{s:02}Z", utc_date(ms))
 }

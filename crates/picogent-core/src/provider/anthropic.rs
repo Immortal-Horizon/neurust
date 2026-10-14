@@ -275,10 +275,9 @@ impl<S> Translator<S> {
             }
             "content_block_stop" => {
                 if let Some(index) = value.get("index").and_then(Value::as_u64).map(|v| v as usize)
+                    && self.open_tools.contains(&index)
                 {
-                    if self.open_tools.contains(&index) {
-                        self.pending.push(Ok(StreamEvent::ToolCallEnd { index }));
-                    }
+                    self.pending.push(Ok(StreamEvent::ToolCallEnd { index }));
                 }
             }
             "message_delta" => {
@@ -395,9 +394,7 @@ mod tests {
 
     #[test]
     fn translates_thinking_deltas() {
-        let fixture = concat!(
-            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n",
-        );
+        let fixture = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n";
         let events: Vec<StreamEvent> = events(fixture).into_iter().map(ok).collect();
         assert_eq!(events[0], StreamEvent::ReasoningDelta("hmm".into()));
     }

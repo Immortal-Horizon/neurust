@@ -376,6 +376,7 @@ impl Shell {
         let tail = self
             .read_bytes(&job.path, job.bytes.saturating_sub(NOTICE_BYTES as u64), NOTICE_BYTES)
             .await
+            .map(|(text, _)| text)
             .unwrap_or_default();
         let mut out = format!("A background command finished.\n\n{}\n", job.describe());
         let trimmed = tail.trim();
@@ -424,8 +425,15 @@ impl Shell {
             }
         })?;
         let limit = limit.clamp(1, 1024 * 1024);
-        let text = self.read_bytes(&job.path, cursor, limit).await?;
-        let cursor = cursor + text.len() as u64;
+        let (text, consumed) = self.read_bytes(&job.path, cursor, limit).await?;
+        // The cursor advances by the bytes *read*, not by the length of the
+        // decoded string. `from_utf8_lossy` turns each invalid byte into a
+        // three-byte replacement character, so the two can differ by a factor of
+        // three; and trimming a split character back off makes the string
+        // shorter than what was consumed. Either way `text.len()` is the wrong
+        // number, and a cursor that is wrong here skips or repeats output for
+        // every later read.
+        let cursor = cursor.saturating_add(consumed);
         Ok(Chunk {
             remaining: job.bytes.saturating_sub(cursor),
             text,
@@ -434,9 +442,19 @@ impl Shell {
         })
     }
 
-    async fn read_bytes(&self, path: &Path, from: u64, limit: usize) -> Result<String, String> {
+    /// Reads up to `limit` bytes from `from`, returning the text and how many bytes
+    /// it actually consumed.
+    ///
+    /// Both, because the caller needs a byte cursor and the text it decodes to, and
+    /// those are not the same number once the bytes are not valid UTF-8.
+    async fn read_bytes(
+        &self,
+        path: &Path,
+        from: u64,
+        limit: usize,
+    ) -> Result<(String, u64), String> {
         let Ok(file) = tokio::fs::File::open(path).await else {
-            return Ok(String::new());
+            return Ok((String::new(), 0));
         };
         let mut reader = tokio::io::BufReader::new(file);
         reader
@@ -449,12 +467,7 @@ impl Shell {
             .read_to_end(&mut buffer)
             .await
             .map_err(|err| format!("could not read output: {err}"))?;
-        // Trim back to a character boundary rather than emitting half of a
-        // multi-byte character as mojibake the model cannot use.
-        while starts_mid_char(&buffer) {
-            buffer.pop();
-        }
-        Ok(String::from_utf8_lossy(&buffer).to_string())
+        Ok(decode(&mut buffer))
     }
 
     /// Stops a running job.
@@ -590,8 +603,42 @@ async fn sleep_until(duration: Option<Duration>) {
     }
 }
 
-fn starts_mid_char(bytes: &[u8]) -> bool {
-    matches!(bytes.first(), Some(byte) if (0x80..=0xBF).contains(byte))
+/// Trims `buffer` to whole characters at both ends, then decodes it.
+///
+/// Returns the text and how many bytes of `buffer` it accounts for, which is
+/// what the next read's cursor must be. Two distinct edges, and the old code
+/// handled only one:
+///
+/// - **A split at the tail** — the read limit landed in the middle of a
+///   character. `from_utf8` reports this as an incomplete sequence at the end;
+///   the partial bytes are dropped and *counted as consumed*, so the next read
+///   starts after them. Handing the leading byte to `from_utf8_lossy` instead
+///   emits a replacement character for half a character, and the continuation
+///   byte then arrives alone on the next read and is dropped there — the
+///   character disappears and the cursor looks like it advanced.
+/// - **A split at the head** — the cursor landed mid-character, because an
+///   earlier read ended there. Leading continuation bytes are dropped.
+///
+/// Genuinely invalid bytes — a byte that cannot start any sequence — are not
+/// trimmed. They are shown, as a replacement character, and consumed, because
+/// there is no "rest of the character" coming later.
+fn decode(buffer: &mut Vec<u8>) -> (String, u64) {
+    // The tail: only an *incomplete* sequence is held back.
+    let end = match std::str::from_utf8(buffer) {
+        Ok(_) => buffer.len(),
+        Err(err) if err.error_len().is_none() => err.valid_up_to(),
+        Err(_) => buffer.len(),
+    };
+    buffer.truncate(end);
+
+    // The head: continuation bytes with nothing before them.
+    let start =
+        buffer.iter().position(|byte| !(0x80..=0xBF).contains(byte)).unwrap_or(buffer.len());
+    if start > 0 {
+        buffer.drain(..start);
+    }
+
+    (String::from_utf8_lossy(buffer).into_owned(), buffer.len() as u64)
 }
 
 /// Copies one pipe into the spool file, counting bytes.
@@ -928,6 +975,86 @@ mod tests {
         assert_eq!(listed.len(), 1, "{listed:#?}");
         assert_eq!(listed[0].id, mine.id);
         assert_ne!(theirs.id, mine.id, "two sessions shared an id");
+    }
+
+    /// A cursor must advance by the bytes read, not by the length of the decoded
+    /// string.
+    ///
+    /// Output is a child's raw stdout, so it is not guaranteed to be UTF-8.
+    /// `from_utf8_lossy` turns each invalid byte into a three-byte replacement
+    /// character, and trimming a split character back off makes the string shorter
+    /// than what was consumed. Either way `text.len()` is the wrong number, and a
+    /// cursor built from it skips or repeats output on every later read.
+    ///
+    /// Drives `read_bytes` against a file rather than a command, so the bytes are
+    /// exact on every platform — `printf '\xff'` means different things to `sh` and
+    /// to PowerShell.
+    #[tokio::test]
+    async fn the_cursor_advances_by_bytes_read_not_by_decoded_length() {
+        let (shell, dir) = shell();
+        let path = dir.path().join("bytes.out");
+        // Two bytes that are not valid UTF-8 anywhere.
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+
+        let (text, consumed) = shell.read_bytes(&path, 0, 4096).await.expect("read");
+        assert_eq!(consumed, 2, "two bytes are on disk");
+        assert_eq!(
+            text.len(),
+            6,
+            "each invalid byte decodes to a 3-byte replacement character, so the \
+         decoded length is not the byte count: {text:?}"
+        );
+
+        // Reading from a cursor moves through the file by byte offset, so the next
+        // read starts where the last one stopped rather than after the decoded text.
+        let (_rest, consumed) = shell.read_bytes(&path, 2, 4096).await.expect("read past the end");
+        assert_eq!(consumed, 0, "the file is fully consumed");
+    }
+
+    /// A multi-byte character split across a read must be trimmed at both ends and
+    /// the bytes still counted — otherwise it is lost, or replayed forever.
+    #[tokio::test]
+    async fn a_character_split_across_a_read_survives_the_boundary() {
+        let (shell, dir) = shell();
+        let path = dir.path().join("split.out");
+        // `aé` is 61 c3 a9.
+        std::fs::write(&path, "aé").unwrap();
+
+        // A limit of 2 cuts the character after its lead byte.
+        let (text, consumed) = shell.read_bytes(&path, 0, 2).await.expect("read");
+        assert_eq!(text, "a", "half a character must not be emitted: {text:?}");
+        assert!(
+            !text.contains('\u{FFFD}'),
+            "a replacement character in place of a split character: {text:?}"
+        );
+        // The cursor points at the first byte not yet *emitted*, so it stays on the
+        // lead byte: the next read re-reads it and assembles the whole character.
+        // Advancing past it instead would lose the character entirely.
+        assert_eq!(consumed, 1, "the cursor must wait on the split character");
+
+        // Continuing from there must produce the whole character, not drop it.
+        let (rest, _) = shell.read_bytes(&path, consumed, 4096).await.expect("rest");
+        assert_eq!(rest, "é", "the split character was lost: {rest:?}");
+
+        // And the whole file reassembles exactly.
+        let (whole, _) = shell.read_bytes(&path, 0, 4096).await.expect("whole");
+        assert_eq!(whole, "aé");
+    }
+
+    /// Bytes that can never start a sequence are shown, not swallowed.
+    #[tokio::test]
+    async fn genuinely_invalid_bytes_are_reported_not_hidden() {
+        let (shell, dir) = shell();
+        let path = dir.path().join("invalid.out");
+        std::fs::write(&path, [b'a', 0xff, b'b']).unwrap();
+
+        let (text, consumed) = shell.read_bytes(&path, 0, 4096).await.expect("read");
+        assert!(
+            text.contains('\u{FFFD}'),
+            "an invalid byte must be visible, not dropped: {text:?}"
+        );
+        assert!(text.starts_with('a') && text.ends_with('b'), "the valid bytes survived: {text:?}");
+        assert_eq!(consumed, 3, "every byte on disk is accounted for");
     }
 
     /// The completion notice is what the model actually gets. It has to say what

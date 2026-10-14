@@ -14,6 +14,7 @@ fn environment(dir: &Path) -> picogent_core::prompt::Environment<'_> {
         workspace_root: dir,
         platform: "test",
         date: "2026-01-01".to_string(),
+        username: None,
         git: None,
         instructions: &[],
         agents: &[],

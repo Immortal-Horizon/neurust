@@ -1494,3 +1494,48 @@ async fn a_configured_instruction_file_reaches_the_model() {
     manager.prompt(&session.id, PromptInput::new("hello")).await.unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
 }
+
+/// `username` was parsed and never read.
+///
+/// Now it reaches the model through the environment section. Asserted on the
+/// request the mock server received, because a unit test of `environment_section`
+/// would pass whether or not the runner ever builds one.
+#[tokio::test]
+async fn a_configured_username_reaches_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|request, _| {
+        let sent = request["system"].to_string();
+        assert!(sent.contains("The user is: sam"), "the username never reached the model: {sent}");
+        (200, stream_with_text("ok"))
+    })
+    .await;
+    let db = dir.path().join("picogent.db");
+    let mut config = config_for(&server.url);
+    config.username = Some("sam".to_string());
+    let (manager, bus, _store) = durable_manager(config, &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager.prompt(&session.id, PromptInput::new("hello")).await.unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+}
+
+/// With no `username` configured, no such line is invented.
+///
+/// "The user is nobody" is worse than the line being absent: it reads as a fact
+/// about a person rather than as missing information.
+#[tokio::test]
+async fn an_unset_username_invents_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|request, _| {
+        let sent = request["system"].to_string();
+        assert!(!sent.contains("The user is"), "a username was fabricated: {sent}");
+        (200, stream_with_text("ok"))
+    })
+    .await;
+    let db = dir.path().join("picogent.db");
+    let (manager, bus, _store) = durable_manager(config_for(&server.url), &db, dir.path());
+
+    let session = manager.create(CreateOptions::default()).await.unwrap();
+    manager.prompt(&session.id, PromptInput::new("hello")).await.unwrap();
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+}

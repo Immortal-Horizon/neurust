@@ -129,8 +129,33 @@ impl SessionActor<'_> {
         let (older, recent) = history.split_at(split);
         let transcript = render_for_summary(older);
 
+        // `small_model`, when set, does the summarizing.
+        //
+        // Summarising is the one job in a session that is genuinely mechanical:
+        // no tools, a fixed instruction, and an 8k ceiling on the answer. Running
+        // it on the session's model means paying frontier-model prices to
+        // compress text the user will never read. Unset falls back to the session
+        // model, which is the previous behaviour and the safe default.
+        //
+        // A malformed reference is reported and ignored rather than quietly
+        // summarizing on the wrong model.
+        let summary_model = match self.runtime.config.small_model.as_deref() {
+            Some(reference) => match crate::catalog::ModelRef::parse(reference) {
+                Some(parsed) => parsed.model,
+                None => {
+                    tracing::warn!(
+                        "small_model: `{reference}` is not `provider/model`; \
+                         summarizing with {}",
+                        self.model.model
+                    );
+                    self.model.model.clone()
+                }
+            },
+            None => self.model.model.clone(),
+        };
+
         let request = ChatRequest {
-            model: self.model.model.clone(),
+            model: summary_model,
             system: vec![SystemBlock { text: SUMMARY_PROMPT.to_string(), cache: false }],
             messages: vec![WireMessage {
                 role: Role::User,

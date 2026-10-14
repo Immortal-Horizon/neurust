@@ -324,16 +324,39 @@ impl Default for SandboxConfig {
 // TUI
 // ---------------------------------------------------------------------------
 
+/// Interface preferences.
+///
+/// Every field here was parsed, validated, serialised and then discarded: the
+/// TUI loaded the config, wired the store and MCP servers from it, and let it
+/// go. A user who set `tui.showThinking: false` got a file that read back
+/// correctly and a UI that ignored it.
+///
+/// `sidebar` and `theme`/`themeMode` are strings because they have more than
+/// one meaningful value; an unrecognised one is reported rather than silently
+/// defaulted, so a typo is visible instead of inert.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TuiConfig {
+    /// `"dark"` or `"light"`. Overridden by `themeMode`, and by the top-level
+    /// `theme` if this is unset.
     pub theme: Option<String>,
+    /// `"dark"`, `"light"`, or `"auto"` to defer to `theme`. The more explicit
+    /// of the two, so it wins.
     pub theme_mode: Option<String>,
+    /// Capture mouse events.
     pub mouse: bool,
+    /// `"auto"` to open the session panel on demand, `"hidden"` to remove it.
     pub sidebar: String,
+    /// Diff presentation. **Not implemented** — no diff view exists in the TUI
+    /// yet, so any value here currently does nothing.
     pub diff_view: String,
+    /// Show the model's reasoning blocks in the transcript.
     pub show_thinking: bool,
+    /// Motion and transitions. **Not implemented** — the UI draws static frames
+    /// today, so any value here currently does nothing.
     pub animations: bool,
+    /// How many recent sessions the sidebar lists.
+    pub sessions: usize,
 }
 
 impl Default for TuiConfig {
@@ -346,6 +369,7 @@ impl Default for TuiConfig {
             diff_view: "auto".to_string(),
             show_thinking: true,
             animations: true,
+            sessions: 20,
         }
     }
 }

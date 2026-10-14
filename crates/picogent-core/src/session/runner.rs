@@ -591,6 +591,7 @@ impl SessionActor<'_> {
             workspace_root: &self.runtime.workspace_root,
             platform: std::env::consts::OS,
             date: crate::time::utc_date(crate::time::now_ms()),
+            username: self.runtime.config.username.as_deref(),
             git: Some(&self.repo),
             instructions: &instructions,
             agents: &crate::agent::load(&self.runtime.config),

@@ -17,6 +17,13 @@ pub struct Environment<'a> {
     pub workspace_root: &'a Path,
     pub platform: &'static str,
     pub date: String,
+    /// Who the user is, from `username` in the config.
+    ///
+    /// Only what the user wrote down: not read from the OS, the git config or an
+    /// environment variable. A tool that guesses who someone is from their login
+    /// name, home directory or commit author is a tool that can be wrong in a
+    /// way the user never sees.
+    pub username: Option<&'a str>,
     /// What git says about the working tree, read once per turn.
     ///
     /// A reference, not a copy: the same struct the tool layer and any future
@@ -107,6 +114,11 @@ pub fn environment_section(env: &Environment<'_>) -> String {
     out.push_str(&format!("- Today's date: {}\n", env.date));
     out.push_str(&format!("- Working directory: {}\n", env.cwd.display()));
     out.push_str(&format!("- Workspace root: {}\n", env.workspace_root.display()));
+    // Only when set. "The user is nobody" is worse than the line being absent,
+    // and a model that needs to address someone can still ask.
+    if let Some(username) = env.username.map(str::trim).filter(|name| !name.is_empty()) {
+        out.push_str(&format!("- The user is: {username}\n"));
+    }
     if let Some(git) = env.git.filter(|git| git.is_repo) {
         // One block, so the model reads the branch and the state of the tree
         // together rather than as two unrelated facts. A clean tree still gets
@@ -176,6 +188,7 @@ mod tests {
             workspace_root: Path::new("/tmp/project"),
             platform: "linux",
             date: "2026-10-11".to_string(),
+            username: None,
             git: Some(&repo),
             instructions: &[],
             agents: &[agent()],
@@ -208,6 +221,7 @@ mod tests {
                 workspace_root: Path::new("/tmp/project"),
                 platform: "linux",
                 date: "2026-10-11".to_string(),
+                username: None,
                 git: Some(&repo),
                 instructions: &[],
                 agents: &[agent()],
@@ -228,6 +242,7 @@ mod tests {
             workspace_root: Path::new("/tmp/project"),
             platform: "linux",
             date: "2026-10-11".to_string(),
+            username: None,
             git: Some(&empty),
             instructions: &[],
             agents: &[agent()],
@@ -252,6 +267,7 @@ mod tests {
             workspace_root: Path::new("/tmp/project"),
             platform: "linux",
             date: "2026-10-11".to_string(),
+            username: None,
             git: Some(&repo),
             instructions: &[],
             agents: &[agent()],
@@ -273,6 +289,7 @@ mod tests {
             workspace_root: Path::new("/x"),
             platform: "linux",
             date: "2026-10-11".to_string(),
+            username: None,
             git: None,
             instructions: &[],
             agents: &[],
@@ -293,6 +310,7 @@ mod tests {
             workspace_root: Path::new("/x"),
             platform: "linux",
             date: "2026-10-11".to_string(),
+            username: None,
             git: None,
             instructions: &instructions,
             agents: &[],

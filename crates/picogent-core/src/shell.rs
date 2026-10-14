@@ -884,10 +884,21 @@ mod tests {
         for id in &ids {
             settle(&shell, id).await;
         }
-        // Each finish sweeps, so the last one to land has done the trimming.
-        settle(&shell, ids.last().expect("at least one job")).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
+        // The sweep runs on the waiter that finishes each job, so "the row says
+        // finished" and "the trimming has run" are two different moments, in that
+        // order. A fixed sleep raced it, and lost: under a whole-workspace run
+        // this held 26 jobs where the limit is 25, while passing every time it ran
+        // alone. The standing risk is "a red suite proved nothing"; this is the
+        // inverse -- a green one proving nothing either.
+        //
+        // So wait for the observable the trimming is supposed to produce, rather
+        // than for a duration.
+        for _ in 0..600 {
+            if shell.list(None).await.len() <= EXITED_LIMIT {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         let kept = shell.list(None).await;
         assert!(
             kept.len() <= EXITED_LIMIT,

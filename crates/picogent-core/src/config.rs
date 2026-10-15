@@ -412,8 +412,9 @@ pub struct TuiConfig {
     pub diff_view: String,
     /// Show the model's reasoning blocks in the transcript.
     pub show_thinking: bool,
-    /// Motion and transitions. **Not implemented** — the UI draws static frames
-    /// today, so any value here currently does nothing.
+    /// Motion that marks state changes. **Implemented**, and narrowly: a row that has
+    /// just arrived is marked for a moment, and the working indicator turns.
+    /// Nothing else moves. With this off both are still correct, just still.
     pub animations: bool,
     /// How many recent sessions the sidebar lists.
     pub sessions: usize,

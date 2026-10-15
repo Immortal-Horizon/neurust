@@ -309,6 +309,21 @@ fn manager(
     config: Config,
     workspace: &std::path::Path,
 ) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
+    manager_with_permissions(config, workspace, Mode::DenyAll)
+}
+
+/// [`manager`], with the permission mode chosen.
+///
+/// `DenyAll` answers every request with "reject", so most of these tests are
+/// about the permission check and nothing after it. `Bypass` skips permission
+/// handling entirely, which is what makes a test about the *agent's* switches
+/// meaningful: with permissions out of the way, the only thing that can stop a
+/// tool is the agent configuration under test.
+fn manager_with_permissions(
+    config: Config,
+    workspace: &std::path::Path,
+    mode: Mode,
+) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
     let catalog = Catalog::bundled().clone();
     let registry = Registry::build(&config, &catalog);
     let store = Arc::new(picogent_store::Store::memory().unwrap());
@@ -317,7 +332,7 @@ fn manager(
         &config,
         "prj_test",
         &workspace.to_string_lossy(),
-        Mode::DenyAll,
+        mode,
         bus.clone(),
         Arc::clone(&store),
     ));
@@ -1538,4 +1553,167 @@ async fn an_unset_username_invents_nothing() {
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager.prompt(&session.id, PromptInput::new("hello")).await.unwrap();
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+}
+
+// ---------------------------------------------------------------------------
+// An agent's tool switches, enforced
+// ---------------------------------------------------------------------------
+
+/// DEFECT (fixed) — a tool an agent disabled is refused, not just hidden.
+///
+/// `agent.tools` filtered `Registry::definitions`, `Registry::guidance` and
+/// `skill::applies_to`: what the model was *told*. Nothing checked it on the way
+/// in, and `run_tool` resolves by name against a registry the flag never touched
+/// — so a model that called a disabled tool anyway got it executed.
+///
+/// Two things make this a test rather than a demonstration:
+///
+/// * `Mode::Bypass`, so permissions do not refuse the shell first. Under the
+///   usual `DenyAll` a shell call is denied either way, and the agent's switch
+///   would look like it worked when in fact a different gate caught it.
+/// * A model that calls the tool it was not offered, because a model that
+///   cooperates proves nothing about what happens when it does not.
+#[tokio::test]
+async fn a_tool_disabled_for_the_agent_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // The observable is a file on disk. With permissions bypassed, the agent's
+    // switch is the only thing that can stop this.
+    let marker = dir.path().join("ran-anyway.txt");
+    let command = format!("echo nope > {}", marker.display());
+    let server = MockServer::start(move |request, index| match index {
+        0 => {
+            // The tool is not advertised -- that part already worked.
+            let names: Vec<&str> = request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .collect();
+            assert!(
+                !names.contains(&"shell"),
+                "shell should not be offered to an agent that disabled it: {names:?}"
+            );
+            // ...and the model calls it anyway.
+            (200, stream_with_tool_call("shell", &json!({"command": command.clone()})))
+        }
+        _ => (200, stream_with_text("done")),
+    })
+    .await;
+
+    let mut config = config_for(&server.url);
+    // An agent that may read but may not shell.
+    let mut tools = std::collections::HashMap::new();
+    tools.insert("shell".to_string(), false);
+    config.agent.insert(
+        "reader".to_string(),
+        picogent_core::config::AgentConfig { tools, ..Default::default() },
+    );
+    // The configuration under test, checked here rather than inside the mock
+    // server: the server's handler runs in its own task, so a failed assertion
+    // in there panics that task and the test still reports success.
+    let loaded = picogent_core::agent::load(&config);
+    let reader =
+        picogent_core::agent::get(&loaded, "reader").expect("the configured agent is missing");
+    assert_eq!(
+        reader.tools.get("shell"),
+        Some(&false),
+        "the agent under test does not actually disable shell: {:?}",
+        reader.tools
+    );
+
+    let (manager, bus, _store) = manager_with_permissions(config, dir.path(), Mode::Bypass);
+
+    let options = CreateOptions { agent: Some("reader".to_string()), ..Default::default() };
+    let session = manager.create(options).await.unwrap();
+    manager.prompt(&session.id, PromptInput::new("do the thing")).await.unwrap();
+
+    wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
+    assert!(
+        !marker.exists(),
+        "the shell ran despite being disabled for the agent: {}",
+        marker.display()
+    );
+
+    let history = manager_history(&manager, &session.id).await;
+    let error = history
+        .iter()
+        .flat_map(|entry| entry.parts.iter())
+        .find(|part| part.tool_name.as_deref() == Some("shell"))
+        .expect("the tool call should still be recorded, as refused");
+    assert_eq!(
+        error.tool_status,
+        Some(picogent_store::ToolStatus::Error),
+        "a refused tool must be an error, not a silent success"
+    );
+    let reason = error.tool_error.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("not available to this agent"),
+        "the model has to be told why, or it will simply try again: {reason}"
+    );
+    assert!(
+        !reason.contains("permission"),
+        "the refusal must name the agent's configuration, not blame the \
+         permission the user never refused: {reason}"
+    );
+}
+
+/// The gate is about *this* agent, so a different agent in the same process
+/// still gets the tool.
+///
+/// Without this, "refused" could be satisfied by taking `shell` out of the shared
+/// registry — which would break every other agent in the process, and would make
+/// this test pass for the wrong reason.
+///
+/// Asserted on what each agent is *offered*, not on whether a command ran: the
+/// harness runs with `Mode::DenyAll`, so a shell call from the default agent is
+/// refused by the permission check before it reaches anything this change
+/// touches, and a test asserting a file appeared would be testing permissions.
+#[tokio::test]
+async fn the_gate_is_per_agent_not_per_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let offered: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = std::sync::Arc::clone(&offered);
+    let server = MockServer::start(move |request, _| {
+        let names: Vec<String> = request["tools"]
+            .as_array()
+            .map(|tools| {
+                tools.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect()
+            })
+            .unwrap_or_default();
+        record.lock().unwrap().push(names);
+        (200, stream_with_text("ok"))
+    })
+    .await;
+
+    let mut config = config_for(&server.url);
+    let mut tools = std::collections::HashMap::new();
+    tools.insert("shell".to_string(), false);
+    config.agent.insert(
+        "reader".to_string(),
+        picogent_core::config::AgentConfig { tools, ..Default::default() },
+    );
+    let (manager, bus, _store) = manager(config, dir.path());
+
+    // The restricted agent first, so its offer is recorded before anything else.
+    let restricted = manager
+        .create(CreateOptions { agent: Some("reader".to_string()), ..Default::default() })
+        .await
+        .unwrap();
+    manager.prompt(&restricted.id, PromptInput::new("go")).await.unwrap();
+    wait_for_event(&bus, &restricted.id, "session.execution.succeeded").await;
+
+    // Then the default agent, which has every tool enabled.
+    let open = manager.create(CreateOptions::default()).await.unwrap();
+    manager.prompt(&open.id, PromptInput::new("go")).await.unwrap();
+    wait_for_event(&bus, &open.id, "session.execution.succeeded").await;
+
+    let offers = offered.lock().unwrap().clone();
+    let first = offers.first().expect("the restricted agent's offer");
+    let second = offers.last().expect("the default agent's offer");
+    assert!(
+        !first.contains(&"shell".to_string()),
+        "the reader should not be offered shell: {first:?}"
+    );
+    assert!(second.contains(&"shell".to_string()), "the default agent lost shell: {second:?}");
 }

@@ -844,6 +844,44 @@ async fn run_tool(
         );
     };
 
+    // The agent's own tool switches, enforced before anything else runs.
+    //
+    // These were *advertised* and never *applied*. `Registry::definitions` and
+    // `guidance` filter what the model is told about, and `skill::applies_to`
+    // filters which skills load — so an agent that disabled `shell` simply did
+    // not see it in the tool list. But the tool is still in the registry, and
+    // `run_tool` resolved it by name, so a model that called `shell` anyway got
+    // it executed.
+    //
+    // That is not a cosmetic gap. `plan` denies the `edit` *action* and nothing
+    // else, so while its prompt says it does not write files it could `rm -rf`
+    // through the shell — a read-only agent that is not read-only. Subagents hit
+    // the same thing through `tool_restrictions`, which is how the depth bound
+    // stops recursion: it set `"task": false` and relied on the model not
+    // calling `task` again.
+    //
+    // Refused here rather than by taking the tool out of the registry, because a
+    // model told about a tool it must not use stops more reliably than one the
+    // tool is merely absent from, and the registry is shared by every agent in
+    // the process.
+    if agent.tools.get(tool.name()).copied() == Some(false) {
+        let error = Error::tool(
+            call.name.clone(),
+            format!("`{}` is not available to this agent", tool.name()),
+        );
+        return collector.finish_tool(
+            &call,
+            ordinal,
+            ToolStatus::Error,
+            None,
+            Some(error.to_string()),
+            // `denied` is false: this is the agent's configuration, not a
+            // permission the user refused, and reporting it as a denial would
+            // make the transcript blame the wrong thing.
+            Some(json!({"denied": false, "disabledForAgent": true})),
+        );
+    }
+
     // Built before the gate, not after: resolving a path into a permission
     // resource needs the cwd and the workspace root, so a rule can be written
     // against `src/main.rs` rather than against whatever wording of it the model

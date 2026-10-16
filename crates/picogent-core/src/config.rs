@@ -668,6 +668,76 @@ pub struct WebSearchConfig {
     /// end that cannot ask at all.
     pub consent: bool,
 }
+
+/// Top-level configuration keys, and nested keys one level down.
+///
+/// A key that is listed but not read is the worst kind of setting: it parses,
+/// validates, serialises, and does nothing — which is how `autoupdate` and
+/// `share` survived here until an audit found them. So the lists are also checked
+/// against the struct from the other direction in `tests/versioning.rs`.
+pub const STABLE_KEYS: &[&str] = &[
+    "$schema",
+    "model",
+    "smallModel",
+    "defaultAgent",
+    "theme",
+    "username",
+    "instructions",
+    "disabledProviders",
+    "shell",
+    "formatter",
+    "websearch",
+    "sandbox",
+    "provider",
+    "agent",
+    "permissions",
+    "limits",
+    "retry",
+    "mcp",
+    "tui",
+    "experimental",
+];
+
+/// Nested one level, because the sub-structs are where the real settings live and
+/// where a typo is most likely.
+pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
+    (
+        "tui",
+        &[
+            "theme",
+            "themeMode",
+            "mouse",
+            "sidebar",
+            "diffView",
+            "showThinking",
+            "animations",
+            "sessions",
+        ],
+    ),
+    ("shell", &["path", "args"]),
+    ("sandbox", &["runtime", "image", "language", "timeoutMs", "memoryMb", "cpus", "pids"]),
+    (
+        "limits",
+        &[
+            "maxSteps",
+            "compactionThreshold",
+            "compactionOutputAllowance",
+            "defaultMaxOutputTokens",
+            "maxOutputTokens",
+            "historyPageSize",
+        ],
+    ),
+    ("retry", &["maxAttempts", "baseBackoffMs", "maxBackoffMs"]),
+];
+
+/// Keys that were real and are gone.
+///
+/// Separate from "not a key" because they need different words: "unknown key"
+/// would send a user looking for a typo instead of at a version note. Frozen —
+/// a key that lands here has been live in someone's config, and removing it
+/// silently is the one failure mode a stability promise has to rule out.
+pub const REMOVED_KEYS: &[&str] = &["autoupdate", "share"];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
@@ -844,78 +914,28 @@ impl Config {
     ///
     /// Nested one level, because the sub-structs are where the real settings
     /// live and where a typo is most likely.
+    ///
+    /// The key lists are [`STABLE_KEYS`] and [`STABLE_NESTED_KEYS`] rather than
+    /// locals, because from 1.0.0 they are a promise: the keys a user can put in
+    /// a config file stay readable. `tests/versioning.rs` freezes the 1.0.0 set
+    /// and fails if one of these disappears, which is the only way that promise
+    /// survives a refactor that renames a field and moves on.
     pub fn unrecognised_keys(&self) -> Vec<String> {
-        const KNOWN: &[&str] = &[
-            "$schema",
-            "model",
-            "smallModel",
-            "defaultAgent",
-            "theme",
-            "username",
-            "instructions",
-            "disabledProviders",
-            "shell",
-            "formatter",
-            "websearch",
-            "sandbox",
-            "provider",
-            "agent",
-            "permissions",
-            "limits",
-            "retry",
-            "mcp",
-            "tui",
-            "experimental",
-        ];
-        /// Removed rather than never added. Say so, because "unknown key" would
-        /// send the user looking for a typo instead of at a version note.
-        const REMOVED: &[&str] = &["autoupdate", "share"];
-
-        const NESTED: &[(&str, &[&str])] = &[
-            (
-                "tui",
-                &[
-                    "theme",
-                    "themeMode",
-                    "mouse",
-                    "sidebar",
-                    "diffView",
-                    "showThinking",
-                    "animations",
-                    "sessions",
-                ],
-            ),
-            ("shell", &["path", "args"]),
-            ("sandbox", &["runtime", "image", "language", "timeoutMs", "memoryMb", "cpus", "pids"]),
-            (
-                "limits",
-                &[
-                    "maxSteps",
-                    "compactionThreshold",
-                    "compactionOutputAllowance",
-                    "defaultMaxOutputTokens",
-                    "maxOutputTokens",
-                    "historyPageSize",
-                ],
-            ),
-            ("retry", &["maxAttempts", "baseBackoffMs", "maxBackoffMs"]),
-        ];
-
         let Some(document) = self.document.as_object() else { return Vec::new() };
         let mut problems = Vec::new();
 
         for key in document.keys() {
-            if REMOVED.contains(&key.as_str()) {
+            if REMOVED_KEYS.contains(&key.as_str()) {
                 problems
                     .push(format!("config: `{key}` has been removed and does nothing. Delete it."));
-            } else if !KNOWN.contains(&key.as_str()) {
+            } else if !STABLE_KEYS.contains(&key.as_str()) {
                 problems.push(format!(
                     "config: `{key}` is not a setting anything reads. It looks like a typo."
                 ));
             }
         }
 
-        for (section, known) in NESTED {
+        for (section, known) in STABLE_NESTED_KEYS {
             let Some(Value::Object(fields)) = document.get(*section) else { continue };
             for key in fields.keys() {
                 if !known.contains(&key.as_str()) {

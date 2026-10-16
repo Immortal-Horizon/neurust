@@ -27,7 +27,67 @@
 //! every existing database.
 
 use picogent_core::DATA_VERSION;
+use picogent_core::config::{Config, REMOVED_KEYS, STABLE_KEYS, STABLE_NESTED_KEYS};
 use std::path::{Path, PathBuf};
+
+/// The configuration keys frozen at 1.0.0.
+///
+/// Never edit this. If a key genuinely has to go, add it to `REMOVED_KEYS` and
+/// say so in the CHANGELOG — a key that disappears from both lists breaks the
+/// stability promise silently, and this list is the only thing standing between a
+/// refactor that renames a field and every config file a user has written.
+const FROZEN_1_0_0: &[&str] = &[
+    "$schema",
+    "model",
+    "smallModel",
+    "defaultAgent",
+    "theme",
+    "username",
+    "instructions",
+    "disabledProviders",
+    "shell",
+    "formatter",
+    "websearch",
+    "sandbox",
+    "provider",
+    "agent",
+    "permissions",
+    "limits",
+    "retry",
+    "mcp",
+    "tui",
+    "experimental",
+];
+
+const FROZEN_NESTED_1_0_0: &[(&str, &[&str])] = &[
+    (
+        "tui",
+        &[
+            "theme",
+            "themeMode",
+            "mouse",
+            "sidebar",
+            "diffView",
+            "showThinking",
+            "animations",
+            "sessions",
+        ],
+    ),
+    ("shell", &["path", "args"]),
+    ("sandbox", &["runtime", "image", "language", "timeoutMs", "memoryMb", "cpus", "pids"]),
+    (
+        "limits",
+        &[
+            "maxSteps",
+            "compactionThreshold",
+            "compactionOutputAllowance",
+            "defaultMaxOutputTokens",
+            "maxOutputTokens",
+            "historyPageSize",
+        ],
+    ),
+    ("retry", &["maxAttempts", "baseBackoffMs", "maxBackoffMs"]),
+];
 
 /// The workspace root, found by walking up for the `Cargo.toml` that declares
 /// `[workspace]`.
@@ -253,3 +313,111 @@ fn the_schema_version_is_not_the_crate_version() {
 //
 // A third copy of that check here would have been the decorative kind: passing,
 // saying nothing, and claiming in its doc comment to be about migrations.
+
+// ---------------------------------------------------------------------------
+// The configuration surface, frozen at 1.0.0
+// ---------------------------------------------------------------------------
+
+/// Every key 1.0.0 shipped is still a key.
+///
+/// This is the promise, made checkable. A key that is removed from `STABLE_KEYS`
+/// and from this list in the same commit passes every other test in the project —
+/// `every_supported_key_is_silent` only checks that keys a *document* uses are
+/// known, never that a known key is still readable — and silently breaks every
+/// config file a user has written. The frozen list is the only place that
+/// remembers what was promised.
+#[test]
+fn every_configuration_key_from_1_0_0_is_still_read() {
+    for key in FROZEN_1_0_0 {
+        assert!(
+            STABLE_KEYS.contains(key),
+            "`{key}` shipped in 1.0.0 and is no longer a setting anything reads. \
+             Breaking this promise needs a CHANGELOG entry saying so; edit \
+             FROZEN_1_0_0 here only once that entry exists."
+        );
+    }
+    for (section, keys) in FROZEN_NESTED_1_0_0 {
+        let live = STABLE_NESTED_KEYS
+            .iter()
+            .find(|(name, _)| name == section)
+            .map(|(_, keys)| *keys)
+            .unwrap_or_else(|| panic!("`{section}` shipped in 1.0.0 and is no longer a section"));
+        for key in *keys {
+            assert!(
+                live.contains(key),
+                "`{section}.{key}` shipped in 1.0.0 and is no longer a setting"
+            );
+        }
+    }
+}
+
+/// The other direction: a key that is *listed* but is not a real field.
+///
+/// `autoupdate` and `share` were exactly this — listed, serialised, and read by
+/// nothing — and they survived here until an audit found them. Serialising a
+/// `Config` and reading its keys back catches a key in the list with no field
+/// behind it, which is the shape of the next one.
+#[test]
+fn every_listed_configuration_key_is_a_real_field() {
+    let serialised = serde_json::to_value(Config::default()).expect("Config serialises");
+    let object = serialised.as_object().expect("Config is an object");
+
+    for key in STABLE_KEYS {
+        assert!(
+            object.contains_key(*key),
+            "`{key}` is listed as a setting but `Config` has no such field, so it \
+             parses, serialises and does nothing — the `autoupdate` shape."
+        );
+    }
+    for (section, keys) in STABLE_NESTED_KEYS {
+        let Some(nested) = object.get(*section).and_then(serde_json::Value::as_object) else {
+            // A section may legitimately be absent when every field in it is
+            // `None` and skips serialisation, but it must exist as a type.
+            assert!(
+                object.contains_key(*section),
+                "`{section}` is listed as a section but `Config` has no such field"
+            );
+            continue;
+        };
+        for key in *keys {
+            assert!(
+                nested.contains_key(*key),
+                "`{section}.{key}` is listed but the struct has no such field"
+            );
+        }
+    }
+}
+
+/// A removed key stays removed, and stays *listed* as removed.
+///
+/// Dropping an entry from `REMOVED_KEYS` turns a user-facing "this has been
+/// removed, delete it" into "this looks like a typo" — technically still a
+/// warning, but it sends them looking for the wrong problem.
+#[test]
+fn removed_keys_are_still_listed_as_removed() {
+    for key in ["autoupdate", "share"] {
+        assert!(
+            REMOVED_KEYS.contains(&key),
+            "`{key}` was removed before 1.0.0 and has dropped off the removed list"
+        );
+        assert!(!STABLE_KEYS.contains(&key), "`{key}` is both removed and a live setting");
+    }
+}
+
+/// Every configuration section serialises at all.
+///
+/// A section of `Option` fields whose members are all `None` can serialise to
+/// nothing, which would make the nested checks above skip it and quietly stop
+/// covering it. This pins the ones that must always be present.
+#[test]
+fn every_nested_section_survives_a_round_trip() {
+    let default = Config::default();
+    let serialised = serde_json::to_value(&default).expect("Config serialises");
+    for (section, _) in STABLE_NESTED_KEYS {
+        assert!(
+            serialised.as_object().is_some_and(|object| object.contains_key(*section)),
+            "`{section}` vanished from a default Config, so nothing above is \
+             checking it any more"
+        );
+    }
+}

@@ -6,7 +6,15 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-pub struct WriteTool;
+pub struct WriteTool {
+    formatter: super::formatter::Config,
+}
+
+impl WriteTool {
+    pub fn new(formatter: super::formatter::Config) -> Self {
+        WriteTool { formatter }
+    }
+}
 
 impl Tool for WriteTool {
     fn name(&self) -> &'static str {
@@ -74,13 +82,34 @@ impl Tool for WriteTool {
                 )
             })?;
 
+            // The project's own formatter, if it has one. A file the agent just
+            // wrote in the wrong style fails the project's checks, and the next
+            // turn spends its whole budget fixing formatting that was free to do
+            // correctly here.
+            //
+            // `after` comes back off disk rather than being assumed equal to
+            // `content`, because a formatter that changed nothing and one that
+            // rewrote the file both succeed, and the model has to be told the
+            // difference: an `after` it did not write is one it will not
+            // recognise if it reads the file back.
+            let formatted = super::formatter::for_path(&self.formatter, &resolved)
+                .and_then(|plan| super::formatter::run(&plan, &resolved, &ctx.workspace_root));
+
+            let mut text = format!(
+                "{} {} ({} bytes)",
+                if existed { "Updated" } else { "Created" },
+                super::display_path(&ctx.workspace_root, &resolved),
+                content.len()
+            );
+            if let Some(formatted) = &formatted {
+                text.push_str(&format!(
+                    "\nReformatted by {} — the file on disk differs from what was written.",
+                    formatted.name
+                ));
+            }
+
             Ok(ToolOutput {
-                text: format!(
-                    "{} {} ({} bytes)",
-                    if existed { "Updated" } else { "Created" },
-                    super::display_path(&ctx.workspace_root, &resolved),
-                    content.len()
-                ),
+                text,
                 attachments: Vec::new(),
                 metadata: json!({
                     "path": super::display_path(&ctx.workspace_root, &resolved),
@@ -89,7 +118,8 @@ impl Tool for WriteTool {
                     "added": content.lines().count(),
                     "removed": before.lines().count(),
                     "before": before,
-                    "after": content,
+                    "after": formatted.as_ref().map_or(content.clone(), |f| f.content.clone()),
+                    "formatted": formatted.as_ref().map(|f| f.name),
                 }),
             })
         })
@@ -133,7 +163,7 @@ mod tests {
     async fn creates_files_and_parents() {
         let dir = tempfile::tempdir().unwrap();
         let context = ctx(dir.path());
-        let output = WriteTool
+        let output = WriteTool::new(Default::default())
             .execute(&context, json!({"path": "src/app/main.rs", "content": "fn main() {}"}))
             .await
             .unwrap();
@@ -148,7 +178,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "old").unwrap();
         let context = ctx(dir.path());
-        let output = WriteTool
+        let output = WriteTool::new(Default::default())
             .execute(&context, json!({"path": "a.txt", "content": "new\nlines"}))
             .await
             .unwrap();

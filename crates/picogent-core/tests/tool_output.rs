@@ -22,7 +22,7 @@ use picogent_core::tool::{Tool, spill};
 fn the_exemption_is_keyed_on_the_read_action() {
     assert_eq!(picogent_core::tool::read::ReadTool.permission_action(), "read");
     assert_ne!(
-        picogent_core::tool::write::WriteTool.permission_action(),
+        picogent_core::tool::write::WriteTool::new(Default::default()).permission_action(),
         "read",
         "if writes claimed the read action, `is_readable_spill` would exempt them too"
     );

@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 pub mod browser;
 pub mod edit;
+pub mod formatter;
 pub mod glob;
 pub mod grep;
 pub mod question;

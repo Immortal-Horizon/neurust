@@ -681,6 +681,12 @@ pub struct Config {
     pub instructions: Vec<String>,
     pub disabled_providers: Vec<String>,
     pub shell: ShellConfig,
+    /// Run the project's own formatter after `write` and `edit`.
+    ///
+    /// `false` (the default) formats nothing. `true` runs every built-in that
+    /// claims the file *and* whose marker the project has, and a map configures
+    /// them by name.
+    pub formatter: crate::tool::formatter::Config,
     pub websearch: WebSearchConfig,
     pub sandbox: SandboxConfig,
     /// Turn, context and output budgets.
@@ -717,6 +723,7 @@ impl Default for Config {
             instructions: Vec::new(),
             disabled_providers: Vec::new(),
             shell: ShellConfig::default(),
+            formatter: crate::tool::formatter::Config::Disabled,
             websearch: WebSearchConfig::default(),
             sandbox: SandboxConfig::default(),
             provider: HashMap::new(),
@@ -848,6 +855,7 @@ impl Config {
             "instructions",
             "disabledProviders",
             "shell",
+            "formatter",
             "websearch",
             "sandbox",
             "provider",
@@ -1169,6 +1177,7 @@ mod tests {
                 "instructions": ["docs/STYLE.md"],
                 "disabledProviders": ["x"],
                 "shell": {"path": "bash", "args": ["-c"]},
+                "formatter": true,
                 "websearch": {"consent": true},
                 "sandbox": {"image": "alpine", "language": "sh", "runtime": "docker"},
                 "provider": {"a": {}},

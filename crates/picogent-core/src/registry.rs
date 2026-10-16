@@ -204,6 +204,7 @@ impl ToolRegistry {
             config.sandbox.clone(),
             config.shell.clone(),
             config.tools,
+            config.formatter.clone(),
         )
     }
 
@@ -220,6 +221,7 @@ impl ToolRegistry {
             crate::config::SandboxConfig::default(),
             crate::config::ShellConfig::default(),
             crate::config::ToolsConfig::default(),
+            crate::tool::formatter::Config::Disabled,
         )
     }
 
@@ -239,15 +241,17 @@ impl ToolRegistry {
         sandbox: crate::config::SandboxConfig,
         config_shell: crate::config::ShellConfig,
         config_tools: crate::config::ToolsConfig,
+        config_formatter: crate::tool::formatter::Config,
     ) -> Self {
         use crate::tool::{
             browser, edit, glob, grep, question, read, sandbox, shell, task, webfetch, websearch,
             write,
         };
+        let formatter = config_formatter;
         let mut base: Vec<Arc<dyn crate::tool::Tool>> = vec![
             Arc::new(read::ReadTool),
-            Arc::new(write::WriteTool),
-            Arc::new(edit::EditTool),
+            Arc::new(write::WriteTool::new(formatter.clone())),
+            Arc::new(edit::EditTool::new(formatter)),
             Arc::new(glob::GlobTool),
             Arc::new(grep::GrepTool),
             Arc::new(shell::ShellTool::new(config_shell.clone())),

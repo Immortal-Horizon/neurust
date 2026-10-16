@@ -523,7 +523,7 @@ mod tests {
         use crate::tool::Tool;
         assert_eq!(crate::tool::read::ReadTool.permission_action(), "read");
         assert_ne!(
-            crate::tool::write::WriteTool.permission_action(),
+            crate::tool::write::WriteTool::new(Default::default()).permission_action(),
             "read",
             "if writes claimed the read action, `is_readable_spill` would exempt them too"
         );

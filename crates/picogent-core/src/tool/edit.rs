@@ -6,7 +6,15 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-pub struct EditTool;
+pub struct EditTool {
+    formatter: super::formatter::Config,
+}
+
+impl EditTool {
+    pub fn new(formatter: super::formatter::Config) -> Self {
+        EditTool { formatter }
+    }
+}
 
 struct Match {
     start: usize,
@@ -121,13 +129,32 @@ impl Tool for EditTool {
             std::fs::write(&resolved, after.as_bytes())
                 .map_err(|err| Error::tool("edit", format!("{relative}: {err}")))?;
 
+            // The project's formatter, over the file as it now stands rather
+            // than over the region that was edited: a formatter that only saw the
+            // changed lines would leave the file in a state neither the user's
+            // tools nor the project's checks accept.
+            //
+            // This is where it earns the most. An edit is a model reproducing
+            // text it read a turn or two ago, so its indentation is a guess, and
+            // a project that has opinions will rewrite it. Without this the
+            // model's next `read` disagrees with its own `edit`.
+            let formatted = super::formatter::for_path(&self.formatter, &resolved)
+                .and_then(|plan| super::formatter::run(&plan, &resolved, &ctx.workspace_root));
+
             let line = before[..matches[0].start].matches('\n').count() + 1;
+            let mut text = format!(
+                "Edited {relative} ({} replacement{})",
+                matches.len(),
+                if matches.len() == 1 { "" } else { "s" }
+            );
+            if let Some(formatted) = &formatted {
+                text.push_str(&format!(
+                    "\nReformatted by {} — the file on disk differs from this edit.",
+                    formatted.name
+                ));
+            }
             Ok(ToolOutput {
-                text: format!(
-                    "Edited {relative} ({} replacement{})",
-                    matches.len(),
-                    if matches.len() == 1 { "" } else { "s" }
-                ),
+                text,
                 attachments: Vec::new(),
                 metadata: json!({
                     "path": relative,
@@ -135,7 +162,8 @@ impl Tool for EditTool {
                     "line": line,
                     "replacements": matches.len(),
                     "before": before,
-                    "after": after,
+                    "after": formatted.as_ref().map_or(after.clone(), |f| f.content.clone()),
+                    "formatted": formatted.as_ref().map(|f| f.name),
                 }),
             })
         })
@@ -233,7 +261,9 @@ mod tests {
 
     async fn edit(dir: &std::path::Path, file: &str, old: &str, new: &str) -> Result<ToolOutput> {
         let context = ctx(dir);
-        EditTool.execute(&context, json!({"path": file, "oldString": old, "newString": new})).await
+        EditTool::new(Default::default())
+            .execute(&context, json!({"path": file, "oldString": old, "newString": new}))
+            .await
     }
 
     #[tokio::test]
@@ -270,7 +300,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "dup dup dup").unwrap();
         let context = ctx(dir.path());
-        let output = EditTool
+        let output = EditTool::new(Default::default())
             .execute(
                 &context,
                 json!({"path": "a.txt", "oldString": "dup", "newString": "x", "replaceAll": true}),

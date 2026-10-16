@@ -547,7 +547,7 @@ fn replacements(
             // to. The file's last line is still the anchor for the one thing an
             // appended line must match — its line ending.
             let anchor = Found { offset: lines.len().saturating_sub(1), loose: false };
-            found.push((lines.len(), 0, reindent(&chunk.new_lines, lines, &anchor, anchor.loose)));
+            found.push((lines.len(), 0, reindent(&chunk.new_lines, lines, &anchor, "")));
             continue;
         }
 
@@ -582,7 +582,7 @@ fn replacements(
             path: path.to_string(),
             reason: format!("expected lines\n{}", old_lines.join("\n")),
         })?;
-        found.push((at.offset, old_lines.len(), reindent(new_lines, lines, &at, at.loose)));
+        found.push((at.offset, old_lines.len(), reindent(new_lines, lines, &at, &old_lines[0])));
         cursor = at.offset + old_lines.len();
     }
 
@@ -600,24 +600,26 @@ fn replacements(
 /// **Indentation.** Only when the needle matched on a loose tier, which can only
 /// happen if its leading whitespace differed from the file's. Writing the
 /// replacement verbatim would then flatten a block by exactly the difference —
-/// the patch "applies" and produces code that no longer compiles. Reapplying the
-/// file's indentation is what puts the new text where the old text was; it is
-/// the same rule `edit` uses, and the two tools disagreeing about indentation is
-/// worse than either being imperfect.
+/// the patch "applies" and produces code that no longer compiles.
+///
+/// The needle's own indentation is *stripped* and the file's put in its place,
+/// rather than the file's being added on top. A model that mis-indented its
+/// needle has usually mis-indented its replacement by the same amount, so
+/// adding would apply the error twice: the line lands at `file + model` instead
+/// of `file`. The model indented deeper lines of a block relative to the line it
+/// was replacing, and stripping the shared prefix preserves that relationship
+/// while fixing the base.
 ///
 /// **Line ending.** A CRLF file has every line carrying a trailing `\r`, so a
 /// needle taken from it never matches byte-exactly against a patch the model
 /// wrote with `\n` — the `rstrip` tier absorbs it, and without reattaching it the
 /// inserted line would be the only LF line in the file. Every diff from then on
 /// shows that line as changed.
-fn reindent(new_lines: &[String], file: &[String], at: &Found, loose: bool) -> Vec<String> {
+fn reindent(new_lines: &[String], file: &[String], at: &Found, needle: &str) -> Vec<String> {
     let Some(anchor) = file.get(at.offset) else { return new_lines.to_vec() };
     let crlf = anchor.ends_with('\r');
-    let indent = if loose {
-        anchor.chars().take_while(|c| c.is_whitespace()).collect::<String>()
-    } else {
-        String::new()
-    };
+    let (from, to) =
+        if at.loose { (leading(needle), leading(anchor)) } else { (String::new(), String::new()) };
 
     new_lines
         .iter()
@@ -627,14 +629,23 @@ fn reindent(new_lines: &[String], file: &[String], at: &Found, loose: bool) -> V
             if line.trim().is_empty() {
                 return String::new();
             }
-            let mut adapted =
-                if indent.is_empty() { line.clone() } else { format!("{indent}{line}") };
+            let mut adapted = if from == to {
+                line.clone()
+            } else {
+                format!("{to}{}", line.strip_prefix(from.as_str()).unwrap_or(line))
+            };
             if crlf && !adapted.ends_with('\r') {
                 adapted.push('\r');
             }
             adapted
         })
         .collect()
+}
+
+/// A line's leading whitespace, which is the whole of what a chunk and its
+/// replacement can disagree about by indentation.
+fn leading(line: &str) -> String {
+    line.chars().take_while(|c| c.is_whitespace()).collect()
 }
 
 /// A `@@` header's text is a *line* in the file, not free text to search for
@@ -679,8 +690,13 @@ fn trim(left: &str, right: &str) -> bool {
     left.trim() == right.trim()
 }
 
+/// The loosest tier, and the only one that looks inside a line.
+///
+/// The fold is [`crate::util::fold_typography`], shared with `edit` rather than
+/// written twice: two tools disagreeing about which quotes are the same character
+/// is a bug that only shows up on the one file a user cares about.
 fn normalized(left: &str, right: &str) -> bool {
-    fold(left.trim()) == fold(right.trim())
+    crate::util::fold_typography(left.trim()) == crate::util::fold_typography(right.trim())
 }
 
 /// Finds `needle` in `haystack` at or after `start`, trying each tolerance over
@@ -722,26 +738,6 @@ fn seek(haystack: &[String], needle: &[String], start: usize, end_of_file: bool)
 
 fn matches_at(haystack: &[String], needle: &[String], offset: usize, compare: Compare) -> bool {
     needle.iter().enumerate().all(|(index, line)| compare(&haystack[offset + index], line))
-}
-
-/// Folds the characters a model substitutes without noticing.
-///
-/// A model that read `"don’t"` and wrote `"don't"` has made a change it did not
-/// intend, and a patch tool that rejects it costs a round trip to explain a
-/// difference the model cannot see. The fold is applied to both sides and only
-/// inside the whitespace-trimmed comparison, so it can rescue punctuation but can
-/// never make two different strings equal.
-fn fold(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| match c {
-            '\u{2018}'..='\u{201B}' => '\'',
-            '\u{201C}'..='\u{201F}' => '"',
-            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
-            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
-            other => other,
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -887,6 +883,60 @@ mod tests {
         let out =
             apply(&envelope("*** Update File: a.txt\n-  old\n+new"), "a.txt", "x\n    old\ny\n");
         assert_eq!(out, "x\n    new\ny\n");
+    }
+
+    /// Strip the needle's indentation, then put the file's in its place.
+    ///
+    /// A model that mis-indented its needle has usually mis-indented its
+    /// replacement by the same amount, so *adding* the file's indentation applies
+    /// the error twice and the line lands at `file + model`. Here that is 8
+    /// columns instead of 4 — a line inside a function body, at the wrong depth,
+    /// in a file that no longer compiles.
+    #[test]
+    fn a_mis_indented_replacement_does_not_get_the_error_applied_twice() {
+        let out = apply(
+            &envelope("*** Update File: a.txt\n-    old\n+    new"),
+            "a.txt",
+            "x\n        old\ny\n",
+        );
+        assert_eq!(out, "x\n        new\ny\n");
+    }
+
+    /// A block replacement keeps its internal shape: the model indented the
+    /// second line deeper than the first, and moving the block has to preserve
+    /// that while fixing the base.
+    ///
+    /// The needle and the replacement are indented consistently, which is what a
+    /// model that mis-guessed the surrounding depth actually writes.
+    #[test]
+    fn a_block_replacement_keeps_its_internal_indentation() {
+        let out = apply(
+            &envelope("*** Update File: a.txt\n-    old();\n+    if x {\n+        deep();\n+    }"),
+            "a.txt",
+            "fn f() {\n        old();\n}\n",
+        );
+        assert_eq!(out, "fn f() {\n        if x {\n            deep();\n        }\n}\n");
+    }
+
+    /// The degraded case, pinned so it is a decision rather than an accident.
+    ///
+    /// A model whose needle is indented 4 and whose replacement is indented 0 has
+    /// told us two contradictory things about where the code lives. Stripping the
+    /// needle's prefix from a replacement line that does not carry it leaves that
+    /// line's relative depth alone, so the block comes out flat.
+    ///
+    /// Flat is the right answer to a contradiction, and it is worth being exact
+    /// about why: flat still compiles and is still correctly indented for the
+    /// enclosing block. Prepending instead would have put `deep()` at 12 inside a
+    /// block whose opening brace is at 8, which is neither flat nor correct.
+    #[test]
+    fn a_replacement_contradicting_its_own_needle_lands_flat_rather_than_nested() {
+        let out = apply(
+            &envelope("*** Update File: a.txt\n-    old();\n+if x {\n+    deep();\n+}"),
+            "a.txt",
+            "fn f() {\n        old();\n}\n",
+        );
+        assert_eq!(out, "fn f() {\n        if x {\n        deep();\n        }\n}\n");
     }
 
     /// Curly quotes and em-dashes are what a model produces from prose it read.

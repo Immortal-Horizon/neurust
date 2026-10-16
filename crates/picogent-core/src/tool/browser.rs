@@ -238,7 +238,7 @@ impl Tool for BrowserTool {
 
     fn execute<'a>(
         &'a self,
-        _ctx: &'a ToolContext,
+        ctx: &'a ToolContext,
         input: Value,
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
@@ -371,23 +371,32 @@ impl Tool for BrowserTool {
                 ));
             }
 
-            let (text, truncated) = crate::util::truncate_bytes(&rendered, MAX_TEXT_BYTES);
-            Ok(ToolOutput {
-                text: match &title {
-                    Some(title) => format!("# {title}\n\n{text}"),
-                    None => text,
-                },
-                attachments: Vec::new(),
-                metadata: json!({
-                    "url": url,
-                    "browser": name,
-                    "rendered": true,
-                    "title": title,
-                    "domBytes": out.len(),
-                    "durationMs": elapsed,
-                    "truncated": truncated,
-                }),
-            })
+            let spilled =
+                super::spill::bounded(&rendered, MAX_TEXT_BYTES, &ctx.session_id, &ctx.call_id);
+            let mut text = match &title {
+                Some(title) => format!("# {title}\n\n{}", spilled.text),
+                None => spilled.text.clone(),
+            };
+            if let Some(note) = spilled.note() {
+                text.push_str(&note);
+            }
+            let mut metadata = json!({
+                "url": url,
+                "browser": name,
+                "rendered": true,
+                "title": title,
+                "domBytes": out.len(),
+                "durationMs": elapsed,
+                "truncated": spilled.path.is_some(),
+            });
+            if let (Value::Object(map), Some(spilled)) =
+                (&mut metadata, spilled.metadata().and_then(|value| value.as_object().cloned()))
+            {
+                for (key, value) in spilled {
+                    map.insert(key, value);
+                }
+            }
+            Ok(ToolOutput { text, attachments: Vec::new(), metadata })
         })
     }
 }

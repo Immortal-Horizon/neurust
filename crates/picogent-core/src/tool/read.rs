@@ -105,12 +105,28 @@ impl Tool for ReadTool {
                 body.push_str(&format!("{}: {}", start + index + 1, line));
             }
 
-            let (body, truncated) = crate::util::truncate_bytes(&body, MAX_BYTES);
+            let (body, byte_truncated) = crate::util::truncate_bytes(&body, MAX_BYTES);
             let mut out = body;
-            if truncated {
-                out.push_str(&format!(
-                    "\n... [{relative} truncated; use offset={} to continue]",
+            // Either bound can stop the page, and only the byte bound used to say
+            // so. A file longer than the line cap came back as 2000 lines with no
+            // hint that the rest existed — the model had to guess an `offset`, and
+            // a reader that silently truncates is indistinguishable from one that
+            // read the whole file.
+            //
+            // The offset is counted from the *source* lines, not from the text
+            // that survived: after a byte cut, `out.lines().count()` is a page
+            // count and resuming from it lands in the middle of the file.
+            let line_truncated = end < lines.len();
+            if byte_truncated || line_truncated {
+                let resume = if line_truncated {
+                    end + 1
+                } else {
+                    // A byte cut can fall mid-page, so resume at the next line
+                    // after the last one that actually made it out.
                     start + 1 + out.lines().count()
+                };
+                out.push_str(&format!(
+                    "\n... [{relative} truncated; use offset={resume} to continue]"
                 ));
             }
             Ok(ToolOutput {
@@ -247,6 +263,108 @@ mod tests {
         assert!(output.text.contains("3: }"));
         assert_eq!(output.metadata["lines"], 3);
         assert_eq!(context.workspace_root, root);
+    }
+
+    /// A file past the line cap must say there is more, and say where to resume.
+    ///
+    /// Only the byte cap used to announce itself. A file of 5,000 short lines
+    /// stops at 2,000 lines — well inside the byte cap — and came back with
+    /// nothing at all to say the other 3,000 existed. A model that does not know
+    /// there is a rest will not ask for it, and a reader that silently truncates
+    /// is indistinguishable from one that read the whole file.
+    #[tokio::test]
+    async fn a_page_stopped_by_the_line_cap_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let text: String = (1..=5_000).map(|n| format!("line {n}\n")).collect();
+        fs::write(dir.path().join("big.txt"), &text).unwrap();
+        let (_, context) = ctx(dir.path());
+
+        let output = ReadTool.execute(&context, json!({"path": "big.txt"})).await.unwrap();
+        assert!(
+            output.text.contains("use offset=2001"),
+            "the page stopped at the line cap without saying so: {}",
+            output.text.lines().last().unwrap_or_default()
+        );
+    }
+
+    /// The resume offset has to land on the next real line, not on a guess.
+    ///
+    /// Following the marker is the whole mechanism, so an offset that is off by
+    /// one either drops a line or repeats it — silently, on every page after the
+    /// first.
+    #[tokio::test]
+    async fn following_the_marker_walks_the_whole_file_without_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let text: String = (1..=5_000).map(|n| format!("line {n}\n")).collect();
+        fs::write(dir.path().join("big.txt"), &text).unwrap();
+        let (_, context) = ctx(dir.path());
+
+        let mut seen: Vec<u32> = Vec::new();
+        let mut offset: Option<u32> = None;
+        for _ in 0..16 {
+            let mut input = json!({"path": "big.txt"});
+            if let Some(offset) = offset {
+                input["offset"] = json!(offset);
+            }
+            let page = ReadTool.execute(&context, input).await.unwrap();
+            for line in page.text.lines() {
+                // The reader emits `2001: line 2001`, so the number under test is
+                // after the prefix, not before it.
+                if let Some((_, content)) = line.split_once(": ")
+                    && let Some(number) = content
+                        .strip_prefix("line ")
+                        .and_then(|rest| rest.trim().parse::<u32>().ok())
+                {
+                    seen.push(number);
+                }
+            }
+            match page.text.rfind("use offset=").and_then(|at| {
+                page.text[at + "use offset=".len()..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<u32>()
+                    .ok()
+            }) {
+                Some(next) => offset = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), 5_000, "the walk reached {} of 5000 lines", seen.len());
+        assert!(
+            seen.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "the walk skipped or repeated a line"
+        );
+    }
+
+    /// A file inside every bound is not truncated, and must not claim it was.
+    #[tokio::test]
+    async fn a_whole_file_is_not_reported_as_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("small.txt"), "one\ntwo\n").unwrap();
+        let (_, context) = ctx(dir.path());
+        let output = ReadTool.execute(&context, json!({"path": "small.txt"})).await.unwrap();
+        assert!(
+            !output.text.contains("truncated"),
+            "a two-line file was reported as cut: {}",
+            output.text
+        );
+    }
+
+    /// A read that runs off the end of the file is not an empty page with a
+    /// marker pointing nowhere.
+    #[tokio::test]
+    async fn reading_past_the_end_returns_nothing_rather_than_a_phantom_page() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("small.txt"), "one\ntwo\n").unwrap();
+        let (_, context) = ctx(dir.path());
+        let output =
+            ReadTool.execute(&context, json!({"path": "small.txt", "offset": 900})).await.unwrap();
+        assert!(
+            !output.text.contains("use offset="),
+            "an empty page announced a continuation: {}",
+            output.text
+        );
     }
 
     #[tokio::test]

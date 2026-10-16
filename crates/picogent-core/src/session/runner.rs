@@ -966,7 +966,15 @@ async fn run_tool(
         // declares the path it acts on and this decides whether that path is
         // inside the workspace, so no tool can forget to ask — the check does
         // not live in the tool.
+        //
+        // One exemption, and it is deliberately narrow: a path the harness itself
+        // wrote for the model to read back is outside the workspace by
+        // construction, so prompting for it would prompt on every spilled tool
+        // output. Scoped to the read action and to the one directory, so the
+        // model can read what it was given and cannot write to where it is
+        // given. See `tool::spill`.
         if let Some(path) = tool.boundary_path(&context, &call.input)
+            && !is_readable_spill(tool.as_ref(), &path)
             && let Some(external) = permissions.external_directory(&path)
             && let Err(err) = permissions
                 .check(
@@ -996,37 +1004,94 @@ async fn run_tool(
 
     match result {
         Ok(mut output) => {
-            if output.text.chars().count() > TOOL_HISTORY_LIMIT {
-                let (truncated, _) = crate::util::truncate_bytes(&output.text, TOOL_HISTORY_LIMIT);
-                output.text = truncated;
-            }
-            let mut metadata = output.metadata;
-            if let Value::Object(map) = &mut metadata {
-                map.insert("durationMs".to_string(), json!(elapsed));
-            } else {
-                metadata = json!({"durationMs": elapsed});
-            }
+            // Bounded here rather than inside each tool, because this is the one
+            // place every tool passes through. Bytes, not characters: the guard
+            // used `chars().count()` and the truncation `truncate_bytes`, so a
+            // body of wide characters passed the guard and then lost two thirds
+            // of itself to the cut.
+            let spilled = crate::tool::spill::bounded(
+                &output.text,
+                TOOL_HISTORY_LIMIT,
+                &context.session_id,
+                &call.id,
+            );
+            let (text, spilled_meta) = rendered(spilled);
+            output.text = text;
+            let mut metadata = object_or_default(output.metadata);
+            metadata.insert("durationMs".to_string(), json!(elapsed));
+            metadata.extend(spilled_meta);
             collector.finish_tool(
                 &call,
                 ordinal,
                 ToolStatus::Completed,
                 Some(output.text),
                 None,
-                Some(metadata),
+                Some(Value::Object(metadata)),
             )
         }
         Err(err) => {
             let denied = matches!(err, Error::PermissionDenied { .. });
+            // Errors are bounded too, and this is the case that matters most. A
+            // truncated error is exactly when the model cannot ask for the rest,
+            // because the rest is the diagnosis.
+            let (text, spilled_meta) = rendered(crate::tool::spill::bounded(
+                &err.to_string(),
+                TOOL_HISTORY_LIMIT,
+                &context.session_id,
+                &call.id,
+            ));
+            let mut metadata = object_or_default(Value::Null);
+            metadata.insert("denied".to_string(), json!(denied));
+            metadata.insert("durationMs".to_string(), json!(elapsed));
+            metadata.extend(spilled_meta);
             collector.finish_tool(
                 &call,
                 ordinal,
                 ToolStatus::Error,
                 None,
-                Some(err.to_string()),
-                Some(json!({"denied": denied, "durationMs": elapsed})),
+                Some(text),
+                Some(Value::Object(metadata)),
             )
         }
     }
+}
+
+/// The text to send and the metadata to carry with it.
+///
+/// Both halves come out of one [`Spilled`] and neither reads the other after the
+/// split, so the note in the text and the `spilledTo` in the transcript can never
+/// disagree about where the output went.
+fn rendered(spilled: crate::tool::spill::Spilled) -> (String, serde_json::Map<String, Value>) {
+    let mut text = spilled.text.clone();
+    if let Some(note) = spilled.note() {
+        text.push_str(&note);
+    }
+    let metadata =
+        spilled.metadata().and_then(|value| value.as_object().cloned()).unwrap_or_default();
+    (text, metadata)
+}
+
+/// The metadata map, or an empty one.
+///
+/// The previous shape had an `if let Value::Object` and an `else` that *replaced*
+/// a non-object with a fresh map — so a tool that set `metadata` to a string or
+/// an array lost it entirely, silently, on the way into the transcript.
+fn object_or_default(value: Value) -> serde_json::Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// Whether this read of this path is one the harness handed the model.
+///
+/// Two conditions, both required. The action, because a `write` naming the spill
+/// directory has to fail the boundary like anything else — the model may read
+/// what it was given and may not add to it. And containment in the one directory
+/// the harness writes to, checked on the resolved path so `..` and a symlink both
+/// have to resolve to a real answer.
+fn is_readable_spill(tool: &dyn crate::tool::Tool, path: &std::path::Path) -> bool {
+    tool.permission_action() == "read" && crate::tool::spill::contains(path)
 }
 
 /// USD cost of one step, from catalog pricing.

@@ -222,25 +222,36 @@ impl Tool for WebFetchTool {
 
             let body = String::from_utf8_lossy(&bytes).to_string();
             let (rendered, title) = render_document(&body, &format, Some(&base));
-            let (rendered, truncated) = crate::util::truncate_bytes(&rendered, MAX_TEXT_BYTES);
-            let _ = ctx;
-            Ok(ToolOutput {
-                text: match &title {
-                    Some(title) => format!("# {title}\n\n{rendered}"),
-                    None => rendered,
-                },
-                attachments: Vec::new(),
-                metadata: json!({
-                    "url": url,
-                    "finalUrl": base,
-                    "contentType": content_type,
-                    "format": format,
-                    "bytes": bytes.len(),
-                    "overLimit": over_limit,
-                    "truncated": truncated,
-                    "title": title,
-                }),
-            })
+            // Spilled rather than dropped: a page too big to send is the case
+            // where the model most wants the rest, and it is exactly the case
+            // where the bound would otherwise throw the whole thing away.
+            let spilled =
+                super::spill::bounded(&rendered, MAX_TEXT_BYTES, &ctx.session_id, &ctx.call_id);
+            let mut text = match &title {
+                Some(title) => format!("# {title}\n\n{}", spilled.text),
+                None => spilled.text.clone(),
+            };
+            if let Some(note) = spilled.note() {
+                text.push_str(&note);
+            }
+            let mut metadata = json!({
+                "url": url,
+                "finalUrl": base,
+                "contentType": content_type,
+                "format": format,
+                "bytes": bytes.len(),
+                "overLimit": over_limit,
+                "truncated": spilled.path.is_some(),
+                "title": title,
+            });
+            if let (Value::Object(map), Some(spilled)) =
+                (&mut metadata, spilled.metadata().and_then(|value| value.as_object().cloned()))
+            {
+                for (key, value) in spilled {
+                    map.insert(key, value);
+                }
+            }
+            Ok(ToolOutput { text, attachments: Vec::new(), metadata })
         })
     }
 }

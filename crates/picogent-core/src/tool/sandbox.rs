@@ -566,7 +566,12 @@ impl Tool for SandboxTool {
                 "pids": limits.pids,
                 "user": "65534:65534",
             });
-            let (text, truncated) = crate::util::truncate_bytes(&body, MAX_OUTPUT_BYTES);
+            let spilled =
+                super::spill::bounded(&body, MAX_OUTPUT_BYTES, &ctx.session_id, &ctx.call_id);
+            let mut text = spilled.text.clone();
+            if let Some(note) = spilled.note() {
+                text.push_str(&note);
+            }
 
             // Appended after truncation so it cannot be trimmed away: this is the
             // one line that changes what the reader should do next.
@@ -580,6 +585,26 @@ impl Tool for SandboxTool {
                 None => (text, false),
             };
 
+            let mut metadata = json!({
+                "language": language,
+                "exitCode": exit_code,
+                "durationMs": elapsed,
+                "truncated": spilled.path.is_some(),
+                "imagePulled": pulled,
+                "containment": containment,
+                "stdout": stdout_text,
+                "stderr": stderr_text,
+                "containerCleanupFailed": cleanup_failed,
+                "containerCleanupError": cleanup,
+            });
+            if let (Value::Object(map), Some(spilled)) =
+                (&mut metadata, spilled.metadata().and_then(|value| value.as_object().cloned()))
+            {
+                for (key, value) in spilled {
+                    map.insert(key, value);
+                }
+            }
+
             Ok(ToolOutput {
                 text: format!(
                     "# isolation in force\n```json\n{}\n```\n\n# output\n{}",
@@ -587,18 +612,7 @@ impl Tool for SandboxTool {
                     text
                 ),
                 attachments: Vec::new(),
-                metadata: json!({
-                    "language": language,
-                    "exitCode": exit_code,
-                    "durationMs": elapsed,
-                    "truncated": truncated,
-                    "imagePulled": pulled,
-                    "containment": containment,
-                    "stdout": stdout_text,
-                    "stderr": stderr_text,
-                    "containerCleanupFailed": cleanup_failed,
-                    "containerCleanupError": cleanup,
-                }),
+                metadata,
             })
         })
     }

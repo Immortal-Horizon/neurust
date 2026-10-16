@@ -76,15 +76,36 @@ pub enum WireContent {
 pub struct WireMessage {
     pub role: Role,
     pub content: Vec<WireContent>,
+    /// Marks this message as the end of a cacheable prefix.
+    ///
+    /// A flag on the *message* rather than on a content block, deliberately.
+    /// `WireContent` is a tuple-variant enum constructed in a dozen places, and
+    /// the one thing every dialect needs is "put the marker on the last thing
+    /// here" — a position, not a property of any particular block. Anthropic
+    /// reads it as `cache_control` on the final content block; a dialect that
+    /// wants a header instead reads the same flag.
+    ///
+    /// Providers that cache implicitly ignore it entirely, which is the point:
+    /// OpenAI caches any prompt over ~1024 tokens whether or not it is told to,
+    /// so there is nothing to send.
+    pub cache_last: bool,
 }
 
 impl WireMessage {
     pub fn user(text: impl Into<String>) -> Self {
-        WireMessage { role: Role::User, content: vec![WireContent::Text(text.into())] }
+        WireMessage {
+            role: Role::User,
+            content: vec![WireContent::Text(text.into())],
+            cache_last: false,
+        }
     }
 
     pub fn assistant(text: impl Into<String>) -> Self {
-        WireMessage { role: Role::Assistant, content: vec![WireContent::Text(text.into())] }
+        WireMessage {
+            role: Role::Assistant,
+            content: vec![WireContent::Text(text.into())],
+            cache_last: false,
+        }
     }
 }
 

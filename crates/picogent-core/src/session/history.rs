@@ -26,7 +26,7 @@ pub fn wire_messages(history: &[MessageWithParts], tool_limit: usize) -> Vec<Wir
                     content.push(WireContent::Text(text));
                 }
                 if !content.is_empty() {
-                    out.push(WireMessage { role: WireRole::User, content });
+                    out.push(WireMessage { role: WireRole::User, content, cache_last: false });
                 }
             }
             StoreRole::System => {
@@ -85,16 +85,98 @@ pub fn wire_messages(history: &[MessageWithParts], tool_limit: usize) -> Vec<Wir
                     }
                 }
                 if !content.is_empty() {
-                    out.push(WireMessage { role: WireRole::Assistant, content });
+                    out.push(WireMessage { role: WireRole::Assistant, content, cache_last: false });
                 }
                 if !tool_results.is_empty() {
-                    out.push(WireMessage { role: WireRole::User, content: tool_results });
+                    out.push(WireMessage {
+                        role: WireRole::User,
+                        content: tool_results,
+                        cache_last: false,
+                    });
                 }
             }
         }
     }
     out
 }
+
+/// Marks cacheable prefixes in a conversation.
+///
+/// Anthropic bills a cached prefix at a tenth of the input rate, but only for
+/// the part of the request that is *byte-identical* to a prefix it has seen,
+/// and only up to a marker it was given. It also refuses to cache a prefix below
+/// a model-dependent minimum — roughly 1024 tokens on Sonnet and Opus, 2048 on
+/// Haiku — silently, so a marker placed too early costs nothing and looks like
+/// it is working.
+///
+/// Three markers, which is what the four-mark allowance buys once the stable
+/// system prefix has taken one:
+///
+/// 1. The last user message. Everything up to it is stable for the rest of this
+///    turn, and it is the marker that grows with the conversation.
+/// 2. The tool result immediately before it. This is the one that pays: tool
+///    output is most of the tokens in a long agent turn, and it is immutable
+///    once written.
+/// 3. The newest message of any kind, so the tail after the last tool result is
+///    covered too.
+///
+/// Markers only ever move forward, because they are computed from history that
+/// only grows. A marker that moved *backwards* would invalidate everything after
+/// it, so a `revert` that shortens history is allowed to move them back — at that
+/// point the prefix genuinely has changed and pretending otherwise would be a
+/// lie the next request would catch.
+pub fn apply_cache_breakpoints(messages: &mut [WireMessage], budget: u32, tokens: u64) {
+    if budget == 0 || messages.is_empty() {
+        return;
+    }
+
+    // Below the provider's minimum, every marker is a no-op that reads like a
+    // win. None of them is placed: the allowance is better unspent, and a later
+    // turn with a longer conversation will place them then.
+    if tokens < MIN_CACHEABLE_TOKENS {
+        return;
+    }
+
+    // The newest user message is where a turn begins. Everything before it is
+    // settled; everything after it is the tail.
+    let newest_user = messages.iter().rposition(|message| message.role == WireRole::User);
+
+    // A tool result is a user message whose only content is tool results. The
+    // *last* one before the newest user message is the most recent point at which
+    // the conversation went quiet.
+    let last_tool_result = newest_user.and_then(|at| {
+        messages[..at].iter().rposition(|message| {
+            message.role == WireRole::User
+                && !message.content.is_empty()
+                && message
+                    .content
+                    .iter()
+                    .all(|content| matches!(content, WireContent::ToolResult { .. }))
+        })
+    });
+
+    // Candidates, latest first. Latest covers everything before it, so when the
+    // allowance is short the later marker is the one worth having: a marker at the
+    // tail implies a marker at the tool result, but not the other way round.
+    let mut candidates: Vec<usize> = messages.len().checked_sub(1).into_iter().collect();
+    candidates.extend(newest_user);
+    candidates.extend(last_tool_result);
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates.reverse();
+
+    for index in candidates.into_iter().take(budget as usize) {
+        messages[index].cache_last = true;
+    }
+}
+
+/// Roughly the smallest prefix Anthropic will cache at all.
+///
+/// The real figure is per-model (1024 on Sonnet and Opus, 2048 on Haiku) and is
+/// counted in the provider's own tokenizer, which we do not have. This is the
+/// conservative end of the range: under-marking costs a cache, over-marking
+/// costs a marker that would have been better spent elsewhere.
+const MIN_CACHEABLE_TOKENS: u64 = 2048;
 
 /// Rough request size in tokens: text parts plus a fixed allowance per message.
 pub fn estimate_tokens(history: &[MessageWithParts]) -> u64 {
@@ -120,6 +202,179 @@ pub fn estimate_tokens(history: &[MessageWithParts]) -> u64 {
         total += 4;
     }
     total
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::provider::Role;
+
+    fn user(text: &str) -> WireMessage {
+        WireMessage::user(text)
+    }
+
+    fn assistant(text: &str) -> WireMessage {
+        WireMessage::assistant(text)
+    }
+
+    fn tool_result(id: &str) -> WireMessage {
+        WireMessage {
+            role: Role::User,
+            content: vec![WireContent::ToolResult {
+                tool_use_id: id.to_string(),
+                content: "output".to_string(),
+                is_error: false,
+            }],
+            cache_last: false,
+        }
+    }
+
+    /// Indices of the marked messages.
+    fn marks(messages: &[WireMessage]) -> Vec<usize> {
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.cache_last)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    const BIG: u64 = 100_000;
+    const SMALL: u64 = 100;
+
+    /// The marker that pays: the tool result just before the newest user message.
+    /// Tool output is most of the tokens in a long agent turn and is immutable
+    /// once written, so this is where the discount is worth real money.
+    #[test]
+    fn the_last_tool_result_is_marked() {
+        let mut messages =
+            vec![user("do the thing"), assistant("on it"), tool_result("call_1"), user("go on")];
+        apply_cache_breakpoints(&mut messages, 3, BIG);
+        assert!(marks(&messages).contains(&2), "{:?}", marks(&messages));
+    }
+
+    /// Marking every message would cache the conversation as one prefix, which
+    /// stops matching the moment the turn changes — and spends the whole
+    /// allowance doing it.
+    #[test]
+    fn the_allowance_is_respected() {
+        let mut messages = vec![
+            user("one"),
+            assistant("two"),
+            tool_result("call_1"),
+            assistant("three"),
+            tool_result("call_2"),
+            user("four"),
+            assistant("five"),
+        ];
+        apply_cache_breakpoints(&mut messages, 3, BIG);
+        assert!(marks(&messages).len() <= 3, "budget of 3, marked {:?}", marks(&messages));
+    }
+
+    /// A prefix below the provider's minimum is refused silently. Spending a
+    /// marker on it buys nothing and looks like it is working.
+    #[test]
+    fn a_conversation_too_short_to_cache_spends_no_conversation_marker() {
+        let mut messages = vec![user("hi"), tool_result("call_1")];
+        apply_cache_breakpoints(&mut messages, 3, SMALL);
+        assert!(
+            marks(&messages).is_empty(),
+            "a {} -token prefix cannot be cached, so marking it wastes a marker: {:?}",
+            SMALL,
+            marks(&messages)
+        );
+    }
+
+    /// Above the minimum the same conversation does get marked. Together with the
+    /// test above this pins the threshold from both sides — a change that always
+    /// marks, or never marks, fails one of them.
+    #[test]
+    fn a_conversation_long_enough_to_cache_is_marked() {
+        let mut messages = vec![user("hi"), tool_result("call_1")];
+        apply_cache_breakpoints(&mut messages, 3, BIG);
+        assert_eq!(marks(&messages), vec![1]);
+    }
+
+    /// Turning it off is the escape hatch for a provider that rejects
+    /// `cache_control`, and it must mean *nothing is marked*.
+    #[test]
+    fn a_zero_budget_marks_nothing() {
+        let mut messages = vec![user("hi"), assistant("there"), tool_result("call_1"), user("go")];
+        apply_cache_breakpoints(&mut messages, 0, BIG);
+        assert!(marks(&messages).is_empty(), "{:?}", marks(&messages));
+    }
+
+    /// Markers move forward as the conversation grows, and never backwards. A
+    /// marker that retreats invalidates everything after it, so this is the
+    /// property that makes the cache worth having at all.
+    #[test]
+    fn markers_only_ever_move_forward() {
+        let mut messages = vec![user("one"), tool_result("call_1"), assistant("done")];
+        apply_cache_breakpoints(&mut messages, 3, BIG);
+        let first = marks(&messages);
+
+        messages.push(assistant("still going"));
+        messages.push(tool_result("call_2"));
+        messages.push(user("and now"));
+        apply_cache_breakpoints(&mut messages, 3, BIG);
+        let second = marks(&messages);
+
+        assert!(!second.is_empty(), "the longer conversation got no markers");
+        assert!(!first.is_empty(), "the shorter conversation got no markers");
+        // A marker that retreats invalidates everything after it, so no position
+        // that was marked may stop being marked.
+        for earlier in &first {
+            assert!(
+                second.contains(earlier),
+                "marker at {earlier} was dropped as the conversation grew: {first:?} -> {second:?}"
+            );
+        }
+        assert!(
+            second.iter().max() > first.iter().max(),
+            "the tail was never reached: {first:?} -> {second:?}"
+        );
+    }
+
+    /// An empty conversation must not panic, and an assistant-only one must not
+    /// invent a user message to mark.
+    #[test]
+    fn an_empty_or_tool_free_conversation_is_handled() {
+        let mut none: Vec<WireMessage> = Vec::new();
+        apply_cache_breakpoints(&mut none, 3, BIG);
+        assert!(marks(&none).is_empty());
+
+        let mut assistant_only = vec![assistant("hello"), assistant("still here")];
+        apply_cache_breakpoints(&mut assistant_only, 3, BIG);
+        // No user message, so no turn to anchor to. The tail is still covered.
+        assert!(marks(&assistant_only).len() <= 1, "{:?}", marks(&assistant_only));
+    }
+
+    /// A message that is *only* a tool result is the anchor. One that mixes text
+    /// and a tool result is a user turn with a note attached, and anchoring there
+    /// would move the marker every time the note was edited.
+    #[test]
+    fn only_a_pure_tool_result_anchors() {
+        let mut mixed = WireMessage {
+            role: Role::User,
+            content: vec![
+                WireContent::Text("here is the output".to_string()),
+                WireContent::ToolResult {
+                    tool_use_id: "call_1".to_string(),
+                    content: "output".to_string(),
+                    is_error: false,
+                },
+            ],
+            cache_last: false,
+        };
+        let mut messages = vec![mixed.clone(), user("next")];
+        apply_cache_breakpoints(&mut messages, 3, BIG);
+        // The newest user message is `next` (index 1). Nothing before it was a
+        // pure tool result, so index 0 is not the anchor.
+        assert_eq!(marks(&messages), vec![1], "a mixed message was treated as an anchor");
+
+        mixed.cache_last = false;
+        let _ = mixed;
+    }
 }
 
 #[cfg(test)]

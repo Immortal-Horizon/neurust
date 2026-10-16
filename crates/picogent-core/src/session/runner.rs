@@ -603,10 +603,27 @@ impl SessionActor<'_> {
         };
         let guidance = self.runtime.tools.guidance(agent);
         let skills = self.runtime.skills();
-        request.system = vec![SystemBlock {
-            text: prompt::system(agent, &guidance, &environment, &skills),
-            cache: true,
-        }];
+        let sections = prompt::system(agent, &guidance, &environment, &skills);
+        // Two blocks, not one. The stable half ends at a cache breakpoint; the
+        // volatile half — the date, the cwd, and the git summary naming whatever
+        // the agent just changed — follows it uncached. Undivided, the branch
+        // name alone would invalidate the system prefix on most turns.
+        //
+        // The budget covers the whole request, including this block. A budget of
+        // zero has to mean *nothing* is marked: it is the escape hatch for a
+        // provider that rejects `cache_control`, and leaving one marker here
+        // would get the request rejected anyway — the worst of both.
+        let budget = self.runtime.config.limits.resolved().cache_breakpoints;
+        request.system = vec![SystemBlock { text: sections.stable, cache: budget > 0 }];
+        if !sections.volatile.is_empty() {
+            request.system.push(SystemBlock { text: sections.volatile, cache: false });
+        }
+        // The conversation markers share whatever the system block left over.
+        history::apply_cache_breakpoints(
+            &mut request.messages,
+            budget.saturating_sub(u32::from(request.system.iter().any(|block| block.cache))),
+            history::estimate_tokens(history),
+        );
 
         let file_attachments = attachment_contents(history);
         if !file_attachments.is_empty()

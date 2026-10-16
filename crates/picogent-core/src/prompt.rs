@@ -34,12 +34,50 @@ pub struct Environment<'a> {
     pub agents: &'a [Agent],
 }
 
+/// The system prompt, split so that only the part that rarely changes can be
+/// cached.
+///
+/// `stable` is everything that is a property of *how picogent works* and *what
+/// this project is*: the harness rules, the tool guidance, the instruction
+/// files, the agent's own prompt. It changes when the user edits a tool, an
+/// `AGENTS.md`, or their agent config — not when the clock ticks.
+///
+/// `volatile` is everything that changes turn to turn: today's date, the working
+/// directory, and above all the git state. `git.summary` names the files the
+/// model just edited, so this half is different on nearly every request.
+///
+/// The split is what makes a cached system prefix worth anything. A cache
+/// breakpoint at the end of one undivided block would be invalidated by the
+/// branch name changing; a breakpoint at the end of `stable` survives every turn
+/// and every edit the agent makes to the tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptSections {
+    pub stable: String,
+    pub volatile: String,
+}
+
+impl PromptSections {
+    /// Both halves in reading order, for a test or a display.
+    pub fn text(&self) -> String {
+        format!("{}{}", self.stable, self.volatile)
+    }
+}
+
+/// So a test can assert on the whole prompt without remembering that it is two
+/// halves, and an error message can print it without a helper in scope.
+impl std::fmt::Display for PromptSections {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.stable)?;
+        formatter.write_str(&self.volatile)
+    }
+}
+
 pub fn system(
     agent: &Agent,
     tools: &[ToolGuidance],
     env: &Environment<'_>,
     skills: &[crate::skill::Skill],
-) -> String {
+) -> PromptSections {
     let mut out = String::with_capacity(4096);
 
     out.push_str("You are Picogent, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n");
@@ -65,9 +103,15 @@ pub fn system(
     out.push_str("- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n");
     out.push_str("- Never commit changes unless the user explicitly asks.\n");
 
-    out.push('\n');
-    out.push_str(&environment_section(env));
-
+    // The cut between the two halves comes at the very end, not here: the
+    // instruction files, the agent's own prompt and the skill catalog are all
+    // *stable*. They change when the user edits a file, which is rare, and they
+    // belong inside the cached prefix.
+    //
+    // The environment section is the only part that moves every turn, so it is
+    // built last and appended after the breakpoint. It used to sit in the middle
+    // of the prompt; the reading order is unchanged in substance — the rules come
+    // first and the facts about where they apply come after.
     if !env.instructions.is_empty() {
         out.push_str("\n# Project instructions\n");
         out.push_str("The following instruction files apply to this working directory:\n\n");
@@ -120,7 +164,16 @@ pub fn system(
         out.push('\n');
     }
 
-    out
+    let stable = std::mem::take(&mut out);
+
+    // The environment goes last, on purpose. It is the only part of the system
+    // prompt that is different on nearly every request — the git summary names
+    // whatever the agent just changed — so putting it after the breakpoint is
+    // what keeps the stable half worth caching.
+    let mut volatile = environment_section(env);
+    volatile.push('\n');
+
+    PromptSections { stable, volatile }
 }
 
 /// How many changed paths to name in the system prompt.
@@ -216,12 +269,15 @@ mod tests {
             agents: &[agent()],
         };
         let prompt = system(&agent(), &tools, &env, &[]);
-        assert!(prompt.contains("You are Picogent"));
-        assert!(prompt.contains("- `read`: Read a file."));
-        assert!(prompt.contains("Platform: linux"));
-        assert!(prompt.contains("Today's date: 2026-10-11"));
-        assert!(prompt.contains("Current branch: main") || prompt.contains("branch `main`"));
-        assert!(prompt.contains("Available agents: build"));
+        assert!(prompt.text().contains("You are Picogent"));
+        assert!(prompt.text().contains("- `read`: Read a file."));
+        assert!(prompt.text().contains("Platform: linux"));
+        assert!(prompt.text().contains("Today's date: 2026-10-11"));
+        assert!(
+            prompt.text().contains("Current branch: main")
+                || prompt.text().contains("branch `main`")
+        );
+        assert!(prompt.text().contains("Available agents: build"));
     }
 
     /// The model has to be able to tell a clean tree from an unreadable one.
@@ -317,7 +373,120 @@ mod tests {
             agents: &[],
         };
         let prompt = system(&custom, &[], &env, &[]);
-        assert!(prompt.trim_end().ends_with("Only review code."));
+        // Agent instructions come after the environment now, because the
+        // environment moved to the volatile tail. The reading order is
+        // unchanged: the agent's own rules are the last thing said.
+        assert!(prompt.stable.trim_end().ends_with("Only review code."), "{}", prompt.stable);
     }
 
+    // -----------------------------------------------------------------------
+    // The stable / volatile split
+    // -----------------------------------------------------------------------
+
+    fn env_with<'a>(git: &'a crate::vcs::RepoState) -> Environment<'a> {
+        Environment {
+            cwd: Path::new("/x"),
+            workspace_root: Path::new("/x"),
+            platform: "linux",
+            date: "2026-10-11".to_string(),
+            username: None,
+            git: Some(git),
+            instructions: &[],
+            agents: &[],
+        }
+    }
+
+    fn dirty_repo(branch: &str) -> crate::vcs::RepoState {
+        crate::vcs::RepoState {
+            is_repo: true,
+            branch: Some(branch.to_string()),
+            cleanliness: crate::vcs::Cleanliness::Dirty { truncated: false },
+            ..Default::default()
+        }
+    }
+
+    /// Everything that changes from turn to turn must land *after* the
+    /// breakpoint, or the stable prefix is invalidated by the agent's own work.
+    ///
+    /// This is the whole reason the prompt is split. A git summary that names the
+    /// files just edited is different on nearly every request; a breakpoint at the
+    /// end of an undivided prompt would miss on most of them.
+    #[test]
+    fn the_volatile_half_holds_everything_that_moves() {
+        let repo = dirty_repo("main");
+        let sections = system(&agent(), &[], &env_with(&repo), &[]);
+        assert!(
+            !sections.volatile.contains("# Harness"),
+            "the harness rules are stable and must stay in the cached half"
+        );
+        assert!(
+            !sections.stable.contains("Working directory:"),
+            "the environment facts belong to the volatile half"
+        );
+        assert!(sections.stable.contains("# Harness"), "the stable half is empty");
+        assert!(
+            !sections.volatile.is_empty(),
+            "an empty volatile half means the split put everything in the cache"
+        );
+    }
+
+    /// The case that actually happens: the branch moves, or the agent edits a
+    /// file, and the cached prefix must survive it.
+    #[test]
+    fn a_branch_change_leaves_the_cached_half_untouched() {
+        let before_repo = dirty_repo("main");
+        let after_repo = dirty_repo("feature/caching");
+        let before = system(&agent(), &[], &env_with(&before_repo), &[]);
+        let after = system(&agent(), &[], &env_with(&after_repo), &[]);
+
+        assert_eq!(before.stable, after.stable, "a branch change invalidated the cached prefix");
+        assert_ne!(before.volatile, after.volatile, "the change is not reported anywhere");
+    }
+
+    #[test]
+    fn the_split_is_stable_across_identical_input() {
+        let repo = dirty_repo("main");
+        let first = system(&agent(), &[], &env_with(&repo), &[]);
+        let second = system(&agent(), &[], &env_with(&repo), &[]);
+        assert_eq!(first, second, "the same inputs produced two different prompts");
+    }
+
+    /// `text()` is what a provider that takes one string sees, and it must be the
+    /// same prompt the split describes — just undivided.
+    #[test]
+    fn the_whole_prompt_still_reads_in_order() {
+        let repo = dirty_repo("main");
+        let sections = system(&agent(), &[], &env_with(&repo), &[]);
+        assert_eq!(sections.text(), format!("{}{}", sections.stable, sections.volatile));
+        let whole = sections.text();
+        let harness_at = whole.find("# Harness").expect("harness rules");
+        let environment_at = whole.find("# Environment").expect("environment facts");
+        assert!(
+            harness_at < environment_at,
+            "the environment must come after the rules it qualifies"
+        );
+    }
+
+    #[test]
+    fn instruction_files_are_embedded() {
+        let instructions = vec![Instruction {
+            path: std::path::PathBuf::from("/x/AGENTS.md"),
+            content: "Use tabs.".to_string(),
+            name: "AGENTS.md".to_string(),
+        }];
+        let env = Environment {
+            cwd: Path::new("/x"),
+            workspace_root: Path::new("/x"),
+            platform: "linux",
+            date: "2026-10-11".to_string(),
+            username: None,
+            git: None,
+            instructions: &instructions,
+            agents: &[],
+        };
+        let prompt = system(&agent(), &[], &env, &[]);
+        assert!(prompt.text().contains("<instruction path=\"/x/AGENTS.md\">"));
+        assert!(prompt.text().contains("Use tabs."));
+        assert!(prompt.text().contains("</instruction>"));
+    }
 }

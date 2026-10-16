@@ -467,6 +467,19 @@ pub struct LimitsConfig {
     pub max_output_tokens: u32,
     /// How many messages a step reads from the store.
     pub history_page_size: usize,
+    /// How many cache breakpoints a request may carry.
+    ///
+    /// Anthropic allows four and silently ignores a prefix below a
+    /// model-dependent minimum, so a marker that is placed but never hit costs
+    /// an allowance that another marker would have used. Four is the ceiling
+    /// because the system prefix takes one of them.
+    ///
+    /// `0` turns caching off entirely. That is an escape hatch for a provider
+    /// that rejects `cache_control`, not a recommendation: on Anthropic it means
+    /// paying full input price on every request, and on OpenAI it changes
+    /// nothing, because that provider caches a long prompt whether or not it is
+    /// told to.
+    pub cache_breakpoints: u32,
 }
 
 impl Default for LimitsConfig {
@@ -478,6 +491,7 @@ impl Default for LimitsConfig {
             default_max_output_tokens: 16_384,
             max_output_tokens: 32_000,
             history_page_size: 400,
+            cache_breakpoints: 4,
         }
     }
 }
@@ -496,6 +510,9 @@ impl LimitsConfig {
             default_max_output_tokens: self.default_max_output_tokens.clamp(1, 1_000_000),
             max_output_tokens: self.max_output_tokens.clamp(1, 4_000_000),
             history_page_size: self.history_page_size.clamp(10, 100_000),
+            // Clamped to the provider's own ceiling. A larger number is not a
+            // bigger cache, it is a request the provider rejects.
+            cache_breakpoints: self.cache_breakpoints.min(4),
         }
     }
 }
@@ -509,6 +526,7 @@ pub struct Limits {
     pub default_max_output_tokens: u32,
     pub max_output_tokens: u32,
     pub history_page_size: usize,
+    pub cache_breakpoints: u32,
 }
 
 // ---------------------------------------------------------------------------

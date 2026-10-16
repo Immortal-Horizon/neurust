@@ -76,10 +76,10 @@ async fn a_discovered_skill_is_offered_and_loadable() {
     let agent = Agent::fallback();
     let prompt = picogent_core::prompt::system(&agent, &[], &environment(dir.path()), &skills);
 
-    assert!(prompt.contains("# Skills"), "no skills section");
-    assert!(prompt.contains("`release`"), "the skill must be named: {prompt}");
+    assert!(prompt.text().contains("# Skills"), "no skills section");
+    assert!(prompt.text().contains("`release`"), "the skill must be named: {prompt}");
     assert!(
-        prompt.contains("Cut a release"),
+        prompt.text().contains("Cut a release"),
         "the description is the only thing the model has to go on: {prompt}"
     );
 
@@ -108,7 +108,7 @@ fn an_unused_skill_body_is_not_in_the_prompt() {
     let prompt =
         picogent_core::prompt::system(&Agent::fallback(), &[], &environment(dir.path()), &skills);
     assert!(
-        !prompt.contains("Bump the version before tagging."),
+        !prompt.text().contains("Bump the version before tagging."),
         "the body is back in the prompt: {prompt}"
     );
 }
@@ -145,12 +145,15 @@ fn the_prompt_does_not_grow_with_the_number_of_skills() {
     // is a couple of hundred bytes. The bound is loose on purpose: it is here to
     // fail loudly if the bodies come back, not to pin an exact number.
     assert!(
-        twenty_one.len() < one.len() + 4096,
+        twenty_one.text().len() < one.text().len() + 4096,
         "21 skills added {} bytes; the bodies are back in the prompt",
-        twenty_one.len() as isize - one.len() as isize
+        twenty_one.text().len() as isize - one.text().len() as isize
     );
-    assert!(twenty_one.contains("`filler-19`"), "every skill must be listed");
-    assert!(!twenty_one.contains("detailed guidance that costs"), "a body leaked into the prompt");
+    assert!(twenty_one.text().contains("`filler-19`"), "every skill must be listed");
+    assert!(
+        !twenty_one.text().contains("detailed guidance that costs"),
+        "a body leaked into the prompt"
+    );
 }
 
 /// The escape hatch for the lazy default.
@@ -166,7 +169,7 @@ fn autoinvoke_false_keeps_the_body_in_the_prompt() {
     let skills = picogent_core::session::discover_skills(dir.path(), dir.path());
     let prompt =
         picogent_core::prompt::system(&Agent::fallback(), &[], &environment(dir.path()), &skills);
-    assert!(prompt.contains("Run the pipeline."), "{prompt}");
+    assert!(prompt.text().contains("Run the pipeline."), "{prompt}");
 }
 
 /// Without any skills on disk, the section is absent rather than an empty
@@ -178,7 +181,7 @@ fn no_skills_on_disk_means_no_section() {
     assert!(skills.is_empty());
     let prompt =
         picogent_core::prompt::system(&Agent::fallback(), &[], &environment(dir.path()), &[]);
-    assert!(!prompt.contains("# Skills"), "{prompt}");
+    assert!(!prompt.text().contains("# Skills"), "{prompt}");
 }
 
 /// A `@name` in the user's message injects the body whether or not the model

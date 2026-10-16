@@ -172,9 +172,12 @@ impl SessionActor<'_> {
         let request = ChatRequest {
             model: summary_model,
             system: vec![SystemBlock { text: SUMMARY_PROMPT.to_string(), cache: false }],
+            // Nothing to cache: this is one request with a transcript in it, and a marker
+            // on the last message would only save the cost of the same request.
             messages: vec![WireMessage {
                 role: Role::User,
                 content: vec![WireContent::Text(transcript)],
+                cache_last: false,
             }],
             tools: Vec::new(),
             tool_choice: crate::provider::ToolChoice::None,

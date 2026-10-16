@@ -477,6 +477,7 @@ mod tests {
     fn user_tool_results_become_tool_messages() {
         let message = WireMessage {
             role: Role::User,
+            cache_last: false,
             content: vec![WireContent::ToolResult {
                 tool_use_id: "call_1".into(),
                 content: "file contents".into(),
@@ -493,6 +494,7 @@ mod tests {
     fn assistant_tool_use_becomes_tool_calls() {
         let message = WireMessage {
             role: Role::Assistant,
+            cache_last: false,
             content: vec![
                 WireContent::Text("checking".into()),
                 WireContent::ToolUse {

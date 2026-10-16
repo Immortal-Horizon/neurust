@@ -669,10 +669,10 @@ mod tests {
             &skills,
         );
 
-        assert!(prompt.contains("# Skills"), "the prompt has no skills section: {prompt}");
-        assert!(prompt.contains("audit"), "{prompt}");
+        assert!(prompt.text().contains("# Skills"), "the prompt has no skills section: {prompt}");
+        assert!(prompt.text().contains("audit"), "{prompt}");
         assert!(
-            prompt.contains("Audit a diff"),
+            prompt.text().contains("Audit a diff"),
             "the description is the only thing the model has to go on: {prompt}"
         );
     }
@@ -699,7 +699,7 @@ mod tests {
             &skills,
         );
         assert!(
-            !prompt.contains("Read the diff before judging."),
+            !prompt.text().contains("Read the diff before judging."),
             "the body is back in the prompt, so every request pays for it: {prompt}"
         );
     }
@@ -720,16 +720,18 @@ mod tests {
         write(dir.path(), "small/SKILL.md", &format!("---\ndescription: Small\n---\n\n{body}"));
         let long = crate::prompt::system(&agent, &[], &env, &load(dir.path()));
 
-        assert!(short.contains("- `small` — Small"), "{short}");
+        assert!(short.text().contains("- `small` — Small"), "{short}");
         assert_eq!(
-            skills_section(&short),
-            skills_section(&long),
+            skills_section(&short.text()),
+            skills_section(&long.text()),
             "the catalog entry must be identical whatever the body says"
         );
         assert!(
-            long.len() <= short.len() + 8,
+            long.stable.len() + long.volatile.len()
+                <= short.stable.len() + short.volatile.len() + 8,
             "the prompt grew by {} bytes when the body grew by {}",
-            (long.len()) as isize - (short.len()) as isize,
+            (long.stable.len() + long.volatile.len()) as isize
+                - (short.stable.len() + short.volatile.len()) as isize,
             body.len()
         );
     }
@@ -761,7 +763,7 @@ mod tests {
             &test_environment(dir.path()),
             &skills,
         );
-        assert!(prompt.contains("Run the pipeline."), "{prompt}");
+        assert!(prompt.text().contains("Run the pipeline."), "{prompt}");
     }
 
     /// Absent means lazy. A skill author should not need a frontmatter key to get
@@ -856,7 +858,7 @@ mod tests {
         };
         let agent = crate::agent::Agent::fallback();
         let prompt = crate::prompt::system(&agent, &guidance, &env, &[]);
-        assert!(!prompt.contains("# Skills"), "{prompt}");
+        assert!(!prompt.text().contains("# Skills"), "{prompt}");
     }
 
     /// Discovery finds skills in the conventional places and dedupes by name,

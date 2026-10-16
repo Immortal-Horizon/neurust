@@ -53,9 +53,17 @@ impl Request {
 
         let mut messages = Vec::new();
         for message in &request.messages {
-            let content: Vec<Value> = message.content.iter().filter_map(content_block).collect();
+            let mut content: Vec<Value> =
+                message.content.iter().filter_map(content_block).collect();
             if content.is_empty() {
                 continue;
+            }
+            // On the *last emitted* block, not the last of `message.content`:
+            // `content_block` filters, so the two are not always the same block.
+            if message.cache_last
+                && let Some(last) = content.last_mut().and_then(Value::as_object_mut)
+            {
+                last.insert("cache_control".into(), json!({"type": "ephemeral"}));
             }
             messages.push(json!({
                 "role": match message.role {
@@ -416,6 +424,7 @@ mod tests {
             system: vec![crate::provider::SystemBlock { text: "be nice".into(), cache: true }],
             messages: vec![WireMessage {
                 role: crate::provider::Role::User,
+                cache_last: false,
                 content: vec![WireContent::Text("hi".into())],
             }],
             tools: vec![crate::provider::ToolDefinition {
@@ -441,5 +450,122 @@ mod tests {
         assert_eq!(body["tools"][0]["name"], "read");
         assert_eq!(body["tool_choice"]["type"], "auto");
         assert_eq!(body["max_tokens"], 4096);
+    }
+
+    fn request_with(
+        system: Vec<crate::provider::SystemBlock>,
+        messages: Vec<WireMessage>,
+    ) -> ChatRequest {
+        ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            system,
+            messages,
+            max_tokens: 4096,
+            ..Default::default()
+        }
+    }
+
+    fn http() -> Request {
+        Request {
+            client: reqwest::Client::new(),
+            base_url: BASE_URL.into(),
+            api_key: Some("key".into()),
+            headers: Default::default(),
+            timeout: std::time::Duration::from_secs(10),
+        }
+    }
+
+    /// The marker is the whole mechanism. Without it a cached prefix is paid for
+    /// at full input price on every request.
+    #[test]
+    fn a_marked_message_carries_cache_control() {
+        let request = request_with(
+            vec![crate::provider::SystemBlock { text: "stable".into(), cache: false }],
+            vec![WireMessage {
+                role: crate::provider::Role::User,
+                content: vec![WireContent::Text("the tail".into())],
+                cache_last: true,
+            }],
+        );
+        let body = http().body(&request);
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["type"], "ephemeral",
+            "the marker did not reach the wire: {body}"
+        );
+    }
+
+    /// An unmarked message must carry nothing. A marker on every message caches
+    /// the whole conversation as one prefix, which is useless and — once the
+    /// conversation stops matching — pure cost.
+    #[test]
+    fn an_unmarked_message_carries_nothing() {
+        let request = request_with(
+            vec![crate::provider::SystemBlock { text: "stable".into(), cache: false }],
+            vec![WireMessage {
+                role: crate::provider::Role::User,
+                content: vec![WireContent::Text("ordinary".into())],
+                cache_last: false,
+            }],
+        );
+        let body = http().body(&request);
+        assert!(
+            body["messages"][0]["content"][0].get("cache_control").is_none(),
+            "an unmarked block was cached: {body}"
+        );
+    }
+
+    /// The marker goes on the *last emitted* block, not the last of the source
+    /// vector — `content_block` filters, so for a message whose tail is a tool
+    /// use they can differ, and marking the wrong one caches a prefix that ends
+    /// mid-turn.
+    #[test]
+    fn the_marker_lands_on_the_last_block_that_is_actually_sent() {
+        let request = request_with(
+            vec![crate::provider::SystemBlock { text: "stable".into(), cache: false }],
+            vec![WireMessage {
+                role: crate::provider::Role::Assistant,
+                content: vec![
+                    WireContent::Text("thinking".into()),
+                    WireContent::ToolUse {
+                        id: "call_1".into(),
+                        name: "read".into(),
+                        input: serde_json::json!({}),
+                    },
+                ],
+                cache_last: true,
+            }],
+        );
+        let body = http().body(&request);
+        let blocks = body["messages"][0]["content"].as_array().expect("two blocks");
+        assert_eq!(blocks.len(), 2);
+        assert!(
+            blocks[0].get("cache_control").is_none(),
+            "the marker moved to the first block: {body}"
+        );
+        assert_eq!(blocks[1]["cache_control"]["type"], "ephemeral", "{body}");
+    }
+
+    /// Two system blocks: one marked, one not. This is the shape the stable /
+    /// volatile split produces, and it is only worth anything if the marker lands
+    /// on the first and leaves the second alone.
+    #[test]
+    fn a_split_system_prompt_marks_only_the_stable_half() {
+        let request = request_with(
+            vec![
+                crate::provider::SystemBlock { text: "stable".into(), cache: true },
+                crate::provider::SystemBlock {
+                    text: "on branch main, 1 changed file".into(),
+                    cache: false,
+                },
+            ],
+            vec![WireMessage::user("hello")],
+        );
+        let body = http().body(&request);
+        assert_eq!(body["system"].as_array().expect("two blocks").len(), 2);
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert!(
+            body["system"][1].get("cache_control").is_none(),
+            "the volatile half was cached, so a branch change would invalidate the prefix: {body}"
+        );
     }
 }

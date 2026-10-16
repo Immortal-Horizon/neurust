@@ -1,0 +1,255 @@
+//! The version has exactly one home: `[workspace.package]` in the workspace
+//! `Cargo.toml`.
+//!
+//! ## Why this needs a test
+//!
+//! Because "single source of truth" is not a property Cargo enforces. Cargo
+//! *permits* `version.workspace = true` in a member and also permits
+//! `version = "0.1.0"` in the same member, and the second one silently wins for
+//! that crate alone. The result is a binary whose `--version`, whose `User-Agent`
+//! and whose published crate metadata can all disagree with each other, and
+//! nothing anywhere says so until someone compares them by hand.
+//!
+//! So the rule is stated where it can be checked, and the checks are:
+//!
+//!   * no member declares a literal version,
+//!   * the version is well-formed semver and the major is the one being shipped,
+//!   * every doc that quotes a version quotes this one,
+//!   * the two version numbers a reader would confuse are provably unrelated.
+//!
+//! ## The database schema version is a different number and stays that way
+//!
+//! `picogent_store::VERSION` is an integer counting migrations. It is not a
+//! version, it does not track releases, and `1.0.0` does not imply schema `1`.
+//! The two are separate on purpose and a test that pins their independence is
+//! worth more than a comment, because the failure mode — someone "harmonising"
+//! them so that a release and a schema bump happen together — would quietly break
+//! every existing database.
+
+use picogent_core::DATA_VERSION;
+use std::path::{Path, PathBuf};
+
+/// The workspace root, found by walking up for the `Cargo.toml` that declares
+/// `[workspace]`.
+///
+/// Walking rather than `../..` so the test survives a crate being moved without
+/// silently reading a different file.
+fn workspace_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set for tests"));
+    let mut path: &Path = &manifest_dir;
+    loop {
+        let manifest = path.join("Cargo.toml");
+        if manifest.is_file()
+            && std::fs::read_to_string(&manifest).is_ok_and(|text| text.contains("[workspace]"))
+        {
+            return path.to_path_buf();
+        }
+        path = path.parent().unwrap_or_else(|| panic!("no [workspace] above {path:?}"));
+    }
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+}
+
+/// The `[workspace.package] version`, as text.
+///
+/// Deliberately not parsed as TOML. The whole point is to read the line that
+/// Cargo reads, and a parser that understood the file more thoroughly than the
+/// regex could be another way to disagree with Cargo about what the version is.
+fn declared_version() -> String {
+    let manifest = read(&workspace_root().join("Cargo.toml"));
+    let workspace_package =
+        manifest.split("[workspace.package]").nth(1).expect("[workspace.package] is declared");
+    workspace_package
+        .lines()
+        .find_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("version")
+                .and_then(|rest| rest.trim_start().strip_prefix('='))
+                .map(|value| value.trim().trim_matches('"').to_string())
+        })
+        .expect("workspace.package declares a version")
+}
+
+/// Every workspace member's `Cargo.toml`.
+///
+/// `members` is a glob — `["crates/*"]` — so the entries are expanded against
+/// the filesystem rather than taken literally. Reading them literally would find
+/// zero members and the test would pass vacuously, which is the failure mode a
+/// test like this is most prone to.
+fn members() -> Vec<PathBuf> {
+    let root = workspace_root();
+    let mut found = Vec::new();
+    for entry in declared_members(&root) {
+        let expanded = if entry.contains('*') {
+            let parent = root.join(entry.split('*').next().unwrap_or_default());
+            let Ok(directories) = std::fs::read_dir(parent) else { continue };
+            directories
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect()
+        } else {
+            vec![root.join(&entry)]
+        };
+        found.extend(
+            expanded.into_iter().map(|path| path.join("Cargo.toml")).filter(|path| path.is_file()),
+        );
+    }
+    found
+}
+
+fn declared_members(root: &Path) -> Vec<String> {
+    read(&root.join("Cargo.toml"))
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("members"))
+        .flat_map(|rest| rest.split_once('=').map(|(_, list)| list))
+        .flat_map(|list| list.trim().trim_start_matches('[').trim_end_matches(']').split(','))
+        .map(|member| member.trim().trim_matches('"').to_string())
+        .filter(|member| !member.is_empty())
+        .collect()
+}
+
+/// A crate declaring its own version instead of inheriting one is the whole
+/// failure this file exists for: `cargo publish` would ship it under a different
+/// version than `--version` prints, and nothing would complain until a user
+/// depended on both.
+#[test]
+fn no_member_declares_its_own_version() {
+    let members = members();
+    assert!(members.len() >= 2, "found {} members, expected the whole workspace", members.len());
+
+    for manifest in members {
+        let text = read(&manifest);
+        let package = text
+            .split("[package]")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{} has no [package]", manifest.display()));
+        let declared: Vec<&str> = package
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                line.starts_with("version").then_some(line)
+            })
+            .collect();
+        assert_eq!(
+            declared,
+            vec!["version.workspace = true"],
+            "{} declares a version instead of inheriting one: {declared:?}",
+            manifest.display()
+        );
+    }
+}
+
+/// Three components, no build metadata, no pre-release. A pre-release is legal
+/// and this would accept one; what it rejects is the shapes that make "which
+/// version is this" ambiguous — `1.0`, `1.0.0.0`, `1.0.0+local`, a range.
+#[test]
+fn the_declared_version_is_a_plain_semver_triple() {
+    let version = declared_version();
+    let parts: Vec<&str> = version.split('.').collect();
+    assert_eq!(parts.len(), 3, "{version:?} is not major.minor.patch");
+    for part in &parts {
+        assert!(
+            part.chars().all(|c| c.is_ascii_digit()) && !part.is_empty(),
+            "{version:?} has a non-numeric component {part:?}"
+        );
+    }
+    assert!(!version.contains('+') && !version.contains('-'), "{version:?} carries a suffix");
+}
+
+/// The version the binary prints and the version Cargo published have to be the
+/// same string, and `USER_AGENT` is the only place that is on the wire. If it
+/// drifts, provider logs attribute a request to a version that does not exist.
+#[test]
+fn the_user_agent_carries_the_declared_version() {
+    let expected = format!("picogent/{}", declared_version());
+    assert_eq!(picogent_core::USER_AGENT, expected);
+}
+
+/// Every document that quotes a version has to quote this one.
+///
+/// `ROADMAP.md` carried a hand-maintained `Status: 0.1.0` through four releases,
+/// which is the ordinary way a version rots: nobody retypes it, so nobody
+/// notices it being wrong, and by the time a reader sees it they have no way to
+/// tell it is stale.
+#[test]
+fn the_documents_agree_with_the_declared_version() {
+    let root = workspace_root();
+    let version = declared_version();
+    let mut checked = 0usize;
+
+    for document in ["ROADMAP.md", "README.md", "CHANGELOG.md"] {
+        let path = root.join(document);
+        if !path.is_file() {
+            continue;
+        }
+        for (number, line) in read(&path).lines().enumerate() {
+            // Only the lines that are *about* the version: a quoted historical
+            // version in a changelog entry is correct and must not be rewritten.
+            let Some(candidate) = line
+                .split_once('`')
+                .filter(|(before, _)| {
+                    let lower = before.to_ascii_lowercase();
+                    lower.contains("status")
+                        || lower.contains("version")
+                        || lower.contains("current")
+                })
+                .map(|(_, after)| after.split('`').next().unwrap_or_default())
+            else {
+                continue;
+            };
+            // A bare x.y.z, or a `v`-prefixed one.
+            let quoted = candidate
+                .trim_start_matches('v')
+                .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.');
+            if quoted.split('.').count() == 3
+                && quoted.chars().all(|c| c.is_ascii_digit() || c == '.')
+            {
+                assert_eq!(
+                    quoted, version,
+                    "{document}:{number} quotes version {quoted:?} but the workspace says \
+                     {version:?}: {line}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 1, "no document states a version, so nothing is being checked");
+}
+
+/// The two numbers a reader would confuse, kept provably apart.
+///
+/// `1.0.0` and a schema version of `1` share nothing but a digit. A migration
+/// has to be appendable on any release without a version bump, and a release
+/// has to be possible without a migration — so coupling them would mean either
+/// "a patch release forces a schema change" or "a schema change forces a major
+/// release", and both are wrong.
+#[test]
+fn the_schema_version_is_not_the_crate_version() {
+    let crate_version = declared_version();
+    let major: u32 = crate_version.split('.').next().unwrap().parse().expect("numeric major");
+    assert_ne!(
+        DATA_VERSION, major,
+        "the on-disk schema version has become the crate's major version. They are \
+         different numbers counting different things: one counts migrations and \
+         must be appendable on any release, the other is what a user installs."
+    );
+    // A compile-time fact, so clippy is right that this wants to be a const
+    // assertion rather than a runtime one.
+    const { assert!(DATA_VERSION > 0, "schema version 0 means no migrations at all") };
+}
+
+// There is deliberately no test here for "the schema version matches the number
+// of migrations". It looks like the missing half of this file and it is not
+// missing: `DATA_VERSION` is defined as `picogent_store::VERSION`, so asserting
+// they are equal asserts that a constant equals itself. The question that
+// actually matters — does a fresh database reach `VERSION`, and does every
+// earlier one upgrade cleanly to it — is answered in `picogent-store`'s own
+// tests, by `fresh_database_reaches_the_current_version` and
+// `every_prior_version_upgrades_to_the_current_version`, where the migrations
+// live and where a failure can point at a step.
+//
+// A third copy of that check here would have been the decorative kind: passing,
+// saying nothing, and claiming in its doc comment to be about migrations.

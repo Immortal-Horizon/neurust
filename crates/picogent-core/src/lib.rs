@@ -6,6 +6,7 @@ pub mod agent;
 pub mod base64_lite;
 pub mod bus;
 pub mod catalog;
+pub mod command;
 pub mod config;
 pub mod credential;
 pub mod error;

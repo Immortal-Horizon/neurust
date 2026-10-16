@@ -837,6 +837,35 @@ fn skill_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// Finds user-defined commands for a workspace.
+///
+/// `cwd` first, then up from the workspace root, matching [`discover_skills`]:
+/// a project command shadows a global one on purpose rather than by accident of
+/// ordering.
+pub fn discover_commands(
+    cwd: &std::path::Path,
+    workspace_root: &std::path::Path,
+) -> Vec<crate::command::Command> {
+    let mut roots = vec![cwd.to_path_buf(), workspace_root.to_path_buf()];
+    if let Some(parent) = cwd.parent() {
+        roots.push(parent.to_path_buf());
+    }
+    if let Some(parent) = workspace_root.parent() {
+        roots.push(parent.to_path_buf());
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut commands = Vec::new();
+    for root in roots {
+        for command in crate::command::load(&root) {
+            if seen.insert(command.name.clone()) {
+                commands.push(command);
+            }
+        }
+    }
+    commands
+}
+
 /// Everything a turn needs that a child session inherits unchanged.
 ///
 /// Split out of [`SessionRuntime`] for one reason: a subagent has to be able to

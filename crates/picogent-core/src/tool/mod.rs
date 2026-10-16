@@ -20,6 +20,7 @@ pub mod edit;
 pub mod formatter;
 pub mod glob;
 pub mod grep;
+pub mod patch;
 pub mod question;
 pub mod read;
 pub mod sandbox;
@@ -144,6 +145,23 @@ pub trait Tool: Send + Sync + std::any::Any {
     fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<PathBuf> {
         let _ = (ctx, input);
         None
+    }
+
+    /// Every path this call acts on.
+    ///
+    /// Defaults to the single path [`Self::boundary_path`] reports, so the
+    /// fifteen tools that touch one file do not each restate it. `patch` is what
+    /// this exists for: it acts on every file named in the patch text, and
+    /// checking only the first would mean a patch could name a file outside the
+    /// workspace that nothing ever asked about — the one hole that makes the
+    /// whole check worth having.
+    ///
+    /// Returning empty means **no boundary is enforced**, for the same reason
+    /// returning `None` from [`Self::boundary_path`] does, and for the same
+    /// reason that is not neutral here: a tool that takes paths must override
+    /// one of the two, so "forgot" and "decided" do not look the same.
+    fn boundary_paths(&self, ctx: &ToolContext, input: &Value) -> Vec<PathBuf> {
+        self.boundary_path(ctx, input).into_iter().collect()
     }
 
     /// Extra permission checks this call needs, beyond its own action.

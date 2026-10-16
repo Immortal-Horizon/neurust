@@ -961,9 +961,9 @@ async fn run_tool(
         }
 
         // The workspace boundary, checked separately and afterwards. A tool
-        // declares the path it acts on and this decides whether that path is
-        // inside the workspace, so no tool can forget to ask — the check does
-        // not live in the tool.
+        // declares the paths it acts on and this decides whether they are inside
+        // the workspace, so no tool can forget to ask — the check does not live
+        // in the tool.
         //
         // One exemption, and it is deliberately narrow: a path the harness itself
         // wrote for the model to read back is outside the workspace by
@@ -971,26 +971,33 @@ async fn run_tool(
         // output. Scoped to the read action and to the one directory, so the
         // model can read what it was given and cannot write to where it is
         // given. See `tool::spill`.
-        if let Some(path) = tool.boundary_path(&context, &call.input)
-            && !is_readable_spill(tool.as_ref(), &path)
-            && let Some(external) = permissions.external_directory(&path)
-            && let Err(err) = permissions
+        //
+        // Every path, not the first: `patch` names files in its payload rather
+        // than in a field, and a check that stopped at the first would leave the
+        // rest unasked while still reporting that the boundary was enforced.
+        for path in tool.boundary_paths(&context, &call.input) {
+            if is_readable_spill(tool.as_ref(), &path) {
+                continue;
+            }
+            let Some(external) = permissions.external_directory(&path) else { continue };
+            if let Err(err) = permissions
                 .check(
                     crate::permission::ACTION_EXTERNAL_DIRECTORY,
                     std::slice::from_ref(&external),
                     &collector.session_id,
                 )
                 .await
-        {
-            let denied = matches!(err, Error::PermissionDenied { .. });
-            return collector.finish_tool(
-                &call,
-                ordinal,
-                ToolStatus::Error,
-                None,
-                Some(err.to_string()),
-                Some(json!({"denied": denied, "outsideWorkspace": true})),
-            );
+            {
+                let denied = matches!(err, Error::PermissionDenied { .. });
+                return collector.finish_tool(
+                    &call,
+                    ordinal,
+                    ToolStatus::Error,
+                    None,
+                    Some(err.to_string()),
+                    Some(json!({"denied": denied, "outsideWorkspace": true})),
+                );
+            }
         }
     }
 

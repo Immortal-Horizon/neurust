@@ -244,14 +244,15 @@ impl ToolRegistry {
         config_formatter: crate::tool::formatter::Config,
     ) -> Self {
         use crate::tool::{
-            browser, edit, glob, grep, question, read, sandbox, shell, task, webfetch, websearch,
-            write,
+            browser, edit, glob, grep, patch, question, read, sandbox, shell, task, webfetch,
+            websearch, write,
         };
         let formatter = config_formatter;
         let mut base: Vec<Arc<dyn crate::tool::Tool>> = vec![
             Arc::new(read::ReadTool),
             Arc::new(write::WriteTool::new(formatter.clone())),
-            Arc::new(edit::EditTool::new(formatter)),
+            Arc::new(edit::EditTool::new(formatter.clone())),
+            Arc::new(patch::PatchTool::new(formatter)),
             Arc::new(glob::GlobTool),
             Arc::new(grep::GrepTool),
             Arc::new(shell::ShellTool::new(config_shell.clone())),

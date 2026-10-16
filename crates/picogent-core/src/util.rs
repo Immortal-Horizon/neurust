@@ -1,5 +1,6 @@
 pub mod diff;
 pub mod glob;
+pub mod patch;
 pub mod text;
 pub mod wildcard;
 

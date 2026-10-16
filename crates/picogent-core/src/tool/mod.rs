@@ -1,4 +1,8 @@
-//! Tool contract shared by built-ins and (later) plugins.
+//! The contract a tool implements to be offered to a model.
+//!
+//! Built-ins only. There is no dynamic loading and no plugin ABI; a tool that is
+//! not compiled in cannot be registered. See [`crate::registry`] for the one
+//! seam that exists, and for why the wider version was deferred.
 
 use crate::agent::Agent;
 use crate::bus::Bus;

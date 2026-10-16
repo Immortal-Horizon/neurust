@@ -758,14 +758,6 @@ impl SessionManager {
         // A std mutex is fine here: the lock is held only for a hash insert.
         self.live.lock().unwrap().insert(session.id.clone(), handle.clone());
 
-        let plugins = Arc::new({
-            let mut registry = crate::plugin::PluginRegistry::new();
-            // Load plugins from workspace root (`.opencode/plugins/`).
-            registry.load_plugins(&self.workspace_root).ok();
-            // Register the basic native compaction plugin (Phase 1 reference analog).
-            registry.register(Box::new(crate::plugin::NativeCompactionPlugin)).ok();
-            registry
-        });
         let runtime = SessionRuntime {
             services: Arc::new(SessionServices {
                 config: Arc::clone(&self.config),
@@ -776,7 +768,6 @@ impl SessionManager {
                 permissions: Arc::clone(&self.permissions),
                 interaction: Arc::clone(&self.interaction),
                 shell: Arc::clone(&self.shell),
-                plugins: Arc::clone(&plugins),
                 cwd: self.cwd.clone(),
                 workspace_root: self.workspace_root.clone(),
                 shutting_down: Arc::clone(&self.shutting_down),
@@ -879,7 +870,6 @@ pub struct SessionServices {
     /// Shared rather than per-session because a cargo build outlives the turn
     /// that started it, and a process is the right scope for a process.
     pub shell: Arc<crate::shell::Shell>,
-    pub plugins: Arc<crate::plugin::PluginRegistry>,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,
     /// Raised before shutdown commands are sent. Inherited by every child, so a

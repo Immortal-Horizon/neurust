@@ -110,11 +110,6 @@ impl SessionActor<'_> {
             tracing::warn!("could not advance the instruction epoch: {err}");
         }
 
-        // Phase 2 full: native plugin compaction hook applied with SessionCompaction editor analog.
-        // Native strategies modify the active window before core rebuilds history.
-        for strategy in self.runtime.plugins.native_strategies(&self.session.id) {
-            strategy.apply(&self.session.id)?;
-        }
         let session_id = self.session.id.clone();
         self.runtime.bus.publish(
             kind::COMPACTION_STARTED,

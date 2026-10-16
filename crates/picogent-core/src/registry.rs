@@ -21,6 +21,32 @@
 //! replayed on registration order on read — adopted in-process. There is no
 //! dynamic loading and no plugin ABI; the tools are compiled in, and only the
 //! *set* is dynamic.
+//!
+//! ## Where a plugin system would attach, and why it is not here yet
+//!
+//! There was a `plugin` module: a `Plugin` trait, a `NativeCompaction` trait, and
+//! a `load_plugins` that read `.opencode/plugins/`, logged the filenames it found,
+//! and loaded nothing. It was deleted rather than left in place.
+//!
+//! A surface that advertises a capability and does nothing is worse than no
+//! surface at all. It costs credibility independently of whether anyone ever
+//! writes a plugin, and it is the kind of code that looks finished, so nobody
+//! revisits it. Every *other* absent feature in this project is absent; that one
+//! was present and hollow, which is a different thing.
+//!
+//! If it is built later, this file is where it goes, and the shape is already
+//! here: a plugin that wants to add a tool needs [`ToolEdit::Add`], one that wants
+//! to drop one needs [`ToolEdit::Remove`], and one that computes a change uses
+//! [`ToolEdit::Apply`]. A step takes a [`crate::registry::ToolSet`] once and
+//! reads it many times, so anything a plugin registers mid-turn cannot move the
+//! tool set underneath the step that already advertised its tools.
+//!
+//! What it would *not* come with is the part that makes the reference's version
+//! worth having: module loading, a JavaScript runtime, per-plugin storage, and
+//! failure supervision with rollback. Those are weeks of work, and a local
+//! single-process app gets little from them. The narrow version worth building —
+//! in-process `tool`, `prompt` and `compaction` hooks — is about a weekend and is
+//! a decision for whenever there is a user for it.
 
 use crate::catalog::Catalog;
 use crate::provider::registry::Client;

@@ -583,8 +583,6 @@ impl SessionActor<'_> {
             extra_body: Map::new(),
             session_id: Some(self.session.id.clone()),
         };
-        // Phase 2: plugin prepare_request hook (full lifecycle effects).
-        self.runtime.plugins.apply_prepare_request(&self.session.id, &mut request).ok();
         if let Some(variant) = &self.model.variant {
             request.reasoning = Some(ReasoningOptions::Effort(variant.clone()));
         } else if let Some(effort) = &agent.reasoning_effort {

@@ -170,7 +170,6 @@ mod tests {
                 bus,
                 Arc::clone(&store),
             )),
-            plugins: Arc::new(crate::plugin::PluginRegistry::new()),
             interaction,
             shell,
             cwd: dir.to_path_buf(),

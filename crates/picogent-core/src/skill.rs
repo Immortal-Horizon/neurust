@@ -8,7 +8,7 @@
 //!
 //! ## What a skill actually contributes
 //!
-//! * **instructions** — appended to the system prompt when the skill is active.
+//! * **instructions** — the body, loaded on demand by the `skill` tool.
 //! * **tools** — named, from the built-in registry. A skill does not invent
 //!   tools it does not have; it gates the ones that exist. That is deliberate:
 //!   a skill declaring a tool that is not registered is a skill that silently
@@ -16,6 +16,28 @@
 //! * **files** — sibling markdown the model can read with `read` when it needs
 //!   the detail. Listed by path so the prompt stays short and the file is only
 //!   fetched if the skill is used.
+//!
+//! ## Why the body is not in the system prompt
+//!
+//! It used to be. Every skill's full body was inlined into every request
+//! ([`crate::prompt::system`]), which means the cost of a skill is paid whether
+//! or not the turn uses it — and it is paid again on every subsequent turn,
+//! because the system prompt is the longest-lived part of the conversation.
+//!
+//! Ten skills is invisible. Forty is a meaningful fraction of the context window
+//! spent re-reading documentation the model is not currently using, and the only
+//! symptom is a bill.
+//!
+//! So the prompt carries a **catalog** — one line per skill — and the body is
+//! fetched when the model decides it is relevant. Two escapes keep the lazy
+//! default from costing anything:
+//!
+//! * `autoinvoke: false` in a skill's frontmatter keeps its body inline. For a
+//!   one-liner that is ten tokens and saves a round trip.
+//! * `@name` in the user's own message injects the body unconditionally — see
+//!   [`Skill::resolve_mentions`]. This is the escape hatch for the regression the
+//!   lazy default could otherwise cause: a model that stops reaching for a skill
+//!   it used to get for free.
 //!
 //! ## Naming
 //!
@@ -40,6 +62,15 @@ pub struct SkillMeta {
     pub tools: Vec<String>,
     /// True when the skill needs the model to be told about it.
     pub active: Option<bool>,
+    /// Opt out of lazy loading.
+    ///
+    /// `false` keeps this skill's body in the system prompt on every request
+    /// rather than in the catalog. Named for what it controls — whether the
+    /// model may invoke the skill by itself — so a skill author is deciding
+    /// about *autonomy*, not about caching, which is what the field is for.
+    ///
+    /// Default (absent) is lazy. See the module docs for why.
+    pub autoinvoke: Option<bool>,
     /// Where the skill came from, for a report or a hint.
     #[serde(skip)]
     pub source: Option<PathBuf>,
@@ -58,6 +89,92 @@ pub struct Skill {
     pub files: Vec<PathBuf>,
     /// Where it was loaded from.
     pub source: PathBuf,
+    /// Whether the body goes in the prompt rather than the catalog.
+    pub autoinvoke: Option<bool>,
+}
+
+impl Skill {
+    /// True when this skill's body belongs in the system prompt, not the catalog.
+    ///
+    /// Only an explicit `autoinvoke: false`. Absent means lazy, so a skill author
+    /// opts *out* of the default rather than into it — the common case, the cheap
+    /// one, should not need a frontmatter key to work.
+    pub fn is_eager(&self) -> bool {
+        self.autoinvoke == Some(false)
+    }
+
+    /// One line for the catalog: what it is called and what it is for.
+    ///
+    /// Under lazy loading this line is the only thing the model has, so the
+    /// description is load-bearing — it decides whether the skill is ever loaded.
+    /// A skill with no description still gets listed, by name, because a nameless
+    /// entry is worse than an empty one: the model cannot tell it exists at all.
+    pub fn catalog_line(&self) -> String {
+        let description = self.description.split_whitespace().collect::<Vec<_>>().join(" ");
+        if description.is_empty() {
+            format!("- `{}`\n", self.name)
+        } else {
+            format!("- `{}` — {}\n", self.name, description)
+        }
+    }
+
+    /// The full body, wrapped for the model.
+    ///
+    /// One shape for both callers — the `skill` tool and an `@name` the user
+    /// typed — so a skill loaded either way is byte-identical. A model that sees
+    /// the same text whichever route was taken is one less thing to get wrong.
+    pub fn content_block(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("<skill_content name=\"{}\">\n", escape_attr(&self.name)));
+        if !self.description.is_empty() {
+            out.push_str(&self.description);
+            out.push_str("\n\n");
+        }
+        out.push_str(self.instructions.trim());
+        if !self.files.is_empty() {
+            out.push_str("\n\n## Files to read when you need the detail\n");
+            for file in self.files.iter().take(MAX_LISTED_FILES) {
+                out.push_str(&format!("- `{}`\n", file.display()));
+            }
+            if self.files.len() > MAX_LISTED_FILES {
+                out.push_str(&format!(
+                    "- …and {} more in the skill directory\n",
+                    self.files.len() - MAX_LISTED_FILES
+                ));
+            }
+        }
+        out.push_str("\n</skill_content>\n");
+        out
+    }
+}
+
+/// How many sibling files a skill's content block lists.
+///
+/// A skill directory is a folder the user dropped in. Listing every file in it
+/// makes the listing as expensive as the problem it solved — the model now has
+/// one more place to spend a turn — and the ones past the first dozen are almost
+/// never the one it wanted.
+const MAX_LISTED_FILES: usize = 10;
+
+/// Escapes a value for a bare XML-ish attribute.
+///
+/// The wrapper is a convention the model reads, not parsed, but an unescaped
+/// quote in a skill name would produce a malformed tag, and a malformed tag is
+/// indistinguishable from content the model should ignore — which is the worst
+/// way for a skill to fail.
+fn escape_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 impl Skill {
@@ -143,6 +260,7 @@ pub fn load_one(directory: &Path) -> Option<Skill> {
         tools: meta.tools,
         files,
         source: entry,
+        autoinvoke: meta.autoinvoke,
     })
 }
 
@@ -177,6 +295,77 @@ pub fn applies_to(skill: &Skill, agent: &crate::agent::Agent) -> bool {
     skill.tools.iter().any(|tool| agent.tools.get(tool).copied().unwrap_or(true))
 }
 
+/// What [`resolve_mentions`] found in a message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mentions {
+    /// Skill names that matched, in the order they appeared.
+    pub matched: Vec<String>,
+    /// Tokens that looked like a mention but named no skill.
+    pub unknown: Vec<String>,
+}
+
+/// Pulls `@name` mentions out of a user message and returns their bodies.
+///
+/// This is the explicit-invocation path: the user names a skill, and that skill's
+/// instructions are unconditional — loaded whether or not the model would have
+/// chosen it. It is what makes lazy loading safe, because the cost of being lazy
+/// is bounded by what the user can see and do about it.
+///
+/// The mentions are **left in the text**. Removing them would silently rewrite
+/// what the user typed, and a user who typed `@release` and did not see it in the
+/// transcript has no way to tell whether it was consumed, misspelled, or dropped.
+///
+/// Only a `@` at the start of the message or after whitespace counts, and the
+/// name has to match a skill exactly. That is what keeps `user@example.com` and
+/// a `@` inside a path from being read as a skill.
+pub fn resolve_mentions(text: &str, skills: &[Skill]) -> (String, Mentions) {
+    let mut out = String::with_capacity(text.len());
+    let mut found = Mentions::default();
+    let mut rest = text;
+
+    while let Some(at) = rest.find('@') {
+        // `rest[at..]` still contains the `@`, so `before` is everything ahead of
+        // it and `after` is everything past it.
+        let (before, after) = rest.split_at(at);
+        let after = &after[1..];
+        // Only a token-leading `@`. `user@example.com` and `src/@lib.rs` are
+        // ordinary text, and a skill named `example.com` is not worth guessing at.
+        let starts_token = before.chars().next_back().is_none_or(|ch| ch.is_whitespace());
+        let token: String = after
+            .chars()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '-' || *ch == '_')
+            .collect();
+
+        out.push_str(before);
+        if starts_token && !token.is_empty() {
+            // Sliced before the match, because one arm moves `token` into the
+            // report and the other needs to know where the token ended.
+            let remainder = &after[token.len()..];
+            // The `@name` is kept in the message *and* the body is injected. The
+            // model sees both, and the transcript still shows what the user typed.
+            out.push('@');
+            out.push_str(&token);
+            match skills.iter().find(|skill| skill.name == token) {
+                Some(skill) => {
+                    out.push('\n');
+                    out.push_str(&skill.content_block());
+                    found.matched.push(skill.name.clone());
+                }
+                None => found.unknown.push(token),
+            }
+            rest = remainder;
+        } else {
+            // Not a mention. The `@` is re-emitted and the scan resumes past it,
+            // so an address or a path containing one is copied through untouched
+            // rather than mangled or rescanned forever.
+            out.push('@');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    (out, found)
+}
+
 /// Renders a skill for a listing.
 pub fn describe(skill: &Skill) -> Value {
     json!({
@@ -187,6 +376,149 @@ pub fn describe(skill: &Skill) -> Value {
         "source": skill.source.display().to_string(),
         "instructionsBytes": skill.instructions.len(),
     })
+}
+
+/// The explicit-invocation escape hatch.
+#[cfg(test)]
+mod mentions {
+    use super::*;
+
+    fn skill(name: &str, body: &str) -> Skill {
+        Skill {
+            name: name.to_string(),
+            description: format!("Does {name}"),
+            instructions: body.to_string(),
+            tools: Vec::new(),
+            files: Vec::new(),
+            source: PathBuf::from(format!("{name}/SKILL.md")),
+            autoinvoke: None,
+        }
+    }
+
+    /// The point of the feature: naming a skill injects it, whether or not the
+    /// model would have chosen it.
+    #[test]
+    fn a_named_skill_is_injected() {
+        let skills = vec![skill("release", "Bump the version, then tag.")];
+        let (text, found) = resolve_mentions("ship it with @release please", &skills);
+        assert_eq!(found.matched, vec!["release"]);
+        assert!(text.contains("Bump the version, then tag."), "{text}");
+    }
+
+    /// The mention stays in the text.
+    ///
+    /// Silently removing it would rewrite what the user typed, and a user who
+    /// typed `@release` and does not see it in the transcript has no way to tell
+    /// it was consumed, misspelled, or dropped.
+    #[test]
+    fn the_mention_is_left_in_the_text() {
+        let skills = vec![skill("release", "Tag it.")];
+        let (text, _) = resolve_mentions("use @release", &skills);
+        assert!(text.contains("@release"), "the user's own words were rewritten: {text}");
+    }
+
+    /// A name that matches nothing is reported, not swallowed. A silent miss
+    /// looks exactly like a skill that loaded and did nothing.
+    #[test]
+    fn an_unknown_mention_is_reported() {
+        let skills = vec![skill("release", "Tag it.")];
+        let (text, found) = resolve_mentions("use @releas", &skills);
+        assert!(found.matched.is_empty());
+        assert_eq!(found.unknown, vec!["releas"]);
+        assert!(text.contains("@releas"), "it must survive into the message: {text}");
+    }
+
+    /// `@` is not rare in ordinary text, and a message that got mangled because
+    /// of one is worse than no mention support at all.
+    #[test]
+    fn an_at_inside_a_word_is_not_a_mention() {
+        let skills = vec![skill("example", "X.")];
+        let (text, found) = resolve_mentions("mail user@example.com", &skills);
+        assert!(found.matched.is_empty(), "an address is not a skill mention");
+        assert!(found.unknown.is_empty(), "and it is not an unknown one either");
+        assert_eq!(text, "mail user@example.com");
+    }
+
+    #[test]
+    fn an_at_in_a_path_is_not_a_mention() {
+        let skills = vec![skill("src", "X.")];
+        let (text, found) = resolve_mentions("see src/@lib.rs", &skills);
+        assert!(found.matched.is_empty());
+        assert_eq!(text, "see src/@lib.rs");
+    }
+
+    /// Two mentions, both injected, in the order written — and no infinite loop
+    /// on the second.
+    #[test]
+    fn several_mentions_all_apply() {
+        let skills = vec![skill("alpha", "First body."), skill("beta", "Second body.")];
+        let (text, found) = resolve_mentions("@alpha then @beta", &skills);
+        assert_eq!(found.matched, vec!["alpha", "beta"]);
+        assert!(text.contains("First body."), "{text}");
+        assert!(text.contains("Second body."), "{text}");
+    }
+
+    /// A mention alone, with nothing around it, is a legitimate way to say it.
+    #[test]
+    fn a_lone_mention_works() {
+        let skills = vec![skill("release", "Tag it.")];
+        let (text, found) = resolve_mentions("@release", &skills);
+        assert_eq!(found.matched, vec!["release"]);
+        assert!(text.contains("Tag it."), "{text}");
+    }
+
+    /// A bare `@` is not a mention and must not panic or eat the rest.
+    #[test]
+    fn a_bare_at_survives() {
+        let skills = vec![skill("release", "Tag it.")];
+        let (text, found) = resolve_mentions("what does @ mean here?", &skills);
+        assert!(found.matched.is_empty());
+        assert!(found.unknown.is_empty());
+        assert!(text.contains("@ mean here"), "{text}");
+    }
+
+    /// The body has to arrive wrapped, or the model has no way to tell skill
+    /// instructions from the user's own words.
+    #[test]
+    fn the_injected_body_is_wrapped_and_identifiable() {
+        let skills = vec![skill("release", "Tag it.")];
+        let (text, _) = resolve_mentions("@release", &skills);
+        assert!(text.contains("<skill_content name=\"release\">"), "{text}");
+        assert!(text.contains("</skill_content>"), "{text}");
+    }
+
+    /// A quote in a skill name must not produce a malformed tag, which a model
+    /// reads as content to ignore — the worst way for a skill to fail.
+    ///
+    /// Exercised through the renderer rather than a mention: the mention grammar
+    /// stops at the quote, so a skill named like this can only arrive via the
+    /// tool. Both paths share `content_block`, so this covers both.
+    #[test]
+    fn a_quote_in_a_skill_name_cannot_break_the_tag() {
+        let text = skill("we\"ird", "Body.").content_block();
+        assert!(text.contains("name=\"we&quot;ird\""), "{text}");
+        assert!(!text.contains("name=\"we\"ird\""), "the attribute is still broken: {text}");
+    }
+
+    /// A name crafted to close the tag and open another must not produce a second
+    /// element the model would read as harness structure.
+    #[test]
+    fn a_skill_name_cannot_inject_another_element() {
+        let text = skill("a\"><skill_content name=\"b", "Body.").content_block();
+        assert!(
+            !text.contains("<skill_content name=\"b\""),
+            "the name injected a second element: {text}"
+        );
+        assert!(text.contains("&lt;skill_content"), "the tag was not escaped: {text}");
+    }
+
+    #[test]
+    fn text_with_no_mentions_is_returned_unchanged() {
+        let skills = vec![skill("release", "Tag it.")];
+        let (text, found) = resolve_mentions("just a normal message", &skills);
+        assert_eq!(text, "just a normal message");
+        assert!(found.matched.is_empty() && found.unknown.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -330,23 +662,181 @@ mod tests {
 
         let skills = load(dir.path());
         assert_eq!(skills.len(), 1);
-        let guidance: Vec<crate::prompt::ToolGuidance> = Vec::new();
-        let env = crate::prompt::Environment {
-            cwd: dir.path(),
-            workspace_root: dir.path(),
+        let prompt = crate::prompt::system(
+            &crate::agent::Agent::fallback(),
+            &[],
+            &test_environment(dir.path()),
+            &skills,
+        );
+
+        assert!(prompt.contains("# Skills"), "the prompt has no skills section: {prompt}");
+        assert!(prompt.contains("audit"), "{prompt}");
+        assert!(
+            prompt.contains("Audit a diff"),
+            "the description is the only thing the model has to go on: {prompt}"
+        );
+    }
+
+    /// The defect this whole change exists to fix.
+    ///
+    /// A skill's body in the system prompt is paid on every request, for every
+    /// turn, whether or not the turn uses the skill — and the system prompt is
+    /// the longest-lived part of the conversation, so it is paid again and again.
+    /// Forty unused skills is a real fraction of the context window.
+    #[test]
+    fn a_skill_body_is_not_in_the_system_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "audit/SKILL.md",
+            "---\ndescription: Audit a diff\n---\n\nRead the diff before judging.\n",
+        );
+        let skills = load(dir.path());
+        let prompt = crate::prompt::system(
+            &crate::agent::Agent::fallback(),
+            &[],
+            &test_environment(dir.path()),
+            &skills,
+        );
+        assert!(
+            !prompt.contains("Read the diff before judging."),
+            "the body is back in the prompt, so every request pays for it: {prompt}"
+        );
+    }
+
+    /// The savings have to be real, not theoretical: the catalog entry is the same
+    /// one line whatever the skill says, so growing the body must not move the
+    /// prompt at all.
+    #[test]
+    fn the_prompt_does_not_grow_with_a_skill_body() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "small/SKILL.md", "---\ndescription: Small\n---\n\nShort.\n");
+        let env = test_environment(dir.path());
+        let agent = crate::agent::Agent::fallback();
+        let short = crate::prompt::system(&agent, &[], &env, &load(dir.path()));
+
+        let body = "very long guidance. ".repeat(400);
+        assert!(body.len() > 7000, "the test needs a body worth not sending");
+        write(dir.path(), "small/SKILL.md", &format!("---\ndescription: Small\n---\n\n{body}"));
+        let long = crate::prompt::system(&agent, &[], &env, &load(dir.path()));
+
+        assert!(short.contains("- `small` — Small"), "{short}");
+        assert_eq!(
+            skills_section(&short),
+            skills_section(&long),
+            "the catalog entry must be identical whatever the body says"
+        );
+        assert!(
+            long.len() <= short.len() + 8,
+            "the prompt grew by {} bytes when the body grew by {}",
+            (long.len()) as isize - (short.len()) as isize,
+            body.len()
+        );
+    }
+
+    /// The `# Skills` section, or the whole prompt when there is not one.
+    fn skills_section(prompt: &str) -> &str {
+        match prompt.find("# Skills") {
+            Some(at) => &prompt[at..],
+            None => prompt,
+        }
+    }
+
+    /// The escape hatch for the lazy default, for a skill short enough that a
+    /// tool call would cost more than sending it.
+    #[test]
+    fn autoinvoke_false_keeps_the_body_in_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "deploy/SKILL.md",
+            "---\ndescription: Deploy\nautoinvoke: false\n---\n\nRun the pipeline.\n",
+        );
+        let skills = load(dir.path());
+        assert!(skills[0].is_eager(), "autoinvoke: false was not read");
+
+        let prompt = crate::prompt::system(
+            &crate::agent::Agent::fallback(),
+            &[],
+            &test_environment(dir.path()),
+            &skills,
+        );
+        assert!(prompt.contains("Run the pipeline."), "{prompt}");
+    }
+
+    /// Absent means lazy. A skill author should not need a frontmatter key to get
+    /// the cheap default, and one that reaches for `autoinvoke: true` expecting
+    /// eager must not get it.
+    #[test]
+    fn an_absent_autoinvoke_is_lazy() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a/SKILL.md", "---\ndescription: A\n---\n\nBody.\n");
+        assert!(!load(dir.path())[0].is_eager());
+
+        write(dir.path(), "a/SKILL.md", "---\ndescription: A\nautoinvoke: true\n---\n\nBody.\n");
+        assert!(
+            !load(dir.path())[0].is_eager(),
+            "`true` is not a request for eagerness; only `false` opts out of lazy loading"
+        );
+    }
+
+    /// The catalog and the tool must not disagree about what exists, or the model
+    /// is told to load a skill that answers with an error.
+    #[tokio::test]
+    async fn every_catalogued_skill_is_loadable() {
+        use crate::tool::Tool;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["alpha", "beta"] {
+            write(
+                dir.path(),
+                &format!("{name}/SKILL.md"),
+                &format!("---\ndescription: Does {name}\n---\n\nBody of {name}.\n"),
+            );
+        }
+        let skills = load(dir.path());
+        let tool = crate::tool::skill::SkillTool::new(skills.clone());
+        let ctx = tool_context(dir.path());
+        for skill in &skills {
+            let output = tool
+                .execute(&ctx, serde_json::json!({"id": skill.name}))
+                .await
+                .expect("a catalogued skill must load");
+            assert!(
+                output.text.contains(&format!("Body of {}.", skill.name)),
+                "{} did not return its own body",
+                skill.name
+            );
+        }
+    }
+
+    fn test_environment<'a>(dir: &'a Path) -> crate::prompt::Environment<'a> {
+        crate::prompt::Environment {
+            cwd: dir,
+            workspace_root: dir,
             platform: "test",
             date: "2026-01-01".to_string(),
             username: None,
             git: None,
             instructions: &[],
             agents: &[],
-        };
-        let agent = crate::agent::Agent::fallback();
-        let prompt = crate::prompt::system(&agent, &guidance, &env, &skills);
+        }
+    }
 
-        assert!(prompt.contains("# Skills"), "the prompt has no skills section: {prompt}");
-        assert!(prompt.contains("audit"), "{prompt}");
-        assert!(prompt.contains("Read the diff before judging."), "{prompt}");
+    fn tool_context(dir: &Path) -> crate::tool::ToolContext {
+        crate::tool::ToolContext {
+            session_id: "ses_test".into(),
+            message_id: "msg_test".into(),
+            call_id: "call_1".into(),
+            agent: crate::agent::Agent::fallback(),
+            cwd: dir.to_path_buf(),
+            workspace_root: dir.to_path_buf(),
+            bus: crate::bus::Bus::new(4),
+            permissions: None,
+            subagent: None,
+            interaction: None,
+            interrupt: None,
+            shell: None,
+        }
     }
 
     /// With no skills, the section is absent rather than an empty heading.

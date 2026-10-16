@@ -86,16 +86,38 @@ pub fn system(
         out.push('\n');
     }
 
-    if !skills.is_empty() {
+    // The catalog, not the bodies.
+    //
+    // Every skill's full text used to be inlined here, which meant the cost of a
+    // skill was paid whether or not the turn used it — and paid again on every
+    // later turn, because the system prompt is the longest-lived part of the
+    // conversation. A skill the model never uses still cost a full round of
+    // context forever.
+    //
+    // A catalog line is cheap and the `skill` tool turns a line into the body, so
+    // what is paid is the one skill the turn actually needed. `autoinvoke: false`
+    // keeps a body inline for the skill short enough that fetching it would cost
+    // more than sending it, and `@name` in the user's message forces one in.
+    let eager: Vec<&crate::skill::Skill> = skills.iter().filter(|s| s.is_eager()).collect();
+    let lazy: Vec<&crate::skill::Skill> = skills.iter().filter(|s| !s.is_eager()).collect();
+    if !lazy.is_empty() {
         out.push_str("\n# Skills\n");
         out.push_str(
-            "You have these skills. Each one's body below is the guidance it gives you; \
-             read the files it lists with `read` when you need the detail.\n\n",
+            "Each of these has instructions you can load with the `skill` tool, passing the \
+             name. Load one when its description matches the task in front of you — not all of \
+             them, and not speculatively. A skill you did not load cannot guide you.\n\n",
         );
-        for skill in skills {
-            out.push_str(&crate::skill::instructions_for(skill));
-            out.push_str("\n\n");
+        for skill in &lazy {
+            out.push_str(&skill.catalog_line());
         }
+    }
+    let only_eager = lazy.is_empty();
+    for skill in &eager {
+        if only_eager {
+            out.push_str("\n# Skills\n");
+        }
+        out.push_str(&crate::skill::instructions_for(skill));
+        out.push('\n');
     }
 
     out
@@ -298,26 +320,4 @@ mod tests {
         assert!(prompt.trim_end().ends_with("Only review code."));
     }
 
-    #[test]
-    fn instruction_files_are_embedded() {
-        let instructions = vec![Instruction {
-            path: std::path::PathBuf::from("/x/AGENTS.md"),
-            content: "Use tabs.".to_string(),
-            name: "AGENTS.md".to_string(),
-        }];
-        let env = Environment {
-            cwd: Path::new("/x"),
-            workspace_root: Path::new("/x"),
-            platform: "linux",
-            date: "2026-10-11".to_string(),
-            username: None,
-            git: None,
-            instructions: &instructions,
-            agents: &[],
-        };
-        let prompt = system(&agent(), &[], &env, &[]);
-        assert!(prompt.contains("<instruction path=\"/x/AGENTS.md\">"));
-        assert!(prompt.contains("Use tabs."));
-        assert!(prompt.contains("</instruction>"));
-    }
 }

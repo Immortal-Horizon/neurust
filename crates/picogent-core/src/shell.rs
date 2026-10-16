@@ -102,6 +102,12 @@ pub struct Job {
     /// through the tool, because a path is not an answer.
     pub path: PathBuf,
     pub started_at: u64,
+    /// Monotonic start order. Not the wall clock — see [`Inner::started`].
+    ///
+    /// `pub` because `Job` is handed to the tool and the TUI, and a struct field
+    /// that is public is read by someone eventually. It is a sort key, not a
+    /// timestamp, and it is meaningless across processes.
+    pub sequence: u64,
     pub elapsed_ms: Option<u64>,
     pub outcome: Outcome,
     /// Bytes written so far, which is also the next read's starting cursor.
@@ -198,6 +204,16 @@ struct Inner {
     /// When spool files were last swept, so the walk happens on a cadence rather
     /// than on every job.
     swept: AtomicU64,
+    /// A monotonic counter stamped onto each job as it starts.
+    ///
+    /// The sweep keeps the newest `EXITED_LIMIT` finished jobs and drops the rest,
+    /// and it used to decide "newest" by `started_at` alone. That is a millisecond
+    /// clock, so two jobs started inside the same millisecond tie — and the tie
+    /// was broken by `HashMap::values()` iteration order, because the sort was
+    /// stable. Which background job survived the limit was therefore arbitrary,
+    /// and a session that starts a lot of jobs could lose the one it was about to
+    /// read. A counter cannot tie, so the invariant is exact rather than probable.
+    started: AtomicU64,
 }
 
 /// What to run.
@@ -221,6 +237,7 @@ impl Shell {
                 jobs: Mutex::new(HashMap::new()),
                 notify: std::sync::Mutex::new(None),
                 swept: AtomicU64::new(0),
+                started: AtomicU64::new(0),
             }),
         }
     }
@@ -288,6 +305,7 @@ impl Shell {
             workdir: start.workdir.clone(),
             path,
             started_at: crate::time::now_ms(),
+            sequence: self.inner.started.fetch_add(1, Ordering::Relaxed),
             elapsed_ms: None,
             outcome: Outcome::Running,
             bytes: 0,
@@ -521,7 +539,7 @@ impl Shell {
                 .filter(|entry| !entry.job.running())
                 .map(|entry| entry.job.clone())
                 .collect();
-            done.sort_by_key(|job| job.started_at);
+            done.sort_by_key(|job| job.sequence);
             let excess = done.len().saturating_sub(EXITED_LIMIT);
             done.into_iter().take(excess).collect()
         };
@@ -905,11 +923,36 @@ mod tests {
             "{} finished jobs are still held, limit is {EXITED_LIMIT}",
             kept.len()
         );
-        assert!(
-            kept.iter().any(|job| job.id == ids[ids.len() - 1]),
-            "the newest job was the one dropped: {:?}",
-            kept.iter().map(|job| job.id.clone()).collect::<Vec<_>>()
-        );
+        // Exactly the newest EXITED_LIMIT by start order — not merely "the newest
+        // one survived". The weaker form is what this asserted while the sweep
+        // ordered by `started_at`; see `every_job_gets_a_distinct_start_order` for
+        // why that ordering could not be relied on and why "the newest survived"
+        // could not have told the difference.
+        let mut kept_ids: Vec<&str> = kept.iter().map(|job| job.id.as_str()).collect();
+        kept_ids.sort_unstable();
+        let expected: Vec<&str> = ids[1..].iter().map(String::as_str).collect();
+        assert_eq!(kept_ids, expected, "the wrong finished jobs were dropped");
+    }
+
+    /// Every job gets a distinct start order, which is what makes the sweep's
+    /// ordering total.
+    ///
+    /// Asserted on the counter rather than through the sweep, because the tie is
+    /// not reproducible on demand: starting five real processes spreads them over
+    /// milliseconds, so the old `started_at` ordering passed this test every time
+    /// and only misbehaved when spawns happened to land inside one millisecond.
+    /// Asserting the property that makes the sort total is checkable; provoking
+    /// the collision is not.
+    #[tokio::test]
+    async fn every_job_gets_a_distinct_start_order() {
+        let (shell, _dir) = shell();
+        let mut sequences: Vec<u64> = Vec::new();
+        for _ in 0..5 {
+            sequences.push(start(&shell, &exit_with(0), None).await.sequence);
+        }
+        sequences.sort_unstable();
+        sequences.dedup();
+        assert_eq!(sequences.len(), 5, "two jobs shared a start order: {sequences:?}");
     }
 
     /// Staleness is measured against file mtimes, so a file is aged by backdating

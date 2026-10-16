@@ -82,7 +82,12 @@ impl Tool for ReadTool {
                 return Err(Error::tool("read", format!("{relative} is a binary file")));
             }
 
-            let text = String::from_utf8_lossy(&bytes).to_string();
+            // The marker is stripped before the model sees it. Terminals render
+            // U+FEFF as zero-width, so the model read `1: use strict` and the
+            // bytes said something else — and whether it reproduced the marker
+            // on the way back was a coin flip. `write`, `edit` and `patch` all
+            // put it back, so there is nothing to reproduce.
+            let text = crate::util::bom::split(&String::from_utf8_lossy(&bytes)).text;
             if text.trim().is_empty() {
                 return ok(format!("{relative} is empty"));
             }

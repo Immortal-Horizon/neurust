@@ -66,12 +66,17 @@ impl Tool for EditTool {
 
             let resolved = resolve_path(&ctx.cwd, &path);
             let relative = super::display_path(&ctx.workspace_root, &resolved);
-            let before = std::fs::read_to_string(&resolved).unwrap_or_default();
+            // Split, match against the text, and put the marker back on write.
+            // Without the split every line-anchored comparison against line 1
+            // failed — U+FEFF is not whitespace in Rust, so `trim` kept it and
+            // the marker was part of the line the model was trying to replace.
+            let original = crate::util::bom::read_or_empty(&resolved);
+            let before = &original.text;
             if before.is_empty() && !resolved.exists() {
                 return Err(Error::tool("edit", format!("{relative} does not exist")));
             }
 
-            let matches = find_matches(&before, &old);
+            let matches = find_matches(before, &old);
             if matches.is_empty() {
                 return Err(Error::tool(
                     "edit",
@@ -94,11 +99,18 @@ impl Tool for EditTool {
             let mut cursor = 0;
             for item in &matches {
                 after.push_str(&before[cursor..item.start]);
-                after.push_str(&substitute(&before, item, &new));
+                after.push_str(&substitute(before, item, &new));
                 cursor = item.end;
             }
             after.push_str(&before[cursor..]);
-            std::fs::write(&resolved, after.as_bytes())
+            // The file's own marker wins. A model that supplied one in `newString`
+            // is honoured only when the file had none, so it can create a marked
+            // file and cannot strip one by omitting it.
+            let marked = crate::util::bom::Bom::new(
+                &after,
+                original.bom || after.starts_with(crate::util::bom::MARK),
+            );
+            crate::util::bom::write(&resolved, &marked)
                 .map_err(|err| Error::tool("edit", format!("{relative}: {err}")))?;
 
             // The project's formatter, over the file as it now stands rather
@@ -110,8 +122,12 @@ impl Tool for EditTool {
             // text it read a turn or two ago, so its indentation is a guess, and
             // a project that has opinions will rewrite it. Without this the
             // model's next `read` disagrees with its own `edit`.
-            let formatted = super::formatter::for_path(&self.formatter, &resolved)
-                .and_then(|plan| super::formatter::run(&plan, &resolved, &ctx.workspace_root));
+            let formatted = super::formatter::format_file(
+                &self.formatter,
+                &resolved,
+                &ctx.workspace_root,
+                marked.bom,
+            );
 
             let line = before[..matches[0].start].matches('\n').count() + 1;
             let mut text = format!(
@@ -133,8 +149,15 @@ impl Tool for EditTool {
                     "absolutePath": resolved.to_string_lossy(),
                     "line": line,
                     "replacements": matches.len(),
+                    "bom": marked.bom,
                     "before": before,
-                    "after": formatted.as_ref().map_or(after.clone(), |f| f.content.clone()),
+                    // Split, so the pair the diff view renders is comparable.
+                    // `before` has no marker and an `after` that still has one
+                    // would show line 1 as changed by an edit that did not touch
+                    // it — and it did not, the formatter merely preserved it.
+                    "after": crate::util::bom::split(
+                        formatted.as_ref().map_or(after.as_str(), |f| f.content.as_str())
+                    ).text,
                     "formatted": formatted.as_ref().map(|f| f.name),
                 }),
             })

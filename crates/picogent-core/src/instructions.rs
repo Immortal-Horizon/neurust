@@ -34,7 +34,13 @@ pub fn discover_in(dirs: &[PathBuf]) -> Vec<Instruction> {
         for name in FILE_NAMES {
             let path = dir.join(name);
             let Ok(content) = std::fs::read_to_string(&path) else { continue };
-            let content = content.trim().to_string();
+            let content = content.trim();
+            // An `AGENTS.md` saved by an editor that writes a marker is the most
+            // likely BOM'd file in a repository, and it lands at the very front of
+            // the system prompt. `trim` does not remove U+FEFF — it is not
+            // whitespace in Rust — so without this the prompt began with an
+            // invisible character that no amount of model reasoning accounts for.
+            let content = crate::util::bom::split(content).text;
             if content.is_empty() {
                 continue;
             }
@@ -215,7 +221,7 @@ pub fn render(instructions: &[Instruction]) -> String {
 
 pub fn read(path: &Path) -> Option<Instruction> {
     let content = std::fs::read_to_string(path).ok()?;
-    let content = content.trim().to_string();
+    let content = crate::util::bom::split(content.trim()).text;
     if content.is_empty() {
         return None;
     }

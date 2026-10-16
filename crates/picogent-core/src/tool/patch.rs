@@ -81,6 +81,8 @@ struct Prepared {
     before: String,
     /// For a move: the file that has to go away afterwards.
     remove: Option<PathBuf>,
+    /// Whether this file ends up written with a UTF-8 marker.
+    bom: bool,
 }
 
 /// The paths a patch text names, whether or not it parses.
@@ -213,27 +215,43 @@ impl Tool for PatchTool {
                     _ => target.clone(),
                 };
 
-                let (content, before, remove) = match hunk {
+                let (content, before, remove, bom) = match hunk {
                     Hunk::Add { contents, .. } => {
-                        let content = if contents.is_empty() || contents.ends_with('\n') {
-                            contents.clone()
+                        let incoming = crate::util::bom::split(contents);
+                        let content = if incoming.text.is_empty() || incoming.text.ends_with('\n') {
+                            incoming.text.clone()
                         } else {
-                            format!("{contents}\n")
+                            format!("{}\n", incoming.text)
                         };
-                        (Some(content), String::new(), None)
+                        // A new file has no marker of its own, so one in the
+                        // patch is the only way to ask for it.
+                        (Some(content), String::new(), None, incoming.bom)
                     }
                     Hunk::Delete { .. } => {
-                        let before = read_required("delete", &target)?;
-                        (None, before, None)
+                        let original = read_required("delete", &target)?;
+                        (None, original.text, None, original.bom)
                     }
                     Hunk::Update { chunks, move_to, .. } => {
                         let original = match written.iter().find(|(path, _)| path == &target) {
-                            Some((_, content)) => content.clone(),
+                            Some((_, content)) => {
+                                crate::util::bom::Bom::new(content.clone(), false)
+                            }
                             None => read_required("update", &target)?,
                         };
-                        let content = patch::derive(hunk.path(), &original, chunks)
+                        // Derived against text with no marker in it. Its matcher
+                        // is line-anchored, so a marker on line 1 made every
+                        // chunk touching line 1 unmatchable — and the error said
+                        // "Failed to expected lines", naming neither the marker
+                        // nor line 1.
+                        let derived = patch::derive(hunk.path(), &original.text, chunks)
                             .map_err(|err| Error::tool("patch", err.message()))?;
-                        (Some(content), original, move_to.as_ref().map(|_| target.clone()))
+                        let bom = original.bom || derived.starts_with(crate::util::bom::MARK);
+                        (
+                            Some(derived),
+                            original.text,
+                            move_to.as_ref().map(|_| target.clone()),
+                            bom,
+                        )
                     }
                 };
 
@@ -252,6 +270,7 @@ impl Tool for PatchTool {
                     content,
                     before,
                     remove,
+                    bom,
                 });
             }
 
@@ -292,8 +311,9 @@ impl Tool for PatchTool {
                         if let Some(parent) = change.destination.parent() {
                             landed(std::fs::create_dir_all(parent).map_err(|err| err.to_string()))?;
                         }
+                        let marked = crate::util::bom::Bom::new(content.clone(), change.bom);
                         landed(
-                            std::fs::write(&change.destination, content.as_bytes())
+                            crate::util::bom::write(&change.destination, &marked)
                                 .map_err(|err| err.to_string()),
                         )?;
                         // A move writes the destination *and* removes the source.
@@ -323,20 +343,30 @@ impl Tool for PatchTool {
                     files.push(json!({
                         "path": change.path,
                         "kind": change.kind,
+                        "bom": change.bom,
                         "before": change.before,
                         "after": "",
                     }));
                     continue;
                 };
-                let formatted = super::formatter::for_path(&self.formatter, &change.destination)
-                    .and_then(|plan| {
-                        super::formatter::run(&plan, &change.destination, &ctx.workspace_root)
-                    });
+                let formatted = super::formatter::format_file(
+                    &self.formatter,
+                    &change.destination,
+                    &ctx.workspace_root,
+                    change.bom,
+                );
                 files.push(json!({
                     "path": change.path,
                     "kind": change.kind,
+                    "bom": change.bom,
                     "before": change.before,
-                    "after": formatted.as_ref().map_or(content.clone(), |f| f.content.clone()),
+                    // Split, for the same reason as the other two tools: the
+                    // pair is rendered as a diff, and a marker on one side only
+                    // would show line 1 as changed by an edit that did not
+                    // touch it.
+                    "after": crate::util::bom::split(
+                        formatted.as_ref().map_or(content.as_str(), |f| f.content.as_str())
+                    ).text,
                     "formatted": formatted.as_ref().map(|f| f.name),
                 }));
             }
@@ -360,8 +390,14 @@ impl Tool for PatchTool {
     }
 }
 
-fn read_required(action: &str, path: &Path) -> Result<String> {
-    std::fs::read_to_string(path).map_err(|err| {
+/// Reads a file a hunk needs to exist, with any marker split off.
+///
+/// Splitting here rather than at the call site is what keeps the marker out of
+/// every line-anchored comparison downstream, which is the whole failure: the
+/// marker is not whitespace, so a line carrying it never equalled the model's
+/// version of that line no matter how far the matcher was willing to relax.
+fn read_required(action: &str, path: &Path) -> Result<crate::util::bom::Bom> {
+    crate::util::bom::read(path).map_err(|err| {
         Error::tool(
             "patch",
             format!("patch verification failed: Failed to {action} {}: {err}", path.display()),

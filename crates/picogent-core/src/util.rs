@@ -1,9 +1,11 @@
+pub mod bom;
 pub mod diff;
 pub mod glob;
 pub mod patch;
 pub mod text;
 pub mod wildcard;
 
+pub use bom::Bom;
 pub use diff::{DiffLine, DiffOp, LineDiff, unified_diff};
 pub use glob::{GlobOptions, glob_files, glob_paths};
 pub use text::{

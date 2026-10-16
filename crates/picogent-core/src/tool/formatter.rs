@@ -260,6 +260,40 @@ pub struct Reformat {
     pub content: String,
 }
 
+/// Resolves the formatter for `path`, runs it, and makes the result agree with
+/// `bom` about the file's UTF-8 marker.
+///
+/// The one call every writing tool makes, because the halves have to be
+/// together. Resolving which formatter claims a file and running it are one
+/// operation; agreeing with the marker is a third thing that has to happen
+/// between the run and the model being told what happened, and a caller that
+/// forgets it is indistinguishable from one that decided not to.
+///
+/// `bom` is what the file *should* have, which is the decision `util::bom` made
+/// on the way in. Both directions are enforced, not just the one that adds: a
+/// formatter that strips a marker from a marked file, and a formatter that adds
+/// one to an unmarked file, are the same silent corruption — three bytes
+/// appearing or vanishing that no diff will show and no model asked for.
+///
+/// Every shipped built-in preserves a marker in both directions, so this only
+/// fires for a configured command that does not. A formatter that changed the
+/// marker on purpose is not a use case this project has evidence for; one that
+/// does so by accident is the common one.
+pub fn format_file(
+    config: &Config,
+    path: &Path,
+    workspace_root: &Path,
+    bom: bool,
+) -> Option<Reformat> {
+    let reformat = run(&for_path(config, path)?, path, workspace_root)?;
+    if reformat.content.starts_with(crate::util::bom::MARK) == bom {
+        return Some(reformat);
+    }
+    let corrected = crate::util::bom::join(&reformat.content, bom);
+    std::fs::write(path, corrected.as_bytes()).ok()?;
+    Some(Reformat { name: reformat.name, content: corrected })
+}
+
 /// Runs a formatter over `path`, returning what changed.
 ///
 /// Returns `None` when nothing was reformatted — the common case, and the one

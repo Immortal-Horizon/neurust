@@ -61,10 +61,10 @@ impl Tool for WriteTool {
             let content = super::required_param("write", &input, "content")?;
             let resolved = resolve_path(&ctx.cwd, &path);
             let existed = resolved.exists();
-            let before = if existed {
-                std::fs::read_to_string(&resolved).unwrap_or_default()
+            let original = if existed {
+                crate::util::bom::read_or_empty(&resolved)
             } else {
-                String::new()
+                crate::util::bom::Bom::default()
             };
 
             if let Some(parent) = resolved.parent() {
@@ -75,7 +75,17 @@ impl Tool for WriteTool {
                     )
                 })?;
             }
-            std::fs::write(&resolved, content.as_bytes()).map_err(|err| {
+            // A marker in the model's content is honoured; one the model omitted
+            // but the file already had is kept. Without this, rewriting a BOM'd
+            // file silently rewrote its first three bytes — the model read the
+            // file through `read`, which never showed it a marker, so it had no
+            // way to ask for that and no way to see it happen.
+            let incoming = crate::util::bom::split(&content);
+            let marked = crate::util::bom::Bom::new(
+                incoming.text.clone(),
+                crate::util::bom::keep(Some(&original), &incoming),
+            );
+            crate::util::bom::write(&resolved, &marked).map_err(|err| {
                 Error::tool(
                     "write",
                     format!("{}: {err}", super::display_path(&ctx.workspace_root, &resolved)),
@@ -92,14 +102,18 @@ impl Tool for WriteTool {
             // rewrote the file both succeed, and the model has to be told the
             // difference: an `after` it did not write is one it will not
             // recognise if it reads the file back.
-            let formatted = super::formatter::for_path(&self.formatter, &resolved)
-                .and_then(|plan| super::formatter::run(&plan, &resolved, &ctx.workspace_root));
+            let formatted = super::formatter::format_file(
+                &self.formatter,
+                &resolved,
+                &ctx.workspace_root,
+                marked.bom,
+            );
 
             let mut text = format!(
                 "{} {} ({} bytes)",
                 if existed { "Updated" } else { "Created" },
                 super::display_path(&ctx.workspace_root, &resolved),
-                content.len()
+                marked.text.len()
             );
             if let Some(formatted) = &formatted {
                 text.push_str(&format!(
@@ -115,10 +129,17 @@ impl Tool for WriteTool {
                     "path": super::display_path(&ctx.workspace_root, &resolved),
                     "absolutePath": resolved.to_string_lossy(),
                     "exists": existed,
-                    "added": content.lines().count(),
-                    "removed": before.lines().count(),
-                    "before": before,
-                    "after": formatted.as_ref().map_or(content.clone(), |f| f.content.clone()),
+                    "bom": marked.bom,
+                    "added": marked.text.lines().count(),
+                    "removed": original.text.lines().count(),
+                    // Both halves split, so the diff the view renders is
+                    // comparable. A marker on one side and not the other would
+                    // show line 1 as changed by a write that only ever replaced
+                    // the text.
+                    "before": original.text,
+                    "after": crate::util::bom::split(
+                        formatted.as_ref().map_or(marked.text.as_str(), |f| f.content.as_str())
+                    ).text,
                     "formatted": formatted.as_ref().map(|f| f.name),
                 }),
             })

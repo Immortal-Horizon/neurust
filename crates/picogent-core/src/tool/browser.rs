@@ -538,6 +538,15 @@ mod tests {
     /// through. This is the only test that proves the tool does the thing.
     #[tokio::test]
     async fn spawn_probe() {
+        // The same guard the sibling test below uses. Without it this test
+        // failed on every machine without a Chromium-family browser — and the
+        // failure said "no browser found", which reads like a broken tool
+        // rather than a missing capability. A test that cannot run on the
+        // machine it is on must skip, with the reason named.
+        if find_browser().is_err() {
+            eprintln!("skipping: no Chromium-family browser installed");
+            return;
+        }
         let srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = srv.local_addr().unwrap().port();
         tokio::spawn(async move {

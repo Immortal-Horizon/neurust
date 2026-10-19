@@ -899,8 +899,29 @@ mod tests {
         for _ in 0..=EXITED_LIMIT {
             ids.push(start(&shell, &exit_with(0), None).await.id);
         }
+        // Wait for every job to finish, tolerating one the sweep has already
+        // dropped. A job that is gone from the map was necessarily finished —
+        // that is the only thing the sweep drops — so "gone" is the answer
+        // this test needs, and asking for the `Job` back is asking for a
+        // race.
+        //
+        // `settle` requires the job to still be in the map, and the sweep is
+        // exactly what takes it out. So the helper and the behaviour under
+        // test fought each other, and the test failed on the fight rather
+        // than on the trimming. The per-job outcomes are not needed here:
+        // what is asserted is which jobs survive.
         for id in &ids {
-            settle(&shell, id).await;
+            for _ in 0..400 {
+                match shell.get(id).await {
+                    Some(job) => {
+                        if !job.running() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    None => break,
+                }
+            }
         }
         // The sweep runs on the waiter that finishes each job, so "the row says
         // finished" and "the trimming has run" are two different moments, in that

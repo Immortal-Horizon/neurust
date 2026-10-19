@@ -96,7 +96,7 @@ fn index_row_links(text: &str) -> Vec<String> {
             let trimmed = line.trim();
             trimmed.starts_with("- ") || trimmed.starts_with("* ")
         })
-        .flat_map(|line| links(line))
+        .flat_map(links)
         .map(|(_, target)| target.split('#').next().unwrap_or("").to_string())
         .collect()
 }
@@ -112,11 +112,7 @@ fn every_document_is_linked_from_the_readme() {
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", root.display()))
         .filter_map(|entry| {
             let name = entry.ok()?.file_name().to_string_lossy().to_string();
-            if name.ends_with(".md") && name != "README.md" {
-                Some(name)
-            } else {
-                None
-            }
+            if name.ends_with(".md") && name != "README.md" { Some(name) } else { None }
         })
         .collect();
     documents.sort();
@@ -138,9 +134,10 @@ fn every_document_is_linked_from_the_readme() {
         })
         .collect();
 
-    let missing: Vec<&String> = documents
+    let missing: Vec<&str> = documents
         .iter()
-        .filter(|name| !rows.iter().any(|row| row.contains(name.as_str())))
+        .map(String::as_str)
+        .filter(|name| !rows.iter().any(|row| row.contains(name)))
         .collect();
     assert!(
         missing.is_empty(),
@@ -197,20 +194,13 @@ fn no_document_is_indexed_twice() {
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", root.display()))
         .filter_map(|entry| {
             let name = entry.ok()?.file_name().to_string_lossy().to_string();
-            if name.ends_with(".md") && name != "README.md" {
-                Some(name)
-            } else {
-                None
-            }
+            if name.ends_with(".md") && name != "README.md" { Some(name) } else { None }
         })
         .collect();
     documents.sort();
 
     for document in &documents {
-        let count = row_links
-            .iter()
-            .filter(|target| target.ends_with(document.as_str()))
-            .count();
+        let count = row_links.iter().filter(|target| target.ends_with(document.as_str())).count();
         assert!(
             count <= 1,
             "{document} is linked on {count} index rows — one document, one row, or a row \

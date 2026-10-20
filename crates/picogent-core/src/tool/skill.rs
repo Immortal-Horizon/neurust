@@ -39,11 +39,13 @@ pub struct SkillTool {
 }
 
 impl SkillTool {
+    #[must_use]
     pub fn new(skills: Vec<Skill>) -> Self {
         SkillTool { skills }
     }
 
     /// The skills this tool can load, for a listing or a picker.
+    #[must_use]
     pub fn skills(&self) -> &[Skill] {
         &self.skills
     }

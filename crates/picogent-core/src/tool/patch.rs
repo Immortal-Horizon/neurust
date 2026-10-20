@@ -25,7 +25,7 @@
 //!
 //! ## Parsing happens before permissions
 //!
-//! [`util::patch::parse`] is pure, which is what lets `permission_resources` and
+//! [`crate::util::patch::parse`] is pure, which is what lets `permission_resources` and
 //! `boundary_paths` name every file the patch touches before it is allowed to
 //! touch any of them. A tool whose payload had to be parsed to know what it
 //! would do, and could not be parsed without already having done it, would be a
@@ -56,6 +56,7 @@ use crate::error::{Error, Result};
 use crate::util::patch::{self, Hunk};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 pub struct PatchTool {
@@ -63,6 +64,7 @@ pub struct PatchTool {
 }
 
 impl PatchTool {
+    #[must_use]
     pub fn new(formatter: super::formatter::Config) -> Self {
         PatchTool { formatter }
     }
@@ -419,15 +421,17 @@ fn render(applied: &[(&'static str, String, String)], files: &[Value]) -> String
             "delete" => 'D',
             _ => 'M',
         };
-        out.push_str(&format!("\n{letter} {path}"));
+        write!(out, "\n{letter} {path}").ok();
     }
     let reformatted: Vec<&str> =
         files.iter().filter_map(|file| file.get("formatted").and_then(Value::as_str)).collect();
     if !reformatted.is_empty() {
-        out.push_str(&format!(
+        write!(
+            out,
             "\nReformatted by {} — the files on disk differ from the patch above.",
             reformatted.join(", ")
-        ));
+        )
+        .ok();
     }
     out
 }

@@ -89,20 +89,24 @@ impl Catalog {
         })
     }
 
+    #[must_use]
     pub fn provider(&self, id: &str) -> Option<&ProviderEntry> {
         self.providers.iter().find(|provider| provider.id == id)
     }
 
+    #[must_use]
     pub fn model(&self, provider_id: &str, model_id: &str) -> Option<&ModelEntry> {
         let provider = self.provider(provider_id)?;
         provider.models.iter().find(|model| model.id == model_id)
     }
 
+    #[must_use]
     pub fn context_limit(&self, provider_id: &str, model_id: &str) -> Option<u64> {
         self.model(provider_id, model_id).and_then(|model| model.limit).and_then(|limit| limit.ctx)
     }
 
     /// Every model across every provider, as `(provider, model)` pairs.
+    #[must_use]
     pub fn all_models(&self) -> Vec<(&ProviderEntry, &ModelEntry)> {
         self.providers
             .iter()
@@ -112,6 +116,7 @@ impl Catalog {
 
     /// Loads the cached catalog when it is fresh, otherwise returns the bundled
     /// snapshot.
+    #[must_use]
     pub fn load_cached(cache_dir: &Path, max_age_secs: u64) -> Catalog {
         let path = cache_path(cache_dir);
         if let Ok(text) = std::fs::read_to_string(&path)
@@ -132,6 +137,12 @@ impl Catalog {
     }
 
     /// Fetches a models.dev catalog and normalizes it into the embedded shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Http`] if the catalog could not be
+    /// fetched, and [`crate::error::Error::Json`] if the response was not the document
+    /// the catalog is defined by.
     pub async fn fetch(url: &str) -> Result<Catalog> {
         let response = reqwest::Client::new()
             .get(url)
@@ -154,12 +165,18 @@ struct CachedCatalog {
     catalog: Catalog,
 }
 
+#[must_use]
 pub fn cache_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("catalog.json")
 }
 
 /// Converts a models.dev document (provider id → { name, env, npm, api, models })
 /// into the compact catalog shape.
+///
+/// # Errors
+///
+/// Returns [`crate::error::Error::Json`] if a provider or model
+/// entry does not have the shape the catalog expects.
 pub fn normalize(body: &str) -> Result<Catalog> {
     let raw: HashMap<String, RawProvider> = serde_json::from_str(body)
         .map_err(|err| crate::Error::provider("catalog", err.to_string()))?;
@@ -281,6 +298,7 @@ pub struct ModelRef {
 }
 
 impl ModelRef {
+    #[must_use]
     pub fn parse(text: &str) -> Option<ModelRef> {
         let (text, variant) = match text.split_once('#') {
             Some((text, variant)) => (text, Some(variant.to_string())),
@@ -293,6 +311,7 @@ impl ModelRef {
         Some(ModelRef { provider: provider.to_string(), model: model.to_string(), variant })
     }
 
+    #[must_use]
     pub fn to_string_ref(&self) -> String {
         match &self.variant {
             Some(variant) => format!("{}/{}#{}", self.provider, self.model, variant),
@@ -300,6 +319,7 @@ impl ModelRef {
         }
     }
 
+    #[must_use]
     pub fn label(&self) -> String {
         self.model.clone()
     }

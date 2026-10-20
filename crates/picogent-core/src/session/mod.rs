@@ -307,11 +307,16 @@ impl SessionManager {
     /// A method rather than a field so the registry is built where the tool
     /// registry is built — the two have to agree, and two constructors reading
     /// the same config is two places to forget.
+    #[must_use]
     pub fn search(&self) -> Arc<crate::search::Registry> {
         Arc::new(crate::search::from_config(&self.config.websearch))
     }
 
     /// Creates a session row and starts its actor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub async fn create(&self, options: CreateOptions) -> Result<Session> {
         let agents = self.agents();
         let project_id = self.store.ensure_project(&self.cwd.to_string_lossy())?;
@@ -351,10 +356,18 @@ impl SessionManager {
         Ok(session)
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::SessionNotFound`] if the session is not in the store, and [`crate::error::Error::Storage`] if the store could not be read.
     pub async fn get(&self, id: &str) -> Result<Session> {
         self.store.session(id)?.ok_or_else(|| Error::SessionNotFound { session: id.to_string() })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Storage`] if the store could not be read.
     pub async fn list(&self, limit: usize) -> Result<Vec<Session>> {
         let project = self.store.ensure_project(&self.cwd.to_string_lossy())?;
         Ok(self.store.sessions(&project, limit)?)
@@ -369,12 +382,24 @@ impl SessionManager {
     /// Persistence happens by projection, so the bus must be durable. Without a
     /// store a turn would run, stream, and leave nothing behind — which is the
     /// silent data loss this refuses to allow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] if the session bus has no
+    /// store, so the prompt could not be persisted, and [`crate::error::Error::Storage`]
+    /// if the store rejected the write.
     pub async fn prompt(&self, session_id: &str, input: PromptInput) -> Result<()> {
         let delivery = input.delivery;
         self.submit(session_id, &input, delivery).await
     }
 
     /// Admits a prompt that waits for the current turn to end.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] if the session bus has no
+    /// store, so the prompt could not be persisted, and [`crate::error::Error::Storage`]
+    /// if the store rejected the write.
     pub async fn queue(&self, session_id: &str, input: PromptInput) -> Result<()> {
         self.submit(session_id, &input, Delivery::Queue).await
     }
@@ -430,6 +455,10 @@ impl SessionManager {
 
     /// Admits a compaction request. Like a prompt, it waits in the durable inbox
     /// when a turn is running rather than in a field the actor has to remember.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub fn admit_compaction(&self, session_id: &str) -> Result<Option<String>> {
         let id = crate::id::inbox();
         let inserted = self.store.admit_inbox(
@@ -455,6 +484,10 @@ impl SessionManager {
     ///
     /// Returns `false` when the item was already delivered: a prompt the model
     /// has seen cannot be un-sent, and reporting otherwise would be a lie.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub fn cancel_inbox_item(&self, session_id: &str, inbox_id: &str) -> Result<bool> {
         let cancelled =
             self.store.cancel_inbox(inbox_id, session_id, picogent_store::store::now_ms())?;
@@ -487,6 +520,10 @@ impl SessionManager {
     }
 
     /// Prompts still waiting to be delivered, in the order they will be.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Storage`] if the store could not be read.
     pub fn inbox(&self, session_id: &str) -> Result<Vec<InboxItem>> {
         Ok(self.store.inbox_items(session_id)?)
     }
@@ -495,11 +532,19 @@ impl SessionManager {
     ///
     /// Public because admitting without starting is legitimate — batch
     /// submission, recovery, tests that need to line the session up first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] describing what was refused.
     pub async fn resume(&self, session_id: &str) -> Result<()> {
         let handle = self.actor(session_id).await?;
         handle.tx.send(Command::Run).map_err(|_| Error::msg("session is no longer running"))
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] describing what was refused.
     pub async fn interrupt(&self, session_id: &str) -> Result<()> {
         // Stop the session's background commands first. Raising the turn's flag
         // does not reach a process the turn started ten minutes ago and has
@@ -517,6 +562,10 @@ impl SessionManager {
         Ok(())
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub async fn compact(&self, session_id: &str) -> Result<()> {
         if !self.bus.is_durable() {
             return Err(Error::msg(
@@ -527,6 +576,10 @@ impl SessionManager {
         self.resume(session_id).await
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] describing what was refused.
     pub async fn switch_agent(&self, session_id: &str, agent_id: &str) -> Result<()> {
         let handle = self.actor(session_id).await?;
         handle
@@ -536,6 +589,10 @@ impl SessionManager {
         Ok(())
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] describing what was refused.
     pub async fn switch_model(&self, session_id: &str, model: &str) -> Result<()> {
         let handle = self.actor(session_id).await?;
         handle
@@ -553,11 +610,19 @@ impl SessionManager {
     ///
     /// Synchronous on purpose: this is a store read, and making it `async` forces
     /// every caller into a runtime context it may not have.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Storage`] if the store could not be read.
     pub fn replay(&self, session_id: &str, after: i64) -> Result<EventPage> {
         self.store.events_after(session_id, after, 1000).map_err(Error::from)
     }
 
     /// The highest sequence written for a session; `0` when it has no history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Storage`] if the store could not be read.
     pub fn replay_cursor(&self, session_id: &str) -> Result<i64> {
         self.store.event_cursor(session_id).map_err(Error::from)
     }
@@ -568,6 +633,10 @@ impl SessionManager {
     /// through the same projector a live subscriber would have seen, so the result
     /// is byte-for-byte what the read model was before — which is the property
     /// that makes the log authoritative.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
         self.store.rebuild_projection(session_id).map_err(Error::from)
     }
@@ -612,6 +681,7 @@ impl SessionManager {
     /// Deliberately not "a claim exists or an actor is attached": an actor waits
     /// for commands indefinitely, so treating its presence as activity made every
     /// open session look permanently busy.
+    #[must_use]
     pub fn is_running(&self, session_id: &str) -> bool {
         self.idle_signal(session_id).is_some_and(|signal| signal.is_running())
     }
@@ -624,6 +694,11 @@ impl SessionManager {
     ///
     /// Signalled by the turn itself rather than polled. The timeout is a backstop
     /// for a genuinely stuck turn, not the mechanism.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] if the session did not
+    /// go idle before the backstop timeout.
     pub async fn await_idle(&self, session_id: &str) -> Result<()> {
         let Some(signal) = self.idle_signal(session_id) else {
             return Ok(());
@@ -646,6 +721,10 @@ impl SessionManager {
     /// A session that dies mid-turn repeatedly is given up on after
     /// [`MAX_RECOVERIES`], because reopening it forever would just produce a
     /// fresh doomed execution on every startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub async fn recover(&self) -> Result<Vec<Recovery>> {
         let mut out = Vec::new();
         for claim in self.store.execution_claims()? {
@@ -701,6 +780,7 @@ impl SessionManager {
         Ok(out)
     }
 
+    #[must_use]
     pub fn agents(&self) -> Vec<Agent> {
         crate::agent::load(&self.config)
     }
@@ -800,6 +880,7 @@ pub struct Recovery {
 /// `cwd` first, then up from the workspace root, so a marker in the working
 /// directory wins and a shared one still applies. Duplicates by name keep the
 /// first, which is the closest.
+#[must_use]
 pub fn discover_skills(
     cwd: &std::path::Path,
     workspace_root: &std::path::Path,
@@ -842,6 +923,7 @@ fn skill_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// `cwd` first, then up from the workspace root, matching [`discover_skills`]:
 /// a project command shadows a global one on purpose rather than by accident of
 /// ordering.
+#[must_use]
 pub fn discover_commands(
     cwd: &std::path::Path,
     workspace_root: &std::path::Path,
@@ -930,6 +1012,7 @@ impl std::ops::Deref for SessionRuntime {
 
 impl SessionRuntime {
     /// The shared half, for handing to something that needs to run a turn.
+    #[must_use]
     pub fn services(&self) -> Arc<SessionServices> {
         Arc::clone(&self.services)
     }
@@ -937,10 +1020,12 @@ impl SessionRuntime {
     /// Skills that apply, filtered by nothing: an agent's tool map is applied at
     /// prompt time, so a skill gated on a tool the agent disabled still loads
     /// and is just not advertised.
+    #[must_use]
     pub fn skills(&self) -> Vec<crate::skill::Skill> {
         self.skills.clone()
     }
 
+    #[must_use]
     pub fn actor(&self, session: Session) -> SessionActor<'_> {
         self.actor_with_ancestors(session, Vec::new())
     }
@@ -950,6 +1035,7 @@ impl SessionRuntime {
     ///
     /// Without that, interrupting a parent turn would leave a subagent running
     /// to completion — and the user, who pressed stop, would be told it stopped.
+    #[must_use]
     pub fn actor_with_ancestors(
         &self,
         session: Session,
@@ -1042,12 +1128,14 @@ pub struct SessionActor<'a> {
 
 impl SessionActor<'_> {
     /// True when this session, or anything it is nested inside, was interrupted.
+    #[must_use]
     pub fn stop_requested(&self) -> bool {
         self.interrupted.load(Ordering::SeqCst)
             || self.ancestors.iter().any(|flag| flag.load(Ordering::SeqCst))
     }
 
     /// True when something is waiting in the durable inbox.
+    #[must_use]
     pub fn has_pending_work(&self) -> bool {
         self.runtime
             .store

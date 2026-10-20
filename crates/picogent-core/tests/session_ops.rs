@@ -14,17 +14,16 @@ use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
 use picogent_core::tool::ToolRegistry;
 use picogent_store::Session;
 use serde_json::{Value, json};
+use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-// ---------------------------------------------------------------------------
 // A mock Anthropic-compatible server, so turns really happen.
-// ---------------------------------------------------------------------------
 
 fn sse(events: &[(&str, Value)]) -> String {
     let mut out = String::new();
     for (name, data) in events {
-        out.push_str(&format!("event: {name}\ndata: {data}\n\n"));
+        write!(out, "event: {name}\ndata: {data}\n\n").ok();
     }
     out
 }
@@ -244,9 +243,7 @@ async fn converse(
     (session, ids)
 }
 
-// ---------------------------------------------------------------------------
 // Fork
-// ---------------------------------------------------------------------------
 
 /// The headline claim: a fork is a real, independent session. Copying rows would
 /// make it look true until something rebuilt the projection, at which point the
@@ -364,9 +361,7 @@ async fn forking_a_point_that_does_not_exist_is_an_error() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Rename
-// ---------------------------------------------------------------------------
 
 /// A rename must survive the turn that was already running when it happened.
 /// Without the re-read the actor writes its stale copy back and the name the
@@ -453,9 +448,7 @@ async fn a_session_is_titled_from_its_first_prompt() {
     let _ = store;
 }
 
-// ---------------------------------------------------------------------------
 // Revert
-// ---------------------------------------------------------------------------
 
 /// A revert reports what it removed, so a caller can tell "reverted" from
 /// "quietly did nothing".
@@ -543,9 +536,7 @@ async fn a_revert_reports_prompts_that_are_still_waiting() {
     assert_eq!(report.pending_prompts, 1, "a pending prompt was not reported");
 }
 
-// ---------------------------------------------------------------------------
 // Usage
-// ---------------------------------------------------------------------------
 
 /// Usage and cost, reported from messages rather than from the session totals —
 /// because a session total has no day and only remembers the last model.
@@ -607,9 +598,7 @@ async fn a_report_window_of_zero_means_everything() {
     assert!(!all.is_empty());
     assert!(!recent.is_empty());
 }
-// ---------------------------------------------------------------------------
 // Undo
-// ---------------------------------------------------------------------------
 
 /// The end-to-end claim: a revert takes nothing away that a later undo cannot
 /// give back, and the bill goes with it.
@@ -719,9 +708,7 @@ async fn a_revert_and_undo_leave_no_trace() {
     store.rebuild_projection(&session.id).unwrap();
     assert_eq!(transcript(&store, &session.id), original, "replay changed the restored transcript");
 }
-// ---------------------------------------------------------------------------
 // The guard: when is a revert worth asking about?
-// ---------------------------------------------------------------------------
 
 /// The first revert of a session needs no confirmation, and neither does a
 /// later one while the previous is still undoable.

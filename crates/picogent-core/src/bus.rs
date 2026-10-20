@@ -112,6 +112,7 @@ pub mod kind {
     ];
 
     /// True when this event is a fact that must survive a crash.
+    #[must_use]
     pub fn is_durable(event_kind: &str) -> bool {
         !EPHEMERAL.contains(&event_kind)
     }
@@ -145,12 +146,14 @@ pub struct Bus {
 
 impl Bus {
     /// A bus with no persistence. Durable events are broadcast but not logged.
+    #[must_use]
     pub fn new(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity);
         Bus { tx, started: Instant::now(), store: None }
     }
 
     /// A bus that appends durable events to `store`.
+    #[must_use]
     pub fn with_store(capacity: usize, store: Arc<Store>) -> Self {
         let (tx, _) = broadcast::channel(capacity);
         Bus { tx, started: Instant::now(), store: Some(store) }
@@ -236,16 +239,19 @@ impl Bus {
         self.emit(event);
     }
 
+    #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.tx.subscribe()
     }
 
     /// Milliseconds since process start, for latency instrumentation.
+    #[must_use]
     pub fn uptime_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
 
     /// True when durable events are actually being recorded.
+    #[must_use]
     pub fn is_durable(&self) -> bool {
         self.store.is_some()
     }

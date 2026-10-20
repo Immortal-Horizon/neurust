@@ -15,6 +15,12 @@ pub fn row_to_saved(row: &Row<'_>) -> rusqlite::Result<SavedPermission> {
 }
 
 impl Store {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn save_permission(
         &self,
         project_id: &str,
@@ -42,6 +48,12 @@ impl Store {
         })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn saved_permissions(&self, project_id: &str) -> Result<Vec<SavedPermission>> {
         let project_id = project_id.to_string();
         self.exec(move |connection| {
@@ -51,6 +63,12 @@ impl Store {
             rows.collect::<rusqlite::Result<Vec<_>>>()})
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn delete_saved_permission(&self, id: &str) -> Result<()> {
         let id = id.to_string();
         self.exec(move |connection| {
@@ -59,6 +77,12 @@ impl Store {
         })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn kv_get(&self, key: &str) -> Result<Option<serde_json::Value>> {
         let key = key.to_string();
         self.exec(move |connection| {
@@ -80,6 +104,12 @@ impl Store {
         })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn kv_set(&self, key: &str, value: &serde_json::Value) -> Result<()> {
         let key = key.to_string();
         let value = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
@@ -93,6 +123,12 @@ impl Store {
         })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn kv_remove(&self, key: &str) -> Result<()> {
         let key = key.to_string();
         self.exec(move |connection| {

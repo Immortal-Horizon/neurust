@@ -70,6 +70,7 @@ pub struct Command {
 
 impl Command {
     /// A one-line summary for a listing.
+    #[must_use]
     pub fn summary(&self) -> String {
         if self.description.is_empty() {
             format!("/{}", self.name)
@@ -83,6 +84,7 @@ impl Command {
 ///
 /// Mirrors `skill_directories`, deliberately: a user who found one convention
 /// should not have to learn a second.
+#[must_use]
 pub fn directories(root: &Path) -> Vec<PathBuf> {
     ["commands", "command"]
         .iter()
@@ -96,6 +98,7 @@ pub fn directories(root: &Path) -> Vec<PathBuf> {
 /// Duplicates keep the first, which is the closest — the same rule skills use,
 /// so a project command can shadow a global one on purpose rather than by
 /// accident of ordering.
+#[must_use]
 pub fn load(root: &Path) -> Vec<Command> {
     let mut seen = std::collections::HashSet::new();
     let mut commands = Vec::new();
@@ -150,6 +153,7 @@ fn relative_name(base: &Path, path: &Path) -> Option<String> {
 }
 
 /// Loads one command file.
+#[must_use]
 pub fn load_one(name: &str, path: &Path) -> Option<Command> {
     let text = std::fs::read_to_string(path).ok()?;
     let parsed = markdown::parse(&text);

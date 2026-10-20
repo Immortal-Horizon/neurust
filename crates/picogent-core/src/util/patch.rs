@@ -65,6 +65,7 @@ pub enum Hunk {
 }
 
 impl Hunk {
+    #[must_use]
     pub fn path(&self) -> &str {
         match self {
             Hunk::Add { path, .. } | Hunk::Delete { path } | Hunk::Update { path, .. } => path,
@@ -73,6 +74,7 @@ impl Hunk {
 
     /// The path this hunk ends up at, which is the destination for a move and
     /// the source otherwise.
+    #[must_use]
     pub fn destination(&self) -> &str {
         match self {
             Hunk::Update { move_to, path, .. } => move_to.as_deref().unwrap_or(path),
@@ -150,6 +152,11 @@ impl std::error::Error for PatchError {}
 /// Pure: no filesystem, no clock, no state. That is what makes it safe to call
 /// from the permission layer, which has to know a patch's paths *before* the
 /// patch is allowed to do anything.
+///
+/// # Errors
+///
+/// Returns [`crate::util::patch::PatchError`] naming the line that
+/// stopped the parse.
 pub fn parse(patch_text: &str) -> Result<Vec<Hunk>, PatchError> {
     let stripped = strip_heredoc(patch_text.trim());
     let lines: Vec<&str> = stripped
@@ -166,11 +173,7 @@ pub fn parse(patch_text: &str) -> Result<Vec<Hunk>, PatchError> {
         return Err(PatchError::Boundary { boundary: "first" });
     }
     // An envelope with nothing between the boundaries is a *parse* success with
-    // no hunks, not a malformed envelope. The reference folds these into one
-    // check and so tells a model that sent a well-formed empty patch that its
-    // last line is wrong — when it is exactly where it was told to put it. The
-    // caller decides what an empty patch means; this layer's only business is
-    // whether the text is the format.
+    // no hunks, not a malformed one. The caller decides what an empty patch means.
     if end == 1 {
         return Err(PatchError::Boundary { boundary: "last" });
     }
@@ -500,6 +503,11 @@ fn parse_update(
 ///
 /// Returns the whole new file rather than a set of edits, because the caller
 /// writes once and there is no intermediate state a failure could leave behind.
+///
+/// # Errors
+///
+/// Returns [`crate::util::patch::PatchError`] if the chunk does not
+/// apply to the file as it stands.
 pub fn derive(path: &str, original: &str, chunks: &[Chunk]) -> Result<String, PatchError> {
     let mut lines: Vec<String> = original.split('\n').map(str::to_string).collect();
     // `"a\nb\n"` splits to `["a", "b", ""]`. That trailing empty is the final
@@ -555,11 +563,9 @@ fn replacements(
         let mut new_lines = chunk.new_lines.as_slice();
 
         let mut at = seek(lines, old_lines, cursor, chunk.end_of_file);
-        // A chunk written against a file ending in a newline carries that newline
-        // as a final context line, and by this point the trailing newline has
-        // already been split off — so without this retry, every patch to the
-        // last line of a file fails, and it fails in a way the model cannot
-        // correct because it cannot see what we did to its input.
+        // A chunk written against a newline-terminated file carries that newline
+        // as a final context line, already split off: without this retry, every
+        // patch to the last line of a file fails, and the model cannot see why.
         if at.is_none() && old_lines.last().is_some_and(String::is_empty) {
             old_lines = &old_lines[..old_lines.len() - 1];
             if new_lines.last().is_some_and(String::is_empty) {
@@ -761,7 +767,7 @@ mod tests {
         parse(patch_text).expect_err("expected a parse error").message()
     }
 
-    // ---- envelope ----
+    // envelope
 
     #[test]
     fn a_well_formed_envelope_parses() {
@@ -811,7 +817,7 @@ mod tests {
         assert!(message.contains("'*** Rewrite File: b.txt'"), "{message}");
     }
 
-    // ---- heredocs ----
+    // heredocs
 
     /// Models reach for `cat <<'EOF'` when a patch is long, then forget they are
     /// not in a shell. The reference strips it; so do we, or a correct patch is
@@ -830,7 +836,7 @@ mod tests {
         assert_eq!(parse(text), Err(PatchError::Boundary { boundary: "first" }));
     }
 
-    // ---- add / delete ----
+    // add / delete
 
     #[test]
     fn an_add_collects_every_plus_line() {
@@ -854,7 +860,7 @@ mod tests {
         );
     }
 
-    // ---- update: the matching tiers ----
+    // update: the matching tiers
 
     #[test]
     fn a_byte_exact_chunk_applies() {
@@ -989,7 +995,7 @@ mod tests {
         assert!(err.message().contains("missing"), "{}", err.message());
     }
 
-    // ---- update: multiple chunks ----
+    // update: multiple chunks
 
     /// Two chunks both matching the same text must not both take it; the second
     /// starts looking where the first finished.
@@ -1069,7 +1075,7 @@ mod tests {
         assert!(derive("a.txt", "head\ntail\n", chunks).is_ok());
     }
 
-    // ---- update: malformed bodies ----
+    // update: malformed bodies
 
     /// Line 4, not 3: the reported line is the offending one, not the first of
     /// the pair. A model correcting line 3 would delete the header it meant to
@@ -1136,7 +1142,7 @@ mod tests {
         assert!(message.contains("must not be empty"), "{message}");
     }
 
-    // ---- paths ----
+    // paths
 
     /// The permission layer needs a patch's paths before the patch is allowed to
     /// do anything, so path extraction cannot depend on the parser succeeding.

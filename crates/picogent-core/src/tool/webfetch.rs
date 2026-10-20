@@ -16,11 +16,13 @@ pub mod html;
 /// Kept for callers that already have a DOM and no address. Prefer
 /// [`render_for_model_at`] when the URL is known — unfollowable relative links
 /// are the defect this tool had for its whole life.
+#[must_use]
 pub fn render_for_model(body: &str) -> (String, Option<String>) {
     render_for_model_at(body, None)
 }
 
 /// Renders a document to markdown, resolving relative links against `base`.
+#[must_use]
 pub fn render_for_model_at(body: &str, base: Option<&str>) -> (String, Option<String>) {
     (html::to_markdown(body, base), html::title_of(body))
 }
@@ -29,6 +31,7 @@ pub fn render_for_model_at(body: &str, base: Option<&str>) -> (String, Option<St
 ///
 /// `markdown` and `text` used to be the same code, which meant the schema
 /// advertised an option that did not exist.
+#[must_use]
 pub fn render_document(body: &str, format: &str, base: Option<&str>) -> (String, Option<String>) {
     let title = html::title_of(body);
     match format {
@@ -96,6 +99,7 @@ pub enum Verdict {
 }
 
 /// Decides whether a response is readable.
+#[must_use]
 pub fn classify(status: u16, content_type: &str, cloudflare_challenge: bool) -> Verdict {
     if cloudflare_challenge {
         // Named rather than reported as "HTTP 403". A bot check and a missing
@@ -128,6 +132,7 @@ pub struct WebFetchTool {
 
 impl WebFetchTool {
     /// The default wait when the model passes no `timeout`.
+    #[must_use]
     pub fn new(timeout_ms: u64) -> Self {
         WebFetchTool { timeout_ms }
     }

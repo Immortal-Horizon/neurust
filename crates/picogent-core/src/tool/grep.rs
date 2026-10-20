@@ -7,6 +7,7 @@ use futures_util::future::BoxFuture;
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde_json::{Value, json};
+use std::fmt::Write;
 
 pub struct GrepTool;
 
@@ -148,7 +149,7 @@ impl Tool for GrepTool {
                             "column": found.start() + 1,
                             "text": line.trim(),
                         }));
-                        out.push_str(&format!("{}:{}:{}\n", display, index + 1, line.trim()));
+                        writeln!(out, "{}:{}:{}", display, index + 1, line.trim()).ok();
                         if matches.len() >= limit {
                             truncated = true;
                             break 'outer;
@@ -162,7 +163,7 @@ impl Tool for GrepTool {
                 out.push_str("No matches\n");
             }
             if truncated {
-                out.push_str(&format!("... [stopped at {limit} matches]\n"));
+                writeln!(out, "... [stopped at {limit} matches]").ok();
             }
 
             Ok(ToolOutput {

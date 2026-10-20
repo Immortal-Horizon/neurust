@@ -66,6 +66,7 @@ const SWEEP_INTERVAL_MS: i64 = 60_000;
 static LAST_SWEEP: AtomicI64 = AtomicI64::new(0);
 
 /// The one directory the model may read without asking.
+#[must_use]
 pub fn root() -> PathBuf {
     crate::paths::data_dir().join("tool-output")
 }
@@ -76,6 +77,7 @@ pub fn root() -> PathBuf {
 /// rather than trusted: a `../../` in a tool call id would otherwise write
 /// outside the directory the exemption is scoped to, which is precisely the thing
 /// the exemption must not allow.
+#[must_use]
 pub fn path_for(session_id: &str, call_id: &str) -> PathBuf {
     path_for_in(&root(), session_id, call_id)
 }
@@ -108,6 +110,7 @@ fn contains_in(root: &Path, path: &Path) -> bool {
 /// The caller puts the path in the text and the metadata: a model told only in
 /// metadata cannot use it, and one told only in prose cannot show it in a
 /// transcript.
+#[must_use]
 pub fn bounded(text: &str, limit: usize, session_id: &str, call_id: &str) -> Spilled {
     bounded_in(&root(), text, limit, session_id, call_id)
 }
@@ -147,6 +150,7 @@ impl Spilled {
     /// Written as a tool call the model can copy, rather than as a bare path it
     /// has to guess at: the model has no way to know this directory exists, and
     /// an unresolvable path is a thing it will try to `read` and fail on.
+    #[must_use]
     pub fn note(&self) -> Option<String> {
         let path = self.path.as_ref()?;
         Some(format!(
@@ -157,11 +161,13 @@ impl Spilled {
     }
 
     /// Total size of what was kept, or the size of what was sent.
+    #[must_use]
     pub fn full_len(&self) -> usize {
         if self.path.is_some() { self.total } else { self.text.len() }
     }
 
     /// The metadata half: the same fact, in a place a user is already looking.
+    #[must_use]
     pub fn metadata(&self) -> Option<serde_json::Value> {
         self.path.as_ref().map(|path| {
             serde_json::json!({
@@ -217,6 +223,7 @@ fn sanitise(id: &str) -> String {
 /// spilled an hour ago and is still reading, which is the one file worth
 /// keeping; a time limit deletes files nobody has come back for, which are the
 /// ones costing disk.
+#[must_use]
 pub fn sweep(now_ms: u64) -> usize {
     sweep_in(&root(), now_ms)
 }

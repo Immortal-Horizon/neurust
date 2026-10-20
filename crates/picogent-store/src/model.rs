@@ -27,6 +27,7 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    #[must_use]
     pub fn total(&self) -> u64 {
         self.input + self.output
     }

@@ -40,6 +40,12 @@ fn read_forked_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<String>>
 }
 
 impl Store {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn ensure_project(&self, directory: &str) -> Result<String> {
         let directory = directory.to_string();
         self.transaction(move |connection| {
@@ -60,6 +66,12 @@ impl Store {
         })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn project(&self, id: &str) -> Result<Option<Project>> {
         let id = id.to_string();
         self.exec(move |connection| {
@@ -79,6 +91,12 @@ impl Store {
         })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn create_session(&self, session: &Session) -> Result<()> {
         let session = session.clone();
         self.exec(move |connection| {
@@ -119,6 +137,12 @@ impl Store {
     /// a snapshot, so a stale copy overwrote running totals — and `.ok()` at the
     /// call sites meant the user never learned. The counters now have exactly
     /// one writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn update_session(&self, session: &Session) -> Result<()> {
         let session = session.clone();
         self.exec(move |connection| {
@@ -139,6 +163,12 @@ impl Store {
     }
 
     /// Sessions forked from one session, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn forks_of(&self, session_id: &str) -> Result<Vec<Session>> {
         let sql = format!(
             "SELECT {SESSION_COLUMNS} FROM session WHERE forked_from = ?1 ORDER BY created_at DESC"
@@ -157,6 +187,12 @@ impl Store {
     /// children on purpose. "What did this session delegate, and what did each
     /// of them spend?" is the question a subagent exists to make answerable, and
     /// it is unanswerable while the rows are unreachable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn children_of(&self, session_id: &str) -> Result<Vec<Session>> {
         let sql = format!(
             "SELECT {SESSION_COLUMNS} FROM session WHERE parent_id = ?1 ORDER BY created_at DESC"
@@ -174,6 +210,12 @@ impl Store {
     /// Used to validate a fork or revert boundary before anything is written: a
     /// projection that declines to delete is the right defence against a bad id,
     /// but a caller that reports "reverted" while nothing changed is lying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn message_exists(&self, session_id: &str, message_id: &str) -> Result<bool> {
         let session_id = session_id.to_string();
         let message_id = message_id.to_string();
@@ -187,6 +229,12 @@ impl Store {
         })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn session(&self, id: &str) -> Result<Option<Session>> {
         let sql = format!("SELECT {SESSION_COLUMNS} FROM session WHERE id = ?1");
         let id = id.to_string();
@@ -194,6 +242,12 @@ impl Store {
     }
 
     /// Most recently updated first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn sessions(&self, project_id: &str, limit: usize) -> Result<Vec<Session>> {
         let sql = format!(
             "SELECT {SESSION_COLUMNS} FROM session WHERE project_id = ?1 AND parent_id IS NULL
@@ -208,6 +262,12 @@ impl Store {
         })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn all_sessions(&self, limit: usize) -> Result<Vec<Session>> {
         let sql = format!(
             "SELECT {SESSION_COLUMNS} FROM session WHERE parent_id IS NULL
@@ -220,6 +280,12 @@ impl Store {
         })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn delete_session(&self, id: &str) -> Result<()> {
         let id = id.to_string();
         self.exec(move |connection| {

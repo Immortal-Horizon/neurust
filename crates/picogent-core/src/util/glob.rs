@@ -31,9 +31,8 @@ pub fn glob_paths(
     options: &GlobOptions,
 ) -> Vec<PathBuf> {
     let root = root.as_ref();
-    let matcher = match build_matcher(pattern) {
-        Some(matcher) => matcher,
-        None => return Vec::new(),
+    let Some(matcher) = build_matcher(pattern) else {
+        return Vec::new();
     };
     let mut results = Vec::new();
     let absolute = pattern.starts_with('/') || pattern.starts_with('\\') || pattern.contains(':');
@@ -78,6 +77,7 @@ fn strip_root(path: &Path, root: &Path) -> PathBuf {
 
 /// Tries the pattern as given, then as a `**/`-prefixed pattern so bare names
 /// like `*.rs` match at any depth.
+#[must_use]
 pub fn build_matcher(pattern: &str) -> Option<GlobMatcher> {
     let normalized = pattern.trim_start_matches("./").replace('\\', "/");
     let candidates = [normalized.clone(), format!("**/{normalized}"), format!("{normalized}/**")];

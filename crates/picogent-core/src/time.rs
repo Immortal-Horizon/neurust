@@ -4,15 +4,18 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[must_use]
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+#[must_use]
 pub fn now_secs() -> u64 {
     now_ms() / 1000
 }
 
 /// UTC calendar date for an epoch-milliseconds timestamp, as `YYYY-MM-DD`.
+#[must_use]
 pub fn utc_date(ms: u64) -> String {
     let days = (ms / 86_400_000) as i64;
     let (y, m, d) = civil_from_days(days);
@@ -20,6 +23,7 @@ pub fn utc_date(ms: u64) -> String {
 }
 
 /// UTC calendar date and time for an epoch-milliseconds timestamp.
+#[must_use]
 pub fn utc_datetime(ms: u64) -> String {
     let day_ms = ms % 86_400_000;
     let (h, mi, s) = (day_ms / 3_600_000, day_ms / 60_000 % 60, day_ms / 1000 % 60);
@@ -51,6 +55,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 /// "3 minutes ago" style relative time used by the TUI.
+#[must_use]
 pub fn relative(from_ms: u64, now: u64) -> String {
     let delta = now.saturating_sub(from_ms) / 1000;
     match delta {

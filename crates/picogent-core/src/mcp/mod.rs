@@ -16,6 +16,7 @@ use futures_util::future::BoxFuture;
 use protocol::{CallResult, Content, ToolSpec};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -160,10 +161,12 @@ pub struct McpRegistry {
 }
 
 impl McpRegistry {
+    #[must_use]
     pub fn new() -> Self {
         McpRegistry::default()
     }
 
+    #[must_use]
     pub fn tools(&self) -> &[Arc<dyn Tool>] {
         &self.tools
     }
@@ -173,10 +176,12 @@ impl McpRegistry {
     /// A server that cannot start must not take the harness down with it, but
     /// it must not disappear silently either — the model would otherwise offer
     /// the user a capability that quietly does nothing.
+    #[must_use]
     pub fn failures(&self) -> &[McpFailure] {
         &self.failures
     }
 
+    #[must_use]
     pub fn server_count(&self) -> usize {
         self.clients.len()
     }
@@ -191,7 +196,7 @@ impl McpRegistry {
 
         // Sorted so startup order — and therefore the order tools are offered
         // to the model — is stable across runs.
-        let mut names: Vec<&String> = config.keys().collect();
+        let mut names: Vec<&str> = config.keys().map(String::as_str).collect();
         names.sort();
 
         for name in names {
@@ -199,7 +204,7 @@ impl McpRegistry {
             if !entry.is_enabled() {
                 continue;
             }
-            let name = name.clone();
+            let name = name.to_string();
             let entry = entry.clone();
             pending.push(async move {
                 let reason = match transport::transport_for(&entry, DEFAULT_CONNECT_TIMEOUT) {
@@ -269,6 +274,7 @@ impl McpRegistry {
     }
 
     /// Names of the servers that connected.
+    #[must_use]
     pub fn server_names(&self) -> Vec<String> {
         self.clients.iter().map(|client| client.name.clone()).collect()
     }
@@ -310,6 +316,7 @@ impl McpTool {
         }
     }
 
+    #[must_use]
     pub fn server(&self) -> &str {
         &self.server
     }
@@ -448,11 +455,13 @@ impl Tool for McpTool {
             // Silence about an omission is how a model concludes the server
             // returned three images rather than the one it was handed.
             if dropped_attachments > 0 {
-                text.push_str(&format!(
+                write!(
+                    text,
                     "\n\n[{dropped_attachments} further attachment(s) were omitted: \
                      this tool returns at most {MAX_ATTACHMENTS} attachments \
                      totalling {MAX_ATTACHMENT_BYTES} bytes of image data.]"
-                ));
+                )
+                .ok();
             }
 
             // The server said it failed. Reporting that as output would hand the
@@ -700,11 +709,11 @@ mod tests {
     async fn a_protocol_mismatch_is_refused_at_the_handshake() {
         let transport = FakeTransport::new(&[]);
         transport.set_protocol("1999-01-01").await;
-        let err =
-            match McpClient::connect("fake", Box::new(transport), Duration::from_secs(5)).await {
-                Ok(_) => panic!("a protocol mismatch must be refused"),
-                Err(err) => err,
-            };
+        let Err(err) =
+            McpClient::connect("fake", Box::new(transport), Duration::from_secs(5)).await
+        else {
+            panic!("a protocol mismatch must be refused");
+        };
         assert!(err.contains("1999-01-01"), "unhelpful error: {err}");
         assert!(err.contains(protocol::PROTOCOL_VERSION), "unhelpful error: {err}");
     }

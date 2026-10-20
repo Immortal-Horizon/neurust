@@ -89,6 +89,7 @@ pub struct SubagentHost {
 }
 
 impl SubagentHost {
+    #[must_use]
     pub fn new(
         services: Arc<SessionServices>,
         parent: String,
@@ -99,24 +100,33 @@ impl SubagentHost {
     }
 
     /// Depth a child of this session would run at.
+    #[must_use]
     pub fn child_depth(&self) -> u32 {
         self.depth + 1
     }
 
     /// True when a session at this depth may still spawn.
+    #[must_use]
     pub fn may_spawn(&self) -> bool {
         self.depth < MAX_SUBAGENT_DEPTH
     }
 
+    #[must_use]
     pub fn parent(&self) -> &str {
         &self.parent
     }
 
+    #[must_use]
     pub fn depth(&self) -> u32 {
         self.depth
     }
 
     /// Runs a child session to completion and returns its final answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] if the agent is unknown or
+    /// the parent session is gone, and the model's own error if the child turn failed.
     pub async fn spawn(&self, spec: SubagentSpec) -> Result<SubagentResult> {
         if !self.may_spawn() {
             return Err(Error::msg(format!(
@@ -273,6 +283,11 @@ impl SessionManager {
     /// telling apart: creating a session can fail because the parent is gone,
     /// while running one can fail because the model did. A caller that wants the
     /// transcript and nothing else should not have to unwind a turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] if the parent session
+    /// is gone, and [`crate::error::Error::Storage`] if the store rejected the write.
     pub async fn spawn_session(&self, parent: &str, mut options: CreateOptions) -> Result<Session> {
         options.parent_id.get_or_insert_with(|| parent.to_string());
         self.create(options).await
@@ -280,6 +295,7 @@ impl SessionManager {
 }
 
 /// Flags a child inherits, so an interrupt reaches the whole tree.
+#[must_use]
 pub fn inherited_flags(actor: &SessionActor<'_>) -> Vec<Arc<AtomicBool>> {
     let mut flags = actor.ancestors.clone();
     flags.push(Arc::clone(&actor.interrupted));

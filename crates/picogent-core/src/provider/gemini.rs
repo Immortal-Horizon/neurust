@@ -22,6 +22,7 @@ pub struct Request {
 }
 
 impl Request {
+    #[must_use]
     pub fn url(&self, model: &str) -> String {
         format!(
             "{}/models/{}:streamGenerateContent?alt=sse",
@@ -99,6 +100,10 @@ impl Request {
         Value::Object(body)
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Http`] if the request could not be made, and [`crate::error::Error::Provider`] if the response was not a usable one.
     pub async fn stream(&self, request: &ChatRequest) -> Result<ProviderStream> {
         let url = self.url(&request.model);
         let mut builder = build_request(
@@ -165,6 +170,7 @@ fn contents_entry(message: &WireMessage) -> Option<Value> {
     Some(Value::Object(entry))
 }
 
+#[must_use]
 pub fn map_finish(reason: &str) -> FinishReason {
     match reason {
         "STOP" => FinishReason::Stop,

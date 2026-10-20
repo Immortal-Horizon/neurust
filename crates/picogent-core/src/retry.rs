@@ -34,6 +34,7 @@ pub const BASE_BACKOFF: Duration = Duration::from_millis(500);
 /// A provider failure with **no** status is treated as retryable: in this
 /// codebase those come from the stream decoder dying mid-response, which is a
 /// dropped connection rather than a decision by the server.
+#[must_use]
 pub fn is_retryable(err: &Error) -> bool {
     match err.status() {
         Some(status) => is_retryable_status(status),
@@ -66,6 +67,7 @@ fn is_retryable_status(status: u16) -> bool {
 ///
 /// Takes the schedule so a configured one applies; the argumentless form is the
 /// previous behaviour and stays available for callers with no config to hand.
+#[must_use]
 pub fn backoff_ceiling_with(config: crate::config::RetryConfig, attempt: u32) -> Duration {
     // Saturating shift: a long-lived process must not overflow into a panic.
     let scaled = Duration::from_millis(config.base_backoff_ms)
@@ -74,6 +76,7 @@ pub fn backoff_ceiling_with(config: crate::config::RetryConfig, attempt: u32) ->
     scaled.min(Duration::from_millis(config.max_backoff_ms))
 }
 
+#[must_use]
 pub fn backoff_ceiling(attempt: u32) -> Duration {
     backoff_ceiling_with(crate::config::RetryConfig::default(), attempt)
 }
@@ -90,6 +93,7 @@ pub fn retry_delay_with(config: crate::config::RetryConfig, err: &Error, attempt
         .min(ceiling)
 }
 
+#[must_use]
 pub fn retry_delay(err: &Error, attempt: u32) -> Duration {
     retry_delay_with(crate::config::RetryConfig::default(), err, attempt)
 }
@@ -99,6 +103,7 @@ pub fn retry_delay(err: &Error, attempt: u32) -> Duration {
 /// Full jitter — uniform over `[ceiling/2, ceiling]` — is the standard choice:
 /// it spreads a herd without ever waiting less than half the ceiling, so a
 /// genuinely slow operation still gets a real pause.
+#[must_use]
 pub fn jittered_delay(attempt: u32) -> Duration {
     let ceiling = backoff_ceiling(attempt).as_millis().max(2) as u64;
     let floor = ceiling / 2;

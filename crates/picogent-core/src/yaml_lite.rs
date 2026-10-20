@@ -7,6 +7,7 @@
 
 use serde_json::{Map, Value};
 
+#[must_use]
 pub fn parse(text: &str) -> Value {
     let lines: Vec<&str> = text.lines().collect();
     let (value, _) = parse_block(&lines, 0, min_indent(&lines));

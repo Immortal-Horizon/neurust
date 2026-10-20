@@ -47,6 +47,7 @@ pub struct InstructionState {
 
 impl InstructionState {
     /// Blobs that are new in this epoch, without duplicates and in order.
+    #[must_use]
     pub fn changed(&self) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
         for id in &self.updated_blob_ids {
@@ -58,6 +59,7 @@ impl InstructionState {
     }
 
     /// True when nothing has been edited since the epoch opened.
+    #[must_use]
     pub fn is_unchanged(&self) -> bool {
         self.changed().is_empty()
     }
@@ -73,6 +75,12 @@ fn join_ids(ids: &[String]) -> String {
 
 impl Store {
     /// The session's instruction state, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn instruction_state(&self, session_id: &str) -> Result<Option<InstructionState>> {
         let session_id = session_id.to_string();
         self.exec(move |connection| {
@@ -99,6 +107,12 @@ impl Store {
     }
 
     /// Writes the whole state row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn put_instruction_state(&self, state: &InstructionState) -> Result<()> {
         let session_id = state.session_id.clone();
         let epoch_id = state.epoch_id.clone();
@@ -128,6 +142,12 @@ impl Store {
     /// Used by revert. The blobs are content-addressed history — dropping them
     /// would mean the same instructions are re-stored, under a different id,
     /// every time someone undoes a message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn clear_instruction_state(&self, session_id: &str) -> Result<bool> {
         let session_id = session_id.to_string();
         self.exec(move |connection| {
@@ -141,6 +161,12 @@ impl Store {
     ///
     /// The new epoch starts with the same blobs it had, so a compaction does not
     /// mark the current instructions as brand new — they are not.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn advance_instruction_epoch(
         &self,
         session_id: &str,

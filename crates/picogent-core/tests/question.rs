@@ -7,6 +7,7 @@
 //! asking again or carrying on as though it had been told something.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,14 +22,12 @@ use picogent_store::Store;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-// ---------------------------------------------------------------------------
 // A mock Anthropic-compatible server that asks, then answers.
-// ---------------------------------------------------------------------------
 
 fn sse(events: &[(&str, Value)]) -> String {
     let mut out = String::new();
     for (name, data) in events {
-        out.push_str(&format!("event: {name}\ndata: {data}\n\n"));
+        write!(out, "event: {name}\ndata: {data}\n\n").ok();
     }
     out
 }
@@ -256,9 +255,7 @@ fn text_of(store: &Store, session: &str) -> String {
         .join("\n")
 }
 
-// ---------------------------------------------------------------------------
 // The loop
-// ---------------------------------------------------------------------------
 
 /// The whole point: the model asks, the turn waits, the answer comes back, and
 /// the model continues on it.

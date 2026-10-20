@@ -17,6 +17,7 @@
 //! subprocess failed is the kind of confident wrong answer this project does
 //! not ship.
 
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -32,6 +33,7 @@ pub enum Change {
 
 impl Change {
     /// The path a human would name.
+    #[must_use]
     pub fn path(&self) -> &str {
         match self {
             Change::Modified(p) | Change::Added(p) | Change::Deleted(p) | Change::Untracked(p) => p,
@@ -39,6 +41,7 @@ impl Change {
         }
     }
 
+    #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             Change::Modified(_) => "M",
@@ -104,6 +107,7 @@ pub const CHANGE_LIMIT: usize = 40;
 /// Starting from the working directory rather than the workspace root is what
 /// makes a subdirectory work: running in `repo/src/` and being told "not a git
 /// repository" is a lie the model will act on.
+#[must_use]
 pub fn discover(start: &Path, stop: &Path) -> RepoState {
     match find_root(start, stop) {
         Some(root) => read_at(&root),
@@ -116,6 +120,7 @@ pub fn discover(start: &Path, stop: &Path) -> RepoState {
 /// Reads `root` on the assumption that it *is* the repository root.
 ///
 /// [`discover`] is the one to call unless the root is already known.
+#[must_use]
 pub fn read_at(root: &Path) -> RepoState {
     let Some(git_dir) = git_dir(root) else {
         return RepoState {
@@ -168,6 +173,7 @@ fn find_root(start: &Path, stop: &Path) -> Option<PathBuf> {
 }
 
 /// Reads the repository state under `root`, which must be the root itself.
+#[must_use]
 pub fn read(root: &Path) -> RepoState {
     read_at(root)
 }
@@ -290,6 +296,7 @@ pub struct Fingerprint {
 }
 
 impl Fingerprint {
+    #[must_use]
     pub fn of(root: &Path) -> Self {
         let Some(git_dir) = git_dir(root) else {
             return Self::default();
@@ -303,6 +310,7 @@ impl Fingerprint {
 impl RepoState {
     /// A stable key for this snapshot, so an unchanged repository is not
     /// re-read on every turn.
+    #[must_use]
     pub fn fingerprint(&self, root: &Path) -> Fingerprint {
         Fingerprint::of(root)
     }
@@ -312,13 +320,16 @@ impl RepoState {
     ///
     /// `None` for a clean tree is deliberate: "Git repository: yes, clean" on
     /// every single turn is noise the model has to read past.
+    #[must_use]
     pub fn summary(&self, limit: usize) -> Option<String> {
         if !self.is_repo {
             return None;
         }
         let mut out = String::new();
         match (&self.branch, self.detached) {
-            (Some(branch), _) => out.push_str(&format!(" on branch `{branch}`")),
+            (Some(branch), _) => {
+                write!(out, " on branch `{branch}`").ok();
+            }
             (None, true) => out.push_str(" on a detached HEAD"),
             (None, false) => out.push_str(", branch unreadable"),
         }
@@ -329,20 +340,20 @@ impl RepoState {
             Cleanliness::Dirty { truncated } => {
                 let shown = self.changes.len();
                 let total = self.changed_total.max(shown);
-                out.push_str(&format!(
-                    ", {total} uncommitted change{}",
-                    if total == 1 { "" } else { "s" }
-                ));
+                write!(out, ", {total} uncommitted change{}", if total == 1 { "" } else { "s" })
+                    .ok();
                 for change in self.changes.iter().take(limit) {
-                    out.push_str(&format!("\n  {} {}", change.code(), change.path()));
+                    write!(out, "\n  {} {}", change.code(), change.path()).ok();
                 }
                 if shown > limit {
-                    out.push_str(&format!("\n  … and {} more", shown - limit));
+                    write!(out, "\n  … and {} more", shown - limit).ok();
                 } else if truncated {
-                    out.push_str(&format!(
+                    write!(
+                        out,
                         "\n  … and more ({} changes in total, showing {CHANGE_LIMIT})",
                         total
-                    ));
+                    )
+                    .ok();
                 }
             }
             Cleanliness::Unknown => {
@@ -352,10 +363,12 @@ impl RepoState {
                 } else {
                     "git did not report a status"
                 };
-                out.push_str(&format!(
+                write!(
+                    out,
                     ", working tree UNKNOWN — {why}. Do not assume the tree is clean \
                      or that anything is committed."
-                ));
+                )
+                .ok();
             }
         }
         Some(out)

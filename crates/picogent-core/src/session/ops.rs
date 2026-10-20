@@ -39,6 +39,12 @@ impl SessionManager {
     /// The fork starts at zero tokens and zero cost. It has spent nothing, and a
     /// fork that opened showing what the original cost is a number the user will
     /// eventually add up and find wrong.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] if the fork point is not
+    /// in the session's transcript, and [`crate::error::Error::Storage`] if the store
+    /// rejected the write.
     pub async fn fork(&self, session_id: &str, at: Option<&str>) -> Result<Session> {
         let source = self.get(session_id).await?;
         if let Some(at) = at
@@ -117,6 +123,12 @@ impl SessionManager {
     /// halfway through; cutting it out from under a live step produces a
     /// conversation with a hole in the middle and a model that believes its own
     /// tool output exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] if a turn is running or the
+    /// revert point is not in the session's transcript, and
+    /// [`crate::error::Error::Storage`] if the store rejected the write.
     pub async fn revert(&self, session_id: &str, from: Option<&str>) -> Result<RevertReport> {
         self.get(session_id).await?;
         if self.is_running(session_id) {
@@ -168,6 +180,12 @@ impl SessionManager {
     /// exchange onto the front of a new one and read as something they said
     /// afterwards — so the window closes, and it closes loudly rather than by
     /// doing nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] if nothing has been said
+    /// since the last revert, so there is nothing to take back, and
+    /// [`crate::error::Error::Storage`] if the store rejected the write.
     pub async fn undo_revert(&self, session_id: &str) -> Result<UndoReport> {
         self.get(session_id).await?;
         if self.is_running(session_id) {
@@ -202,6 +220,7 @@ impl SessionManager {
     ///
     /// Derived from the log on every read rather than cached, so a caller can
     /// never be holding a stale "yes you can" while the window has closed.
+    #[must_use]
     pub fn undoable_revert(&self, session_id: &str) -> Option<picogent_store::UndoableRevert> {
         self.store.undoable_revert(session_id).ok().flatten()
     }
@@ -220,6 +239,7 @@ impl SessionManager {
     /// Errors resolve to "not undoable". A caller that cannot tell should ask
     /// rather than proceed — a redundant confirm is a small cost and an
     /// irreversible revert is not.
+    #[must_use]
     pub fn revert_guard(&self, session_id: &str) -> RevertGuard {
         let previous_reverts = self.store.revert_count(session_id).unwrap_or(0);
         // Not `undoable_revert`: that asks whether there is an outstanding
@@ -235,6 +255,11 @@ impl SessionManager {
     /// Goes through the log rather than writing the row, so a rename survives
     /// replay and a crash between "the user typed a name" and "the row was
     /// written" does not lose it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] if the new title is empty,
+    /// and [`crate::error::Error::Storage`] if the store rejected the write.
     pub async fn rename(&self, session_id: &str, title: &str) -> Result<Session> {
         self.get(session_id).await?;
         let title = title.trim();

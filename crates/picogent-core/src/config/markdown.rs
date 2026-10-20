@@ -7,6 +7,7 @@ pub struct Parsed {
     pub body: String,
 }
 
+#[must_use]
 pub fn parse(content: &str) -> Parsed {
     let normalized = content.strip_prefix('\u{feff}').unwrap_or(content);
     let without_leading = normalized.trim_start_matches(['\n', '\r']);

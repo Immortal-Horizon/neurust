@@ -349,7 +349,7 @@ async fn a_malformed_patch_names_the_line() {
     assert!(err.to_string().contains("line 2"), "{err}");
 }
 
-// ---- what the permission layer sees ----
+// what the permission layer sees
 
 /// The permission layer has to know which files a patch touches before the patch
 /// is allowed to touch them, and there is no field it could read: the names are

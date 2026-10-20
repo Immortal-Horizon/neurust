@@ -9,6 +9,7 @@ use picogent_store::{MessageWithParts, PartKind, Role as StoreRole};
 // budget also bounds tool output on the way back. Two names for one number in
 // two files, one of them dead, is how they drift apart without anyone noticing.
 
+#[must_use]
 pub fn wire_messages(history: &[MessageWithParts], tool_limit: usize) -> Vec<WireMessage> {
     let mut out = Vec::new();
     for entry in history {
@@ -179,6 +180,7 @@ pub fn apply_cache_breakpoints(messages: &mut [WireMessage], budget: u32, tokens
 const MIN_CACHEABLE_TOKENS: u64 = 2048;
 
 /// Rough request size in tokens: text parts plus a fixed allowance per message.
+#[must_use]
 pub fn estimate_tokens(history: &[MessageWithParts]) -> u64 {
     let mut total = 0u64;
     for entry in history {

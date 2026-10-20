@@ -33,15 +33,18 @@ pub struct Agent {
 }
 
 impl Agent {
+    #[must_use]
     pub fn is_selectable(&self) -> bool {
         self.mode != AgentMode::Subagent && !self.hidden
     }
 
+    #[must_use]
     pub fn label(&self) -> String {
         self.name.clone()
     }
 
     /// Minimal agent used when configuration is unavailable.
+    #[must_use]
     pub fn fallback() -> Self {
         Agent {
             id: BUILD.to_string(),
@@ -66,6 +69,7 @@ impl Agent {
 
 /// Collects every agent that applies, in increasing precedence order:
 /// built-ins, JSON configuration, then markdown files.
+#[must_use]
 pub fn load(config: &Config) -> Vec<Agent> {
     let mut agents: Vec<Agent> = builtins();
     let mut index: HashMap<String, usize> =
@@ -151,8 +155,9 @@ fn apply(
                 builtin: false,
                 source: None,
             });
-            index.insert(id.to_string(), agents.len() - 1);
-            agents.last_mut().unwrap()
+            let position = agents.len() - 1;
+            index.insert(id.to_string(), position);
+            &mut agents[position]
         }
     };
 
@@ -192,10 +197,12 @@ fn apply(
     }
 }
 
+#[must_use]
 pub fn get<'a>(agents: &'a [Agent], id: &str) -> Option<&'a Agent> {
     agents.iter().find(|agent| agent.id == id)
 }
 
+#[must_use]
 pub fn default_id(config: &Config, agents: &[Agent]) -> String {
     if let Some(id) = &config.default_agent
         && get(agents, id).is_some_and(|agent| agent.is_selectable())
@@ -234,6 +241,7 @@ fn title_case(id: &str) -> String {
     }
 }
 
+#[must_use]
 pub fn builtins() -> Vec<Agent> {
     vec![
         Agent {

@@ -319,6 +319,11 @@ impl SessionActor<'_> {
     }
 
     /// One logical model call plus the tools it requested.
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider's error if the model call failed, and
+    /// [`crate::error::Error::Tool`] if a tool the model asked for failed.
     pub async fn run_step(&mut self) -> Result<Outcome> {
         self.step += 1;
         let step = self.step;
@@ -1100,6 +1105,7 @@ fn is_readable_spill(tool: &dyn crate::tool::Tool, path: &std::path::Path) -> bo
 }
 
 /// USD cost of one step, from catalog pricing.
+#[must_use]
 pub fn cost_of(catalog: &crate::catalog::Catalog, model: &ModelRef, usage: TokenUsage) -> f64 {
     let Some(entry) = catalog.model(&model.provider, &model.model) else { return 0.0 };
     let Some(cost) = entry.cost else { return 0.0 };

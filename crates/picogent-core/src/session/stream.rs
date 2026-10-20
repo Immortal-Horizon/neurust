@@ -43,6 +43,7 @@ pub struct StreamCollector {
 }
 
 impl StreamCollector {
+    #[must_use]
     pub fn new(message_id: String, session_id: String, bus: Bus) -> Self {
         StreamCollector {
             message_id,
@@ -161,6 +162,7 @@ impl StreamCollector {
     }
 
     /// Tool calls in announcement order, with their inputs parsed.
+    #[must_use]
     pub fn tool_calls(&self) -> Vec<ToolCall> {
         self.tools
             .iter()
@@ -230,6 +232,7 @@ impl StreamCollector {
         }
     }
 
+    #[must_use]
     pub fn tool_part(
         &self,
         call: &ToolCall,

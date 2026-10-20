@@ -23,6 +23,7 @@ pub enum Dialect {
 }
 
 impl Dialect {
+    #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
             Dialect::Anthropic => "anthropic",
@@ -147,6 +148,7 @@ impl Usage {
     /// A gateway reporting `u64::MAX` tokens is not a thing that happens
     /// legitimately, and it should not be able to make the process panic in a
     /// debug build or wrap around in a release one.
+    #[must_use]
     pub fn total(&self) -> u64 {
         self.input.saturating_add(self.output)
     }
@@ -163,6 +165,7 @@ pub enum FinishReason {
 }
 
 impl FinishReason {
+    #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
             FinishReason::Stop => "stop",
@@ -190,6 +193,7 @@ pub type ProviderStream = BoxStream<'static, Result<StreamEvent>>;
 
 impl ChatRequest {
     /// The latest user text, used for heuristics such as title generation.
+    #[must_use]
     pub fn last_user_text(&self) -> String {
         self.messages
             .iter()
@@ -209,14 +213,13 @@ impl ChatRequest {
             .unwrap_or_default()
     }
 
+    #[must_use]
     pub fn has_tools(&self) -> bool {
         !self.tools.is_empty()
     }
 }
 
-// ---------------------------------------------------------------------------
 // SSE
-// ---------------------------------------------------------------------------
 
 /// Largest single SSE frame that will be buffered while waiting for its
 /// terminator.
@@ -239,17 +242,23 @@ pub struct SseEvent {
 }
 
 impl SseParser {
+    #[must_use]
     pub fn new() -> Self {
         SseParser::default()
     }
 
     /// Feeds a chunk and returns every complete event it completed.
     ///
-    /// Fails when one frame passes [`MAX_SSE_FRAME_BYTES`]. At that point the
+    /// Fails when one frame passes `MAX_SSE_FRAME_BYTES`. At that point the
     /// frame has no terminator and so cannot be recovered — the only honest
     /// outcome is to drop it and say so, rather than keep growing. Dropping the
     /// buffer also resynchronises: the next blank line ends whatever the peer
     /// sends next.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Provider`] when one frame passes the
+    /// size cap, and the buffer is dropped to resynchronise.
     pub fn push(&mut self, chunk: &str) -> Result<Vec<SseEvent>> {
         self.buffer.push_str(chunk);
         if self.buffer.len() > MAX_SSE_FRAME_BYTES {
@@ -273,6 +282,7 @@ impl SseParser {
         Ok(events)
     }
 
+    #[must_use]
     pub fn finish(mut self) -> Vec<SseEvent> {
         if self.buffer.trim().is_empty() {
             return Vec::new();
@@ -426,6 +436,7 @@ pub(crate) async fn error_body(response: reqwest::Response) -> String {
 /// left the retry policy nothing to classify on. `retry_after` is the server's
 /// own instruction about when to come back, which is worth more than any local
 /// backoff guess.
+#[must_use]
 pub fn error_from_status(
     status: reqwest::StatusCode,
     retry_after: Option<&reqwest::header::HeaderValue>,
@@ -452,12 +463,14 @@ pub fn error_from_status(
 /// The HTTP-date form is deliberately ignored: acting on a date needs clock
 /// agreement between us and the server, and falling back to local backoff is
 /// safer than trusting a skew. Only the unambiguous form is honoured.
+#[must_use]
 pub fn parse_retry_after(header: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
     let text = header?.to_str().ok()?.trim();
     let seconds: u64 = text.parse().ok()?;
     seconds.checked_mul(1_000)
 }
 
+#[must_use]
 pub fn extract_error_message(body: &str) -> Option<String> {
     let value: Value = serde_json::from_str(body).ok()?;
     let candidates = [
@@ -481,6 +494,8 @@ pub fn extract_error_message(body: &str) -> Option<String> {
 ///
 /// Panics on a frame past the cap rather than returning nothing: a fixture that
 /// trips the limit is a fixture that no longer tests what it was written for.
+#[cfg(test)]
+#[must_use]
 pub fn parse_fixture(text: &str) -> Vec<SseEvent> {
     let mut parser = SseParser::new();
     let mut events = parser.push(text).expect("fixture within the frame cap");

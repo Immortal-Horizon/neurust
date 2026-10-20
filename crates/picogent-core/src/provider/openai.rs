@@ -27,10 +27,12 @@ pub struct Request {
 }
 
 impl Request {
+    #[must_use]
     pub fn url(&self) -> String {
         format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
     }
 
+    #[must_use]
     pub fn body(&self, request: &ChatRequest) -> Value {
         let mut body = Map::new();
         body.insert("model".into(), json!(request.model));
@@ -89,6 +91,10 @@ impl Request {
         Value::Object(body)
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Http`] if the request could not be made, and [`crate::error::Error::Provider`] if the response was not a usable one.
     pub async fn stream(&self, request: &ChatRequest) -> Result<ProviderStream> {
         let url = self.url();
         let mut builder = build_request(
@@ -187,6 +193,7 @@ fn message_payload(message: &WireMessage) -> Vec<Value> {
     }
 }
 
+#[must_use]
 pub fn tool_choice(choice: &ToolChoice) -> Value {
     match choice {
         ToolChoice::Auto => json!("auto"),
@@ -213,6 +220,7 @@ fn reasoning_effort(reasoning: &crate::provider::ReasoningOptions) -> Option<Str
     }
 }
 
+#[must_use]
 pub fn map_finish(reason: &str) -> FinishReason {
     match reason {
         "stop" => FinishReason::Stop,

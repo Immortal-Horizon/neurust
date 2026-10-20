@@ -21,10 +21,12 @@ pub struct LineDiff {
 }
 
 impl LineDiff {
+    #[must_use]
     pub fn added(&self) -> usize {
         self.lines.iter().filter(|line| line.op == DiffOp::Insert).count()
     }
 
+    #[must_use]
     pub fn removed(&self) -> usize {
         self.lines.iter().filter(|line| line.op == DiffOp::Delete).count()
     }
@@ -32,6 +34,7 @@ impl LineDiff {
 
 /// Longest-common-subsequence line diff. Inputs larger than the limit fall back
 /// to a wholesale replacement so pathological inputs cannot blow up memory.
+#[must_use]
 pub fn diff_lines(old: &str, new: &str) -> LineDiff {
     const MAX_CELLS: usize = 4_000_000;
     let old_lines: Vec<&str> = old.lines().collect();
@@ -122,6 +125,7 @@ pub fn diff_lines(old: &str, new: &str) -> LineDiff {
 }
 
 /// Unified diff with `context` lines around each change.
+#[must_use]
 pub fn unified_diff(old: &str, new: &str, context: usize) -> String {
     let diff = diff_lines(old, new);
     let mut out = String::new();

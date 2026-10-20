@@ -25,6 +25,7 @@
 //! to the model raw puts tags in its context.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -78,6 +79,10 @@ impl Default for Config {
 
 impl Config {
     /// The base URL, or why there is nowhere to search.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::search::Failure`] if there is nowhere to search.
     pub fn endpoint(&self) -> Result<String, Failure> {
         let raw = self.url.as_deref().map(str::trim).filter(|url| !url.is_empty());
         let Some(url) = raw else { return Err(Failure::NotConfigured) };
@@ -127,6 +132,11 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     headers.get("retry-after").and_then(|value| value.to_str().ok()).and_then(super::retry_after)
 }
 
+///
+/// # Errors
+///
+/// Returns [`crate::search::Failure`] if the response says the
+/// instance cannot answer, naming why.
 pub fn classify(status: u16, headers: &reqwest::header::HeaderMap) -> Result<(), Failure> {
     match status {
         200..=299 => Ok(()),
@@ -150,6 +160,11 @@ pub fn classify(status: u16, headers: &reqwest::header::HeaderMap) -> Result<(),
 /// A field that is missing is a field this version of SearXNG did not send, and
 /// refusing the whole search over it would make an engine upgrade look like an
 /// outage.
+///
+/// # Errors
+///
+/// Returns [`crate::search::Failure`] if the body is not the JSON
+/// envelope the results are read from.
 pub fn parse(body: &str, max_results: usize) -> Result<Results, Failure> {
     let json: Value =
         serde_json::from_str(body).map_err(|err| Failure::Malformed(err.to_string()))?;
@@ -246,7 +261,7 @@ fn url_with_query(endpoint: &str, config: &Config, query: &Query) -> String {
         url.push_str("&language=");
         url.push_str(&encode(config.language.trim()));
     }
-    url.push_str(&format!("&safesearch={}", config.safesearch.min(2)));
+    write!(url, "&safesearch={}", config.safesearch.min(2)).ok();
     url
 }
 
@@ -262,7 +277,9 @@ fn encode(value: &str) -> String {
                 out.push(byte as char)
             }
             b' ' => out.push_str("%20"),
-            other => out.push_str(&format!("%{other:02X}")),
+            other => {
+                write!(out, "%{other:02X}").ok();
+            }
         }
     }
     out
@@ -327,6 +344,7 @@ async fn bounded(mut response: reqwest::Response) -> Result<Vec<u8>, reqwest::Er
 /// Separate from the provider so the wiring — which ids exist, which is
 /// selected, whether the tool is offered at all — is testable without a
 /// network.
+#[must_use]
 pub fn build(
     selection: Option<super::Selection>,
     configs: &HashMap<String, Config>,

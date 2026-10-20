@@ -4,6 +4,7 @@ use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use std::fmt::Write;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
@@ -24,11 +25,13 @@ pub struct ShellTool {
 }
 
 impl ShellTool {
+    #[must_use]
     pub fn new(config: crate::config::ShellConfig) -> Self {
         ShellTool { config }
     }
 
     /// The configuration this tool was built with, for a registry test.
+    #[must_use]
     pub fn config(&self) -> &crate::config::ShellConfig {
         &self.config
     }
@@ -108,11 +111,10 @@ impl Tool for ShellTool {
             // A model that has to pick between `shell` and `shell_output` has to
             // guess which one owns the thing it just started, and getting that
             // wrong costs a round trip.
-            let command = input.get("command").and_then(Value::as_str).map(str::trim);
-            if command.is_none() {
+            let Some(command) = input.get("command").and_then(Value::as_str).map(str::trim) else {
                 return read_background(ctx, &input).await;
-            }
-            let command = command.expect("checked above").to_string();
+            };
+            let command = command.to_string();
             let workdir = match input.get("workdir").and_then(Value::as_str) {
                 Some(dir) => resolve_path(&ctx.cwd, dir),
                 None => ctx.cwd.clone(),
@@ -193,9 +195,9 @@ impl Tool for ShellTool {
             let exit_code = status.and_then(|status| status.code());
             let _success = exit_code == Some(0) && !timed_out;
             if timed_out {
-                combined.push_str(&format!("\n[timed out after {timeout}ms]\n"));
+                write!(combined, "\n[timed out after {timeout}ms]\n").ok();
             } else if let Some(code) = exit_code {
-                combined.push_str(&format!("\n[exit code {code}]\n"));
+                write!(combined, "\n[exit code {code}]\n").ok();
             }
 
             // Already bounded at the source; this is only the final ceiling on
@@ -230,10 +232,12 @@ impl Tool for ShellTool {
 /// Deny)` never matched `rm -rf /`, because the resource it was compared
 /// against was the bare word `rm`. See [`crate::permission::shells_out`] for
 /// the other half: a line that chains is never auto-allowed regardless.
+#[must_use]
 pub fn shell_permission_resource(command: &str) -> String {
     command.trim().to_string()
 }
 
+#[must_use]
 pub fn shell_program(config: &crate::config::ShellConfig) -> String {
     match &config.path {
         Some(path) if !path.trim().is_empty() => path.clone(),
@@ -242,6 +246,7 @@ pub fn shell_program(config: &crate::config::ShellConfig) -> String {
 }
 
 /// The platform default, used when `shell.path` is unset.
+#[must_use]
 pub fn default_shell_program() -> &'static str {
     if cfg!(windows) { "powershell.exe" } else { "sh" }
 }
@@ -253,6 +258,7 @@ pub fn default_shell_program() -> &'static str {
 /// `core.sshCommand`: `{"path": "bash", "args": ["-c"]}` runs `bash -c <command>`.
 /// With no `args`, the style is chosen from the program name, so a configured
 /// `path` still gets correct flags rather than `sh -lc` for everything.
+#[must_use]
 pub fn shell_args(config: &crate::config::ShellConfig, command: &str) -> Vec<String> {
     if !config.args.is_empty() {
         let mut args = config.args.clone();

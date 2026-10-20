@@ -130,9 +130,7 @@ async fn await_inbox(harness: &Harness, session: &str, needle: &str, count: usiz
     inbox_text(harness, session, needle)
 }
 
-// ---------------------------------------------------------------------------
 // Starting one
-// ---------------------------------------------------------------------------
 
 /// The call must return while the work is still going, and say so.
 ///
@@ -254,9 +252,7 @@ async fn neither_a_command_nor_an_id_is_refused() {
     assert!(err.contains("background: true"), "the error does not say where ids come from: {err}");
 }
 
-// ---------------------------------------------------------------------------
 // Finishing one
-// ---------------------------------------------------------------------------
 
 /// The completion notice is the whole point.
 ///
@@ -301,9 +297,7 @@ async fn two_finishing_jobs_produce_two_notices() {
     assert_eq!(notices.len(), 2, "expected a notice for each job, saw {notices:#?}");
 }
 
-// ---------------------------------------------------------------------------
 // Stopping one
-// ---------------------------------------------------------------------------
 
 /// Interrupting a turn has to reach the processes it started.
 ///

@@ -59,9 +59,7 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // stdio
-// ---------------------------------------------------------------------------
 
 struct StdioIo {
     stdin: ChildStdin,
@@ -241,9 +239,7 @@ impl Transport for StdioTransport {
     }
 }
 
-// ---------------------------------------------------------------------------
 // HTTP
-// ---------------------------------------------------------------------------
 
 /// JSON-RPC over HTTP, as MCP's Streamable HTTP transport.
 ///
@@ -264,6 +260,7 @@ pub struct HttpTransport {
 /// `tokio::time::timeout` around `request`, which covers a request but not a
 /// notification — and a notification to a server that never answers hung
 /// forever, silently, with the error swallowed at `debug` level.
+#[must_use]
 pub fn client_with_timeout(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(timeout)
@@ -275,6 +272,7 @@ pub fn client_with_timeout(timeout: Duration) -> reqwest::Client {
 }
 
 impl HttpTransport {
+    #[must_use]
     pub fn new(url: String, headers: HashMap<String, String>, timeout: Duration) -> Self {
         HttpTransport {
             client: client_with_timeout(timeout),
@@ -510,6 +508,7 @@ pub fn transport_for(
 }
 
 /// Renders a transport failure for the model, naming the server.
+#[must_use]
 pub fn transport_error(server: &str, err: String) -> Error {
     Error::tool("mcp", format!("server `{server}`: {err}"))
 }
@@ -649,9 +648,8 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let failure = match transport_for(&config, Duration::from_secs(1)) {
-            Ok(_) => panic!("an unset variable sent `Bearer ` and called it a credential"),
-            Err(failure) => failure,
+        let Err(failure) = transport_for(&config, Duration::from_secs(1)) else {
+            panic!("an unset variable sent `Bearer ` and called it a credential");
         };
         assert!(failure.contains("Authorization"), "{failure}");
         assert!(failure.contains("PICO_TEST_NOT_SET"), "{failure}");

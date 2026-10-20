@@ -88,9 +88,7 @@ const ANSWER: &str = r#"{"query":"rust","results":[
   "answers":[],"corrections":[],"infoboxes":[],"suggestions":[],
   "unresponsive_engines":[["yahoo","timeout"]]}"#;
 
-// ---------------------------------------------------------------------------
 // Configuration
-// ---------------------------------------------------------------------------
 
 /// The config has to mean what it says. A block that parses into defaults is
 /// worse than one that fails loudly, because search silently stays off.
@@ -206,9 +204,7 @@ async fn an_unreachable_instance_says_so() {
     assert!(err.to_lowercase().contains("could not reach"), "{err}");
 }
 
-// ---------------------------------------------------------------------------
 // Actually searching
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn results_come_back_as_followable_links() {
@@ -246,9 +242,7 @@ async fn a_real_empty_result_says_the_query_was_run() {
     assert!(text.contains("answered"), "{text}");
 }
 
-// ---------------------------------------------------------------------------
 // The request
-// ---------------------------------------------------------------------------
 
 /// Asking for JSON is what makes a misconfigured instance answer 403 at all, so
 /// its absence turns every search into that error.
@@ -276,9 +270,7 @@ async fn count_is_honoured_up_to_the_configured_ceiling() {
     assert!(!text.contains("b.example"), "the ceiling was ignored:\n{text}");
 }
 
-// ---------------------------------------------------------------------------
 // When it is not offered
-// ---------------------------------------------------------------------------
 
 /// Advertising a tool that can only refuse spends a turn to discover it.
 #[tokio::test]
@@ -327,9 +319,7 @@ async fn an_unknown_provider_id_fails_by_name() {
     assert!(err.explain().contains("searxngg"), "{}", err.explain());
 }
 
-// ---------------------------------------------------------------------------
 // Consent
-// ---------------------------------------------------------------------------
 //
 // A self-hosted instance is the user's own server. A hosted one is somebody
 // else's, on the user's credit card. Only the second one is worth a dialog, and
@@ -600,9 +590,7 @@ async fn the_config_setting_asks_nothing() {
     assert!(text.contains("hosted.example"), "{text}");
 }
 
-// ---------------------------------------------------------------------------
 // Provenance
-// ---------------------------------------------------------------------------
 
 /// Which index answered is the difference between two runs of the same question
 /// being comparable and not.

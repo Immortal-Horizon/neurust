@@ -35,7 +35,7 @@
 //! * `autoinvoke: false` in a skill's frontmatter keeps its body inline. For a
 //!   one-liner that is ten tokens and saves a round trip.
 //! * `@name` in the user's own message injects the body unconditionally — see
-//!   [`Skill::resolve_mentions`]. This is the escape hatch for the regression the
+//!   [`crate::skill::resolve_mentions`]. This is the escape hatch for the regression the
 //!   lazy default could otherwise cause: a model that stops reaching for a skill
 //!   it used to get for free.
 //!
@@ -47,6 +47,7 @@
 use crate::config::markdown;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 /// Frontmatter fields a skill may set.
@@ -99,6 +100,7 @@ impl Skill {
     /// Only an explicit `autoinvoke: false`. Absent means lazy, so a skill author
     /// opts *out* of the default rather than into it — the common case, the cheap
     /// one, should not need a frontmatter key to work.
+    #[must_use]
     pub fn is_eager(&self) -> bool {
         self.autoinvoke == Some(false)
     }
@@ -109,6 +111,7 @@ impl Skill {
     /// description is load-bearing — it decides whether the skill is ever loaded.
     /// A skill with no description still gets listed, by name, because a nameless
     /// entry is worse than an empty one: the model cannot tell it exists at all.
+    #[must_use]
     pub fn catalog_line(&self) -> String {
         let description = self.description.split_whitespace().collect::<Vec<_>>().join(" ");
         if description.is_empty() {
@@ -123,9 +126,10 @@ impl Skill {
     /// One shape for both callers — the `skill` tool and an `@name` the user
     /// typed — so a skill loaded either way is byte-identical. A model that sees
     /// the same text whichever route was taken is one less thing to get wrong.
+    #[must_use]
     pub fn content_block(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!("<skill_content name=\"{}\">\n", escape_attr(&self.name)));
+        writeln!(out, "<skill_content name=\"{}\">", escape_attr(&self.name)).ok();
         if !self.description.is_empty() {
             out.push_str(&self.description);
             out.push_str("\n\n");
@@ -134,13 +138,15 @@ impl Skill {
         if !self.files.is_empty() {
             out.push_str("\n\n## Files to read when you need the detail\n");
             for file in self.files.iter().take(MAX_LISTED_FILES) {
-                out.push_str(&format!("- `{}`\n", file.display()));
+                writeln!(out, "- `{}`", file.display()).ok();
             }
             if self.files.len() > MAX_LISTED_FILES {
-                out.push_str(&format!(
-                    "- …and {} more in the skill directory\n",
+                writeln!(
+                    out,
+                    "- …and {} more in the skill directory",
                     self.files.len() - MAX_LISTED_FILES
-                ));
+                )
+                .ok();
             }
         }
         out.push_str("\n</skill_content>\n");
@@ -179,6 +185,7 @@ fn escape_attr(value: &str) -> String {
 
 impl Skill {
     /// A one-line summary for a prompt or a listing.
+    #[must_use]
     pub fn summary(&self) -> String {
         if self.description.is_empty() {
             self.name.clone()
@@ -189,6 +196,7 @@ impl Skill {
 
     /// True when the skill has something to say. A skill with no instructions
     /// and no files and no tools is decoration, and should not be advertised.
+    #[must_use]
     pub fn is_real(&self) -> bool {
         !self.instructions.trim().is_empty() || !self.files.is_empty()
     }
@@ -200,6 +208,7 @@ impl Skill {
 /// directory is reference material the skill can point at. Directories with
 /// neither are skipped rather than erroring, because a stray file should not
 /// stop the others loading.
+#[must_use]
 pub fn load(root: &Path) -> Vec<Skill> {
     let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
     let mut directories: Vec<PathBuf> =
@@ -216,6 +225,7 @@ pub fn load(root: &Path) -> Vec<Skill> {
 }
 
 /// Loads one skill directory.
+#[must_use]
 pub fn load_one(directory: &Path) -> Option<Skill> {
     let mut entry = None;
     for name in ["SKILL.md", "skill.md", "index.md"] {
@@ -265,19 +275,20 @@ pub fn load_one(directory: &Path) -> Option<Skill> {
 }
 
 /// The instructions a skill injects, or the model has no way to know it exists.
+#[must_use]
 pub fn instructions_for(skill: &Skill) -> String {
     let mut out = String::new();
     if !skill.description.is_empty() {
-        out.push_str(&format!("# Skill: {}\n\n", skill.name));
-        out.push_str(&format!("{}\n\n", skill.description));
+        write!(out, "# Skill: {}\n\n", skill.name).ok();
+        write!(out, "{}\n\n", skill.description).ok();
     } else {
-        out.push_str(&format!("# Skill: {}\n\n", skill.name));
+        write!(out, "# Skill: {}\n\n", skill.name).ok();
     }
     out.push_str(skill.instructions.trim());
     if !skill.files.is_empty() {
         out.push_str("\n\n## Files to read when you need the detail\n");
         for file in &skill.files {
-            out.push_str(&format!("- `{}`\n", file.display()));
+            writeln!(out, "- `{}`", file.display()).ok();
         }
     }
     out
@@ -288,6 +299,7 @@ pub fn instructions_for(skill: &Skill) -> String {
 /// A skill gating on a tool the agent has switched off is not an error; it just
 /// does not apply. Reporting that is better than advertising a capability the
 /// model cannot use.
+#[must_use]
 pub fn applies_to(skill: &Skill, agent: &crate::agent::Agent) -> bool {
     if skill.tools.is_empty() {
         return true;
@@ -318,6 +330,7 @@ pub struct Mentions {
 /// Only a `@` at the start of the message or after whitespace counts, and the
 /// name has to match a skill exactly. That is what keeps `user@example.com` and
 /// a `@` inside a path from being read as a skill.
+#[must_use]
 pub fn resolve_mentions(text: &str, skills: &[Skill]) -> (String, Mentions) {
     let mut out = String::with_capacity(text.len());
     let mut found = Mentions::default();
@@ -367,6 +380,7 @@ pub fn resolve_mentions(text: &str, skills: &[Skill]) -> (String, Mentions) {
 }
 
 /// Renders a skill for a listing.
+#[must_use]
 pub fn describe(skill: &Skill) -> Value {
     json!({
         "name": skill.name,

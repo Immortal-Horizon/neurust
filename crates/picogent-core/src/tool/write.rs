@@ -4,6 +4,7 @@ use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 pub struct WriteTool {
@@ -11,6 +12,7 @@ pub struct WriteTool {
 }
 
 impl WriteTool {
+    #[must_use]
     pub fn new(formatter: super::formatter::Config) -> Self {
         WriteTool { formatter }
     }
@@ -116,10 +118,12 @@ impl Tool for WriteTool {
                 marked.text.len()
             );
             if let Some(formatted) = &formatted {
-                text.push_str(&format!(
+                write!(
+                    text,
                     "\nReformatted by {} — the file on disk differs from what was written.",
                     formatted.name
-                ));
+                )
+                .ok();
             }
 
             Ok(ToolOutput {

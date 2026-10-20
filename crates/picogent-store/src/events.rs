@@ -38,6 +38,12 @@ impl Store {
     ///
     /// Returns the stored row so callers can echo the assigned `seq` on the
     /// live event (a TUI needs it to resume replay without a gap).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn append_event(&self, aggregate_id: &str, kind: &str, payload: &str) -> Result<EventRow> {
         let aggregate_id = aggregate_id.to_string();
         let kind = kind.to_string();
@@ -115,6 +121,12 @@ impl Store {
     /// This is the recovery path, and the proof that the projection is
     /// reconstructible: `project` is applied to every event in sequence order,
     /// folding by id exactly as a live subscriber would.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn rebuild_projection(&self, aggregate_id: &str) -> Result<usize> {
         let aggregate_id = aggregate_id.to_string();
         self.transaction(move |connection| {
@@ -140,6 +152,12 @@ impl Store {
     ///
     /// Recovery uses this to bound its own retries: the counter lives in the log
     /// rather than in the claim row, so it survives the claim being discharged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn count_events_of_kind(&self, aggregate_id: &str, kind: &str) -> Result<i64> {
         let aggregate_id = aggregate_id.to_string();
         let kind = kind.to_string();
@@ -154,6 +172,12 @@ impl Store {
 
     /// Deletes every projected row for a session. Test support for proving the
     /// log can rebuild the transcript.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn clear_projection(&self, session_id: &str) -> Result<()> {
         let session_id = session_id.to_string();
         self.transaction(move |connection| {
@@ -162,6 +186,12 @@ impl Store {
     }
 
     /// Counts projected messages for a session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn projected_message_count(&self, session_id: &str) -> Result<i64> {
         let session_id = session_id.to_string();
         self.exec(move |connection| crate::project::message_count(connection, &session_id))
@@ -169,6 +199,12 @@ impl Store {
 
     /// Appends several events to one aggregate in a single transaction, giving
     /// them consecutive sequence numbers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn append_events(
         &self,
         aggregate_id: &str,
@@ -209,6 +245,12 @@ impl Store {
     }
 
     /// Reads durable events for one aggregate after `after`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn events_after(&self, aggregate_id: &str, after: i64, limit: usize) -> Result<EventPage> {
         let aggregate_id = aggregate_id.to_string();
         let limit = limit.clamp(1, 1000) as i64;
@@ -239,6 +281,12 @@ impl Store {
     }
 
     /// The highest sequence written for an aggregate; `0` when it has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn event_cursor(&self, aggregate_id: &str) -> Result<i64> {
         let aggregate_id = aggregate_id.to_string();
         self.exec(move |connection| {
@@ -254,6 +302,12 @@ impl Store {
     }
 
     /// Counts durable events, optionally restricted to one kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn count_events(&self, kind: Option<&str>) -> Result<u64> {
         let kind = kind.map(str::to_string);
         self.exec(move |connection| {

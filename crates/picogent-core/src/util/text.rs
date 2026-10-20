@@ -1,8 +1,10 @@
 //! Text shaping helpers shared by tools and the UI.
 
 use super::diff::unified_diff;
+use std::fmt::Write;
 
 /// Rough token estimate. Good enough for context budgeting and display.
+#[must_use]
 pub fn estimate_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
@@ -12,6 +14,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 /// Truncates text to `max_bytes`, appending an ellipsis marker when cut.
+#[must_use]
 pub fn truncate_bytes(text: &str, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text.to_string(), false);
@@ -26,6 +29,7 @@ pub fn truncate_bytes(text: &str, max_bytes: usize) -> (String, bool) {
 }
 
 /// Truncates to at most `max_lines` lines, keeping the first quarter and the rest.
+#[must_use]
 pub fn truncate_lines(text: &str, max_lines: usize) -> (String, bool) {
     let count = text.lines().count();
     if count <= max_lines {
@@ -37,12 +41,13 @@ pub fn truncate_lines(text: &str, max_lines: usize) -> (String, bool) {
     let omitted = count - head - tail;
     let mut out = String::new();
     out.push_str(&lines[..head].join("\n"));
-    out.push_str(&format!("\n... [{omitted} lines omitted] ...\n"));
+    write!(out, "\n... [{omitted} lines omitted] ...\n").ok();
     out.push_str(&lines[count - tail..].join("\n"));
     (out, true)
 }
 
 /// Keeps the first `head` and last `tail` lines, collapsing the middle.
+#[must_use]
 pub fn collapse_middle(text: &str, head: usize, tail: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() <= head + tail {
@@ -50,24 +55,26 @@ pub fn collapse_middle(text: &str, head: usize, tail: usize) -> String {
     }
     let omitted = lines.len() - head - tail;
     let mut out = lines[..head].join("\n");
-    out.push_str(&format!("\n... [{omitted} lines omitted] ...\n"));
+    write!(out, "\n... [{omitted} lines omitted] ...\n").ok();
     out.push_str(&lines[lines.len() - tail..].join("\n"));
     out
 }
 
 /// Renders `n: line` prefixed text, matching the read tool's output format.
+#[must_use]
 pub fn format_line_numbers(text: &str, offset: usize) -> String {
     let mut out = String::new();
     for (index, line) in text.lines().enumerate() {
         if index > 0 {
             out.push('\n');
         }
-        out.push_str(&format!("{}: {}", offset + index + 1, line));
+        write!(out, "{}: {}", offset + index + 1, line).ok();
     }
     out
 }
 
 /// Short single-line summary of a longer text.
+#[must_use]
 pub fn preview(text: &str, max: usize) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     if line.chars().count() <= max {
@@ -78,6 +85,7 @@ pub fn preview(text: &str, max: usize) -> String {
     out
 }
 
+#[must_use]
 pub fn render_diff_text(path: &str, before: &str, after: &str) -> String {
     let mut out = format!("--- {path}\n+++ {path}\n");
     out.push_str(&unified_diff(before, after, 3));

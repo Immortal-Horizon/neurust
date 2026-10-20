@@ -15,13 +15,14 @@ use picogent_core::session::subagent::MAX_SUBAGENT_DEPTH;
 use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
 use picogent_core::tool::ToolRegistry;
 use serde_json::{Value, json};
+use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn sse(frames: &[(&str, Value)]) -> String {
     let mut out = String::new();
     for (event, data) in frames {
-        out.push_str(&format!("event: {event}\ndata: {data}\n\n"));
+        write!(out, "event: {event}\ndata: {data}\n\n").ok();
     }
     out
 }
@@ -96,9 +97,8 @@ impl Mock {
                 let handler = Arc::clone(&handler);
                 tokio::spawn(async move {
                     use tokio::io::AsyncWriteExt;
-                    let body = match read_request(&mut socket).await {
-                        Some(body) => body,
-                        None => return,
+                    let Some(body) = read_request(&mut socket).await else {
+                        return;
                     };
                     let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                     let index = {

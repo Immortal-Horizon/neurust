@@ -4,6 +4,7 @@ use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use std::fmt::Write;
 use std::path::PathBuf;
 
 pub struct EditTool {
@@ -11,6 +12,7 @@ pub struct EditTool {
 }
 
 impl EditTool {
+    #[must_use]
     pub fn new(formatter: super::formatter::Config) -> Self {
         EditTool { formatter }
     }
@@ -136,10 +138,12 @@ impl Tool for EditTool {
                 if matches.len() == 1 { "" } else { "s" }
             );
             if let Some(formatted) = &formatted {
-                text.push_str(&format!(
+                write!(
+                    text,
                     "\nReformatted by {} — the file on disk differs from this edit.",
                     formatted.name
-                ));
+                )
+                .ok();
             }
             Ok(ToolOutput {
                 text,
@@ -477,7 +481,7 @@ mod matcher {
         out
     }
 
-    // ---- the bug this rewrite exists for ----
+    // the bug this rewrite exists for
 
     /// The case that made every CRLF edit wrong.
     ///
@@ -530,7 +534,7 @@ mod matcher {
         assert_eq!(applied(source, "old", "NEW"), "a\r\nb\nNEW\r\n");
     }
 
-    // ---- tiers ----
+    // tiers
 
     /// The typographic tier is the one that rescues prose. It is the *second*
     /// tier, so it only runs when the first found nothing — an exact match is
@@ -566,7 +570,7 @@ mod matcher {
         assert_eq!(applied(source, "one\r\nold", "one\r\nnew"), "one\nnew\n");
     }
 
-    // ---- indentation ----
+    // indentation
 
     /// The replacement lands at the file's indentation, not the model's guess.
     #[test]
@@ -651,7 +655,7 @@ mod matcher {
         assert_eq!(applied(source, "    old();", "new();"), "new();\n");
     }
 
-    // ---- multiple matches ----
+    // multiple matches
 
     #[test]
     fn every_occurrence_is_replaced_and_none_is_double_counted() {
@@ -674,7 +678,7 @@ mod matcher {
         assert!(find_matches("some text", "").is_empty());
     }
 
-    // ---- the pieces ----
+    // the pieces
 
     #[test]
     fn the_lf_view_removes_only_crlf_pairs() {

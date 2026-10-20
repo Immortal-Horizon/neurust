@@ -32,6 +32,7 @@
 //! the supported route and the one this leaves room for.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -107,6 +108,7 @@ impl Results {
     ///
     /// Empty when every engine answered: saying "all engines answered" on every
     /// successful search is noise that trains the model to ignore the line.
+    #[must_use]
     pub fn partial_note(&self) -> Option<String> {
         if self.failed_engines.is_empty() {
             return None;
@@ -178,6 +180,7 @@ pub enum Disposition {
 }
 
 impl Failure {
+    #[must_use]
     pub fn explain(&self) -> String {
         match self {
             Failure::NotConfigured => "Web search is not configured, so nothing was searched. \
@@ -244,7 +247,7 @@ impl Failure {
                 let mut out =
                     String::from("No search provider could answer. Nothing was searched:");
                 for (provider, reason) in reasons {
-                    out.push_str(&format!("\n  {provider}: {reason}"));
+                    write!(out, "\n  {provider}: {reason}").ok();
                 }
                 out
             }
@@ -256,6 +259,7 @@ impl Failure {
     /// `None` means "nothing clever": move to the next provider and do not
     /// remember this one. Used for a transient fault where a retry in a moment
     /// would probably work but not waiting is fine.
+    #[must_use]
     pub fn disposition(&self) -> Option<Disposition> {
         match self {
             // Busy is the one case worth waiting on, because the index stays
@@ -297,6 +301,7 @@ fn summarise(body: &str) -> String {
 /// do with it. Clamping here would replace the server's "wait 30s" with a
 /// silent 20 and then wait 20 — which is the provider's rate limit being
 /// exceeded again on the next request.
+#[must_use]
 pub fn retry_after(header: &str) -> Option<Duration> {
     let value = header.trim();
     if value.is_empty() {
@@ -422,6 +427,7 @@ pub struct Registry {
 }
 
 impl Registry {
+    #[must_use]
     pub fn new() -> Self {
         Registry::default()
     }
@@ -465,6 +471,10 @@ impl Registry {
     /// Separate from [`query`](Self::query) because the tool needs to know
     /// whether search exists at all before the model sees the tool listed —
     /// advertising a tool that can only refuse wastes a turn to discover it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::search::Failure`] if no provider can serve the query.
     pub fn resolve(&self) -> Result<&Arc<dyn Provider>, Failure> {
         match self.selection.clone().unwrap_or(Selection::Any) {
             Selection::Off => Err(Failure::Disabled),
@@ -499,6 +509,10 @@ impl Registry {
     /// skipped and the next one tried; a provider that is merely busy is
     /// waited on *if the wait is short enough to be worth it*, because waiting
     /// keeps the answer coming from the same index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::search::Failure`] if every candidate failed.
     pub async fn query(&self, query: Query) -> Result<Results, Failure> {
         let candidates: Vec<String> = match self.selection() {
             Some(Selection::Provider(id)) => vec![id.clone()],
@@ -620,6 +634,7 @@ impl Registry {
 /// provider, `false` to turn search off, and anything else — including a
 /// provider id nobody implements — becomes [`Selection::Provider`], which
 /// fails by name when it is used rather than being quietly ignored.
+#[must_use]
 pub fn from_config(config: &crate::config::WebSearchConfig) -> Registry {
     use crate::config::WebSearchSelection;
     let selection = match config.provider.as_ref() {

@@ -20,10 +20,12 @@ pub struct Request {
 }
 
 impl Request {
+    #[must_use]
     pub fn url(&self) -> String {
         format!("{}/responses", self.base_url.trim_end_matches('/'))
     }
 
+    #[must_use]
     pub fn body(&self, request: &ChatRequest) -> Value {
         let mut body = Map::new();
         body.insert("model".into(), json!(request.model));
@@ -83,6 +85,10 @@ impl Request {
         Value::Object(body)
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Http`] if the request could not be made, and [`crate::error::Error::Provider`] if the response was not a usable one.
     pub async fn stream(&self, request: &ChatRequest) -> Result<ProviderStream> {
         let mut builder = build_request(
             &self.client,
@@ -162,6 +168,7 @@ fn input_items(message: &WireMessage) -> Vec<(&'static str, Vec<(String, Value)>
     items
 }
 
+#[must_use]
 pub fn tool_choice(choice: &ToolChoice) -> Value {
     match choice {
         ToolChoice::Auto => json!("auto"),
@@ -448,7 +455,7 @@ mod tests {
             "event: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n",
         );
         let events: Vec<StreamEvent> = events(fixture).into_iter().map(ok).collect();
-        let names: Vec<&String> = events
+        let names: Vec<&str> = events
             .iter()
             .filter_map(|event| match event {
                 StreamEvent::ToolCallStart { index, name, .. } => Some((index, name)),
@@ -456,9 +463,10 @@ mod tests {
             })
             .collect::<std::collections::HashMap<_, _>>()
             .into_values()
+            .map(String::as_str)
             .collect();
         assert_eq!(names.len(), 2);
-        assert!(names.contains(&&"read".to_string()));
-        assert!(names.contains(&&"write".to_string()));
+        assert!(names.contains(&"read"));
+        assert!(names.contains(&"write"));
     }
 }

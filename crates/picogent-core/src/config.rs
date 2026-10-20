@@ -12,9 +12,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_AGENT: &str = "build";
 
-// ---------------------------------------------------------------------------
 // Permissions
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,6 +24,7 @@ pub enum Effect {
 }
 
 impl Effect {
+    #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
             Effect::Allow => "allow",
@@ -61,6 +60,7 @@ pub struct PermissionRule {
 pub struct PermissionSpec(pub Vec<PermissionRule>);
 
 impl PermissionSpec {
+    #[must_use]
     pub fn rules(&self) -> &[PermissionRule] {
         &self.0
     }
@@ -142,9 +142,7 @@ struct RuleSpec<'a> {
     effect: &'a str,
 }
 
-// ---------------------------------------------------------------------------
 // Providers
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -208,6 +206,7 @@ pub struct LimitOverride {
 }
 
 impl ProviderConfig {
+    #[must_use]
     pub fn option(&self, key: &str) -> Option<&Value> {
         self.options.get(key)
     }
@@ -237,6 +236,7 @@ impl ProviderConfig {
         None
     }
 
+    #[must_use]
     pub fn headers(&self) -> HashMap<String, String> {
         let mut headers = self.headers.clone();
         if let Some(Value::Object(map)) = self.option("headers") {
@@ -250,9 +250,7 @@ impl ProviderConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Agents
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -282,9 +280,7 @@ pub struct AgentConfig {
     pub source: Option<PathBuf>,
 }
 
-// ---------------------------------------------------------------------------
 // MCP
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -302,6 +298,7 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
+    #[must_use]
     pub fn is_enabled(&self) -> bool {
         if let Some(enabled) = self.enabled {
             return enabled && !self.disabled;
@@ -310,9 +307,7 @@ impl McpServerConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Sandbox
-// ---------------------------------------------------------------------------
 
 /// How `sandbox` gets its isolation.
 ///
@@ -380,9 +375,7 @@ impl Default for SandboxConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
 // TUI
-// ---------------------------------------------------------------------------
 
 /// Interface preferences.
 ///
@@ -435,9 +428,7 @@ impl Default for TuiConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Limits
-// ---------------------------------------------------------------------------
 
 /// Turn, context and output budgets.
 ///
@@ -502,6 +493,7 @@ impl LimitsConfig {
     /// A zero here is not "no limit", it is "abort every turn" or "compact on
     /// every step" — the opposite of what someone setting it to zero wants, and
     /// a failure mode that looks like the tool is broken.
+    #[must_use]
     pub fn resolved(&self) -> Limits {
         Limits {
             max_steps: self.max_steps.clamp(1, 100_000),
@@ -529,9 +521,7 @@ pub struct Limits {
     pub cache_breakpoints: u32,
 }
 
-// ---------------------------------------------------------------------------
 // Tool timeouts
-// ---------------------------------------------------------------------------
 
 /// Default wall-clock waits for the built-in tools.
 ///
@@ -565,9 +555,7 @@ impl ToolsConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Retry
-// ---------------------------------------------------------------------------
 
 /// How hard to try when a provider call fails.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -603,9 +591,7 @@ impl RetryConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Config
-// ---------------------------------------------------------------------------
 
 /// Which search provider to use.
 ///
@@ -853,10 +839,20 @@ impl ShellConfig {
 
 impl Config {
     /// Loads and merges every configuration document that applies to `cwd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Json`] if a document is not valid
+    /// JSON, and [`crate::error::Error::Io`] if one could not be read.
     pub fn load(cwd: &Path) -> Result<Self, String> {
         Self::load_with_global(paths::config_dir().as_path(), cwd)
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Json`] if a document is not
+    /// valid JSON, and [`crate::error::Error::Io`] if one could not be read.
     pub fn load_with_global(global_dir: &Path, cwd: &Path) -> Result<Self, String> {
         let mut document = Map::new();
         let mut sources = Vec::new();
@@ -920,6 +916,7 @@ impl Config {
     /// a config file stay readable. `tests/versioning.rs` freezes the 1.0.0 set
     /// and fails if one of these disappears, which is the only way that promise
     /// survives a refactor that renames a field and moves on.
+    #[must_use]
     pub fn unrecognised_keys(&self) -> Vec<String> {
         let Some(document) = self.document.as_object() else { return Vec::new() };
         let mut problems = Vec::new();
@@ -952,6 +949,7 @@ impl Config {
     }
 
     /// Rule list for a session: global rules plus per-agent rules.
+    #[must_use]
     pub fn permission_rules(&self, agent: Option<&crate::agent::Agent>) -> Vec<PermissionRule> {
         let mut rules = self.permissions.rules().to_vec();
         if let Some(agent) = agent
@@ -962,10 +960,12 @@ impl Config {
         rules
     }
 
+    #[must_use]
     pub fn is_provider_disabled(&self, id: &str) -> bool {
         self.disabled_providers.iter().any(|entry| entry == id)
     }
 
+    #[must_use]
     pub fn provider(&self, id: &str) -> Option<&ProviderConfig> {
         self.provider.get(id).filter(|config| !config.disabled)
     }

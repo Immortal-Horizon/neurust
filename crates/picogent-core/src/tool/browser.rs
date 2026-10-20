@@ -164,6 +164,7 @@ fn profile_name(url: &str) -> String {
 /// settle delay for a page that fetches long after load, and that is why
 /// `scriptBudget` does not exist: a parameter that does nothing is worse than an
 /// absent one.
+#[must_use]
 pub fn build_args(profile: &str, url: &str) -> Vec<String> {
     vec![
         "--headless".into(),
@@ -190,6 +191,7 @@ pub struct BrowserTool {
 }
 
 impl BrowserTool {
+    #[must_use]
     pub fn new(timeout_ms: u64) -> Self {
         BrowserTool { timeout_ms }
     }

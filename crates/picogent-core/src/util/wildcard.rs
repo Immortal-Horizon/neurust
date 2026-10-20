@@ -4,6 +4,7 @@
 //! matches `apps/web/.env`.
 
 /// Does `text` match `pattern`?
+#[must_use]
 pub fn is_match(text: &str, pattern: &str) -> bool {
     let pattern = pattern.trim();
     if pattern == "*" || pattern == "**" || pattern.is_empty() {
@@ -27,6 +28,7 @@ pub fn is_match(text: &str, pattern: &str) -> bool {
 
 /// Iterative wildcard matcher supporting `*`, `**` and `?`. Backtracking is
 /// table-driven so both star forms handle arbitrary input.
+#[must_use]
 pub fn glob_match(text: &str, pattern: &str) -> bool {
     let t: Vec<char> = text.chars().collect();
     let p: Vec<char> = pattern.chars().collect();

@@ -20,6 +20,7 @@
 //! Reading one is `webfetch`, and quietly fetching ten pages would bury the
 //! conversation in content nobody asked for.
 
+use std::fmt::Write;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
@@ -342,9 +343,9 @@ fn render(query: &str, results: &crate::search::Results) -> String {
             out.push_str("\n\n");
         }
         let title = hit.title.as_deref().filter(|t| !t.is_empty()).unwrap_or(hit.url.as_str());
-        out.push_str(&format!("## [{title}]({})\n", hit.url));
+        writeln!(out, "## [{title}]({})", hit.url).ok();
         if let Some(published) = hit.published.as_deref() {
-            out.push_str(&format!("Published: {published}\n"));
+            writeln!(out, "Published: {published}").ok();
         }
         if let Some(content) = hit.content.as_deref() {
             out.push('\n');
@@ -353,10 +354,12 @@ fn render(query: &str, results: &crate::search::Results) -> String {
     }
 
     if results.hits.is_empty() {
-        out.push_str(&format!(
+        write!(
+            out,
             "No results for `{query}`.\n\nThe instance answered and had nothing. Try a different \
              phrasing, or `site:` for a specific domain."
-        ));
+        )
+        .ok();
     }
     if let Some(note) = results.partial_note() {
         // Appended, never substituted: a partial answer is still an answer, and

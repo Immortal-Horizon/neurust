@@ -12,6 +12,7 @@ use crate::provider::ToolDefinition;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -194,6 +195,7 @@ impl Default for ToolRegistry {
 }
 
 impl ToolRegistry {
+    #[must_use]
     pub fn builtin() -> Self {
         ToolRegistry { inner: crate::registry::ToolRegistry::builtin() }
     }
@@ -204,12 +206,14 @@ impl ToolRegistry {
     }
 
     /// The built-ins, with `websearch` included if the config has an instance.
+    #[must_use]
     pub fn from_config(config: &crate::config::Config) -> Self {
         Self::from_config_with_consent(config, None)
     }
 
     /// As [`Self::from_config`], with the gate that decides whether a query may
     /// leave this machine.
+    #[must_use]
     pub fn from_config_with_consent(
         config: &crate::config::Config,
         consent: Option<std::sync::Arc<crate::search::consent::ConsentGate>>,
@@ -227,33 +231,40 @@ impl ToolRegistry {
 
     /// The current view. A step should take one and read it many times, so the
     /// tool it looks up cannot differ from the definitions it sent.
+    #[must_use]
     pub fn scope(&self) -> crate::registry::ToolSet {
         self.inner.scope()
     }
 
+    #[must_use]
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.inner.scope().get(name)
     }
 
+    #[must_use]
     pub fn list(&self) -> Vec<Arc<dyn Tool>> {
         self.inner.scope().list().to_vec()
     }
 
     /// Tool definitions offered to a model, filtered by the agent's tool map.
+    #[must_use]
     pub fn definitions(&self, agent: &Agent) -> Vec<ToolDefinition> {
         self.inner.scope().definitions(agent)
     }
 
+    #[must_use]
     pub fn guidance(&self, agent: &Agent) -> Vec<ToolGuidance> {
         self.inner.scope().guidance(agent)
     }
 
+    #[must_use]
     pub fn tool_map(&self) -> HashMap<&'static str, bool> {
         self.inner.scope().tool_map()
     }
 }
 
 /// Alternate names accepted for a tool, for model compatibility.
+#[must_use]
 pub fn aliases(name: &'static str) -> &'static [&'static str] {
     match name {
         "shell" => &["bash", "run", "terminal"],
@@ -271,11 +282,19 @@ pub fn aliases(name: &'static str) -> &'static [&'static str] {
 
 // Helpers shared by tools ---------------------------------------------------
 
+///
+/// # Errors
+///
+/// Returns [`crate::error::Error::Tool`] naming the tool that refused.
 pub fn ok(text: impl Into<String>) -> Result<ToolOutput> {
     Ok(ToolOutput { text: text.into(), attachments: Vec::new(), metadata: Value::Null })
 }
 
 /// Reads a required string parameter, attributing failures to `tool`.
+///
+/// # Errors
+///
+/// Returns [`crate::error::Error::Tool`] naming the tool that refused.
 pub fn required_param(tool: &str, input: &Value, key: &str) -> Result<String> {
     input
         .get(key)
@@ -300,6 +319,7 @@ pub fn required_param(tool: &str, input: &Value, key: &str) -> Result<String> {
 /// called for a file that does not exist yet, and resolving symlinks answers a
 /// different question (where the file really lives) than the one being asked
 /// here (where this path points).
+#[must_use]
 pub fn resolve_path(cwd: &std::path::Path, path: &str) -> PathBuf {
     let expanded = expand_home(path);
     let candidate = PathBuf::from(expanded);
@@ -312,6 +332,7 @@ pub fn resolve_path(cwd: &std::path::Path, path: &str) -> PathBuf {
 /// `..` above the root of an absolute path is dropped rather than escaping it —
 /// `/..` is `/`, and treating it as anything else would let a crafted path
 /// claim a location that does not exist.
+#[must_use]
 pub fn normalize(path: &std::path::Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -341,6 +362,7 @@ pub fn normalize(path: &std::path::Path) -> PathBuf {
 /// Relative is what makes a rule like `src/**` mean something — and it is only
 /// safe because the path has already been normalized. An escaping path keeps
 /// its absolute form, so it cannot quietly match a rule scoped to a subtree.
+#[must_use]
 pub fn path_resource(ctx: &ToolContext, path: &str) -> String {
     let resolved = resolve_path(&ctx.cwd, path);
     let root = normalize(&ctx.workspace_root);
@@ -351,6 +373,7 @@ pub fn path_resource(ctx: &ToolContext, path: &str) -> String {
     if text.is_empty() { ".".to_string() } else { text }
 }
 
+#[must_use]
 pub fn expand_home(path: &str) -> String {
     if path == "~" {
         return crate::paths::home().to_string_lossy().to_string();
@@ -387,6 +410,7 @@ pub struct CappedBuffer {
 impl CappedBuffer {
     /// `limit` bytes total, of which the first quarter is reserved for the
     /// beginning of the output.
+    #[must_use]
     pub fn new(limit: usize) -> Self {
         let head = limit / 4;
         CappedBuffer {
@@ -410,6 +434,7 @@ impl CappedBuffer {
         }
     }
 
+    #[must_use]
     pub fn truncated(&self) -> bool {
         self.dropped > 0
     }
@@ -422,6 +447,7 @@ impl CappedBuffer {
     /// the partial is then indistinguishable from content. Applying the trim to
     /// the already-decoded string cannot work: index 0 and `len()` are always
     /// character boundaries on a valid `&str`, so both loops never ran.
+    #[must_use]
     pub fn finish(&self) -> String {
         if !self.truncated() {
             return String::from_utf8_lossy(&self.head_bytes).into_owned()
@@ -429,7 +455,7 @@ impl CappedBuffer {
         }
         let mut out = String::new();
         out.push_str(&String::from_utf8_lossy(trim_incomplete_end(&self.head_bytes)));
-        out.push_str(&format!("\n... [{} bytes omitted] ...\n", self.dropped));
+        write!(out, "\n... [{} bytes omitted] ...\n", self.dropped).ok();
         out.push_str(&String::from_utf8_lossy(trim_incomplete_start(&self.tail)));
         out
     }
@@ -494,26 +520,28 @@ where
 }
 
 /// Normalizes a path for display: forward slashes and a `./`-free relative form.
+#[must_use]
 pub fn display_path(root: &std::path::Path, path: &std::path::Path) -> String {
     let text = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
     if text.is_empty() { ".".to_string() } else { text }
 }
 
+#[must_use]
 pub fn object_schema(properties: Value, required: &[&str]) -> Value {
-    let mut schema = json!({
-        "type": "object",
-        "properties": properties,
-        "additionalProperties": false,
-    });
+    let mut schema = serde_json::Map::new();
+    schema.insert("type".to_string(), json!("object"));
+    schema.insert("properties".to_string(), properties);
+    schema.insert("additionalProperties".to_string(), json!(false));
     if !required.is_empty() {
-        schema.as_object_mut().unwrap().insert("required".to_string(), json!(required));
+        schema.insert("required".to_string(), json!(required));
     }
-    schema
+    Value::Object(schema)
 }
 
 #[cfg(test)]
 mod capped_output {
     use super::{CappedBuffer, collect_capped};
+    use std::fmt::Write;
 
     /// The defect: output was read into a `String` in full and truncated at the
     /// end, so the cap bounded what the model *saw* but not what the process
@@ -540,7 +568,7 @@ mod capped_output {
     async fn both_the_beginning_and_the_end_survive() {
         let mut body = String::from("BEGIN-MARKER\n");
         for i in 0..4_000 {
-            body.push_str(&format!("filler line {i} ................................\n"));
+            writeln!(body, "filler line {i} ................................").ok();
         }
         body.push_str("END-MARKER: error[E0433]: the actual failure\n");
 

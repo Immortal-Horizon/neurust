@@ -5,6 +5,7 @@
 use serde::de::DeserializeOwned;
 use std::path::Path;
 
+#[must_use]
 pub fn strip_comments(input: &str) -> String {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut out = String::with_capacity(input.len());
@@ -68,10 +69,18 @@ pub fn strip_comments(input: &str) -> String {
     out
 }
 
+///
+/// # Errors
+///
+/// Returns [`crate::error::Error::Json`] if the text is not valid JSON.
 pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, serde_json::Error> {
     serde_json::from_str(&strip_comments(text))
 }
 
+///
+/// # Errors
+///
+/// Returns [`crate::error::Error::Json`] if the bytes are not valid JSON.
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
     match std::str::from_utf8(bytes) {
         Ok(text) => from_str(text),
@@ -79,6 +88,11 @@ pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Er
     }
 }
 
+///
+/// # Errors
+///
+/// Returns [`crate::error::Error::Io`] if the file could not be read,
+/// and [`crate::error::Error::Json`] if it is not valid JSON.
 pub fn read_to_value(path: impl AsRef<Path>) -> Result<serde_json::Value, Error> {
     let path = path.as_ref();
     let text = std::fs::read_to_string(path)

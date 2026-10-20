@@ -77,6 +77,7 @@ const BLOCKS: &[&str] = &[
 ];
 
 /// The document's title, which is worth keeping even though `<head>` is skipped.
+#[must_use]
 pub fn title_of(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let start = lower.find("<title")?;
@@ -91,6 +92,7 @@ pub fn title_of(html: &str) -> Option<String> {
 /// `base` resolves relative links, which on a docs site is most of them.
 /// Without it `[the guide](/docs/guide)` is not a link the model can follow, and
 /// a search result that hands out unfollowable links has failed at its one job.
+#[must_use]
 pub fn to_markdown(html: &str, base: Option<&str>) -> String {
     Writer::new(base, false).run(html)
 }
@@ -100,6 +102,7 @@ pub fn to_markdown(html: &str, base: Option<&str>) -> String {
 /// Not markdown, and not a degraded markdown. The two differ on purpose — a
 /// caller asking for text wants prose, and handing back a wall of `[a](b)` is
 /// not prose.
+#[must_use]
 pub fn to_text(html: &str) -> String {
     Writer::new(None, true).run(html)
 }

@@ -27,6 +27,7 @@ pub struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
+    #[must_use]
     pub fn new(id: u64, method: &'a str, params: Option<Value>) -> Self {
         Request { jsonrpc: "2.0", id, method, params }
     }
@@ -41,6 +42,7 @@ pub struct Notification<'a> {
 }
 
 impl<'a> Notification<'a> {
+    #[must_use]
     pub fn new(method: &'a str, params: Option<Value>) -> Self {
         Notification { jsonrpc: "2.0", method, params }
     }
@@ -80,6 +82,10 @@ impl Response {
     ///
     /// Server errors are surfaced rather than swallowed: a tool that returns
     /// `isError` is reported, and so is a protocol failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error the server reported, rendered for a human.
     pub fn into_result(self) -> Result<Value, String> {
         if let Some(error) = self.error {
             return Err(format!("error {}: {}", error.code, error.message));
@@ -139,6 +145,7 @@ pub enum Content {
 }
 
 /// The `initialize` handshake.
+#[must_use]
 pub fn initialize_params(client_name: &str, client_version: &str) -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,

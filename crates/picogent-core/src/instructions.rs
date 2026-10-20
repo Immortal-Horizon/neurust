@@ -27,6 +27,7 @@ pub fn discover(cwd: &Path) -> Vec<Instruction> {
     discover_in(&dirs)
 }
 
+#[must_use]
 pub fn discover_in(dirs: &[PathBuf]) -> Vec<Instruction> {
     let mut found = Vec::new();
     let mut seen = Vec::new();
@@ -54,6 +55,7 @@ pub fn discover_in(dirs: &[PathBuf]) -> Vec<Instruction> {
 
 /// Extra instruction files configured through `instructions: [...]`, which may
 /// be plain paths or glob patterns.
+#[must_use]
 pub fn from_config(config: &Config) -> Vec<Instruction> {
     let mut found = Vec::new();
     for entry in &config.instructions {
@@ -82,6 +84,7 @@ pub fn from_config(config: &Config) -> Vec<Instruction> {
     found
 }
 
+#[must_use]
 pub fn content_hash(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
@@ -199,12 +202,17 @@ pub fn advance_epoch(
 /// would tell the next turn that the user had already been told something they
 /// no longer have in context — which is the kind of confident, wrong claim this
 /// project treats as the worst kind of bug.
+///
+/// # Errors
+///
+/// Returns [`crate::error::Error::Storage`] if the store rejected the write.
 pub fn reset_epoch(session_id: &str, store: &picogent_store::Store) -> crate::error::Result<()> {
     store.clear_instruction_state(session_id)?;
     Ok(())
 }
 
 /// The instruction text as one block, for freezing into an epoch.
+#[must_use]
 pub fn render(instructions: &[Instruction]) -> String {
     instructions
         .iter()
@@ -219,6 +227,7 @@ pub fn render(instructions: &[Instruction]) -> String {
         .join("\n\n")
 }
 
+#[must_use]
 pub fn read(path: &Path) -> Option<Instruction> {
     let content = std::fs::read_to_string(path).ok()?;
     let content = crate::util::bom::split(content.trim()).text;

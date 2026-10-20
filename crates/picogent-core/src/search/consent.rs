@@ -41,6 +41,7 @@ pub enum Consent {
 }
 
 impl Consent {
+    #[must_use]
     pub fn decided(self) -> bool {
         self != Consent::Unknown
     }
@@ -54,10 +55,12 @@ pub struct Answer {
 }
 
 impl Answer {
+    #[must_use]
     pub fn always(granted: bool) -> Self {
         Answer { granted, remember: true }
     }
 
+    #[must_use]
     pub fn once(granted: bool) -> Self {
         Answer { granted, remember: false }
     }
@@ -82,6 +85,7 @@ pub struct ConsentGate {
 }
 
 impl ConsentGate {
+    #[must_use]
     pub fn new(store: Option<Arc<Store>>, pregranted: bool) -> Self {
         ConsentGate {
             store,
@@ -96,6 +100,7 @@ impl ConsentGate {
     }
 
     /// What is known about `provider` right now.
+    #[must_use]
     pub fn state(&self, provider: &str) -> Consent {
         if self.pregranted {
             return Consent::Granted;
@@ -119,6 +124,7 @@ impl ConsentGate {
     ///
     /// Used to tell "not asked yet, please ask" from "asked, waiting on an
     /// answer", which are the same to the user and very different to the model.
+    #[must_use]
     pub fn has_asked(&self, provider: &str) -> bool {
         self.asked.lock().unwrap_or_else(|err| err.into_inner()).contains(provider)
     }
@@ -127,6 +133,11 @@ impl ConsentGate {
     ///
     /// A durable write that fails still records the session answer: forgetting
     /// that the user said yes is worse than asking once more next session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Storage`] if the durable write
+    /// failed. The session answer is recorded either way.
     pub fn record(&self, provider: &str, answer: Answer) -> Result<()> {
         let decided = if answer.granted { Consent::Granted } else { Consent::Denied };
         self.session

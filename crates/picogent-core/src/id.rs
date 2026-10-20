@@ -39,34 +39,42 @@ fn create(descending: bool) -> String {
     out
 }
 
+#[must_use]
 pub fn ascending() -> String {
     create(false)
 }
 
+#[must_use]
 pub fn descending() -> String {
     create(true)
 }
 
+#[must_use]
 pub fn inbox() -> String {
     ascending()
 }
 
+#[must_use]
 pub fn session() -> String {
     format!("ses_{}", descending())
 }
 
+#[must_use]
 pub fn message() -> String {
     format!("msg_{}", ascending())
 }
 
+#[must_use]
 pub fn part() -> String {
     format!("prt_{}", ascending())
 }
 
+#[must_use]
 pub fn permission() -> String {
     format!("per_{}", ascending())
 }
 
+#[must_use]
 pub fn form() -> String {
     format!("frm_{}", ascending())
 }
@@ -76,19 +84,23 @@ pub fn form() -> String {
 /// Distinct from `form` because a permission form and a question are different
 /// things that happen to share a channel; giving them one id space would make a
 /// collision between the two indistinguishable from a collision within one.
+#[must_use]
 pub fn question() -> String {
     format!("qst_{}", ascending())
 }
 
+#[must_use]
 pub fn shell() -> String {
     format!("sh_{}", ascending())
 }
 
+#[must_use]
 pub fn event() -> String {
     format!("evt_{}", ascending())
 }
 
 /// Strips a known prefix, returning the bare 26 character body.
+#[must_use]
 pub fn bare(id: &str) -> &str {
     match id.split_once('_') {
         Some((_, rest)) => rest,

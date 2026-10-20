@@ -21,6 +21,12 @@ pub struct ExecutionClaim {
 
 impl Store {
     /// Unreleased claims, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn execution_claims(&self) -> Result<Vec<ExecutionClaim>> {
         self.exec(|connection| {
             let mut statement = connection.prepare(
@@ -34,6 +40,12 @@ impl Store {
     }
 
     /// True when an execution is in flight for this session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn has_execution_claim(&self, session_id: &str) -> Result<bool> {
         let session_id = session_id.to_string();
         self.exec(move |connection| {
@@ -51,6 +63,12 @@ impl Store {
         })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn execution_claim_attempt(&self, session_id: &str) -> Result<Option<i32>> {
         let session_id = session_id.to_string();
         self.exec(move |connection| {

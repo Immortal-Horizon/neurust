@@ -68,6 +68,7 @@ pub enum Config {
 
 impl Config {
     /// Whether nothing at all is configured to run.
+    #[must_use]
     pub fn is_off(&self) -> bool {
         match self {
             Config::Disabled => true,
@@ -279,6 +280,7 @@ pub struct Reformat {
 /// fires for a configured command that does not. A formatter that changed the
 /// marker on purpose is not a use case this project has evidence for; one that
 /// does so by accident is the common one.
+#[must_use]
 pub fn format_file(
     config: &Config,
     path: &Path,

@@ -34,6 +34,7 @@ pub enum Delivery {
 }
 
 impl Delivery {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Delivery::Steer => "steer",
@@ -44,6 +45,7 @@ impl Delivery {
     /// Parses a stored value. An unrecognised mode is a `steer` rather than an
     /// error: it is the mode that delivers soonest, so falling back to it can
     /// only make a prompt land earlier than asked, never later.
+    #[must_use]
     pub fn parse(text: &str) -> Delivery {
         match text {
             "queue" => Delivery::Queue,
@@ -66,11 +68,13 @@ pub struct InboxItem {
 }
 
 impl InboxItem {
+    #[must_use]
     pub fn is_pending(&self) -> bool {
         self.delivered_at.is_none() && self.cancelled_at.is_none()
     }
 
     /// Terminal state, for display and for assertions.
+    #[must_use]
     pub fn state(&self) -> &'static str {
         if self.cancelled_at.is_some() {
             "cancelled"
@@ -105,6 +109,12 @@ impl Store {
     /// `enqueued_at` is millisecond-resolution, so three prompts admitted inside
     /// the same millisecond would otherwise have no defined order — and
     /// "delivered in the documented order" has to mean something.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     #[allow(clippy::too_many_arguments)] // one parameter per inbox column
     pub fn admit_inbox(
         &self,
@@ -134,6 +144,12 @@ impl Store {
     }
 
     /// Every item for a session, in admission order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn inbox_items(&self, session_id: &str) -> Result<Vec<InboxItem>> {
         let sql =
             format!("SELECT {COLUMNS} FROM session_inbox WHERE session_id = ?1 ORDER BY rowid ASC");
@@ -145,6 +161,12 @@ impl Store {
         })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn inbox_item(&self, id: &str, session_id: &str) -> Result<Option<InboxItem>> {
         let sql = format!("SELECT {COLUMNS} FROM session_inbox WHERE id = ?1 AND session_id = ?2");
         let id = id.to_string();
@@ -158,6 +180,12 @@ impl Store {
     ///
     /// `steers_only` restricts the search to steer items; passing `false`
     /// considers steers first and then queued items.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn next_inbox(&self, session_id: &str, steers_only: bool) -> Result<Option<InboxItem>> {
         let mode = if steers_only { "steer" } else { "%" };
         let sql = format!(
@@ -175,11 +203,23 @@ impl Store {
 
     /// Marks an item delivered. Returns `false` when it was already delivered or
     /// cancelled, so delivery cannot be double-counted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn deliver_inbox(&self, id: &str, session_id: &str, delivered_at: i64) -> Result<bool> {
         self.finish_inbox(id, session_id, "delivered_at", delivered_at)
     }
 
     /// Cancels a pending item. Delivered or cancelled items are untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn cancel_inbox(&self, id: &str, session_id: &str, cancelled_at: i64) -> Result<bool> {
         self.finish_inbox(id, session_id, "cancelled_at", cancelled_at)
     }
@@ -193,6 +233,12 @@ impl Store {
     ///
     /// Only a delivered, unapplied row can be released: anything else is left
     /// alone, so this cannot resurrect a prompt that really was sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn release_inbox(&self, id: &str, session_id: &str) -> Result<bool> {
         let sql = "UPDATE session_inbox SET delivered_at = NULL
                    WHERE id = ?1 AND session_id = ?2 AND delivered_at IS NOT NULL AND cancelled_at IS NULL";
@@ -215,6 +261,12 @@ impl Store {
     }
 
     /// Changes a pending item's delivery mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn set_inbox_delivery(
         &self,
         id: &str,
@@ -233,6 +285,12 @@ impl Store {
     }
 
     /// Number of items still waiting to be delivered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn pending_inbox_count(&self, session_id: &str) -> Result<usize> {
         let session_id = session_id.to_string();
         self.exec(move |connection| {

@@ -53,6 +53,12 @@ pub struct Store {
 
 impl Store {
     /// Opens (creating if needed) the database at `path` and starts its worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Open`] if the parent directory or the worker thread
+    /// could not be created, [`crate::Error::OpenDatabase`] if the database could not be
+    /// opened, and [`crate::Error::Sqlite`] if the pragmas or migrations failed.
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
@@ -94,6 +100,11 @@ impl Store {
     /// without this a test would happily write a dangling row that production —
     /// which does enforce them — would reject. A test that passes only because
     /// the constraints are missing is not testing the thing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the in-memory database could not be
+    /// created or migrated.
     pub fn memory() -> Result<Store> {
         let connection = Connection::open_in_memory()?;
         connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
@@ -108,11 +119,18 @@ impl Store {
         Ok(Store { tx, path: PathBuf::from(":memory:") })
     }
 
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Runs a read or write function against the database.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn exec<R, F>(&self, work: F) -> Result<R>
     where
         R: Send + 'static,
@@ -122,6 +140,12 @@ impl Store {
     }
 
     /// Runs `work` inside a single transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn transaction<R, F>(&self, work: F) -> Result<R>
     where
         R: Send + 'static,
@@ -177,6 +201,7 @@ impl Store {
     }
 }
 
+#[must_use]
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -184,12 +209,19 @@ pub fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
+#[must_use]
 pub fn bool_int(value: bool) -> i64 {
     if value { 1 } else { 0 }
 }
 
 impl Store {
     /// Instruction blob insert.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn insert_instruction_blob(
         &self,
         id: &str,
@@ -220,6 +252,12 @@ impl Store {
     /// [`crate::instructions::InstructionState`], which reads the blob columns
     /// as blob columns — this narrower accessor exists so a caller that only
     /// wants "which epoch is this" does not have to reason about the rest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn get_instruction_epoch(&self, session_id: &str) -> Result<Option<String>> {
         let session_id = session_id.to_string();
         self.exec(move |conn| {
@@ -237,6 +275,12 @@ impl Store {
     }
 
     /// Session context snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn set_session_context(
         &self,
         session_id: &str,
@@ -262,6 +306,12 @@ pub type ProviderConfigRow = (String, Option<String>, Option<String>, bool);
 
 impl Store {
     /// Provider config persistence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn get_provider_config(&self, provider_id: &str) -> Result<Option<ProviderConfigRow>> {
         let id = provider_id.to_string();
         self.exec(move |conn| {
@@ -286,6 +336,12 @@ impl Store {
     }
 
     /// Set/update provider config.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn set_provider_config(
         &self,
         provider_id: &str,
@@ -396,6 +452,12 @@ mod tests {
 
 impl Store {
     /// Update durable instruction state (epoch, blob references).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn update_instruction_state(
         &self,
         session_id: &str,
@@ -440,6 +502,12 @@ pub struct UndoableRevert {
 /// which is the difference between one the user can take back and one they
 /// cannot.
 impl Store {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn revert_count(&self, aggregate_id: &str) -> Result<usize> {
         let aggregate_id = aggregate_id.to_string();
         self.exec(move |connection| {
@@ -463,6 +531,12 @@ impl Store {
 /// not saying something, and the restored messages were replayed rather than
 /// re-sent. Conflating the two makes every undo look like a dead end.
 impl Store {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn anything_said_since_last_revert(&self, aggregate_id: &str) -> Result<bool> {
         let aggregate_id = aggregate_id.to_string();
         self.exec(move |connection| {
@@ -492,6 +566,12 @@ impl Store {
     /// into the conversation after the revert, restoring the removed messages
     /// would splice the old exchange onto the front of a new one and read as
     /// something they said after the fact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn undoable_revert(&self, aggregate_id: &str) -> Result<Option<UndoableRevert>> {
         let aggregate_id = aggregate_id.to_string();
         self.exec(move |connection| {
@@ -540,6 +620,12 @@ impl Store {
 
 impl Store {
     /// Find existing instruction blob id by session/key/hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn get_instruction_blob_id(
         &self,
         session_id: &str,

@@ -11,6 +11,7 @@ use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
 use picogent_core::tool::ToolRegistry;
 use picogent_store::inbox::Delivery;
 use serde_json::{Value, json};
+use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -209,7 +210,7 @@ async fn write_stub(stream: &mut tokio::net::TcpStream, stub: &Stub) {
         stub.status, reason, declared
     );
     for (name, value) in &stub.headers {
-        response.push_str(&format!("{name}: {value}\r\n"));
+        write!(response, "{name}: {value}\r\n").ok();
     }
     response.push_str("\r\n");
     response.push_str(&stub.body);
@@ -221,7 +222,7 @@ async fn write_stub(stream: &mut tokio::net::TcpStream, stub: &Stub) {
 fn sse(frames: &[(&str, Value)]) -> String {
     let mut out = String::new();
     for (event, data) in frames {
-        out.push_str(&format!("event: {event}\ndata: {}\n\n", data));
+        write!(out, "event: {event}\ndata: {}\n\n", data).ok();
     }
     out
 }
@@ -508,9 +509,7 @@ async fn manager_history(
     store.messages_with_parts(session_id, 100).unwrap()
 }
 
-// ---------------------------------------------------------------------------
 // Durable event log
-// ---------------------------------------------------------------------------
 
 /// A manager whose bus records durable events to disk, so durability can be
 /// tested by closing and reopening the database.
@@ -1555,9 +1554,7 @@ async fn an_unset_username_invents_nothing() {
     wait_for_event(&bus, &session.id, "session.execution.succeeded").await;
 }
 
-// ---------------------------------------------------------------------------
 // An agent's tool switches, enforced
-// ---------------------------------------------------------------------------
 
 /// DEFECT (fixed) — a tool an agent disabled is refused, not just hidden.
 ///

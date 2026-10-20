@@ -4,6 +4,7 @@ use super::{Tool, ToolContext, ToolOutput, display_path, object_schema, ok, reso
 use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 const MAX_LINES: usize = 2000;
@@ -107,7 +108,7 @@ impl Tool for ReadTool {
                 if index > 0 {
                     body.push('\n');
                 }
-                body.push_str(&format!("{}: {}", start + index + 1, line));
+                write!(body, "{}: {}", start + index + 1, line).ok();
             }
 
             let (body, byte_truncated) = crate::util::truncate_bytes(&body, MAX_BYTES);
@@ -130,9 +131,7 @@ impl Tool for ReadTool {
                     // after the last one that actually made it out.
                     start + 1 + out.lines().count()
                 };
-                out.push_str(&format!(
-                    "\n... [{relative} truncated; use offset={resume} to continue]"
-                ));
+                write!(out, "\n... [{relative} truncated; use offset={resume} to continue]").ok();
             }
             Ok(ToolOutput {
                 text: out,
@@ -200,13 +199,13 @@ fn list_directory(ctx: &ToolContext, path: &Path, relative: &str) -> Result<Tool
     let mut out = format!("{relative}/\n");
     for (name, is_dir, size) in entries.iter().take(DEFAULT_DIR_LIMIT) {
         if *is_dir {
-            out.push_str(&format!("  {name}/\n"));
+            writeln!(out, "  {name}/").ok();
         } else {
-            out.push_str(&format!("  {name} ({size} bytes)\n"));
+            writeln!(out, "  {name} ({size} bytes)").ok();
         }
     }
     if entries.len() > DEFAULT_DIR_LIMIT {
-        out.push_str(&format!("... [{} more entries]\n", entries.len() - DEFAULT_DIR_LIMIT));
+        writeln!(out, "... [{} more entries]", entries.len() - DEFAULT_DIR_LIMIT).ok();
     }
     let _ = ctx;
     Ok(ToolOutput {

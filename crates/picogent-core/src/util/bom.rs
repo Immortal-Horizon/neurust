@@ -9,7 +9,7 @@
 //! is invisible in a diff until the file is closed in another editor.
 //!
 //! So the two halves live together and the type carries both: [`Bom`] is text
-//! plus the fact that it was written with a marker, and [`write`] takes a `Bom`
+//! plus the fact that it was written with a marker, and [`crate::util::bom::write`] takes a `Bom`
 //! rather than a `String`. There is no signature that can forget.
 //!
 //! ## What it was doing instead

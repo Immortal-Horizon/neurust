@@ -137,6 +137,7 @@ pub struct Registry {
 }
 
 impl Registry {
+    #[must_use]
     pub fn build(config: &Config, catalog: &Catalog) -> Registry {
         let http = reqwest::Client::builder()
             .user_agent(crate::USER_AGENT)
@@ -163,9 +164,8 @@ impl Registry {
                 Some(entry) => entry.resolved_timeout_ms(),
                 None => DEFAULT_TIMEOUT.as_millis() as u64,
             });
-            let base_url = match base_url {
-                Some(url) => url,
-                None => return,
+            let Some(base_url) = base_url else {
+                return;
             };
 
             let client = match dialect {
@@ -224,19 +224,28 @@ impl Registry {
         Registry { clients, catalog: catalog.clone() }
     }
 
+    #[must_use]
     pub fn client(&self, id: &str) -> Option<&Client> {
         self.clients.get(id)
     }
 
+    #[must_use]
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
     }
 
     /// Providers that have a usable credential, in catalog order.
+    #[must_use]
     pub fn available(&self) -> Vec<&Client> {
         self.clients.values().filter(|client| client.has_key).collect()
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::ModelUnavailable`] if the model is
+    /// not one any configured provider offers, and the provider's own error if the
+    /// request itself failed.
     pub async fn stream(&self, model: &ModelRef, request: &ChatRequest) -> Result<ProviderStream> {
         let client = self
             .clients
@@ -334,6 +343,7 @@ fn is_reasoning_family(catalog: &Catalog, provider: &str, model: Option<&str>) -
 
 /// Resolves a model reference against the catalog, tolerating the model being
 /// given without a provider or with a well-known alias.
+#[must_use]
 pub fn resolve(catalog: &Catalog, config: &Config, text: &str) -> Option<ModelRef> {
     let trimmed = text.trim();
     if let Some(reference) = ModelRef::parse(trimmed) {
@@ -366,6 +376,7 @@ pub fn resolve(catalog: &Catalog, config: &Config, text: &str) -> Option<ModelRe
 
 /// The default model: configured, then the first credentialed provider that
 /// has a tool-capable model.
+#[must_use]
 pub fn default_model(config: &Config, catalog: &Catalog) -> Option<ModelRef> {
     if let Some(configured) = &config.model
         && let Some(resolved) = resolve(catalog, config, configured)

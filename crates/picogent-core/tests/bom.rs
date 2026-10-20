@@ -92,7 +92,7 @@ fn assert_unmarked(path: &Path, what: &str) {
     );
 }
 
-// ---- what the model sees ----
+// what the model sees
 
 /// The single change that makes the other three consistent: the model is never
 /// shown the marker, so it can neither copy it nor be confused by it, and there
@@ -113,7 +113,7 @@ async fn read_never_shows_the_marker() {
     assert!(output.text.starts_with("1: use strict"), "{}", output.text);
 }
 
-// ---- edit ----
+// edit
 
 /// Was an accident before: the needle matched as a substring three bytes in.
 /// Now it matches at offset zero of the text, and the marker survives the write.
@@ -194,7 +194,7 @@ async fn a_marker_the_model_supplies_is_honoured_on_a_file_that_had_none() {
     assert_marked(&path, "the model's own marker was discarded");
 }
 
-// ---- write ----
+// write
 
 /// The silent data loss. Nothing reported this; the marker simply was not in the
 /// file afterwards, and the next `read` of it looked normal.
@@ -245,7 +245,7 @@ async fn rewriting_an_unmarked_file_does_not_add_a_marker() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
 }
 
-// ---- patch ----
+// patch
 
 /// The outright failure. Four tiers of tolerance and none of them can call
 /// `"\u{feff}use strict"` and `"use strict"` the same line, because the marker is
@@ -365,7 +365,7 @@ async fn a_move_carries_the_marker_to_the_destination() {
     assert_marked(&dir.path().join("new.txt"), "move dropped the marker");
 }
 
-// ---- the reported diff ----
+// the reported diff
 
 /// The diff view renders `before` against `after`. A marker on one side only
 /// would show line 1 as changed by an edit that never touched it — which is the
@@ -407,7 +407,7 @@ async fn write_reports_the_marker_state_it_actually_wrote() {
     assert_eq!(output.metadata["after"], "new\n");
 }
 
-// ---- instructions ----
+// instructions
 
 /// An `AGENTS.md` written by an editor that emits a marker is the single most
 /// likely marked file in a repository, and it lands at the very front of the
@@ -433,7 +433,7 @@ fn an_instruction_file_does_not_carry_a_marker_into_the_prompt() {
     assert!(!found[0].content.contains(BOM), "{:?}", found[0].content);
 }
 
-// ---- the formatter ----
+// the formatter
 
 /// Every shipped built-in preserves a marker, so this only exercises a configured
 /// command that strips one — which is the case the re-assertion exists for. A

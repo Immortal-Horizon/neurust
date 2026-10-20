@@ -4,6 +4,7 @@
 
 use crate::agent::Agent;
 use crate::instructions::Instruction;
+use std::fmt::Write;
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -58,6 +59,7 @@ pub struct PromptSections {
 
 impl PromptSections {
     /// Both halves in reading order, for a test or a display.
+    #[must_use]
     pub fn text(&self) -> String {
         format!("{}{}", self.stable, self.volatile)
     }
@@ -72,6 +74,7 @@ impl std::fmt::Display for PromptSections {
     }
 }
 
+#[must_use]
 pub fn system(
     agent: &Agent,
     tools: &[ToolGuidance],
@@ -89,7 +92,7 @@ pub fn system(
     if !tools.is_empty() {
         out.push_str("\n## Tools\n");
         for tool in tools {
-            out.push_str(&format!("- `{}`: {}\n", tool.name, tool.line));
+            writeln!(out, "- `{}`: {}", tool.name, tool.line).ok();
         }
     }
 
@@ -116,11 +119,13 @@ pub fn system(
         out.push_str("\n# Project instructions\n");
         out.push_str("The following instruction files apply to this working directory:\n\n");
         for instruction in env.instructions {
-            out.push_str(&format!(
+            write!(
+                out,
                 "<instruction path=\"{}\">\n{}\n</instruction>\n\n",
                 instruction.path.display(),
                 instruction.content
-            ));
+            )
+            .ok();
         }
     }
 
@@ -185,24 +190,21 @@ const GIT_CHANGE_LINES: usize = 15;
 
 pub fn environment_section(env: &Environment<'_>) -> String {
     let mut out = String::from("# Environment\n");
-    out.push_str(&format!("- Platform: {}\n", env.platform));
-    out.push_str(&format!("- Today's date: {}\n", env.date));
-    out.push_str(&format!("- Working directory: {}\n", env.cwd.display()));
-    out.push_str(&format!("- Workspace root: {}\n", env.workspace_root.display()));
+    writeln!(out, "- Platform: {}", env.platform).ok();
+    writeln!(out, "- Today's date: {}", env.date).ok();
+    writeln!(out, "- Working directory: {}", env.cwd.display()).ok();
+    writeln!(out, "- Workspace root: {}", env.workspace_root.display()).ok();
     // Only when set. "The user is nobody" is worse than the line being absent,
     // and a model that needs to address someone can still ask.
     if let Some(username) = env.username.map(str::trim).filter(|name| !name.is_empty()) {
-        out.push_str(&format!("- The user is: {username}\n"));
+        writeln!(out, "- The user is: {username}").ok();
     }
     if let Some(git) = env.git.filter(|git| git.is_repo) {
         // One block, so the model reads the branch and the state of the tree
         // together rather than as two unrelated facts. A clean tree still gets
         // a line: "working tree clean" is worth knowing precisely because it is
         // true, and a model told only the branch will assume it.
-        out.push_str(&format!(
-            "- Git repository:{}",
-            git.summary(GIT_CHANGE_LINES).unwrap_or_default()
-        ));
+        write!(out, "- Git repository:{}", git.summary(GIT_CHANGE_LINES).unwrap_or_default()).ok();
         out.push('\n');
     }
     if !env.agents.is_empty() {
@@ -213,13 +215,14 @@ pub fn environment_section(env: &Environment<'_>) -> String {
             .map(|agent| agent.id.as_str())
             .collect();
         if !selectable.is_empty() {
-            out.push_str(&format!("- Available agents: {}\n", selectable.join(", ")));
+            writeln!(out, "- Available agents: {}", selectable.join(", ")).ok();
         }
     }
     out
 }
 
 /// Wraps text as a harness reminder so the model distinguishes it from user input.
+#[must_use]
 pub fn reminder(text: &str) -> String {
     format!("<system-reminder>\n{text}\n</system-reminder>")
 }
@@ -379,9 +382,7 @@ mod tests {
         assert!(prompt.stable.trim_end().ends_with("Only review code."), "{}", prompt.stable);
     }
 
-    // -----------------------------------------------------------------------
     // The stable / volatile split
-    // -----------------------------------------------------------------------
 
     fn env_with<'a>(git: &'a crate::vcs::RepoState) -> Environment<'a> {
         Environment {

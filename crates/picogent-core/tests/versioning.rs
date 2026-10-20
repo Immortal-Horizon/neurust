@@ -314,9 +314,7 @@ fn the_schema_version_is_not_the_crate_version() {
 // A third copy of that check here would have been the decorative kind: passing,
 // saying nothing, and claiming in its doc comment to be about migrations.
 
-// ---------------------------------------------------------------------------
 // The configuration surface, frozen at 1.0.0
-// ---------------------------------------------------------------------------
 
 /// Every key 1.0.0 shipped is still a key.
 ///

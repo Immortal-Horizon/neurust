@@ -40,6 +40,7 @@ pub const ACTION_EXTERNAL_DIRECTORY: &str = "external_directory";
 /// shells out is never auto-allowed. This is the one place the evaluator has to
 /// know something about a resource's syntax, and it is deliberately narrow: it
 /// only ever *removes* an `allow`, so a rule can still deny what it names.
+#[must_use]
 pub fn shells_out(command: &str) -> bool {
     // `&`, `|` and the backtick are PowerShell's background/call/subexpression
     // operators; `sh` uses `;`, `&&`, `||`, backticks and `$(`. Both spellings
@@ -127,6 +128,7 @@ pub struct SessionPolicy {
 }
 
 impl Permissions {
+    #[must_use]
     pub fn new(
         config: &Config,
         project_id: &str,
@@ -178,6 +180,11 @@ impl Permissions {
         self.mode = mode;
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] if the request id is not
+    /// one this instance is waiting on.
     pub async fn reply(&self, request_id: &str, reply: Reply) -> Result<()> {
         let pending = self.pending.lock().await.remove(request_id);
         let Some(pending) = pending else {
@@ -298,6 +305,7 @@ pub struct SessionPermissions {
 
 impl SessionPermissions {
     /// The effect of the ruleset for one action/resource pair.
+    #[must_use]
     pub fn effect(&self, action: &str, resource: &str) -> Effect {
         let chained = action == ACTION_SHELL && shells_out(resource);
         let mut effect = Effect::Ask;
@@ -343,11 +351,17 @@ impl SessionPermissions {
         effect
     }
 
+    #[must_use]
     pub fn mode(&self) -> Mode {
         self.inner.mode
     }
 
     /// Gate one action. Returns an error when denied, waits when asked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::PermissionDenied`] if a rule denies
+    /// the action.
     pub async fn check(&self, action: &str, resources: &[String], session_id: &str) -> Result<()> {
         if self.inner.mode == Mode::Bypass {
             return Ok(());
@@ -417,6 +431,7 @@ impl SessionPermissions {
     /// it a containment test. It used to be `str::starts_with` on strings, under
     /// which `/home/u/work/app-secrets/.env` reads as being inside
     /// `/home/u/work/app` — one shared prefix and a dash, and the check said yes.
+    #[must_use]
     pub fn external_directory(&self, path: &std::path::Path) -> Option<String> {
         let raw = self.policy.workspace_root.as_str();
         // Tested before normalizing, because `normalize("")` is `"."` rather
@@ -437,6 +452,7 @@ impl SessionPermissions {
 }
 
 /// Builds the effective policy for a session from config plus agent overrides.
+#[must_use]
 pub fn policy_for(
     config: &Config,
     agent: &crate::agent::Agent,
@@ -457,6 +473,7 @@ pub fn policy_for(
 }
 
 /// Parses "once" | "always" | "reject".
+#[must_use]
 pub fn parse_reply(text: &str) -> Option<Reply> {
     match text.to_ascii_lowercase().as_str() {
         "once" | "allow" | "yes" | "y" => Some(REPLY_ONCE.to_string()),

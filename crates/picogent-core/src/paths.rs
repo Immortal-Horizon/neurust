@@ -19,6 +19,7 @@ pub fn env_dir(key: &str, default: impl FnOnce() -> PathBuf) -> PathBuf {
 }
 
 /// `~/.config/picogent` (`%APPDATA%\picogent` on Windows).
+#[must_use]
 pub fn config_dir() -> PathBuf {
     env_dir("PICOGENT_CONFIG", || {
         #[cfg(windows)]
@@ -33,6 +34,7 @@ pub fn config_dir() -> PathBuf {
 }
 
 /// `~/.local/share/picogent` (`%LOCALAPPDATA%\picogent` on Windows).
+#[must_use]
 pub fn data_dir() -> PathBuf {
     env_dir("PICOGENT_DATA", || {
         #[cfg(windows)]
@@ -50,6 +52,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// `~/.local/state/picogent` on Unix; falls back to the data dir on Windows.
+#[must_use]
 pub fn state_dir() -> PathBuf {
     env_dir("PICOGENT_STATE", || {
         #[cfg(windows)]
@@ -63,6 +66,7 @@ pub fn state_dir() -> PathBuf {
     })
 }
 
+#[must_use]
 pub fn cache_dir() -> PathBuf {
     env_dir("PICOGENT_CACHE", || {
         #[cfg(windows)]
@@ -76,15 +80,18 @@ pub fn cache_dir() -> PathBuf {
     })
 }
 
+#[must_use]
 pub fn global_log_dir() -> PathBuf {
     data_dir().join("log")
 }
 
+#[must_use]
 pub fn database() -> PathBuf {
     env_dir("PICOGENT_DB", || data_dir().join("picogent.db"))
 }
 
 /// Where command, agent, skill and theme markdown/json files are discovered.
+#[must_use]
 pub fn global_config_root() -> PathBuf {
     config_dir()
 }

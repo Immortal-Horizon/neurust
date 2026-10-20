@@ -80,6 +80,11 @@ impl std::fmt::Display for Unresolved {
 /// `$$` is an escaped dollar. Returns `Err(Some(name))` when a referenced
 /// variable is not set, so the caller can name it rather than sending an empty
 /// header.
+///
+/// # Errors
+///
+/// Returns `Err(Some(name))` naming the variable that is not set, so
+/// the caller can say which one rather than send an empty header.
 pub fn expand(value: &str) -> Result<String, Option<String>> {
     expand_with(value, |name| std::env::var(name).ok())
 }

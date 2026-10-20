@@ -72,11 +72,23 @@ impl crate::store::Store {
     /// The engine never uses this: `message`/`part` are a projection, written
     /// only by `crate::project`. It exists for fixtures and for tests that need
     /// to set up a transcript without replaying a turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn insert_message(&self, message: &Message) -> Result<()> {
         let message = message.clone();
         self.exec(move |connection| crate::project::upsert_message(connection, &message))
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn message(&self, id: &str) -> Result<Option<Message>> {
         let sql = format!("SELECT {MESSAGE_COLUMNS} FROM message WHERE id = ?1");
         let id = id.to_string();
@@ -84,6 +96,12 @@ impl crate::store::Store {
     }
 
     /// Oldest-first page of messages for a session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn messages(&self, session_id: &str, limit: usize) -> Result<Vec<Message>> {
         let sql = format!(
             "SELECT * FROM (
@@ -100,12 +118,24 @@ impl crate::store::Store {
         })
     }
 
-    /// Inserts a part outside the event pipeline. See [`Store::insert_message`].
+    /// Inserts a part outside the event pipeline. See [`crate::store::Store::insert_message`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn insert_part(&self, part: &Part) -> Result<()> {
         let part = part.clone();
         self.exec(move |connection| crate::project::upsert_part(connection, &part))
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn parts(&self, message_id: &str) -> Result<Vec<Part>> {
         let sql =
             format!("SELECT {PART_COLUMNS} FROM part WHERE message_id = ?1 ORDER BY ordinal ASC");
@@ -117,6 +147,12 @@ impl crate::store::Store {
         })
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn part(&self, id: &str) -> Result<Option<Part>> {
         let sql = format!("SELECT {PART_COLUMNS} FROM part WHERE id = ?1");
         let id = id.to_string();
@@ -124,6 +160,12 @@ impl crate::store::Store {
     }
 
     /// Messages of a session with their parts, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn messages_with_parts(
         &self,
         session_id: &str,
@@ -145,6 +187,14 @@ impl crate::store::Store {
     /// or longer transcript. Returning the whole session would fork the wrong
     /// thing; returning nothing would quietly throw the conversation away, and
     /// the difference between those two is the user's history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline. It also returns
+    /// [`crate::Error::NotInTranscript`] when the boundary message is not in the
+    /// session.
     pub fn transcript(
         &self,
         session_id: &str,
@@ -183,6 +233,12 @@ impl crate::store::Store {
     ///
     /// Two counts for one read, because "how much came back" is what an undo
     /// reports and fetching the rows to count them would be work for a number.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn transcript_counts(&self, session_id: &str) -> Result<(usize, usize)> {
         let session_id = session_id.to_string();
         self.exec(move |connection| {
@@ -207,6 +263,12 @@ impl crate::store::Store {
     /// reports before acting is the number the projection actually removes. Both
     /// sides deriving the boundary independently is a disagreement waiting to
     /// happen.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn count_from(&self, session_id: &str, from: Option<&str>) -> Result<(usize, usize)> {
         let session_id = session_id.to_string();
         let from = from.map(str::to_string);
@@ -256,6 +318,12 @@ impl crate::store::Store {
         Ok(out)
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn delete_message(&self, id: &str) -> Result<()> {
         let id = id.to_string();
         self.exec(move |connection| {

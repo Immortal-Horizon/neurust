@@ -10,6 +10,7 @@ use crate::provider::{
 };
 use picogent_store::{Message, Part, PartKind, Role as StoreRole, TokenUsage};
 use serde_json::json;
+use std::fmt::Write;
 use std::sync::Arc;
 
 pub const COMPACTION_THRESHOLD: f64 = 0.82;
@@ -30,6 +31,7 @@ Write a single summary that covers:
 Be concrete and keep file paths verbatim. Use markdown headings. Do not ask questions."#;
 
 /// True when a step's history is close enough to the context limit to compact.
+#[must_use]
 pub fn should_compact(history: &[picogent_store::MessageWithParts], context_limit: u64) -> bool {
     should_compact_with(&crate::config::LimitsConfig::default(), history, context_limit)
 }
@@ -39,6 +41,7 @@ pub fn should_compact(history: &[picogent_store::MessageWithParts], context_limi
 /// `0.82` was tuned for one context size. On a 1M-token model it compacts far
 /// too late, and on a 32k one it fires almost immediately — both with no way for
 /// the user to change it, which is what `limits.compactionThreshold` is for.
+#[must_use]
 pub fn should_compact_with(
     limits: &crate::config::LimitsConfig,
     history: &[picogent_store::MessageWithParts],
@@ -273,7 +276,7 @@ fn render_for_summary(entries: &[picogent_store::MessageWithParts]) -> String {
             StoreRole::User => {
                 for part in &entry.parts {
                     if let Some(text) = &part.text {
-                        out.push_str(&format!("\nUser: {}\n", text.trim()));
+                        write!(out, "\nUser: {}\n", text.trim()).ok();
                     }
                 }
             }
@@ -282,7 +285,7 @@ fn render_for_summary(entries: &[picogent_store::MessageWithParts]) -> String {
                     match part.kind {
                         PartKind::Text => {
                             if let Some(text) = &part.text {
-                                out.push_str(&format!("\nAssistant: {}\n", text.trim()));
+                                write!(out, "\nAssistant: {}\n", text.trim()).ok();
                             }
                         }
                         PartKind::Tool => {
@@ -292,11 +295,13 @@ fn render_for_summary(entries: &[picogent_store::MessageWithParts]) -> String {
                                 .clone()
                                 .or_else(|| part.tool_error.clone())
                                 .unwrap_or_default();
-                            out.push_str(&format!(
+                            write!(
+                                out,
                                 "\nTool {}: {}\n",
                                 name,
                                 crate::util::collapse_middle(&output, 10, 10)
-                            ));
+                            )
+                            .ok();
                         }
                         PartKind::Reasoning => {}
                     }
@@ -305,7 +310,7 @@ fn render_for_summary(entries: &[picogent_store::MessageWithParts]) -> String {
             StoreRole::System => {
                 for part in &entry.parts {
                     if let Some(text) = &part.text {
-                        out.push_str(&format!("\nEarlier summary: {}\n", text.trim()));
+                        write!(out, "\nEarlier summary: {}\n", text.trim()).ok();
                     }
                 }
             }

@@ -86,6 +86,7 @@ impl Outcome {
     ///
     /// Every branch names what happened. An empty result, a refusal message, or
     /// silence would each let the model invent a reason the user never gave.
+    #[must_use]
     pub fn to_model_content(&self) -> String {
         match self {
             Outcome::Answered(answers) if answers.is_empty() => {
@@ -123,6 +124,7 @@ impl Outcome {
     }
 
     /// Whether the model should be told to carry on.
+    #[must_use]
     pub fn is_answered(&self) -> bool {
         matches!(self, Outcome::Answered(answers) if !answers.is_empty())
     }
@@ -170,6 +172,7 @@ struct Inner {
 
 impl Interaction {
     /// A channel with no answerer. `ask` returns immediately.
+    #[must_use]
     pub fn new(bus: Bus) -> Self {
         Interaction {
             inner: Arc::new(Inner {
@@ -188,6 +191,7 @@ impl Interaction {
     }
 
     /// Whether anything can answer.
+    #[must_use]
     pub fn is_answerable(&self) -> bool {
         self.inner.answerable.load(Ordering::SeqCst)
     }

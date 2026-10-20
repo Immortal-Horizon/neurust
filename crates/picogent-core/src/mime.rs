@@ -14,6 +14,7 @@ pub enum Kind {
 }
 
 impl Kind {
+    #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
             Kind::Text => "text",
@@ -26,6 +27,7 @@ impl Kind {
         }
     }
 
+    #[must_use]
     pub fn media_type(&self) -> Option<&'static str> {
         match self {
             Kind::Text => None,
@@ -33,20 +35,24 @@ impl Kind {
         }
     }
 
+    #[must_use]
     pub fn is_binary(&self) -> bool {
         !matches!(self, Kind::Text)
     }
 
+    #[must_use]
     pub fn is_image(&self) -> bool {
         matches!(self, Kind::ImagePng | Kind::ImageJpeg | Kind::ImageGif | Kind::ImageWebp)
     }
 
+    #[must_use]
     pub fn is_pdf(&self) -> bool {
         matches!(self, Kind::Pdf)
     }
 }
 
 /// Classifies a file from its bytes, falling back to the extension.
+#[must_use]
 pub fn kind_for(path: &Path, bytes: &[u8]) -> Kind {
     let magic_kind = match bytes {
         [0x89, b'P', b'N', b'G', ..] => Some(Kind::ImagePng),

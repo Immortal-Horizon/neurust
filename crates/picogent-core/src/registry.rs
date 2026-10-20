@@ -54,9 +54,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-// ---------------------------------------------------------------------------
 // Tools
-// ---------------------------------------------------------------------------
 
 /// One change to the tool set.
 #[derive(Clone)]
@@ -88,6 +86,7 @@ pub struct ToolSet {
 }
 
 impl ToolSet {
+    #[must_use]
     pub fn new(tools: Vec<Arc<dyn crate::tool::Tool>>) -> Self {
         ToolSet { tools }
     }
@@ -102,14 +101,17 @@ impl ToolSet {
             .map(Arc::clone)
     }
 
+    #[must_use]
     pub fn list(&self) -> &[Arc<dyn crate::tool::Tool>] {
         &self.tools
     }
 
+    #[must_use]
     pub fn names(&self) -> Vec<&'static str> {
         self.tools.iter().map(|tool| tool.name()).collect()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.tools.is_empty()
     }
@@ -136,6 +138,7 @@ impl ToolSet {
     }
 
     /// Tool definitions offered to a model, filtered by the agent's tool map.
+    #[must_use]
     pub fn definitions(&self, agent: &crate::agent::Agent) -> Vec<crate::provider::ToolDefinition> {
         self.tools
             .iter()
@@ -148,6 +151,7 @@ impl ToolSet {
             .collect()
     }
 
+    #[must_use]
     pub fn guidance(&self, agent: &crate::agent::Agent) -> Vec<crate::prompt::ToolGuidance> {
         self.tools
             .iter()
@@ -157,6 +161,7 @@ impl ToolSet {
             .collect()
     }
 
+    #[must_use]
     pub fn tool_map(&self) -> HashMap<&'static str, bool> {
         self.tools.iter().map(|tool| (tool.name(), true)).collect()
     }
@@ -182,18 +187,21 @@ impl Default for ToolRegistry {
 }
 
 impl ToolRegistry {
+    #[must_use]
     pub fn builtin() -> Self {
         Self::builtin_with_search(crate::search::Registry::new())
     }
 
     /// The built-ins, with `websearch` included if the config has an
     /// instance to search.
+    #[must_use]
     pub fn from_config(config: &crate::config::Config) -> Self {
         Self::from_config_with_consent(config, None)
     }
 
     /// As [`Self::from_config`], and with somewhere to ask the user about
     /// sending a query off the machine.
+    #[must_use]
     pub fn from_config_with_consent(
         config: &crate::config::Config,
         consent: Option<Arc<crate::search::consent::ConsentGate>>,
@@ -300,6 +308,7 @@ impl ToolRegistry {
     /// Cached against the edit count: this runs several times per step, and each
     /// reload appends to the log, so replaying the whole thing on every read made
     /// a long-lived process slower for as long as it ran.
+    #[must_use]
     pub fn scope(&self) -> ToolSet {
         let edits = self.edits.lock().unwrap_or_else(|err| err.into_inner()).clone();
         let generation = edits.len();
@@ -325,14 +334,13 @@ impl ToolRegistry {
 
     /// How many edits have been registered. Useful for tests asserting a change
     /// actually landed.
+    #[must_use]
     pub fn edit_count(&self) -> usize {
         self.edits.lock().unwrap_or_else(|err| err.into_inner()).len()
     }
 }
 
-// ---------------------------------------------------------------------------
 // Providers
-// ---------------------------------------------------------------------------
 
 /// One change to the provider set.
 pub enum ProviderEdit {
@@ -359,6 +367,7 @@ pub struct ProviderRegistry {
 }
 
 impl ProviderRegistry {
+    #[must_use]
     pub fn new(base: HashMap<String, Arc<Client>>, catalog: Catalog) -> Self {
         ProviderRegistry { base, catalog, edits: Arc::new(Mutex::new(Vec::new())) }
     }
@@ -368,6 +377,7 @@ impl ProviderRegistry {
     }
 
     /// The current view, derived by replaying every edit over the base.
+    #[must_use]
     pub fn scope(&self) -> HashMap<String, Arc<Client>> {
         let edits = self.edits.lock().unwrap_or_else(|err| err.into_inner());
         let mut clients = self.base.clone();
@@ -387,15 +397,18 @@ impl ProviderRegistry {
         clients
     }
 
+    #[must_use]
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
     }
 
+    #[must_use]
     pub fn client(&self, id: &str) -> Option<Arc<Client>> {
         self.scope().get(id).cloned()
     }
 
     /// Providers with a usable credential.
+    #[must_use]
     pub fn available(&self) -> Vec<Arc<Client>> {
         let mut clients: Vec<Arc<Client>> =
             self.scope().into_values().filter(|client| client.has_key).collect();
@@ -404,6 +417,7 @@ impl ProviderRegistry {
     }
 
     /// Providers in resolution order, disabled or not. Used for diagnostics.
+    #[must_use]
     pub fn all(&self) -> Vec<Arc<Client>> {
         let mut clients: Vec<Arc<Client>> = self.scope().into_values().collect();
         clients.sort_by(|left, right| left.id.cmp(&right.id));
@@ -428,6 +442,7 @@ pub struct ReloadReport {
 }
 
 impl ReloadReport {
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.reconnected.is_empty()
             && self.removed.is_empty()
@@ -448,6 +463,7 @@ pub fn tool_names(set: &ToolSet) -> Vec<String> {
 }
 
 /// A single tool's schema, for a report or a UI listing.
+#[must_use]
 pub fn tool_schema(set: &ToolSet, name: &str) -> Option<Value> {
     set.get(name).map(|tool| tool.schema())
 }

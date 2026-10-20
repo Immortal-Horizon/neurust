@@ -14,7 +14,7 @@
 //! [`Store::rolled_up_totals`] exists to prove it: a total that does not match
 //! is drift between two aggregates nobody was watching.
 //!
-//! Days are UTC, matching [`picogent_core::time::utc_date`] and the rest of the
+//! Days are UTC, matching `picogent_core::time::utc_date` and the rest of the
 //! store's timestamps. A local-day boundary would put midnight in one report on
 //! one machine and two on another.
 
@@ -70,6 +70,7 @@ pub struct UsageReport {
 }
 
 impl UsageReport {
+    #[must_use]
     pub fn tokens(&self) -> TokenUsage {
         TokenUsage {
             input: self.input,
@@ -81,12 +82,14 @@ impl UsageReport {
     }
 
     /// True when nothing was spent in the window.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.input == 0 && self.output == 0 && self.reasoning == 0 && self.cost == 0.0
     }
 
     /// The two breakdowns folded together, for display where a single total is
     /// enough.
+    #[must_use]
     pub fn spend_by_model(&self) -> Vec<(String, f64)> {
         self.by_model.iter().map(|row| (row.key.clone(), row.cost)).collect()
     }
@@ -98,6 +101,12 @@ impl Store {
     /// `days` counts back from now; `0` means everything. A negative value is
     /// clamped to zero rather than reaching into the future, because a report
     /// of "the next 5 days" has no honest reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn usage_report(&self, project_id: Option<&str>, days: u32) -> Result<UsageReport> {
         let to = now_ms();
         let from = if days == 0 { 0 } else { to - (days as i64).saturating_mul(86_400_000) };
@@ -203,6 +212,12 @@ impl Store {
     /// Published next to [`Store::usage_report`] so the two can be compared. They
     /// are maintained by the same projection in the same transaction, so any
     /// difference is a defect in one of them — not a rounding artefact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn rolled_up_totals(&self, project_id: Option<&str>) -> Result<(TokenUsage, f64)> {
         let project = project_id.map(str::to_string);
         self.exec(move |connection| {

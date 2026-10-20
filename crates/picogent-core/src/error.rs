@@ -93,6 +93,7 @@ impl Error {
     }
 
     /// The HTTP status behind this failure, when there is one.
+    #[must_use]
     pub fn status(&self) -> Option<u16> {
         match self {
             Error::Provider { status, .. } => *status,
@@ -102,6 +103,7 @@ impl Error {
     }
 
     /// A server-requested wait before retrying.
+    #[must_use]
     pub fn retry_after_ms(&self) -> Option<u64> {
         match self {
             Error::Provider { retry_after_ms, .. } => *retry_after_ms,

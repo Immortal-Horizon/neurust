@@ -34,6 +34,7 @@ use crate::config::SandboxConfig;
 use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
@@ -132,6 +133,7 @@ pub struct SandboxTool {
 }
 
 impl SandboxTool {
+    #[must_use]
     pub fn new(config: SandboxConfig) -> Self {
         SandboxTool { config }
     }
@@ -142,6 +144,7 @@ impl SandboxTool {
     /// bug it guards against was invisible from outside: the registry built
     /// `SandboxTool::default()`, so every field was read correctly — from the
     /// wrong value.
+    #[must_use]
     pub fn config(&self) -> &SandboxConfig {
         &self.config
     }
@@ -206,6 +209,7 @@ impl SandboxTool {
     ///
     /// Pure and public so the containment can be asserted directly. A sandbox
     /// whose flags are only visible in production is a sandbox nobody checked.
+    #[must_use]
     pub fn build_run(
         &self,
         runtime: &str,
@@ -548,7 +552,9 @@ impl Tool for SandboxTool {
                 body.push('\n');
             }
             match exit_code {
-                Some(code) => body.push_str(&format!("\n[exit code {code}]\n")),
+                Some(code) => {
+                    write!(body, "\n[exit code {code}]\n").ok();
+                }
                 None => body.push_str("\n[killed before it exited]\n"),
             }
 

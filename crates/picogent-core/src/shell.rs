@@ -26,6 +26,7 @@
 //! exists in the memory of the process that ran it is a build nobody hears about.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -86,6 +87,7 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    #[must_use]
     pub fn is_running(&self) -> bool {
         matches!(self, Outcome::Running)
     }
@@ -102,7 +104,7 @@ pub struct Job {
     /// through the tool, because a path is not an answer.
     pub path: PathBuf,
     pub started_at: u64,
-    /// Monotonic start order. Not the wall clock — see [`Inner::started`].
+    /// Monotonic start order. Not the wall clock — see `Inner::started`.
     ///
     /// `pub` because `Job` is handed to the tool and the TUI, and a struct field
     /// that is public is read by someone eventually. It is a sort key, not a
@@ -115,11 +117,13 @@ pub struct Job {
 }
 
 impl Job {
+    #[must_use]
     pub fn running(&self) -> bool {
         self.outcome.is_running()
     }
 
     /// One sentence a person or a model can act on.
+    #[must_use]
     pub fn describe(&self) -> String {
         let took = self.elapsed_ms.unwrap_or(0);
         match self.outcome {
@@ -148,23 +152,28 @@ pub struct Chunk {
 
 impl Chunk {
     /// The model's view: output, plus enough state to decide what to do next.
+    #[must_use]
     pub fn to_model_content(&self, job: &Job) -> String {
         let mut out = String::new();
         if !self.text.is_empty() {
             out.push_str(self.text.trim_end());
             out.push('\n');
         }
-        out.push_str(&format!("[{}]\n", job.describe()));
+        writeln!(out, "[{}]", job.describe()).ok();
         if self.outcome.is_running() {
-            out.push_str(&format!(
+            write!(
+                out,
                 "{} more bytes waiting. Read again with cursor {} for the rest.",
                 self.remaining, self.cursor
-            ));
+            )
+            .ok();
         } else if self.remaining > 0 {
-            out.push_str(&format!(
+            write!(
+                out,
                 "{} bytes of output were not shown; read again with cursor {}.",
                 self.remaining, self.cursor
-            ));
+            )
+            .ok();
         }
         out
     }
@@ -229,6 +238,7 @@ pub struct Start {
 }
 
 impl Shell {
+    #[must_use]
     pub fn new(bus: Bus, root: PathBuf) -> Self {
         Shell {
             inner: Arc::new(Inner {
@@ -248,11 +258,17 @@ impl Shell {
     }
 
     /// Where this session's jobs spool their output.
+    #[must_use]
     pub fn spool_dir(&self, session: &str) -> PathBuf {
         self.inner.root.join(session)
     }
 
     /// Starts a command and returns immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Io`] if the command could not be
+    /// spawned, and [`crate::error::Error::Tool`] if it was refused.
     pub async fn start(&self, start: Start) -> Result<Job, String> {
         let id = crate::id::shell();
         self.sweep_stale_files().await;
@@ -403,7 +419,7 @@ impl Shell {
             out.push_str(trimmed);
             out.push_str("\n```\n");
         }
-        out.push_str(&format!("Read more with the `shell` tool using id `{}`.", job.id));
+        write!(out, "Read more with the `shell` tool using id `{}`.", job.id).ok();
         out
     }
 
@@ -424,6 +440,12 @@ impl Shell {
     }
 
     /// Reads output from `cursor` onwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Io`] if the spool file could not be
+    /// read, and [`crate::error::Error::Tool`] if the job id is not one this instance
+    /// started.
     pub async fn output(&self, id: &str, cursor: u64, limit: usize) -> Result<Chunk, String> {
         let job = self.get(id).await.ok_or_else(|| {
             // A well-formed id that is gone and a typo'd one that never existed

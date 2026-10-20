@@ -848,6 +848,7 @@ impl Config {
         Self::load_with_global(paths::config_dir().as_path(), cwd)
     }
 
+    /// Loads the configuration, from a global directory first and the project's own on top of it.
     ///
     /// # Errors
     ///

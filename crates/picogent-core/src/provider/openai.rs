@@ -91,6 +91,7 @@ impl Request {
         Value::Object(body)
     }
 
+    /// Opens a streaming completion against the OpenAI Chat Completions API.
     ///
     /// # Errors
     ///

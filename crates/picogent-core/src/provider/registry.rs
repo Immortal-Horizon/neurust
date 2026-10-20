@@ -240,6 +240,7 @@ impl Registry {
         self.clients.values().filter(|client| client.has_key).collect()
     }
 
+    /// Opens a streaming completion with the provider that owns the model.
     ///
     /// # Errors
     ///

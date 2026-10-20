@@ -69,6 +69,7 @@ pub fn strip_comments(input: &str) -> String {
     out
 }
 
+/// Parses JSON with comments and trailing commas.
 ///
 /// # Errors
 ///
@@ -77,6 +78,7 @@ pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, serde_json::Error>
     serde_json::from_str(&strip_comments(text))
 }
 
+/// Parses JSON with comments and trailing commas from bytes.
 ///
 /// # Errors
 ///
@@ -88,6 +90,7 @@ pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Er
     }
 }
 
+/// Reads a file and parses it as JSON with comments.
 ///
 /// # Errors
 ///

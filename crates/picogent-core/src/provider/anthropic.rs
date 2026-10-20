@@ -110,6 +110,7 @@ impl Request {
         Value::Object(body)
     }
 
+    /// Opens a streaming completion against the Anthropic Messages API.
     ///
     /// # Errors
     ///

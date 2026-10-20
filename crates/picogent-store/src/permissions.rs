@@ -15,6 +15,7 @@ pub fn row_to_saved(row: &Row<'_>) -> rusqlite::Result<SavedPermission> {
 }
 
 impl Store {
+    /// Saves an "always" permission rule for a project.
     ///
     /// # Errors
     ///
@@ -48,6 +49,7 @@ impl Store {
         })
     }
 
+    /// The "always" rules saved for a project.
     ///
     /// # Errors
     ///
@@ -63,6 +65,7 @@ impl Store {
             rows.collect::<rusqlite::Result<Vec<_>>>()})
     }
 
+    /// Deletes one saved permission rule.
     ///
     /// # Errors
     ///
@@ -77,6 +80,7 @@ impl Store {
         })
     }
 
+    /// Reads a value from the key-value table.
     ///
     /// # Errors
     ///
@@ -104,6 +108,7 @@ impl Store {
         })
     }
 
+    /// Writes a value to the key-value table.
     ///
     /// # Errors
     ///
@@ -123,6 +128,7 @@ impl Store {
         })
     }
 
+    /// Removes a value from the key-value table.
     ///
     /// # Errors
     ///

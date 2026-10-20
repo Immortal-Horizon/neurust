@@ -63,6 +63,7 @@ impl Store {
         })
     }
 
+    /// The attempt number of the session's current execution claim.
     ///
     /// # Errors
     ///

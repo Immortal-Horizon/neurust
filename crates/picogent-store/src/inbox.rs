@@ -161,6 +161,7 @@ impl Store {
         })
     }
 
+    /// Reads one item from the durable inbox.
     ///
     /// # Errors
     ///

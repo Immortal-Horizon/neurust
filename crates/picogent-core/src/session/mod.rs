@@ -356,6 +356,7 @@ impl SessionManager {
         Ok(session)
     }
 
+    /// Reads one session by id.
     ///
     /// # Errors
     ///
@@ -364,6 +365,7 @@ impl SessionManager {
         self.store.session(id)?.ok_or_else(|| Error::SessionNotFound { session: id.to_string() })
     }
 
+    /// The sessions of this project, most recently updated first.
     ///
     /// # Errors
     ///
@@ -541,6 +543,7 @@ impl SessionManager {
         handle.tx.send(Command::Run).map_err(|_| Error::msg("session is no longer running"))
     }
 
+    /// Stops the session's running turn.
     ///
     /// # Errors
     ///
@@ -562,6 +565,7 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Compacts the session's transcript, summarising the part that no longer fits.
     ///
     /// # Errors
     ///
@@ -576,6 +580,7 @@ impl SessionManager {
         self.resume(session_id).await
     }
 
+    /// Changes the agent the session runs under.
     ///
     /// # Errors
     ///
@@ -589,6 +594,7 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Changes the model the session runs under.
     ///
     /// # Errors
     ///

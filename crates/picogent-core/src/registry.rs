@@ -286,7 +286,6 @@ impl ToolRegistry {
     }
 
     /// Registers a change. Appending is all it does — existing readers are
-    /// Registers a change. Appending is all it does - existing readers are
     /// unaffected, and the next read sees it.
     pub fn register(&self, edit: ToolEdit) {
         let mut edits = self.edits.lock().unwrap_or_else(|err| err.into_inner());

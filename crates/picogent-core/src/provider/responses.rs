@@ -85,6 +85,7 @@ impl Request {
         Value::Object(body)
     }
 
+    /// Opens a streaming completion against the OpenAI Responses API.
     ///
     /// # Errors
     ///

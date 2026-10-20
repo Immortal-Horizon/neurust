@@ -180,6 +180,7 @@ impl Permissions {
         self.mode = mode;
     }
 
+    /// Answers a permission request that is waiting for an answer.
     ///
     /// # Errors
     ///

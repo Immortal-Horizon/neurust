@@ -40,6 +40,7 @@ fn read_forked_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<String>>
 }
 
 impl Store {
+    /// The id of the project a directory belongs to, created if it does not exist.
     ///
     /// # Errors
     ///
@@ -66,6 +67,7 @@ impl Store {
         })
     }
 
+    /// Reads one project by id.
     ///
     /// # Errors
     ///
@@ -91,6 +93,7 @@ impl Store {
         })
     }
 
+    /// Writes a new session.
     ///
     /// # Errors
     ///
@@ -229,6 +232,7 @@ impl Store {
         })
     }
 
+    /// Reads one session by id.
     ///
     /// # Errors
     ///
@@ -262,6 +266,7 @@ impl Store {
         })
     }
 
+    /// The most recently updated sessions across every project.
     ///
     /// # Errors
     ///
@@ -280,6 +285,7 @@ impl Store {
         })
     }
 
+    /// Deletes one session.
     ///
     /// # Errors
     ///

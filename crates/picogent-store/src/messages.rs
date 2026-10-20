@@ -83,6 +83,7 @@ impl crate::store::Store {
         self.exec(move |connection| crate::project::upsert_message(connection, &message))
     }
 
+    /// Reads one message by id.
     ///
     /// # Errors
     ///
@@ -130,6 +131,7 @@ impl crate::store::Store {
         self.exec(move |connection| crate::project::upsert_part(connection, &part))
     }
 
+    /// The parts of one message, in order.
     ///
     /// # Errors
     ///
@@ -147,6 +149,7 @@ impl crate::store::Store {
         })
     }
 
+    /// Reads one part by id.
     ///
     /// # Errors
     ///
@@ -318,6 +321,7 @@ impl crate::store::Store {
         Ok(out)
     }
 
+    /// Deletes one message.
     ///
     /// # Errors
     ///

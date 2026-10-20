@@ -502,6 +502,7 @@ pub struct UndoableRevert {
 /// which is the difference between one the user can take back and one they
 /// cannot.
 impl Store {
+    /// How many times a session has been reverted.
     ///
     /// # Errors
     ///
@@ -531,6 +532,7 @@ impl Store {
 /// not saying something, and the restored messages were replayed rather than
 /// re-sent. Conflating the two makes every undo look like a dead end.
 impl Store {
+    /// Whether anything has been said since the session's most recent revert.
     ///
     /// # Errors
     ///

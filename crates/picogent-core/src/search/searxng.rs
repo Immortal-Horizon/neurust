@@ -132,6 +132,7 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     headers.get("retry-after").and_then(|value| value.to_str().ok()).and_then(super::retry_after)
 }
 
+/// Decides whether a response from the search instance is a failure, and which kind.
 ///
 /// # Errors
 ///

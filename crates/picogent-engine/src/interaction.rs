@@ -202,6 +202,38 @@ impl Interaction {
     /// than blocking forever: a dropped receiver means the process that would
     /// have answered is gone, and waiting on it would hang the turn.
     ///
+    /// # Examples
+    ///
+    /// Nothing can answer unless a front end says it can, and the question
+    /// says so rather than hanging for ever:
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use picogent_engine::interaction::{Asked, Interaction, Outcome, Prompt};
+    ///
+    /// let interaction = Interaction::new(picogent_engine::Bus::new(8));
+    ///
+    /// let asked = Asked {
+    ///     id: "q1".to_string(),
+    ///     session_id: "ses_1".to_string(),
+    ///     call_id: "call_1".to_string(),
+    ///     message_id: "msg_1".to_string(),
+    ///     questions: vec![Prompt {
+    ///         question: "Which database?".to_string(),
+    ///         header: None,
+    ///         options: Vec::new(),
+    ///         multiple: false,
+    ///     }],
+    ///     metadata: None,
+    /// };
+    ///
+    /// let tokio = tokio::runtime::Runtime::new()?;
+    /// let outcome = tokio.block_on(interaction.ask(asked, None));
+    /// assert!(matches!(outcome, Outcome::Unanswered { .. }));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// `interrupt` is this turn's own stop flag, and it is not optional in
     /// practice. A question parks the turn indefinitely, so without it `Esc`
     /// would do nothing for as long as the form is up — the user presses stop

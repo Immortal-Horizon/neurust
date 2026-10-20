@@ -74,15 +74,42 @@ pub struct Pending {
     pub reply: oneshot::Sender<Reply>,
 }
 
+/// How a permission request is answered.
+///
+/// The mode is the answer to "who is watching", not a setting on a tool: it is
+/// the front end's property, and one front end runs under one mode for the
+/// whole process.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent_engine::permission::Mode;
+///
+/// assert_eq!(Mode::Prompt, Mode::Prompt);
+/// assert_ne!(Mode::Prompt, Mode::Bypass);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// Ask the user for every `ask` decision.
+    ///
+    /// The mode of the terminal interface, where somebody is watching.
     Prompt,
     /// Answer every request with `once` (used by `--auto` / `--yes`).
+    ///
+    /// The tool runs, and the user is not asked about this one.
     AutoAccept,
     /// Answer every request with `reject`.
+    ///
+    /// The mode of a headless run with nobody there to answer. Denying is the
+    /// only answer that cannot leave a turn hanging for ever.
     DenyAll,
     /// Skip permission handling entirely (used by `--yolo`).
+    ///
+    /// The tool runs whatever it asks for. A host that offers this is saying
+    /// the workspace is disposable.
     Bypass,
 }
 

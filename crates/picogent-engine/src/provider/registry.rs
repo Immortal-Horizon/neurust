@@ -138,6 +138,29 @@ pub struct Registry {
 
 impl Registry {
     #[must_use]
+    /// Builds the registry of providers the configuration asks for.
+    ///
+    /// The user agent on the shared HTTP client is the host's, so a provider's
+    /// logs attribute the request to the program that made it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use picogent_engine::catalog::Catalog;
+    /// use picogent_engine::config::Config;
+    /// use picogent_engine::identity::Identity;
+    ///
+    /// let config = Config::default();
+    /// let identity = Identity::anonymous();
+    /// let registry =
+    ///     picogent_engine::provider::registry::Registry::build(&config, Catalog::bundled(), &identity);
+    ///
+    /// // The bundled catalog is what the registry reads its models from.
+    /// assert!(!registry.catalog().providers.is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn build(
         config: &Config,
         catalog: &Catalog,

@@ -979,6 +979,35 @@ impl Config {
     /// The host says which files to look for and where the global ones live;
     /// the engine does not know any product's file names.
     ///
+    /// The global directory is read first and the project's own directories on
+    /// top of it, so a project can override anything the user set globally.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use picogent_engine::config::Config;
+    /// use picogent_engine::identity::Identity;
+    ///
+    /// // A host whose configuration lives in a directory of its own, so the
+    /// // example does not read the reader's.
+    /// let dir = std::env::temp_dir().join(format!("picogent-doc-{}", std::process::id()));
+    /// let identity = Identity::under("host", "0.0.0", &dir, &dir);
+    ///
+    /// std::fs::create_dir_all(&identity.paths().config_dir)?;
+    /// std::fs::write(
+    ///     identity.paths().config_dir.join("host.json"),
+    ///     r#"{"model": "anthropic/claude-sonnet-4-6"}"#,
+    /// )?;
+    ///
+    /// let config = Config::load(&identity, std::path::Path::new("/w"))?;
+    /// assert_eq!(config.model.as_deref(), Some("anthropic/claude-sonnet-4-6"));
+    ///
+    /// std::fs::remove_dir_all(&dir)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns [`crate::error::Error::Json`] if a document is not valid

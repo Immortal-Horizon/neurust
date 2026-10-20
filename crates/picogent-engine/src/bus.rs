@@ -219,7 +219,7 @@ impl Bus {
     /// counting it here would mean inventing a second, disagreeing count.
     ///
     /// A caller that must not miss events handles `Lagged`; the TUI drain loop
-    /// in `picogent-tui/src/loop_.rs` is the one that does.
+    /// in `picogent/src/tui/loop_.rs` is the one that does.
     fn emit(&self, event: Event) {
         let _ = self.tx.send(event);
     }

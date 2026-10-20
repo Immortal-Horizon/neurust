@@ -228,6 +228,43 @@ fn the_user_agent_carries_the_declared_version() {
     assert_eq!(picogent_engine::USER_AGENT, expected);
 }
 
+/// The version the crates of this project depend on each other under.
+///
+/// A path dependency without a version cannot be published — `cargo publish`
+/// refuses a manifest whose dependencies have no registry version to resolve
+/// to — so the internal dependencies carry one. That is a second place the
+/// version is written, and a second place is a second home. So it is checked
+/// against the one in `[workspace.package]`, which is what keeps it a copy
+/// rather than a source.
+#[test]
+fn the_internal_dependency_versions_match_the_declared_one() {
+    let root = workspace_root();
+    let version = declared_version();
+    let manifest = read(&root.join("Cargo.toml"));
+    let workspace_dependencies = manifest
+        .split("[workspace.dependencies]")
+        .nth(1)
+        .expect("[workspace.dependencies] is declared");
+
+    let mut checked = 0usize;
+    for line in workspace_dependencies.lines() {
+        let line = line.trim();
+        if !line.starts_with("picogent-") {
+            continue;
+        }
+        let Some((_, rest)) = line.split_once("version = \"") else {
+            panic!("{line} is a path dependency with no version, so it cannot be published");
+        };
+        let quoted = rest.split('"').next().unwrap_or_default();
+        assert_eq!(
+            quoted, version,
+            "{line} names a different version from the workspace's {version}"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 2, "found {checked} internal dependencies, expected the whole project's");
+}
+
 /// Every document that quotes a version has to quote this one.
 ///
 /// `ROADMAP.md` carried a hand-maintained `Status: 0.1.0` through four releases,

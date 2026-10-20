@@ -196,6 +196,16 @@ impl BrowserTool {
         BrowserTool { timeout_ms }
     }
 
+    /// The wait this tool was built with.
+    ///
+    /// Public so that a configuration can be checked against what the tool
+    /// actually holds: a setting that parses and is then discarded is a
+    /// setting that looks like it works.
+    #[must_use]
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_ms
+    }
+
     fn default_timeout_ms(&self) -> u64 {
         if self.timeout_ms == 0 {
             DEFAULT_TIMEOUT_MS

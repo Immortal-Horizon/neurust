@@ -180,6 +180,12 @@ impl Permissions {
         self.mode = mode;
     }
 
+    /// The mode this instance answers under.
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
     /// Answers a permission request that is waiting for an answer.
     ///
     /// # Errors

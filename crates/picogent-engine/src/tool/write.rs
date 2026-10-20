@@ -16,6 +16,16 @@ impl WriteTool {
     pub fn new(formatter: super::formatter::Config) -> Self {
         WriteTool { formatter }
     }
+
+    /// The formatter this tool was built with.
+    ///
+    /// Public so that a configuration can be checked against what the tool
+    /// actually holds: a setting that parses and is then discarded is a
+    /// setting that looks like it works.
+    #[must_use]
+    pub fn formatter(&self) -> &super::formatter::Config {
+        &self.formatter
+    }
 }
 
 impl Tool for WriteTool {

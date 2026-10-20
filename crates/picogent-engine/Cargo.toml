@@ -11,7 +11,7 @@ repository.workspace = true
 futures-util.workspace = true
 globset = "0.4"
 ignore.workspace = true
-picogent-store = { path = "../picogent-store" }
+picogent-store.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true

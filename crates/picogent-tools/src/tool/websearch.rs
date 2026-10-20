@@ -11,7 +11,7 @@
 //! 403, and a proxy in front of a broken one answers 200 with an error page.
 //! Both arrive at the model as "no results" if they are squashed together, and
 //! the model will then rephrase its query, twice, and conclude the topic has no
-//! documentation. See [`picogent_engine::search`].
+//! documentation. See [`crate::search`].
 //!
 //! **A partial answer says so.** If some engines did not answer, that is
 //! reported with their names. Nine of ten engines is not ten of ten.

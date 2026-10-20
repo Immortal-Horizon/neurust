@@ -214,7 +214,10 @@ impl EventLog for Memory {
     }
 
     fn count_of_kind(&self, session_id: &str, kind: &str) -> Result<i64> {
-        Ok(self.events_of(session_id).iter().filter(|event| event.kind == kind).count() as i64)
+        // Saturating rather than a cast: the count cannot exceed the number of
+        // events in memory, but a cast is a promise the compiler cannot check.
+        let count = self.events_of(session_id).iter().filter(|event| event.kind == kind).count();
+        Ok(i64::try_from(count).unwrap_or(i64::MAX))
     }
 
     fn count(&self, kind: Option<&str>) -> Result<u64> {

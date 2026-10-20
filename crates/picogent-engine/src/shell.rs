@@ -273,13 +273,15 @@ impl Shell {
         let id = crate::id::shell();
         self.sweep_stale_files().await;
         let dir = self.spool_dir(&start.session_id);
-        std::fs::create_dir_all(&dir)
+        tokio::fs::create_dir_all(&dir)
+            .await
             .map_err(|err| format!("could not create {}: {err}", dir.display()))?;
         let path = dir.join(format!("{id}.out"));
 
-        let file = std::fs::File::create(&path)
+        let file = tokio::fs::File::create(&path)
+            .await
             .map_err(|err| format!("could not create {}: {err}", path.display()))?;
-        let sink = Arc::new(Mutex::new(tokio::fs::File::from_std(file)));
+        let sink = Arc::new(Mutex::new(file));
         // Shared with the copy tasks so the byte count reflects what has
         // actually been written, not what was there when the job started.
         let written = Arc::new(AtomicU64::new(0));

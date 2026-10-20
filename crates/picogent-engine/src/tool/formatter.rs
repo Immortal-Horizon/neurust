@@ -336,7 +336,7 @@ pub fn run(plan: &Plan, path: &Path, workspace_root: &Path) -> Option<Reformat> 
         Ok(status) if status.success() => {}
         Ok(status) => {
             tracing::debug!(
-                target: "picogent::formatter",
+                target: "engine::formatter",
                 "{name} exited {status} on {}",
                 path.display(),
                 name = plan.name
@@ -345,7 +345,7 @@ pub fn run(plan: &Plan, path: &Path, workspace_root: &Path) -> Option<Reformat> 
         }
         Err(err) => {
             tracing::debug!(
-                target: "picogent::formatter",
+                target: "engine::formatter",
                 "{name} could not start on {}: {err}",
                 path.display(),
                 name = plan.name
@@ -528,7 +528,7 @@ mod tests {
             } else {
                 vec!["true".into()]
             },
-            environment: [("PICOGENT_TEST_FILE".to_string(), path.display().to_string())]
+            environment: [("FORMATTER_TEST_FILE".to_string(), path.display().to_string())]
                 .into_iter()
                 .collect(),
             working_directory: None,
@@ -550,14 +550,14 @@ mod tests {
                     // position PowerShell reads `-replace` as the `-Replace`
                     // parameter of the method and reports an overload error
                     // instead of doing the substitution.
-                    "$c = [IO.File]::ReadAllText($env:PICOGENT_TEST_FILE); \
-                     [IO.File]::WriteAllText($env:PICOGENT_TEST_FILE, ($c -replace 'aa', 'bb'))"
+                    "$c = [IO.File]::ReadAllText($env:FORMATTER_TEST_FILE); \
+                     [IO.File]::WriteAllText($env:FORMATTER_TEST_FILE, ($c -replace 'aa', 'bb'))"
                         .into(),
                 ]
             } else {
-                vec!["sh".into(), "-c".into(), "sed -i 's/aa/bb/g' \"$PICOGENT_TEST_FILE\"".into()]
+                vec!["sh".into(), "-c".into(), "sed -i 's/aa/bb/g' \"$FORMATTER_TEST_FILE\"".into()]
             },
-            environment: [("PICOGENT_TEST_FILE".to_string(), path.display().to_string())]
+            environment: [("FORMATTER_TEST_FILE".to_string(), path.display().to_string())]
                 .into_iter()
                 .collect(),
             working_directory: None,

@@ -40,6 +40,7 @@ fn config() -> McpServerConfig {
 
 fn context() -> ToolContext {
     ToolContext {
+        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -139,6 +140,7 @@ async fn a_real_subprocess_server_is_discovered_and_called() {
         "fixture",
         Box::new(transport),
         Duration::from_secs(10),
+        &picogent_engine::identity::Identity::anonymous(),
     )
     .await
     .expect("the handshake should complete");
@@ -244,7 +246,8 @@ async fn an_mcp_tool_joins_the_registry_and_works() {
 
     let mut servers = HashMap::new();
     servers.insert("fixture".to_string(), McpServerConfig { environment, ..config() });
-    let registry = McpRegistry::connect_all(&servers).await;
+    let registry =
+        McpRegistry::connect_all(&servers, &picogent_engine::identity::Identity::anonymous()).await;
 
     assert!(
         registry.failures().is_empty(),

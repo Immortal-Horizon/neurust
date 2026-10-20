@@ -149,7 +149,8 @@ fn manager(
     workspace: &std::path::Path,
 ) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
     let catalog = Catalog::bundled().clone();
-    let registry = Registry::build(&config, &catalog);
+    let registry =
+        Registry::build(&config, &catalog, &picogent_engine::identity::Identity::anonymous());
     let store = Arc::new(picogent_store::Store::memory().unwrap());
     let bus = Bus::with_store(1024, Arc::clone(&store));
     let permissions = Arc::new(Permissions::new(
@@ -170,6 +171,7 @@ fn manager(
             permissions,
             workspace.to_path_buf(),
             workspace.to_path_buf(),
+            std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
         ),
         bus,
         store,

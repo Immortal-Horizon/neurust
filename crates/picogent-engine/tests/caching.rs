@@ -32,7 +32,13 @@ fn sections(git: &picogent_engine::vcs::RepoState) -> prompt::PromptSections {
         instructions: &[],
         agents: &[],
     };
-    prompt::system(&picogent_engine::agent::Agent::fallback(), &[], &env, &[])
+    prompt::system(
+        &picogent_engine::agent::Agent::fallback(),
+        &[],
+        &env,
+        &[],
+        &picogent_engine::identity::Identity::anonymous(),
+    )
 }
 
 fn repo(branch: &str) -> picogent_engine::vcs::RepoState {

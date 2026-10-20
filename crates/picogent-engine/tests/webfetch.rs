@@ -23,6 +23,7 @@ const PAGE: &str = r#"<html><head><title>Guide</title></head><body>
 
 fn context() -> ToolContext {
     ToolContext {
+        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,

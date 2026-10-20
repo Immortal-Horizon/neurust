@@ -11,12 +11,12 @@ pub mod config;
 pub mod credential;
 pub mod error;
 pub mod id;
+pub mod identity;
 pub mod instructions;
 pub mod interaction;
 pub mod jsonc;
 pub mod mcp;
 pub mod mime;
-pub mod paths;
 pub mod permission;
 pub mod prompt;
 pub mod provider;
@@ -37,10 +37,8 @@ pub use bus::Bus;
 pub use catalog::{Catalog, ModelRef};
 pub use config::{Config, Effect, PermissionRule};
 pub use error::{Error, Result};
+pub use identity::{Identity, Paths};
 pub use permission::{Permissions, Reply, Request as PermissionRequest};
-
-/// Sent on every outbound provider request.
-pub const USER_AGENT: &str = concat!("picogent/", env!("CARGO_PKG_VERSION"));
 
 /// Version of the on-disk data model.
 pub const DATA_VERSION: u32 = picogent_store::VERSION;

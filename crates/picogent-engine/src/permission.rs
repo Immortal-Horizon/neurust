@@ -559,7 +559,8 @@ mod tests {
     /// wave every request through, so agents must not carry one.
     #[test]
     fn builtin_agents_do_not_grant_a_blanket_allow() {
-        for agent in crate::agent::load(&Config::default()) {
+        for agent in crate::agent::load(&Config::default(), &crate::identity::Identity::anonymous())
+        {
             if agent.id == crate::agent::PLAN {
                 continue; // Plan is intentionally restrictive.
             }

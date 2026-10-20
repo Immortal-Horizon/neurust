@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 fn context(dir: &Path) -> ToolContext {
     ToolContext {
+        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -247,7 +248,8 @@ fn the_workspace_path_is_the_one_mounted() {
         &workspace.to_string_lossy(),
         &argv,
         &Limits::default(),
-        "picogent-test",
+        "test-container",
+        &picogent_engine::identity::Identity::anonymous(),
     );
     assert!(args.contains(&format!("{}:/workspace:ro", workspace.to_string_lossy())));
     assert!(args.contains(&"-w".to_string()));

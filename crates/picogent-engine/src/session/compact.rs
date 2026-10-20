@@ -102,7 +102,10 @@ impl SessionActor<'_> {
         // instruction text the model was reasoning against leaves its context.
         // Freezing it now and opening a new epoch keeps "the rules in effect"
         // from meaning two different things across the boundary.
-        let frozen = crate::instructions::render(&crate::instructions::discover(&self.runtime.cwd));
+        let frozen = crate::instructions::render(&crate::instructions::discover(
+            &self.runtime.cwd,
+            &self.runtime.identity,
+        ));
         if !frozen.trim().is_empty()
             && let Err(err) =
                 crate::instructions::advance_epoch(&self.session.id, &self.runtime.store, frozen)

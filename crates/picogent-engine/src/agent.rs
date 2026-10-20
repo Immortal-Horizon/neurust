@@ -70,8 +70,8 @@ impl Agent {
 /// Collects every agent that applies, in increasing precedence order:
 /// built-ins, JSON configuration, then markdown files.
 #[must_use]
-pub fn load(config: &Config) -> Vec<Agent> {
-    let mut agents: Vec<Agent> = builtins();
+pub fn load(config: &Config, identity: &crate::identity::Identity) -> Vec<Agent> {
+    let mut agents: Vec<Agent> = builtins(identity);
     let mut index: HashMap<String, usize> =
         agents.iter().enumerate().map(|(i, a)| (a.id.clone(), i)).collect();
 
@@ -242,7 +242,7 @@ fn title_case(id: &str) -> String {
 }
 
 #[must_use]
-pub fn builtins() -> Vec<Agent> {
+pub fn builtins(identity: &crate::identity::Identity) -> Vec<Agent> {
     vec![
         Agent {
             id: BUILD.to_string(),
@@ -287,7 +287,10 @@ pub fn builtins() -> Vec<Agent> {
                 },
                 crate::config::PermissionRule {
                     action: "edit".to_string(),
-                    resource: format!("{}*", crate::paths::config_dir().join("plan").join("").to_string_lossy()),
+                    resource: format!(
+                        "{}*",
+                        identity.paths().config_dir.join("plan").join("").to_string_lossy()
+                    ),
                     effect: crate::config::Effect::Allow,
                 },
             ])),
@@ -319,7 +322,7 @@ pub fn builtins() -> Vec<Agent> {
     ]
 }
 
-const PLAN_PROMPT: &str = r#"You are Picogent's planning agent. You are read-only: you may inspect the codebase, run read-only commands and think out loud, but you must not create, modify or delete any file.
+const PLAN_PROMPT: &str = r#"You are the planning agent. You are read-only: you may inspect the codebase, run read-only commands and think out loud, but you must not create, modify or delete any file.
 
 Your job is to turn the user's request into a concrete, actionable plan.
 
@@ -335,7 +338,7 @@ mod tests {
 
     #[test]
     fn builtins_are_present_and_selectable() {
-        let agents = builtins();
+        let agents = builtins(&crate::identity::Identity::anonymous());
         assert_eq!(agents.len(), 3);
         assert!(
             agents.iter().all(|agent| agent.is_selectable() || agent.mode == AgentMode::Subagent)
@@ -345,7 +348,7 @@ mod tests {
 
     #[test]
     fn plan_agent_denies_edits() {
-        let agents = builtins();
+        let agents = builtins(&crate::identity::Identity::anonymous());
         let plan = get(&agents, PLAN).unwrap();
         let rules = plan.permissions.as_ref().unwrap().rules();
         assert!(
@@ -362,7 +365,7 @@ mod tests {
             BUILD.to_string(),
             AgentConfig { model: Some("openai/gpt-5".to_string()), ..Default::default() },
         );
-        let agents = load(&config);
+        let agents = load(&config, &crate::identity::Identity::anonymous());
         assert_eq!(get(&agents, BUILD).unwrap().model.as_deref(), Some("openai/gpt-5"));
     }
 
@@ -377,7 +380,7 @@ mod tests {
         )
         .unwrap();
         let config = Config { dirs: vec![dir.path().to_path_buf()], ..Config::default() };
-        let agents = load(&config);
+        let agents = load(&config, &crate::identity::Identity::anonymous());
         let reviewer = agents.iter().find(|agent| agent.id == "reviewer").unwrap();
         assert_eq!(reviewer.mode, AgentMode::Subagent);
         assert_eq!(reviewer.system.as_deref(), Some("You review code."));

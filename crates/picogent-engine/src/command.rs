@@ -84,12 +84,16 @@ impl Command {
 ///
 /// Mirrors `skill_directories`, deliberately: a user who found one convention
 /// should not have to learn a second.
+///
+/// The project's own dot-directory is named by the identity, so a host called
+/// `other` looks in `.other/commands` rather than in a directory named for
+/// somebody else.
 #[must_use]
-pub fn directories(root: &Path) -> Vec<PathBuf> {
+pub fn directories(root: &Path, identity: &crate::identity::Identity) -> Vec<PathBuf> {
     ["commands", "command"]
         .iter()
         .map(|name| root.join(name))
-        .chain(std::iter::once(root.join(".picogent").join("commands")))
+        .chain(std::iter::once(root.join(identity.project_dir()).join("commands")))
         .collect()
 }
 
@@ -99,10 +103,10 @@ pub fn directories(root: &Path) -> Vec<PathBuf> {
 /// so a project command can shadow a global one on purpose rather than by
 /// accident of ordering.
 #[must_use]
-pub fn load(root: &Path) -> Vec<Command> {
+pub fn load(root: &Path, identity: &crate::identity::Identity) -> Vec<Command> {
     let mut seen = std::collections::HashSet::new();
     let mut commands = Vec::new();
-    for directory in directories(root) {
+    for directory in directories(root, identity) {
         if !directory.is_dir() {
             continue;
         }
@@ -538,7 +542,7 @@ mod tests {
         );
         write(dir.path(), "commands/deploy/prod.md", "Ship it.\n");
 
-        let commands = load(dir.path());
+        let commands = load(dir.path(), &crate::identity::Identity::anonymous());
         let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["deploy/prod", "release"], "{names:?}");
         assert_eq!(commands[1].description, "Cut a release");
@@ -550,7 +554,7 @@ mod tests {
     fn an_empty_command_is_not_loaded() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "commands/blank.md", "---\ndescription: Nothing\n---\n\n");
-        assert!(load(dir.path()).is_empty());
+        assert!(load(dir.path(), &crate::identity::Identity::anonymous()).is_empty());
     }
 
     #[test]
@@ -560,7 +564,7 @@ mod tests {
         let nested = dir.path().join("project");
         std::fs::create_dir_all(&nested).unwrap();
         write(&nested, "commands/release.md", "Project.\n");
-        let commands = load(&nested);
+        let commands = load(&nested, &crate::identity::Identity::anonymous());
         assert_eq!(commands.len(), 1);
         assert!(commands[0].template.contains("Project"), "{}", commands[0].template);
     }

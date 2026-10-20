@@ -66,6 +66,13 @@ pub struct ToolContext {
     /// `None` outside a session. The `shell` tool reports that rather than
     /// pretending it started something it cannot later find.
     pub shell: Option<Arc<crate::shell::Shell>>,
+    /// Who the host is.
+    ///
+    /// The engine does not know its own name, so a tool that has to name
+    /// something — a browser profile, a container, a temporary directory —
+    /// asks the host it is running under. Two hosts in one process get two
+    /// different answers, which is the whole point.
+    pub identity: Arc<crate::identity::Identity>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -207,8 +214,11 @@ impl ToolRegistry {
 
     /// The built-ins, with `websearch` included if the config has an instance.
     #[must_use]
-    pub fn from_config(config: &crate::config::Config) -> Self {
-        Self::from_config_with_consent(config, None)
+    pub fn from_config(
+        config: &crate::config::Config,
+        identity: &crate::identity::Identity,
+    ) -> Self {
+        Self::from_config_with_consent(config, None, identity)
     }
 
     /// As [`Self::from_config`], with the gate that decides whether a query may
@@ -217,9 +227,12 @@ impl ToolRegistry {
     pub fn from_config_with_consent(
         config: &crate::config::Config,
         consent: Option<std::sync::Arc<crate::search::consent::ConsentGate>>,
+        identity: &crate::identity::Identity,
     ) -> Self {
         ToolRegistry {
-            inner: crate::registry::ToolRegistry::from_config_with_consent(config, consent),
+            inner: crate::registry::ToolRegistry::from_config_with_consent(
+                config, consent, identity,
+            ),
         }
     }
 
@@ -321,8 +334,8 @@ pub fn required_param(tool: &str, input: &Value, key: &str) -> Result<String> {
 /// different question (where the file really lives) than the one being asked
 /// here (where this path points).
 #[must_use]
-pub fn resolve_path(cwd: &std::path::Path, path: &str) -> PathBuf {
-    let expanded = expand_home(path);
+pub fn resolve_path(cwd: &std::path::Path, home: &std::path::Path, path: &str) -> PathBuf {
+    let expanded = expand_home(home, path);
     let candidate = PathBuf::from(expanded);
     let joined = if candidate.is_absolute() { candidate } else { cwd.join(candidate) };
     normalize(&joined)
@@ -365,7 +378,7 @@ pub fn normalize(path: &std::path::Path) -> PathBuf {
 /// its absolute form, so it cannot quietly match a rule scoped to a subtree.
 #[must_use]
 pub fn path_resource(ctx: &ToolContext, path: &str) -> String {
-    let resolved = resolve_path(&ctx.cwd, path);
+    let resolved = resolve_path(&ctx.cwd, ctx.identity.paths().home(), path);
     let root = normalize(&ctx.workspace_root);
     let text = resolved
         .strip_prefix(&root)
@@ -375,15 +388,15 @@ pub fn path_resource(ctx: &ToolContext, path: &str) -> String {
 }
 
 #[must_use]
-pub fn expand_home(path: &str) -> String {
+pub fn expand_home(home: &std::path::Path, path: &str) -> String {
     if path == "~" {
-        return crate::paths::home().to_string_lossy().to_string();
+        return home.to_string_lossy().to_string();
     }
     if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
-        return crate::paths::home().join(rest).to_string_lossy().to_string();
+        return home.join(rest).to_string_lossy().to_string();
     }
     if let Some(rest) = path.strip_prefix("$HOME/").or_else(|| path.strip_prefix("$HOME\\")) {
-        return crate::paths::home().join(rest).to_string_lossy().to_string();
+        return home.join(rest).to_string_lossy().to_string();
     }
     path.to_string()
 }
@@ -702,6 +715,7 @@ mod tests {
 
     fn context(dir: &std::path::Path) -> ToolContext {
         ToolContext {
+            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -761,11 +775,20 @@ mod tests {
     #[test]
     fn resolves_relative_and_absolute_paths() {
         let cwd = std::path::Path::new("/workspace");
-        assert_eq!(resolve_path(cwd, "src/main.rs"), PathBuf::from("/workspace/src/main.rs"));
-        assert_eq!(resolve_path(cwd, "/etc/hosts"), PathBuf::from("/etc/hosts"));
+        assert_eq!(
+            resolve_path(cwd, std::path::Path::new("/home/test"), "src/main.rs"),
+            PathBuf::from("/workspace/src/main.rs")
+        );
+        assert_eq!(
+            resolve_path(cwd, std::path::Path::new("/home/test"), "/etc/hosts"),
+            PathBuf::from("/etc/hosts")
+        );
         // Normalized: `./` and the duplicate separator are folded away, so the
         // ruleset sees one spelling of a path rather than several.
-        assert_eq!(resolve_path(cwd, "./src/main.rs"), PathBuf::from("/workspace/src/main.rs"));
+        assert_eq!(
+            resolve_path(cwd, std::path::Path::new("/home/test"), "./src/main.rs"),
+            PathBuf::from("/workspace/src/main.rs")
+        );
     }
 
     /// `..` is the whole defect: a rule scoped to `src/**` used to match
@@ -774,14 +797,24 @@ mod tests {
     fn dot_dot_is_folded_away() {
         let cwd = std::path::Path::new("/workspace/app");
         assert_eq!(
-            resolve_path(cwd, "src/../../etc/passwd"),
+            resolve_path(cwd, std::path::Path::new("/home/test"), "src/../../etc/passwd"),
             PathBuf::from("/workspace/etc/passwd")
         );
-        assert_eq!(resolve_path(cwd, "src/./a/../b.rs"), PathBuf::from("/workspace/app/src/b.rs"));
-        assert_eq!(resolve_path(cwd, "../sibling/x"), PathBuf::from("/workspace/sibling/x"));
+        assert_eq!(
+            resolve_path(cwd, std::path::Path::new("/home/test"), "src/./a/../b.rs"),
+            PathBuf::from("/workspace/app/src/b.rs")
+        );
+        assert_eq!(
+            resolve_path(cwd, std::path::Path::new("/home/test"), "../sibling/x"),
+            PathBuf::from("/workspace/sibling/x")
+        );
         // Above the root is dropped, not honoured — `/..` is `/`.
         assert_eq!(
-            resolve_path(std::path::Path::new("/"), "../../etc/passwd"),
+            resolve_path(
+                std::path::Path::new("/"),
+                std::path::Path::new("/home/test"),
+                "../../etc/passwd"
+            ),
             PathBuf::from("/etc/passwd")
         );
         // A `..` that survives is a genuinely relative one.
@@ -806,9 +839,9 @@ mod tests {
 
     #[test]
     fn expands_home() {
-        let expanded = expand_home("~/.config/picogent");
+        let expanded = expand_home(&std::path::PathBuf::from("/home/test"), "~/.config/other");
         assert!(!expanded.starts_with('~'));
-        assert!(expanded.ends_with(".config/picogent") || expanded.ends_with("picogent"));
+        assert!(expanded.ends_with(".config/other") || expanded.ends_with("other"));
     }
 
     #[test]

@@ -252,8 +252,8 @@ mod tests {
 
     #[test]
     fn initialize_declares_a_protocol_version_and_client_info() {
-        let params = initialize_params("picogent", "0.1.0");
+        let params = initialize_params("host", "0.1.0");
         assert_eq!(params["protocolVersion"], PROTOCOL_VERSION);
-        assert_eq!(params["clientInfo"]["name"], "picogent");
+        assert_eq!(params["clientInfo"]["name"], "host");
     }
 }

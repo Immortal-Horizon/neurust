@@ -138,9 +138,13 @@ pub struct Registry {
 
 impl Registry {
     #[must_use]
-    pub fn build(config: &Config, catalog: &Catalog) -> Registry {
+    pub fn build(
+        config: &Config,
+        catalog: &Catalog,
+        identity: &crate::identity::Identity,
+    ) -> Registry {
         let http = reqwest::Client::builder()
-            .user_agent(crate::USER_AGENT)
+            .user_agent(identity.user_agent())
             .pool_max_idle_per_host(8)
             .connect_timeout(Duration::from_secs(30))
             .build()

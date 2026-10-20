@@ -131,7 +131,7 @@ impl StdioTransport {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::debug!(target: "picogent::mcp", "{line}");
+                    tracing::debug!(target: "engine::mcp", "{line}");
                 }
             });
         }
@@ -185,7 +185,7 @@ impl StdioTransport {
                 // A server may print a banner or a log line to stdout. Not
                 // fatal, and not a reason to fail the request.
                 Err(_) => {
-                    tracing::debug!(target: "picogent::mcp", "ignoring non-JSON stdout: {trimmed}");
+                    tracing::debug!(target: "engine::mcp", "ignoring non-JSON stdout: {trimmed}");
                     continue;
                 }
             };
@@ -218,7 +218,7 @@ impl Transport for StdioTransport {
             line.push('\n');
             let mut io = self.io.lock().await;
             if let Err(err) = io.stdin.write_all(line.as_bytes()).await {
-                tracing::debug!(target: "picogent::mcp", "could not notify `{method}`: {err}");
+                tracing::debug!(target: "engine::mcp", "could not notify `{method}`: {err}");
             }
         })
     }
@@ -449,11 +449,11 @@ impl Transport for HttpTransport {
             match tokio::time::timeout(NOTIFY_TIMEOUT, posted).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) => {
-                    tracing::debug!(target: "picogent::mcp", "could not notify `{method}`: {err}");
+                    tracing::debug!(target: "engine::mcp", "could not notify `{method}`: {err}");
                 }
                 Err(_) => {
                     tracing::debug!(
-                        target: "picogent::mcp",
+                        target: "engine::mcp",
                         "`{method}` notification did not answer within {}s; dropping it",
                         NOTIFY_TIMEOUT.as_secs()
                     );

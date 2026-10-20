@@ -195,8 +195,11 @@ impl ToolRegistry {
     /// The built-ins, with `websearch` included if the config has an
     /// instance to search.
     #[must_use]
-    pub fn from_config(config: &crate::config::Config) -> Self {
-        Self::from_config_with_consent(config, None)
+    pub fn from_config(
+        config: &crate::config::Config,
+        identity: &crate::identity::Identity,
+    ) -> Self {
+        Self::from_config_with_consent(config, None, identity)
     }
 
     /// As [`Self::from_config`], and with somewhere to ask the user about
@@ -205,14 +208,16 @@ impl ToolRegistry {
     pub fn from_config_with_consent(
         config: &crate::config::Config,
         consent: Option<Arc<crate::search::consent::ConsentGate>>,
+        identity: &crate::identity::Identity,
     ) -> Self {
         Self::builtin_with_consent(
-            crate::search::from_config(&config.websearch),
+            crate::search::from_config(&config.websearch, &identity.user_agent()),
             consent,
             config.sandbox.clone(),
             config.shell.clone(),
             config.tools,
             config.formatter.clone(),
+            &identity.user_agent(),
         )
     }
 
@@ -223,6 +228,7 @@ impl ToolRegistry {
     /// configurations do not have one. Advertising it anyway would spend a turn
     /// discovering that.
     pub fn builtin_with_search(search: crate::search::Registry) -> Self {
+        let identity = crate::identity::Identity::anonymous();
         Self::builtin_with_consent(
             search,
             None,
@@ -230,6 +236,7 @@ impl ToolRegistry {
             crate::config::ShellConfig::default(),
             crate::config::ToolsConfig::default(),
             crate::tool::formatter::Config::Disabled,
+            &identity.user_agent(),
         )
     }
 
@@ -250,6 +257,7 @@ impl ToolRegistry {
         config_shell: crate::config::ShellConfig,
         config_tools: crate::config::ToolsConfig,
         config_formatter: crate::tool::formatter::Config,
+        user_agent: &str,
     ) -> Self {
         use crate::tool::{
             browser, edit, glob, grep, patch, question, read, sandbox, shell, task, webfetch,
@@ -264,7 +272,7 @@ impl ToolRegistry {
             Arc::new(glob::GlobTool),
             Arc::new(grep::GrepTool),
             Arc::new(shell::ShellTool::new(config_shell.clone())),
-            Arc::new(webfetch::WebFetchTool::new(config_tools.webfetch_timeout_ms())),
+            Arc::new(webfetch::WebFetchTool::new(config_tools.webfetch_timeout_ms(), user_agent)),
             Arc::new(sandbox::SandboxTool::new(sandbox)),
             Arc::new(browser::BrowserTool::new(config_tools.browser_timeout_ms())),
             Arc::new(task::TaskTool),
@@ -684,7 +692,7 @@ mod tests {
     #[test]
     fn the_sandbox_tool_is_built_from_the_config() {
         let sandbox_of = |config: &crate::config::Config| {
-            ToolRegistry::from_config(config)
+            ToolRegistry::from_config(config, &crate::identity::Identity::anonymous())
                 .scope()
                 .get("sandbox")
                 .and_then(|tool| {
@@ -723,7 +731,7 @@ mod tests {
     #[test]
     fn the_shell_tool_is_built_from_the_config() {
         let shell_of = |config: &crate::config::Config| {
-            ToolRegistry::from_config(config)
+            ToolRegistry::from_config(config, &crate::identity::Identity::anonymous())
                 .scope()
                 .get("shell")
                 .and_then(|tool| {

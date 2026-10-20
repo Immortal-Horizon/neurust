@@ -66,9 +66,13 @@ const SWEEP_INTERVAL_MS: i64 = 60_000;
 static LAST_SWEEP: AtomicI64 = AtomicI64::new(0);
 
 /// The one directory the model may read without asking.
+///
+/// Under the host's data directory, so two hosts in one process spill into two
+/// places rather than into one shared directory neither of them can account
+/// for.
 #[must_use]
-pub fn root() -> PathBuf {
-    crate::paths::data_dir().join("tool-output")
+pub fn root(identity: &crate::identity::Identity) -> PathBuf {
+    identity.paths().data_dir.join("tool-output")
 }
 
 /// Where a given call's output is kept.
@@ -78,8 +82,8 @@ pub fn root() -> PathBuf {
 /// outside the directory the exemption is scoped to, which is precisely the thing
 /// the exemption must not allow.
 #[must_use]
-pub fn path_for(session_id: &str, call_id: &str) -> PathBuf {
-    path_for_in(&root(), session_id, call_id)
+pub fn path_for(root: &Path, session_id: &str, call_id: &str) -> PathBuf {
+    path_for_in(root, session_id, call_id)
 }
 
 fn path_for_in(root: &Path, session_id: &str, call_id: &str) -> PathBuf {
@@ -92,8 +96,8 @@ fn path_for_in(root: &Path, session_id: &str, call_id: &str) -> PathBuf {
 /// point is that this is a containment check on a real path rather than a prefix
 /// match on whatever the model typed.
 #[must_use]
-pub fn contains(path: &Path) -> bool {
-    contains_in(&root(), path)
+pub fn contains(root: &Path, path: &Path) -> bool {
+    contains_in(root, path)
 }
 
 #[must_use]
@@ -111,8 +115,8 @@ fn contains_in(root: &Path, path: &Path) -> bool {
 /// metadata cannot use it, and one told only in prose cannot show it in a
 /// transcript.
 #[must_use]
-pub fn bounded(text: &str, limit: usize, session_id: &str, call_id: &str) -> Spilled {
-    bounded_in(&root(), text, limit, session_id, call_id)
+pub fn bounded(root: &Path, text: &str, limit: usize, session_id: &str, call_id: &str) -> Spilled {
+    bounded_in(root, text, limit, session_id, call_id)
 }
 
 fn bounded_in(root: &Path, text: &str, limit: usize, session_id: &str, call_id: &str) -> Spilled {
@@ -185,7 +189,7 @@ impl Spilled {
 /// says it saved.
 fn write_in(root: &Path, session_id: &str, call_id: &str, text: &str) -> Option<PathBuf> {
     let directory = root.join(sanitise(session_id));
-    crate::paths::ensure(&directory).ok()?;
+    crate::util::fs::ensure(&directory).ok()?;
 
     let base = path_for_in(root, session_id, call_id);
     let mut chosen = base.clone();
@@ -224,8 +228,8 @@ fn sanitise(id: &str) -> String {
 /// keeping; a time limit deletes files nobody has come back for, which are the
 /// ones costing disk.
 #[must_use]
-pub fn sweep(now_ms: u64) -> usize {
-    sweep_in(&root(), now_ms)
+pub fn sweep(root: &Path, now_ms: u64) -> usize {
+    sweep_in(root, now_ms)
 }
 
 fn sweep_in(root: &Path, now_ms: u64) -> usize {
@@ -414,7 +418,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("tool-output");
         for sibling in [
-            dir.path().join("picogent.db"),
+            dir.path().join("state.db"),
             dir.path().join("sessions"),
             dir.path().join("tool-output.txt"),
             dir.path().join("tool-output-old"),
@@ -448,6 +452,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::tool::ToolContext {
+            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             session_id: "ses_1".into(),
             message_id: "msg_1".into(),
             call_id: "call_1".into(),

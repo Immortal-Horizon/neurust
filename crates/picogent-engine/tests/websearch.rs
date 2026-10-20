@@ -23,6 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn context() -> ToolContext {
     ToolContext {
+        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -74,7 +75,7 @@ fn registry_for(url: &str) -> Registry {
     config
         .providers
         .insert("searxng".into(), Config { url: Some(url.into()), ..Config::default() });
-    search::from_config(&config)
+    search::from_config(&config, "host/1.0")
 }
 
 async fn ask(registry: Registry, input: Value) -> Result<String, String> {
@@ -116,7 +117,7 @@ fn a_config_block_parses_into_the_settings_it_names() {
     assert_eq!(searxng.max_results, 12);
 
     // And it reaches the registry, ceiling included.
-    let registry = search::from_config(&config);
+    let registry = search::from_config(&config, "host/1.0");
     assert!(registry.enabled());
     assert_eq!(registry.max_results(), 12);
 }
@@ -145,7 +146,7 @@ fn nonsense_in_the_provider_field_is_refused_with_a_reason() {
 fn no_config_leaves_search_off() {
     let config: WebSearchConfig = serde_json::from_value(json!({})).expect("an empty block parses");
     assert!(config.provider.is_none());
-    assert!(!search::from_config(&config).enabled());
+    assert!(!search::from_config(&config, "host/1.0").enabled());
 }
 
 /// The whole reason this exists. SearXNG's docs are explicit that a format not
@@ -296,7 +297,7 @@ async fn turning_search_off_removes_the_tool() {
         Config { url: Some("http://127.0.0.1:1".into()), ..Config::default() },
     );
     config.provider = Some(WebSearchSelection::Off);
-    let registry = search::from_config(&config);
+    let registry = search::from_config(&config, "host/1.0");
     assert!(!registry.enabled());
 
     let tools = ToolRegistry::builtin_with_search(registry);
@@ -313,7 +314,7 @@ async fn an_unknown_provider_id_fails_by_name() {
         Config { url: Some("http://127.0.0.1:1".into()), ..Config::default() },
     );
     config.provider = Some(WebSearchSelection::Provider("searxngg".into()));
-    let registry = search::from_config(&config);
+    let registry = search::from_config(&config, "host/1.0");
 
     let err = registry.query(Query { text: "rust".into(), max_results: 5 }).await.unwrap_err();
     assert!(err.explain().contains("searxngg"), "{}", err.explain());

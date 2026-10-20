@@ -108,7 +108,7 @@ pub fn classify(status: u16, content_type: &str, cloudflare_challenge: bool) -> 
         // which it hit.
         return Verdict::Refuse(
             "this page is behind a Cloudflare bot check, so the server would not serve it to \
-             picogent. It needs a browser, or a fetch that presents itself as one - which \
+             the assistant. It needs a browser, or a fetch that presents itself as one - which \
              this tool will not do on your behalf."
                 .to_string(),
         );
@@ -125,16 +125,18 @@ pub fn classify(status: u16, content_type: &str, cloudflare_challenge: bool) -> 
     Verdict::Accept
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct WebFetchTool {
     timeout_ms: u64,
+    /// The host's user agent, put on every request.
+    user_agent: String,
 }
 
 impl WebFetchTool {
     /// The default wait when the model passes no `timeout`.
     #[must_use]
-    pub fn new(timeout_ms: u64) -> Self {
-        WebFetchTool { timeout_ms }
+    pub fn new(timeout_ms: u64, user_agent: impl Into<String>) -> Self {
+        WebFetchTool { timeout_ms, user_agent: user_agent.into() }
     }
 
     /// The wait this tool was built with.
@@ -208,7 +210,7 @@ impl Tool for WebFetchTool {
             };
 
             let client = reqwest::Client::new();
-            let response = send(&client, &url, &format, timeout_ms)
+            let response = send(&client, &url, &format, timeout_ms, &self.user_agent)
                 .await
                 .map_err(|err| Error::tool("webfetch", format!("{url}: {err}")))?;
 
@@ -240,8 +242,13 @@ impl Tool for WebFetchTool {
             // Spilled rather than dropped: a page too big to send is the case
             // where the model most wants the rest, and it is exactly the case
             // where the bound would otherwise throw the whole thing away.
-            let spilled =
-                super::spill::bounded(&rendered, MAX_TEXT_BYTES, &ctx.session_id, &ctx.call_id);
+            let spilled = super::spill::bounded(
+                &super::spill::root(&ctx.identity),
+                &rendered,
+                MAX_TEXT_BYTES,
+                &ctx.session_id,
+                &ctx.call_id,
+            );
             let mut text = match &title {
                 Some(title) => format!("# {title}\n\n{}", spilled.text),
                 None => spilled.text.clone(),
@@ -276,11 +283,12 @@ async fn send(
     url: &str,
     format: &str,
     timeout_ms: u64,
+    user_agent: &str,
 ) -> std::result::Result<reqwest::Response, String> {
     client
         .get(url)
         .timeout(std::time::Duration::from_millis(timeout_ms))
-        .header("user-agent", crate::USER_AGENT)
+        .header("user-agent", user_agent)
         .header("accept", accept_header(format))
         // A page in the wrong language is a page the model cannot use, and the
         // server has no way to guess.

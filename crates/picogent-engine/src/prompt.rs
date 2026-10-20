@@ -80,10 +80,16 @@ pub fn system(
     tools: &[ToolGuidance],
     env: &Environment<'_>,
     skills: &[crate::skill::Skill],
+    identity: &crate::identity::Identity,
 ) -> PromptSections {
     let mut out = String::with_capacity(4096);
 
-    out.push_str("You are Picogent, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n");
+    // The assistant introduces itself as whoever is running it. A harness that
+    // says a fixed name cannot be given a different one.
+    out.push_str(&format!(
+        "You are {}, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n",
+        identity.name()
+    ));
 
     out.push_str("# Harness\n");
     out.push_str("- Responses are rendered as GitHub-flavored Markdown in a terminal.\n");
@@ -271,8 +277,12 @@ mod tests {
             instructions: &[],
             agents: &[agent()],
         };
-        let prompt = system(&agent(), &tools, &env, &[]);
-        assert!(prompt.text().contains("You are Picogent"));
+        let prompt = system(&agent(), &tools, &env, &[], &crate::identity::Identity::anonymous());
+        assert!(
+            prompt.text().contains("You are engine"),
+            "the prompt does not introduce the assistant by the host's name: {}",
+            prompt.text()
+        );
         assert!(prompt.text().contains("- `read`: Read a file."));
         assert!(prompt.text().contains("Platform: linux"));
         assert!(prompt.text().contains("Today's date: 2026-10-11"));
@@ -375,7 +385,7 @@ mod tests {
             instructions: &[],
             agents: &[],
         };
-        let prompt = system(&custom, &[], &env, &[]);
+        let prompt = system(&custom, &[], &env, &[], &crate::identity::Identity::anonymous());
         // Agent instructions come after the environment now, because the
         // environment moved to the volatile tail. The reading order is
         // unchanged: the agent's own rules are the last thing said.
@@ -415,7 +425,8 @@ mod tests {
     #[test]
     fn the_volatile_half_holds_everything_that_moves() {
         let repo = dirty_repo("main");
-        let sections = system(&agent(), &[], &env_with(&repo), &[]);
+        let sections =
+            system(&agent(), &[], &env_with(&repo), &[], &crate::identity::Identity::anonymous());
         assert!(
             !sections.volatile.contains("# Harness"),
             "the harness rules are stable and must stay in the cached half"
@@ -437,8 +448,20 @@ mod tests {
     fn a_branch_change_leaves_the_cached_half_untouched() {
         let before_repo = dirty_repo("main");
         let after_repo = dirty_repo("feature/caching");
-        let before = system(&agent(), &[], &env_with(&before_repo), &[]);
-        let after = system(&agent(), &[], &env_with(&after_repo), &[]);
+        let before = system(
+            &agent(),
+            &[],
+            &env_with(&before_repo),
+            &[],
+            &crate::identity::Identity::anonymous(),
+        );
+        let after = system(
+            &agent(),
+            &[],
+            &env_with(&after_repo),
+            &[],
+            &crate::identity::Identity::anonymous(),
+        );
 
         assert_eq!(before.stable, after.stable, "a branch change invalidated the cached prefix");
         assert_ne!(before.volatile, after.volatile, "the change is not reported anywhere");
@@ -447,8 +470,10 @@ mod tests {
     #[test]
     fn the_split_is_stable_across_identical_input() {
         let repo = dirty_repo("main");
-        let first = system(&agent(), &[], &env_with(&repo), &[]);
-        let second = system(&agent(), &[], &env_with(&repo), &[]);
+        let first =
+            system(&agent(), &[], &env_with(&repo), &[], &crate::identity::Identity::anonymous());
+        let second =
+            system(&agent(), &[], &env_with(&repo), &[], &crate::identity::Identity::anonymous());
         assert_eq!(first, second, "the same inputs produced two different prompts");
     }
 
@@ -457,7 +482,8 @@ mod tests {
     #[test]
     fn the_whole_prompt_still_reads_in_order() {
         let repo = dirty_repo("main");
-        let sections = system(&agent(), &[], &env_with(&repo), &[]);
+        let sections =
+            system(&agent(), &[], &env_with(&repo), &[], &crate::identity::Identity::anonymous());
         assert_eq!(sections.text(), format!("{}{}", sections.stable, sections.volatile));
         let whole = sections.text();
         let harness_at = whole.find("# Harness").expect("harness rules");
@@ -485,7 +511,7 @@ mod tests {
             instructions: &instructions,
             agents: &[],
         };
-        let prompt = system(&agent(), &[], &env, &[]);
+        let prompt = system(&agent(), &[], &env, &[], &crate::identity::Identity::anonymous());
         assert!(prompt.text().contains("<instruction path=\"/x/AGENTS.md\">"));
         assert!(prompt.text().contains("Use tabs."));
         assert!(prompt.text().contains("</instruction>"));

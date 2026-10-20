@@ -19,6 +19,7 @@ document.getElementById('root').innerHTML = \
 
 fn context(dir: &Path) -> ToolContext {
     ToolContext {
+        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,

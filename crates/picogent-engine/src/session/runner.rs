@@ -163,14 +163,14 @@ impl SessionRuntime {
             Ok(Some(current)) => actor.session = current,
             Ok(None) => {}
             Err(err) => tracing::warn!(
-                target: "picogent::session",
+                target: "engine::session",
                 "could not re-read session {session_id}; leaving its metadata unwritten this turn: {err}"
             ),
         }
         actor.session.updated_at = picogent_store::store::now_ms();
         if let Err(err) = actor.runtime.store.update_session(&actor.session) {
             tracing::warn!(
-                target: "picogent::session",
+                target: "engine::session",
                 "could not update session {session_id}: {err}"
             );
         }
@@ -557,7 +557,7 @@ impl SessionActor<'_> {
         // and no effect. Explicit beats discovered, so the configured files
         // lead the system prompt.
         let mut instructions = instructions::from_config(&self.runtime.config);
-        instructions.extend(instructions::discover(&self.runtime.cwd));
+        instructions.extend(instructions::discover(&self.runtime.cwd, &self.runtime.identity));
         // Phase 1: durable instruction delta
         match instructions::persist_delta(&self.session.id, &instructions, &self.runtime.store) {
             Ok(changed) => {
@@ -602,11 +602,12 @@ impl SessionActor<'_> {
             username: self.runtime.config.username.as_deref(),
             git: Some(&self.repo),
             instructions: &instructions,
-            agents: &crate::agent::load(&self.runtime.config),
+            agents: &crate::agent::load(&self.runtime.config, &self.runtime.identity),
         };
         let guidance = self.runtime.tools.guidance(agent);
         let skills = self.runtime.skills();
-        let sections = prompt::system(agent, &guidance, &environment, &skills);
+        let sections =
+            prompt::system(agent, &guidance, &environment, &skills, &self.runtime.identity);
         // Two blocks, not one. The stable half ends at a cache breakpoint; the
         // volatile half — the date, the cwd, and the git summary naming whatever
         // the agent just changed — follows it uncached. Undivided, the branch
@@ -665,7 +666,7 @@ impl SessionActor<'_> {
     }
 
     fn current_agent(&self) -> Agent {
-        let agents = crate::agent::load(&self.runtime.config);
+        let agents = crate::agent::load(&self.runtime.config, &self.runtime.identity);
         let mut agent = crate::agent::get(&agents, &self.agent_id)
             .cloned()
             .or_else(|| agents.first().cloned())
@@ -754,7 +755,7 @@ impl SessionActor<'_> {
     }
 
     pub async fn switch_agent(&mut self, agent_id: &str) {
-        let agents = crate::agent::load(&self.runtime.config);
+        let agents = crate::agent::load(&self.runtime.config, &self.runtime.identity);
         if crate::agent::get(&agents, agent_id).is_none() {
             return;
         }
@@ -776,7 +777,7 @@ impl SessionActor<'_> {
     fn persist_session(&mut self) {
         if let Err(err) = self.runtime.store.update_session(&self.session) {
             tracing::warn!(
-                target: "picogent::session",
+                target: "engine::session",
                 "could not update session {}: {err}",
                 self.session.id
             );
@@ -926,6 +927,7 @@ async fn run_tool(
         interaction: Some(runtime.interaction.clone()),
         interrupt: Some(interrupt),
         shell: Some(Arc::clone(&runtime.shell)),
+        identity: Arc::clone(&runtime.identity),
     };
 
     // Gated only when the tool says so. `question` opts out: asking the user
@@ -981,7 +983,7 @@ async fn run_tool(
         // than in a field, and a check that stopped at the first would leave the
         // rest unasked while still reporting that the boundary was enforced.
         for path in tool.boundary_paths(&context, &call.input) {
-            if is_readable_spill(tool.as_ref(), &path) {
+            if is_readable_spill(tool.as_ref(), &path, &runtime.identity) {
                 continue;
             }
             let Some(external) = permissions.external_directory(&path) else { continue };
@@ -1020,6 +1022,7 @@ async fn run_tool(
             // body of wide characters passed the guard and then lost two thirds
             // of itself to the cut.
             let spilled = crate::tool::spill::bounded(
+                &crate::tool::spill::root(&runtime.identity),
                 &output.text,
                 TOOL_HISTORY_LIMIT,
                 &context.session_id,
@@ -1045,6 +1048,7 @@ async fn run_tool(
             // truncated error is exactly when the model cannot ask for the rest,
             // because the rest is the diagnosis.
             let (text, spilled_meta) = rendered(crate::tool::spill::bounded(
+                &crate::tool::spill::root(&runtime.identity),
                 &err.to_string(),
                 TOOL_HISTORY_LIMIT,
                 &context.session_id,
@@ -1100,8 +1104,13 @@ fn object_or_default(value: Value) -> serde_json::Map<String, Value> {
 /// what it was given and may not add to it. And containment in the one directory
 /// the harness writes to, checked on the resolved path so `..` and a symlink both
 /// have to resolve to a real answer.
-fn is_readable_spill(tool: &dyn crate::tool::Tool, path: &std::path::Path) -> bool {
-    tool.permission_action() == "read" && crate::tool::spill::contains(path)
+fn is_readable_spill(
+    tool: &dyn crate::tool::Tool,
+    path: &std::path::Path,
+    identity: &crate::identity::Identity,
+) -> bool {
+    tool.permission_action() == "read"
+        && crate::tool::spill::contains(&crate::tool::spill::root(identity), path)
 }
 
 /// USD cost of one step, from catalog pricing.

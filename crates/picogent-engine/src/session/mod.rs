@@ -216,6 +216,8 @@ pub struct SessionManager {
     pub shell: Arc<crate::shell::Shell>,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,
+    /// Who the host is.
+    pub identity: Arc<crate::identity::Identity>,
     live: LiveSessions,
     idle: Arc<std::sync::Mutex<HashMap<String, Arc<IdleSignal>>>>,
     /// Raised before shutdown commands are sent. The actor only drains commands
@@ -279,11 +281,12 @@ impl SessionManager {
         permissions: Arc<Permissions>,
         cwd: PathBuf,
         workspace_root: PathBuf,
+        identity: Arc<crate::identity::Identity>,
     ) -> Self {
         let interaction = Arc::new(crate::interaction::Interaction::new(bus.clone()));
         let shell = Arc::new(crate::shell::Shell::new(
             bus.clone(),
-            crate::paths::state_dir().join("shell"),
+            identity.paths().state_dir.join("shell"),
         ));
         SessionManager {
             config,
@@ -296,6 +299,7 @@ impl SessionManager {
             shell,
             cwd,
             workspace_root,
+            identity,
             live: Arc::new(std::sync::Mutex::new(HashMap::new())),
             idle: Arc::new(std::sync::Mutex::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -309,7 +313,7 @@ impl SessionManager {
     /// the same config is two places to forget.
     #[must_use]
     pub fn search(&self) -> Arc<crate::search::Registry> {
-        Arc::new(crate::search::from_config(&self.config.websearch))
+        Arc::new(crate::search::from_config(&self.config.websearch, &self.identity.user_agent()))
     }
 
     /// Creates a session row and starts its actor.
@@ -788,7 +792,7 @@ impl SessionManager {
 
     #[must_use]
     pub fn agents(&self) -> Vec<Agent> {
-        crate::agent::load(&self.config)
+        crate::agent::load(&self.config, &self.identity)
     }
 
     async fn actor(&self, session_id: &str) -> Result<SessionHandle> {
@@ -826,7 +830,7 @@ impl SessionManager {
             // `.ok()` on a durability boundary is a lie.
             if let Err(err) = manager.admit(&session_id, &input, Delivery::Queue) {
                 tracing::warn!(
-                    target: "picogent::session",
+                    target: "engine::session",
                     "a finished background job could not deliver its notice: {err}"
                 );
             }
@@ -856,10 +860,11 @@ impl SessionManager {
                 shell: Arc::clone(&self.shell),
                 cwd: self.cwd.clone(),
                 workspace_root: self.workspace_root.clone(),
+                identity: Arc::clone(&self.identity),
                 shutting_down: Arc::clone(&self.shutting_down),
             }),
             idle,
-            skills: discover_skills(&self.cwd, &self.workspace_root),
+            skills: discover_skills(&self.cwd, &self.workspace_root, &self.identity),
         };
         tokio::spawn(async move {
             let actor = runtime.actor(session);
@@ -886,10 +891,15 @@ pub struct Recovery {
 /// `cwd` first, then up from the workspace root, so a marker in the working
 /// directory wins and a shared one still applies. Duplicates by name keep the
 /// first, which is the closest.
+///
+/// The project's own dot-directory is named by the identity, so a host called
+/// `other` looks in `.other/skills` rather than in a directory named for
+/// somebody else.
 #[must_use]
 pub fn discover_skills(
     cwd: &std::path::Path,
     workspace_root: &std::path::Path,
+    identity: &crate::identity::Identity,
 ) -> Vec<crate::skill::Skill> {
     let mut roots = vec![cwd.to_path_buf(), workspace_root.to_path_buf()];
     // Their parents, so `.opencode/skills` next to the project still applies.
@@ -903,7 +913,7 @@ pub fn discover_skills(
     let mut seen = std::collections::HashSet::new();
     let mut skills = Vec::new();
     for root in roots {
-        for directory in skill_directories(&root) {
+        for directory in skill_directories(&root, identity) {
             if !directory.is_dir() {
                 continue;
             }
@@ -918,10 +928,17 @@ pub fn discover_skills(
 }
 
 /// Conventional locations a skill directory can live in.
-fn skill_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    [root.join("skills"), root.join(".picogent/skills"), root.join(".opencode/skills")]
-        .into_iter()
-        .collect()
+fn skill_directories(
+    root: &std::path::Path,
+    identity: &crate::identity::Identity,
+) -> Vec<std::path::PathBuf> {
+    [
+        root.join("skills"),
+        root.join(identity.project_dir()).join("skills"),
+        root.join(".opencode/skills"),
+    ]
+    .into_iter()
+    .collect()
 }
 
 /// Finds user-defined commands for a workspace.
@@ -933,6 +950,7 @@ fn skill_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 pub fn discover_commands(
     cwd: &std::path::Path,
     workspace_root: &std::path::Path,
+    identity: &crate::identity::Identity,
 ) -> Vec<crate::command::Command> {
     let mut roots = vec![cwd.to_path_buf(), workspace_root.to_path_buf()];
     if let Some(parent) = cwd.parent() {
@@ -945,7 +963,7 @@ pub fn discover_commands(
     let mut seen = std::collections::HashSet::new();
     let mut commands = Vec::new();
     for root in roots {
-        for command in crate::command::load(&root) {
+        for command in crate::command::load(&root, identity) {
             if seen.insert(command.name.clone()) {
                 commands.push(command);
             }
@@ -989,6 +1007,12 @@ pub struct SessionServices {
     pub shell: Arc<crate::shell::Shell>,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,
+    /// Who the host is.
+    ///
+    /// Carried rather than read from a global so that two hosts in one process
+    /// have two identities: two user agents, two sets of paths, two temporary
+    /// directories.
+    pub identity: Arc<crate::identity::Identity>,
     /// Raised before shutdown commands are sent. Inherited by every child, so a
     /// shutdown stops the whole tree rather than orphaning a running subagent.
     pub shutting_down: Arc<AtomicBool>,
@@ -1053,7 +1077,7 @@ impl SessionRuntime {
         } else {
             workspace_root.clone()
         };
-        let agents = crate::agent::load(&self.config);
+        let agents = crate::agent::load(&self.config, &self.identity);
         let agent_id = session
             .agent_id
             .clone()
@@ -1195,7 +1219,7 @@ impl SessionActor<'_> {
             match self.runtime.store.release_inbox(&item.id, &self.session.id) {
                 Ok(true) => {
                     tracing::debug!(
-                        target: "picogent::session",
+                        target: "engine::session",
                         "released inbox item {} that was claimed but not applied",
                         item.id
                     );
@@ -1203,7 +1227,7 @@ impl SessionActor<'_> {
                 Ok(false) => {}
                 Err(err) => {
                     tracing::warn!(
-                        target: "picogent::session",
+                        target: "engine::session",
                         "could not release inbox item {}: {err}; it will not be delivered again",
                         item.id
                     );
@@ -1278,6 +1302,7 @@ mod tests {
             Arc::new(crate::provider::registry::Registry::build(
                 &config,
                 crate::catalog::Catalog::bundled(),
+                &crate::identity::Identity::anonymous(),
             )),
             Arc::new(crate::tool::ToolRegistry::builtin()),
             Arc::new(crate::permission::Permissions::new(
@@ -1290,6 +1315,7 @@ mod tests {
             )),
             dir.path().to_path_buf(),
             dir.path().to_path_buf(),
+            std::sync::Arc::new(crate::identity::Identity::anonymous()),
         );
 
         let session = manager.create(CreateOptions::default()).await.unwrap();

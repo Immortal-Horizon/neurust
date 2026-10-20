@@ -90,14 +90,19 @@ fn interpreter(language: &str) -> Result<Vec<String>> {
 /// A configured runtime that is not installed is the same situation as no
 /// runtime at all, so both say the same thing — including the refusal to run
 /// unconfined.
-async fn find_runtime(configured: Option<&str>) -> Result<(String, PathBuf)> {
+async fn find_runtime(
+    configured: Option<&str>,
+    identity: &crate::identity::Identity,
+) -> Result<(String, PathBuf)> {
     if let Some(name) = configured {
         let path = lookup(name).ok_or_else(|| {
             Error::tool(
                 "sandbox",
                 format!(
                     "`{name}` is configured as the container runtime but is not on PATH. {}",
-                    no_runtime().to_string().trim_start_matches("no container runtime found, so ")
+                    no_runtime(identity)
+                        .to_string()
+                        .trim_start_matches("no container runtime found, so ")
                 ),
             )
         })?;
@@ -108,15 +113,23 @@ async fn find_runtime(configured: Option<&str>) -> Result<(String, PathBuf)> {
             return Ok(((*candidate).to_string(), path));
         }
     }
-    Err(no_runtime())
+    Err(no_runtime(identity))
 }
 
-fn no_runtime() -> Error {
+/// The refusal, naming the host's own configuration file.
+///
+/// The file is the host's to name, so the message says `<name>.json` rather
+/// than naming one product's configuration: a message that points at a file
+/// the reader does not have is a message that sends them looking for it.
+fn no_runtime(identity: &crate::identity::Identity) -> Error {
     Error::tool(
         "sandbox",
-        "no container runtime found, so no isolation is available. \
-         `sandbox` will not run code on the host unconfined — that is not a sandbox. \
-         Install Docker or Podman, or set `sandbox.runtime` in picogent.json.",
+        format!(
+            "no container runtime found, so no isolation is available. \
+             `sandbox` will not run code on the host unconfined — that is not a sandbox. \
+             Install Docker or Podman, or set `sandbox.runtime` in {}.json.",
+            identity.name()
+        ),
     )
 }
 
@@ -189,7 +202,7 @@ impl SandboxTool {
         if present.status.success() {
             return Ok(false);
         }
-        tracing::info!(target: "picogent::sandbox", "pulling sandbox image {image}");
+        tracing::info!(target: "engine::sandbox", "pulling sandbox image {image}");
         let pull = run_bounded(path, ["pull", image], IMAGE_PULL_TIMEOUT)
             .await
             .map_err(|err| Error::tool("sandbox", format!("could not pull `{image}`: {err}")))?;
@@ -210,6 +223,7 @@ impl SandboxTool {
     /// Pure and public so the containment can be asserted directly. A sandbox
     /// whose flags are only visible in production is a sandbox nobody checked.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn build_run(
         &self,
         runtime: &str,
@@ -218,6 +232,7 @@ impl SandboxTool {
         argv: &[String],
         limits: &Limits,
         container: &str,
+        identity: &crate::identity::Identity,
     ) -> Vec<String> {
         let mut args: Vec<String> = vec!["run".into(), "--rm".into()];
         if !limits.network {
@@ -230,7 +245,7 @@ impl SandboxTool {
         args.push("--name".into());
         args.push(container.into());
         args.push("--label".into());
-        args.push("picogent.sandbox=true".into());
+        args.push(format!("{}.sandbox=true", identity.name()));
         args.push("--read-only".into());
         args.push("--cap-drop".into());
         args.push("ALL".into());
@@ -458,7 +473,8 @@ impl Tool for SandboxTool {
                 .unwrap_or(self.config.timeout_ms)
                 .clamp(1_000, 600_000);
 
-            let (runtime, path) = find_runtime(self.config.runtime.as_deref()).await?;
+            let (runtime, path) =
+                find_runtime(self.config.runtime.as_deref(), &ctx.identity).await?;
             SandboxTool::check_runtime(&runtime, &path).await?;
             let pulled = SandboxTool::ensure_image(&path, &self.config.image).await?;
 
@@ -466,7 +482,7 @@ impl Tool for SandboxTool {
             // Named so a timeout can reach the container itself. `docker run`
             // only stops what it started when the *client* asks; killing the
             // client leaves the container running.
-            let container = format!("picogent-{}", crate::id::shell());
+            let container = format!("{}-{}", ctx.identity.name(), crate::id::shell());
             let args = self.build_run(
                 &runtime,
                 &self.config.image,
@@ -474,6 +490,7 @@ impl Tool for SandboxTool {
                 &argv,
                 &limits,
                 &container,
+                &ctx.identity,
             );
 
             let started = std::time::Instant::now();
@@ -524,7 +541,7 @@ impl Tool for SandboxTool {
                     // watching. Remove it by name — the one operation that
                     // reaches the container rather than the CLI.
                     if let Err(err) = remove_container(&path, &container).await {
-                        tracing::warn!(target: "picogent::sandbox", "{err}");
+                        tracing::warn!(target: "engine::sandbox", "{err}");
                         cleanup = Some(err);
                     }
                     (
@@ -572,8 +589,13 @@ impl Tool for SandboxTool {
                 "pids": limits.pids,
                 "user": "65534:65534",
             });
-            let spilled =
-                super::spill::bounded(&body, MAX_OUTPUT_BYTES, &ctx.session_id, &ctx.call_id);
+            let spilled = super::spill::bounded(
+                &super::spill::root(&ctx.identity),
+                &body,
+                MAX_OUTPUT_BYTES,
+                &ctx.session_id,
+                &ctx.call_id,
+            );
             let mut text = spilled.text.clone();
             if let Some(note) = spilled.note() {
                 text.push_str(&note);
@@ -633,6 +655,7 @@ mod tests {
 
     fn context(dir: &Path) -> ToolContext {
         ToolContext {
+            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -667,7 +690,8 @@ mod tests {
             "/w",
             &["/bin/sh".into(), "-c".into(), "echo hi".into()],
             &Limits::default(),
-            "picogent-test",
+            "test-container",
+            &crate::identity::Identity::anonymous(),
         );
         let joined = args.join(" ");
 
@@ -688,8 +712,15 @@ mod tests {
     fn the_workspace_is_read_only_by_default() {
         let tool = tool();
         let argv = vec!["/bin/sh".into(), "-c".into(), "echo hi".into()];
-        let args =
-            tool.build_run("docker", "img", "/w", &argv, &Limits::default(), "picogent-test");
+        let args = tool.build_run(
+            "docker",
+            "img",
+            "/w",
+            &argv,
+            &Limits::default(),
+            "test-container",
+            &crate::identity::Identity::anonymous(),
+        );
         assert_eq!(arg_of(&args, "-v"), Some("/w:/workspace:ro"));
     }
 
@@ -698,7 +729,15 @@ mod tests {
         let tool = tool();
         let argv = vec!["/bin/sh".into(), "-c".into(), "echo hi".into()];
         let limits = Limits { read_write: true, ..Limits::default() };
-        let args = tool.build_run("docker", "img", "/w", &argv, &limits, "picogent-test");
+        let args = tool.build_run(
+            "docker",
+            "img",
+            "/w",
+            &argv,
+            &limits,
+            "test-container",
+            &crate::identity::Identity::anonymous(),
+        );
         assert_eq!(arg_of(&args, "-v"), Some("/w:/workspace:rw"));
     }
 
@@ -708,8 +747,15 @@ mod tests {
     fn code_is_a_single_argument_not_a_shell_string() {
         let tool = tool();
         let argv = vec!["/bin/sh".into(), "-c".into(), "rm -rf / ; echo $(whoami)".into()];
-        let args =
-            tool.build_run("docker", "img", "/w", &argv, &Limits::default(), "picogent-test");
+        let args = tool.build_run(
+            "docker",
+            "img",
+            "/w",
+            &argv,
+            &Limits::default(),
+            "test-container",
+            &crate::identity::Identity::anonymous(),
+        );
         let position = args.len() - 1;
         assert_eq!(args[position], "rm -rf / ; echo $(whoami)");
     }
@@ -728,10 +774,20 @@ mod tests {
     #[test]
     fn a_run_is_named_so_a_timeout_can_reach_the_container() {
         let argv = vec!["/bin/sh".into(), "-c".into(), "sleep 999".into()];
-        let args =
-            tool().build_run("docker", "img", "/w", &argv, &Limits::default(), "picogent-abc");
-        assert_eq!(arg_of(&args, "--name"), Some("picogent-abc"));
-        assert!(args.windows(2).any(|w| w == ["--label", "picogent.sandbox=true"]));
+        let args = tool().build_run(
+            "docker",
+            "img",
+            "/w",
+            &argv,
+            &Limits::default(),
+            "abc",
+            &crate::identity::Identity::anonymous(),
+        );
+        assert_eq!(arg_of(&args, "--name"), Some("abc"));
+        assert!(
+            args.windows(2).any(|w| w == ["--label", "engine.sandbox=true"]),
+            "the container is not labelled with the host: {args:?}"
+        );
     }
 
     /// The escalations a run asks for, under their own actions.
@@ -847,7 +903,7 @@ mod tests {
     async fn a_missing_runtime_refuses_rather_than_running_unconfined() {
         let dir = tempfile::tempdir().unwrap();
         let tool = SandboxTool::new(SandboxConfig {
-            runtime: Some("picogent-no-such-runtime-xyz".into()),
+            runtime: Some("no-such-runtime-xyz".into()),
             ..SandboxConfig::default()
         });
         let err = tool
@@ -865,7 +921,7 @@ mod tests {
     /// The message has to tell the user what to do, not merely refuse.
     #[test]
     fn the_refusal_explains_how_to_fix_it() {
-        let message = no_runtime().to_string();
+        let message = no_runtime(&crate::identity::Identity::anonymous()).to_string();
         assert!(message.contains("Docker"));
         assert!(message.contains("Podman"));
         assert!(message.contains("sandbox.runtime"));

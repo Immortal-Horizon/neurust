@@ -193,11 +193,16 @@ fn harness(url: &str) -> Harness {
         Arc::clone(&config),
         Arc::clone(&store),
         bus.clone(),
-        Arc::new(Registry::build(&config, Catalog::bundled())),
+        Arc::new(Registry::build(
+            &config,
+            Catalog::bundled(),
+            &picogent_engine::identity::Identity::anonymous(),
+        )),
         Arc::new(ToolRegistry::builtin()),
         permissions,
         std::path::PathBuf::from("/w"),
         std::path::PathBuf::from("/w"),
+        std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
     );
     let chat = Arc::clone(&manager.interaction);
     chat.set_answerable(true);

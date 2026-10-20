@@ -388,10 +388,9 @@ pub fn build_request(
     body: &Value,
     session_id: Option<&str>,
 ) -> Result<reqwest::RequestBuilder> {
-    let mut request = client
-        .post(url)
-        .header("content-type", "application/json")
-        .header("user-agent", crate::USER_AGENT);
+    // The user agent comes from the client, which was built with the host's.
+    // Overriding it per request would only restate it.
+    let mut request = client.post(url).header("content-type", "application/json");
     for (key, value) in headers {
         request = request.header(key, value);
     }

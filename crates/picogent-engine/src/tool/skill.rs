@@ -138,6 +138,7 @@ mod tests {
 
     fn context(dir: &Path) -> ToolContext {
         ToolContext {
+            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_1".into(),

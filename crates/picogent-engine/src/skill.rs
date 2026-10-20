@@ -592,7 +592,7 @@ mod tests {
     /// to start because there are no skills anywhere.
     #[test]
     fn a_missing_root_is_empty() {
-        let missing = Path::new("/picogent-definitely-not-here");
+        let missing = Path::new("/definitely-not-here");
         assert!(load(missing).is_empty());
     }
 
@@ -681,6 +681,7 @@ mod tests {
             &[],
             &test_environment(dir.path()),
             &skills,
+            &crate::identity::Identity::anonymous(),
         );
 
         assert!(prompt.text().contains("# Skills"), "the prompt has no skills section: {prompt}");
@@ -711,6 +712,7 @@ mod tests {
             &[],
             &test_environment(dir.path()),
             &skills,
+            &crate::identity::Identity::anonymous(),
         );
         assert!(
             !prompt.text().contains("Read the diff before judging."),
@@ -727,12 +729,24 @@ mod tests {
         write(dir.path(), "small/SKILL.md", "---\ndescription: Small\n---\n\nShort.\n");
         let env = test_environment(dir.path());
         let agent = crate::agent::Agent::fallback();
-        let short = crate::prompt::system(&agent, &[], &env, &load(dir.path()));
+        let short = crate::prompt::system(
+            &agent,
+            &[],
+            &env,
+            &load(dir.path()),
+            &crate::identity::Identity::anonymous(),
+        );
 
         let body = "very long guidance. ".repeat(400);
         assert!(body.len() > 7000, "the test needs a body worth not sending");
         write(dir.path(), "small/SKILL.md", &format!("---\ndescription: Small\n---\n\n{body}"));
-        let long = crate::prompt::system(&agent, &[], &env, &load(dir.path()));
+        let long = crate::prompt::system(
+            &agent,
+            &[],
+            &env,
+            &load(dir.path()),
+            &crate::identity::Identity::anonymous(),
+        );
 
         assert!(short.text().contains("- `small` — Small"), "{short}");
         assert_eq!(
@@ -776,6 +790,7 @@ mod tests {
             &[],
             &test_environment(dir.path()),
             &skills,
+            &crate::identity::Identity::anonymous(),
         );
         assert!(prompt.text().contains("Run the pipeline."), "{prompt}");
     }
@@ -840,6 +855,7 @@ mod tests {
 
     fn tool_context(dir: &Path) -> crate::tool::ToolContext {
         crate::tool::ToolContext {
+            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_1".into(),
@@ -871,7 +887,13 @@ mod tests {
             agents: &[],
         };
         let agent = crate::agent::Agent::fallback();
-        let prompt = crate::prompt::system(&agent, &guidance, &env, &[]);
+        let prompt = crate::prompt::system(
+            &agent,
+            &guidance,
+            &env,
+            &[],
+            &crate::identity::Identity::anonymous(),
+        );
         assert!(!prompt.text().contains("# Skills"), "{prompt}");
     }
 
@@ -893,7 +915,11 @@ mod tests {
             "---\ndescription: from nested\n---\n\nnested body\n",
         );
 
-        let found = crate::session::discover_skills(nested.path(), workspace.path());
+        let found = crate::session::discover_skills(
+            nested.path(),
+            workspace.path(),
+            &crate::identity::Identity::anonymous(),
+        );
         let dup: Vec<&crate::skill::Skill> =
             found.iter().filter(|skill| skill.name == "dup").collect();
         assert_eq!(dup.len(), 1, "a name must appear once, closest first");
@@ -901,6 +927,13 @@ mod tests {
 
         // An empty directory is empty, not an error.
         let empty = tempfile::tempdir().unwrap();
-        assert!(crate::session::discover_skills(empty.path(), empty.path()).is_empty());
+        assert!(
+            crate::session::discover_skills(
+                empty.path(),
+                empty.path(),
+                &crate::identity::Identity::anonymous()
+            )
+            .is_empty()
+        );
     }
 }

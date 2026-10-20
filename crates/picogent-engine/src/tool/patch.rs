@@ -181,7 +181,12 @@ impl Tool for PatchTool {
         input
             .get("patchText")
             .and_then(Value::as_str)
-            .map(|text| paths_of(text).iter().map(|path| resolve_path(&ctx.cwd, path)).collect())
+            .map(|text| {
+                paths_of(text)
+                    .iter()
+                    .map(|path| resolve_path(&ctx.cwd, ctx.identity.paths().home(), path))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -209,10 +214,10 @@ impl Tool for PatchTool {
             let mut written: Vec<(PathBuf, String)> = Vec::new();
 
             for hunk in &hunks {
-                let target = resolve_path(&ctx.cwd, hunk.path());
+                let target = resolve_path(&ctx.cwd, ctx.identity.paths().home(), hunk.path());
                 let destination = match &hunk {
                     Hunk::Update { move_to: Some(destination), .. } => {
-                        resolve_path(&ctx.cwd, destination)
+                        resolve_path(&ctx.cwd, ctx.identity.paths().home(), destination)
                     }
                     _ => target.clone(),
                 };

@@ -46,7 +46,10 @@ impl Tool for ReadTool {
     }
 
     fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<PathBuf> {
-        input.get("path").and_then(Value::as_str).map(|path| super::resolve_path(&ctx.cwd, path))
+        input
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|path| super::resolve_path(&ctx.cwd, ctx.identity.paths().home(), path))
     }
 
     fn execute<'a>(
@@ -56,7 +59,7 @@ impl Tool for ReadTool {
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             let path = super::required_param("read", &input, "path")?;
-            let resolved = resolve_path(&ctx.cwd, &path);
+            let resolved = resolve_path(&ctx.cwd, ctx.identity.paths().home(), &path);
             let relative = display_path(&ctx.workspace_root, &resolved);
 
             let metadata = std::fs::metadata(&resolved)
@@ -224,6 +227,7 @@ mod tests {
     fn ctx(cwd: &Path) -> (PathBuf, ToolContext) {
         let root = cwd.to_path_buf();
         let context = ToolContext {
+            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,

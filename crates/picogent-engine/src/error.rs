@@ -57,7 +57,9 @@ pub enum Error {
     #[error("session {session} was not found")]
     SessionNotFound { session: String },
 
-    #[error("no model configured; run `picogent auth login` or set a default model")]
+    #[error(
+        "no model configured; set `model` in the configuration file, or export a provider API key"
+    )]
     NoModel,
 }
 

@@ -99,6 +99,7 @@ fn dot_dot_does_not_escape_a_scoped_path_allow_rule() {
     assert!(wildcard_match("src/main.rs", "src/**"));
     let resolved = picogent_engine::tool::resolve_path(
         std::path::Path::new("/w/app"),
+        std::path::Path::new("/home/test"),
         "src/../../../../etc/passwd",
     );
     assert_eq!(resolved, std::path::PathBuf::from("/etc/passwd"));

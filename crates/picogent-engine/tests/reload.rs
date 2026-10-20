@@ -87,7 +87,11 @@ async fn a_reload_connects_a_server_that_failed_the_first_time() {
     let broken = vec!["picogent-no-such-binary-xyz".to_string()];
     let mut first = HashMap::new();
     first.insert("fixture".to_string(), config(broken));
-    let first = picogent_engine::mcp::McpRegistry::connect_all(&first).await;
+    let first = picogent_engine::mcp::McpRegistry::connect_all(
+        &first,
+        &picogent_engine::identity::Identity::anonymous(),
+    )
+    .await;
     assert!(!first.failures().is_empty(), "the first attempt should fail");
 
     // Reload: the real fixture.
@@ -101,7 +105,11 @@ async fn a_reload_connects_a_server_that_failed_the_first_time() {
             ..Default::default()
         },
     );
-    let second = picogent_engine::mcp::McpRegistry::connect_all(&second).await;
+    let second = picogent_engine::mcp::McpRegistry::connect_all(
+        &second,
+        &picogent_engine::identity::Identity::anonymous(),
+    )
+    .await;
     assert!(second.failures().is_empty(), "the reload should connect: {:?}", second.failures());
     assert_eq!(second.server_names(), vec!["fixture".to_string()]);
     assert_eq!(second.tools().len(), 1);
@@ -127,7 +135,11 @@ async fn a_reload_does_not_accumulate_tools() {
     let tools = ToolRegistry::builtin();
 
     // Simulate a state where MCP tools are already registered.
-    let fake = picogent_engine::mcp::McpRegistry::connect_all(&HashMap::new()).await;
+    let fake = picogent_engine::mcp::McpRegistry::connect_all(
+        &HashMap::new(),
+        &picogent_engine::identity::Identity::anonymous(),
+    )
+    .await;
     assert!(fake.tools().is_empty());
     tools.register(ToolEdit::Apply(Arc::new(|set: &mut _| {
         // Reach in the way a reload does: through the public methods.
@@ -150,7 +162,11 @@ async fn a_reload_does_not_accumulate_tools() {
 /// mistake a no-op for a success.
 #[tokio::test]
 async fn a_reload_of_an_empty_config_changes_nothing() {
-    let none = picogent_engine::mcp::McpRegistry::connect_all(&HashMap::new()).await;
+    let none = picogent_engine::mcp::McpRegistry::connect_all(
+        &HashMap::new(),
+        &picogent_engine::identity::Identity::anonymous(),
+    )
+    .await;
     assert!(none.failures().is_empty());
     assert!(none.tools().is_empty());
     assert!(none.server_names().is_empty());

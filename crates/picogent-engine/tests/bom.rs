@@ -39,6 +39,7 @@ const BOM: &str = "\u{feff}";
 
 fn ctx(cwd: &Path) -> ToolContext {
     ToolContext {
+        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -46,7 +47,10 @@ fn ctx(cwd: &Path) -> ToolContext {
         session_id: "ses_1".into(),
         message_id: "msg_1".into(),
         call_id: "call_1".into(),
-        agent: picogent_engine::agent::builtins().into_iter().next().unwrap(),
+        agent: picogent_engine::agent::builtins(&picogent_engine::identity::Identity::anonymous())
+            .into_iter()
+            .next()
+            .unwrap(),
         cwd: cwd.to_path_buf(),
         workspace_root: cwd.to_path_buf(),
         bus: picogent_engine::bus::Bus::new(8),
@@ -428,7 +432,10 @@ fn an_instruction_file_does_not_carry_a_marker_into_the_prompt() {
 
     // And the same through directory discovery, which is how it is actually
     // reached in a session.
-    let found = picogent_engine::instructions::discover_in(&[dir.path().to_path_buf()]);
+    let found = picogent_engine::instructions::discover_in(
+        &[dir.path().to_path_buf()],
+        &picogent_engine::identity::Identity::anonymous(),
+    );
     assert_eq!(found.len(), 1);
     assert!(!found[0].content.contains(BOM), "{:?}", found[0].content);
 }

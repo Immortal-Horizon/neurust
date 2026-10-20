@@ -326,7 +326,8 @@ fn manager_with_permissions(
     mode: Mode,
 ) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
     let catalog = Catalog::bundled().clone();
-    let registry = Registry::build(&config, &catalog);
+    let registry =
+        Registry::build(&config, &catalog, &picogent_engine::identity::Identity::anonymous());
     let store = Arc::new(picogent_store::Store::memory().unwrap());
     let bus = Bus::with_store(1024, Arc::clone(&store));
     let permissions = Arc::new(Permissions::new(
@@ -346,6 +347,7 @@ fn manager_with_permissions(
         permissions,
         workspace.to_path_buf(),
         workspace.to_path_buf(),
+        std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
     );
     (manager, bus, store)
 }
@@ -519,7 +521,8 @@ fn durable_manager(
     workspace: &std::path::Path,
 ) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
     let catalog = Catalog::bundled().clone();
-    let registry = Registry::build(&config, &catalog);
+    let registry =
+        Registry::build(&config, &catalog, &picogent_engine::identity::Identity::anonymous());
     let store = Arc::new(picogent_store::Store::open(db_path).unwrap());
     let bus = Bus::with_store(1024, Arc::clone(&store));
     let permissions = Arc::new(Permissions::new(
@@ -539,6 +542,7 @@ fn durable_manager(
         permissions,
         workspace.to_path_buf(),
         workspace.to_path_buf(),
+        std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
     );
     (manager, bus, store)
 }
@@ -1612,7 +1616,8 @@ async fn a_tool_disabled_for_the_agent_is_refused() {
     // The configuration under test, checked here rather than inside the mock
     // server: the server's handler runs in its own task, so a failed assertion
     // in there panics that task and the test still reports success.
-    let loaded = picogent_engine::agent::load(&config);
+    let loaded =
+        picogent_engine::agent::load(&config, &picogent_engine::identity::Identity::anonymous());
     let reader =
         picogent_engine::agent::get(&loaded, "reader").expect("the configured agent is missing");
     assert_eq!(

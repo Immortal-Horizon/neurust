@@ -60,7 +60,10 @@ impl Tool for WriteTool {
     }
 
     fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<PathBuf> {
-        input.get("path").and_then(Value::as_str).map(|path| super::resolve_path(&ctx.cwd, path))
+        input
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|path| super::resolve_path(&ctx.cwd, ctx.identity.paths().home(), path))
     }
 
     fn execute<'a>(
@@ -71,7 +74,7 @@ impl Tool for WriteTool {
         Box::pin(async move {
             let path = super::required_param("write", &input, "path")?;
             let content = super::required_param("write", &input, "content")?;
-            let resolved = resolve_path(&ctx.cwd, &path);
+            let resolved = resolve_path(&ctx.cwd, ctx.identity.paths().home(), &path);
             let existed = resolved.exists();
             let original = if existed {
                 crate::util::bom::read_or_empty(&resolved)
@@ -179,6 +182,7 @@ mod tests {
 
     fn ctx(cwd: &Path) -> ToolContext {
         ToolContext {
+            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -186,7 +190,10 @@ mod tests {
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),
-            agent: crate::agent::builtins().into_iter().next().unwrap(),
+            agent: crate::agent::builtins(&crate::identity::Identity::anonymous())
+                .into_iter()
+                .next()
+                .unwrap(),
             cwd: cwd.to_path_buf(),
             workspace_root: cwd.to_path_buf(),
             bus: crate::bus::Bus::new(8),

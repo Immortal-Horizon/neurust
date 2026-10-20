@@ -635,7 +635,7 @@ impl Registry {
 /// provider id nobody implements — becomes [`Selection::Provider`], which
 /// fails by name when it is used rather than being quietly ignored.
 #[must_use]
-pub fn from_config(config: &crate::config::WebSearchConfig) -> Registry {
+pub fn from_config(config: &crate::config::WebSearchConfig, user_agent: &str) -> Registry {
     use crate::config::WebSearchSelection;
     let selection = match config.provider.as_ref() {
         None => Selection::Any,
@@ -643,7 +643,7 @@ pub fn from_config(config: &crate::config::WebSearchConfig) -> Registry {
         Some(WebSearchSelection::Provider(id)) if id.trim().is_empty() => Selection::Any,
         Some(WebSearchSelection::Provider(id)) => Selection::Provider(id.trim().to_string()),
     };
-    searxng::build(Some(selection), &config.providers)
+    searxng::build(Some(selection), &config.providers, user_agent)
 }
 
 #[cfg(test)]

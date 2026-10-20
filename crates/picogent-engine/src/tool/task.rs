@@ -154,12 +154,14 @@ mod tests {
             std::path::PathBuf::from(dir).join("shell"),
         ));
         Arc::new(crate::session::SessionServices {
+            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             config: Arc::new(config.clone()),
             store: Arc::clone(&store),
             bus: bus.clone(),
             providers: Arc::new(crate::provider::registry::Registry::build(
                 &config,
                 crate::catalog::Catalog::bundled(),
+                &crate::identity::Identity::anonymous(),
             )),
             tools: Arc::new(crate::tool::ToolRegistry::builtin()),
             permissions: Arc::new(crate::permission::Permissions::new(
@@ -195,6 +197,7 @@ mod tests {
     async fn a_task_outside_a_turn_refuses_rather_than_returning_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext {
+            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,

@@ -54,11 +54,16 @@ async fn harness() -> Harness {
         Arc::clone(&config),
         Arc::clone(&store),
         bus.clone(),
-        Arc::new(Registry::build(&config, Catalog::bundled())),
+        Arc::new(Registry::build(
+            &config,
+            Catalog::bundled(),
+            &picogent_engine::identity::Identity::anonymous(),
+        )),
         Arc::new(ToolRegistry::builtin()),
         permissions,
         cwd.clone(),
         cwd.clone(),
+        std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
     );
     let shell = Arc::clone(&manager.shell);
     // Creating the session starts its actor, which is what registers the
@@ -72,6 +77,7 @@ async fn harness() -> Harness {
 /// Drives the shell tool directly, which is how a turn reaches it.
 async fn call(harness: &Harness, input: Value) -> Result<ToolOutput, String> {
     let context = ToolContext {
+        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
         session_id: harness.session.clone(),
         message_id: "msg_1".to_string(),
         call_id: "call_1".to_string(),

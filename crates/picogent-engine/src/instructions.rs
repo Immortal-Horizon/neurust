@@ -6,7 +6,19 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-pub const FILE_NAMES: &[&str] = &["AGENTS.md", "PICOGENT.md", "CLAUDE.md"];
+/// The instruction file names to look for, most preferred first.
+///
+/// The host's own file is named after the host: a host called `other` looks for
+/// `OTHER.md`. The two others are conventions other tools established, and
+/// reading them is a compatibility decision rather than a naming one.
+#[must_use]
+pub fn file_names(identity: &crate::identity::Identity) -> Vec<String> {
+    vec![
+        "AGENTS.md".to_string(),
+        format!("{}.md", identity.name().to_uppercase()),
+        "CLAUDE.md".to_string(),
+    ]
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Instruction {
@@ -16,7 +28,7 @@ pub struct Instruction {
     pub name: String,
 }
 
-pub fn discover(cwd: &Path) -> Vec<Instruction> {
+pub fn discover(cwd: &Path, identity: &crate::identity::Identity) -> Vec<Instruction> {
     let mut dirs = Vec::new();
     let mut current = Some(cwd.to_path_buf());
     while let Some(dir) = current {
@@ -24,15 +36,16 @@ pub fn discover(cwd: &Path) -> Vec<Instruction> {
         current = dir.parent().map(Path::to_path_buf);
     }
     dirs.reverse();
-    discover_in(&dirs)
+    discover_in(&dirs, identity)
 }
 
 #[must_use]
-pub fn discover_in(dirs: &[PathBuf]) -> Vec<Instruction> {
+pub fn discover_in(dirs: &[PathBuf], identity: &crate::identity::Identity) -> Vec<Instruction> {
     let mut found = Vec::new();
     let mut seen = Vec::new();
+    let file_names = file_names(identity);
     for dir in dirs {
-        for name in FILE_NAMES {
+        for name in &file_names {
             let path = dir.join(name);
             let Ok(content) = std::fs::read_to_string(&path) else { continue };
             let content = content.trim();
@@ -255,7 +268,7 @@ mod tests {
         std::fs::write(nested.join("AGENTS.md"), "app rules").unwrap();
         std::fs::write(nested.join("CLAUDE.md"), "ignored").unwrap();
 
-        let found = discover(&nested);
+        let found = discover(&nested, &crate::identity::Identity::anonymous());
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].content, "root rules");
         assert_eq!(found[1].content, "app rules");

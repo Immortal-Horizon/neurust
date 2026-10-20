@@ -100,11 +100,13 @@ pub struct Searxng {
     /// The `websearch.providers` key this instance was configured under.
     id: String,
     config: Config,
+    /// The host's user agent, put on every request.
+    user_agent: String,
 }
 
 impl Searxng {
-    pub fn new(id: impl Into<String>, config: Config) -> Self {
-        Searxng { id: id.into(), config }
+    pub fn new(id: impl Into<String>, config: Config, user_agent: impl Into<String>) -> Self {
+        Searxng { id: id.into(), config, user_agent: user_agent.into() }
     }
 }
 
@@ -118,7 +120,7 @@ impl Provider for Searxng {
     }
 
     fn search<'a>(&'a self, query: &'a Query) -> BoxFuture<'a, Result<Results, Failure>> {
-        Box::pin(async move { run(&self.config, query).await })
+        Box::pin(async move { run(&self.config, query, &self.user_agent).await })
     }
 }
 
@@ -286,14 +288,14 @@ fn encode(value: &str) -> String {
     out
 }
 
-async fn run(config: &Config, query: &Query) -> Result<Results, Failure> {
+async fn run(config: &Config, query: &Query, user_agent: &str) -> Result<Results, Failure> {
     let endpoint = config.endpoint()?;
     let url = url_with_query(&endpoint, config, query);
 
     let response = reqwest::Client::new()
         .get(&url)
         .timeout(DEFAULT_TIMEOUT)
-        .header("user-agent", crate::USER_AGENT)
+        .header("user-agent", user_agent)
         .header("accept", "application/json")
         .send()
         .await
@@ -349,6 +351,7 @@ async fn bounded(mut response: reqwest::Response) -> Result<Vec<u8>, reqwest::Er
 pub fn build(
     selection: Option<super::Selection>,
     configs: &HashMap<String, Config>,
+    user_agent: &str,
 ) -> super::Registry {
     let mut registry = super::Registry::new();
     let mut ceiling = 0usize;
@@ -363,7 +366,7 @@ pub fn build(
     configs.sort_by_key(|(id, _)| *id);
     for (id, config) in configs {
         ceiling = ceiling.max(config.max_results.max(1));
-        registry.add(std::sync::Arc::new(Searxng::new(id.clone(), config.clone())));
+        registry.add(std::sync::Arc::new(Searxng::new(id.clone(), config.clone(), user_agent)));
     }
     if let Some(selection) = selection {
         registry.set_selection(selection);
@@ -404,7 +407,7 @@ mod tests {
             Config { url: Some("http://bravo.local".into()), ..Config::default() },
         );
 
-        let registry = build(None, &configs);
+        let registry = build(None, &configs, "host/1.0");
         let mut ids = registry.ids();
         ids.sort();
         assert_eq!(ids, vec!["alpha".to_string(), "bravo".to_string()], "an instance was dropped");
@@ -423,7 +426,7 @@ mod tests {
             "local".to_string(),
             Config { url: Some("http://local.local".into()), ..Config::default() },
         );
-        let registry = build(None, &configs);
+        let registry = build(None, &configs, "host/1.0");
         assert!(
             registry.ids().iter().any(|id| id == "local"),
             "the key the user wrote is not the id registered: {:?}",
@@ -453,11 +456,15 @@ mod tests {
 
         let mut merged = one.clone();
         merged.extend(two);
-        let first = build(None, &merged).ids();
+        let first = build(None, &merged, "host/1.0").ids();
         // A second build from the same input must agree; a hash-order walk
         // would not be obliged to.
         for _ in 0..8 {
-            assert_eq!(build(None, &merged).ids(), first, "registration order is not stable");
+            assert_eq!(
+                build(None, &merged, "host/1.0").ids(),
+                first,
+                "registration order is not stable"
+            );
         }
         assert_eq!(
             first,

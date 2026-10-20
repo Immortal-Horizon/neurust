@@ -1,10 +1,12 @@
-//! Configuration. Picogent reads `picogent.json(c)` files (and `opencode.json`
-//! as a compatibility alias) from a global directory and from project
-//! directories, merging them from lowest to highest precedence.
+//! Configuration.
+//!
+//! The host names the files to look for and the directories to look in; this
+//! module reads them, merging what it finds from lowest to highest precedence.
+//! The names are the host's because an engine that looked for one product's
+//! files would not be portable.
 
 pub mod markdown;
 
-use crate::paths;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -840,26 +842,34 @@ impl ShellConfig {
 impl Config {
     /// Loads and merges every configuration document that applies to `cwd`.
     ///
+    /// The host says which files to look for and where the global ones live;
+    /// the engine does not know any product's file names.
+    ///
     /// # Errors
     ///
     /// Returns [`crate::error::Error::Json`] if a document is not valid
     /// JSON, and [`crate::error::Error::Io`] if one could not be read.
-    pub fn load(cwd: &Path) -> Result<Self, String> {
-        Self::load_with_global(paths::config_dir().as_path(), cwd)
+    pub fn load(identity: &crate::identity::Identity, cwd: &Path) -> Result<Self, String> {
+        Self::load_with_global(identity, cwd)
     }
 
-    /// Loads the configuration, from a global directory first and the project's own on top of it.
+    /// Loads the configuration, from the host's global directory first and the
+    /// project's own on top of it.
     ///
     /// # Errors
     ///
     /// Returns [`crate::error::Error::Json`] if a document is not
     /// valid JSON, and [`crate::error::Error::Io`] if one could not be read.
-    pub fn load_with_global(global_dir: &Path, cwd: &Path) -> Result<Self, String> {
+    pub fn load_with_global(
+        identity: &crate::identity::Identity,
+        cwd: &Path,
+    ) -> Result<Self, String> {
+        let global_dir = identity.paths().config_dir.as_path();
         let mut document = Map::new();
         let mut sources = Vec::new();
         let mut dirs = vec![global_dir.to_path_buf()];
 
-        for file in global_candidates(global_dir) {
+        for file in global_candidates(global_dir, identity) {
             if let Some(value) = read_document(&file)? {
                 merge_into(&mut document, value);
                 sources.push(file);
@@ -869,25 +879,29 @@ impl Config {
 
         let project_dirs = project_dirs(cwd);
         for dir in &project_dirs {
-            for candidate in project_candidates(dir) {
+            for candidate in project_candidates(dir, identity) {
                 if let Some(value) = read_document(&candidate)? {
                     merge_into(&mut document, value);
                     sources.push(candidate);
                     break;
                 }
             }
-            let nested = dir.join(".opencode");
-            if nested.is_dir() {
-                dirs.push(nested);
-            } else {
-                dirs.push(dir.clone());
-            }
+            // Where the project keeps its configuration, if it keeps it in a
+            // directory of its own rather than in the project root.
+            let nested = config_dirs(dir, identity).into_iter().find(|path| path.is_dir());
+            dirs.push(nested.unwrap_or_else(|| dir.clone()));
         }
 
         let mut config: Config = serde_json::from_value(Value::Object(document.clone()))
             .map_err(|err| format!("invalid configuration: {err}"))?;
         config.document = Value::Object(document);
         config.sources = sources;
+        // The directories agents and instruction files are searched in. This
+        // was built and then dropped, so `config.dirs` was always empty — which
+        // meant an agent written as a markdown file was never found, and a
+        // relative `instructions` entry resolved against the current directory
+        // rather than the project.
+        config.dirs = dirs;
 
         if config.default_agent.as_deref() == Some("") {
             config.default_agent = None;
@@ -972,20 +986,35 @@ impl Config {
     }
 }
 
-fn global_candidates(global_dir: &Path) -> Vec<PathBuf> {
-    ["picogent.json", "picogent.jsonc", "opencode.json", "opencode.jsonc"]
-        .iter()
-        .map(|name| global_dir.join(name))
-        .collect()
+/// The configuration files to look for in the global directory.
+///
+/// The names are the host's. An engine that looked for one product's files
+/// would not be branding-agnostic.
+fn global_candidates(global_dir: &Path, identity: &crate::identity::Identity) -> Vec<PathBuf> {
+    identity.config_files().iter().map(|name| global_dir.join(name)).collect()
 }
 
-/// `<dir>/.opencode/*` takes precedence over `<dir>/*` inside a project.
-fn project_candidates(dir: &Path) -> Vec<PathBuf> {
+/// The directories inside a project that hold its configuration.
+///
+/// The host's own dot-directory first, then any compatibility directories it
+/// named.
+fn config_dirs(dir: &Path, identity: &crate::identity::Identity) -> Vec<PathBuf> {
+    let mut dirs = vec![dir.join(identity.project_dir())];
+    dirs.extend(identity.config_dirs().iter().map(|name| dir.join(name)));
+    dirs
+}
+
+/// The configuration files to look for in a project directory.
+///
+/// Inside a configuration directory first, then in the project root itself.
+fn project_candidates(dir: &Path, identity: &crate::identity::Identity) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    for name in ["picogent.json", "picogent.jsonc", "opencode.json", "opencode.jsonc"] {
-        candidates.push(dir.join(".opencode").join(name));
+    for nested in config_dirs(dir, identity) {
+        for name in identity.config_files() {
+            candidates.push(nested.join(name));
+        }
     }
-    for name in ["picogent.json", "picogent.jsonc", "opencode.json", "opencode.jsonc"] {
+    for name in identity.config_files() {
         candidates.push(dir.join(name));
     }
     candidates
@@ -1293,21 +1322,29 @@ mod tests {
     #[test]
     fn loads_global_and_project_documents_in_order() {
         let dir = tempdir().unwrap();
-        let global = dir.path().join("global");
         let project = dir.path().join("project");
-        std::fs::create_dir_all(global.join(".opencode")).unwrap();
         std::fs::create_dir_all(project.join(".git")).unwrap();
-        std::fs::create_dir_all(project.join(".opencode")).unwrap();
 
-        std::fs::write(global.join("picogent.json"), r#"{"model": "a/b", "theme": "nord"}"#)
-            .unwrap();
+        // The host names the files and the directories. The test uses the
+        // names it was given rather than any product's, because the point is
+        // that there are none.
+        let identity = crate::identity::Identity::under("host", "0.0.0", dir.path(), dir.path())
+            .with_config_dirs([".compat"]);
+        let global_file = identity.config_files()[0].clone();
+        let project_file = identity.config_files()[1].clone();
+        let compat = identity.config_dirs()[0].clone();
+        std::fs::create_dir_all(identity.paths().config_dir.join(&compat)).unwrap();
+        std::fs::create_dir_all(project.join(&compat)).unwrap();
+
         std::fs::write(
-            project.join(".opencode").join("picogent.jsonc"),
-            r#"{"model": "c/d"} // comment"#,
+            identity.paths().config_dir.join(&global_file),
+            r#"{"model": "a/b", "theme": "nord"}"#,
         )
         .unwrap();
+        std::fs::write(project.join(&compat).join(&project_file), r#"{"model": "c/d"} // comment"#)
+            .unwrap();
 
-        let config = Config::load_with_global(&global, &project).unwrap();
+        let config = Config::load_with_global(&identity, &project).unwrap();
         assert_eq!(config.model.as_deref(), Some("c/d"));
         assert_eq!(config.theme.as_deref(), Some("nord"));
         assert_eq!(config.sources.len(), 2);
@@ -1332,8 +1369,11 @@ mod tests {
     #[test]
     fn reports_invalid_json() {
         let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("picogent.json"), "{ not json ").unwrap();
-        let err = Config::load_with_global(dir.path(), dir.path()).unwrap_err();
-        assert!(err.contains("picogent.json"));
+        let identity = crate::identity::Identity::under("host", "0.0.0", dir.path(), dir.path());
+        let name = identity.config_files()[0].clone();
+        std::fs::create_dir_all(&identity.paths().config_dir).unwrap();
+        std::fs::write(identity.paths().config_dir.join(&name), "{ not json ").unwrap();
+        let err = Config::load_with_global(&identity, dir.path()).unwrap_err();
+        assert!(err.contains(&name), "the message names the file that is wrong: {err}");
     }
 }

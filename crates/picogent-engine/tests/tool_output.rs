@@ -36,20 +36,23 @@ fn the_exemption_is_keyed_on_the_read_action() {
 /// file.
 #[test]
 fn only_the_spill_directory_is_exempt() {
-    let root = spill::root();
+    let root = spill::root(&picogent_engine::identity::Identity::anonymous());
 
-    assert!(spill::contains(&root.join("ses_1").join("call_1.txt")), "a real spill is exempt");
-    assert!(!spill::contains(&root), "the root itself must not be a match");
+    assert!(
+        spill::contains(&root, &root.join("ses_1").join("call_1.txt")),
+        "a real spill is exempt"
+    );
+    assert!(!spill::contains(&root, &root), "the root itself must not be a match");
 
     let parent = root.parent().expect("the spill root has a parent");
     for outside in [
-        picogent_engine::paths::data_dir().join("picogent.db"),
-        picogent_engine::paths::data_dir().join("sessions"),
+        root.parent().unwrap().join("picogent.db"),
+        root.parent().unwrap().join("sessions"),
         parent.join("tool-output.txt"),
         parent.join("tool-output-old").join("x.txt"),
         parent.join("tooloutput").join("x.txt"),
     ] {
-        assert!(!spill::contains(&outside), "{outside:?} was called a match");
+        assert!(!spill::contains(&root, &outside), "{outside:?} was called a match");
     }
 }
 
@@ -60,12 +63,12 @@ fn only_the_spill_directory_is_exempt() {
 /// agree — and a `..` that climbs above the root does not come back in.
 #[test]
 fn containment_is_decided_on_the_resolved_path() {
-    let root = spill::root();
+    let root = spill::root(&picogent_engine::identity::Identity::anonymous());
     let inside = root.join("ses_1").join("call_1.txt");
     let roundabout = root.join("ses_1").join("..").join("ses_1").join("call_1.txt");
-    assert!(spill::contains(&inside));
-    assert!(spill::contains(&roundabout), "{roundabout:?} should resolve to {inside:?}");
+    assert!(spill::contains(&root, &inside));
+    assert!(spill::contains(&root, &roundabout), "{roundabout:?} should resolve to {inside:?}");
 
     let above = root.join("..").join("elsewhere.txt");
-    assert!(!spill::contains(&above), "{above:?} climbed out and came back");
+    assert!(!spill::contains(&root, &above), "{above:?} climbed out and came back");
 }

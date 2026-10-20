@@ -22,6 +22,7 @@ use std::path::Path;
 
 fn ctx(cwd: &Path) -> ToolContext {
     ToolContext {
+        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -29,7 +30,10 @@ fn ctx(cwd: &Path) -> ToolContext {
         session_id: "ses_1".to_string(),
         message_id: "msg_1".to_string(),
         call_id: "call_1".to_string(),
-        agent: picogent_engine::agent::builtins().into_iter().next().unwrap(),
+        agent: picogent_engine::agent::builtins(&picogent_engine::identity::Identity::anonymous())
+            .into_iter()
+            .next()
+            .unwrap(),
         cwd: cwd.to_path_buf(),
         workspace_root: cwd.to_path_buf(),
         bus: picogent_engine::bus::Bus::new(8),

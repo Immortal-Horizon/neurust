@@ -144,7 +144,7 @@ impl SubagentHost {
             .map_err(Error::from)?
             .ok_or_else(|| Error::msg(format!("session {} no longer exists", self.parent)))?;
 
-        let agents = crate::agent::load(&self.services.config);
+        let agents = crate::agent::load(&self.services.config, &self.services.identity);
         let agent_id = spec
             .agent
             .as_deref()
@@ -217,7 +217,11 @@ impl SubagentHost {
         let runtime = SessionRuntime {
             services: Arc::clone(&self.services),
             idle: Arc::new(IdleSignal::default()),
-            skills: super::discover_skills(&self.services.cwd, &self.services.workspace_root),
+            skills: super::discover_skills(
+                &self.services.cwd,
+                &self.services.workspace_root,
+                &self.services.identity,
+            ),
         };
 
         let mut actor = runtime.actor_with_ancestors(child.clone(), self.ancestors.clone());

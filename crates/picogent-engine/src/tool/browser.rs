@@ -267,8 +267,11 @@ impl Tool for BrowserTool {
 
             // A private, throwaway profile directory. Without it Chrome can pick
             // up the user's real session, and a render should never touch that.
-            let profile =
-                std::env::temp_dir().join(format!("picogent-browser-{}", profile_name(&url)));
+            let profile = std::env::temp_dir().join(format!(
+                "{}-browser-{}",
+                ctx.identity.name(),
+                profile_name(&url)
+            ));
             let _ = std::fs::remove_dir_all(&profile);
             let args = build_args(&profile.to_string_lossy(), &url);
 
@@ -383,8 +386,13 @@ impl Tool for BrowserTool {
                 ));
             }
 
-            let spilled =
-                super::spill::bounded(&rendered, MAX_TEXT_BYTES, &ctx.session_id, &ctx.call_id);
+            let spilled = super::spill::bounded(
+                &super::spill::root(&ctx.identity),
+                &rendered,
+                MAX_TEXT_BYTES,
+                &ctx.session_id,
+                &ctx.call_id,
+            );
             let mut text = match &title {
                 Some(title) => format!("# {title}\n\n{}", spilled.text),
                 None => spilled.text.clone(),
@@ -425,6 +433,7 @@ mod tests {
 
     fn context(dir: &std::path::Path) -> ToolContext {
         ToolContext {
+            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,

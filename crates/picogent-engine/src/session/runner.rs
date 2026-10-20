@@ -870,26 +870,17 @@ async fn run_tool(
         return Ok(());
     };
 
-    // The agent's own tool switches, enforced before anything else runs.
+    // The agent's own tool switches, enforced here rather than by hiding the
+    // tool from the registry: the registry is shared by every agent in the
+    // process, and a model told about a tool it must not use stops more
+    // reliably than one the tool is merely absent from.
     //
-    // These were *advertised* and never *applied*. `Registry::definitions` and
-    // `guidance` filter what the model is told about, and `skill::applies_to`
-    // filters which skills load — so an agent that disabled `shell` simply did
-    // not see it in the tool list. But the tool is still in the registry, and
-    // `run_tool` resolved it by name, so a model that called `shell` anyway got
-    // it executed.
-    //
-    // That is not a cosmetic gap. `plan` denies the `edit` *action* and nothing
-    // else, so while its prompt says it does not write files it could `rm -rf`
-    // through the shell — a read-only agent that is not read-only. Subagents hit
-    // the same thing through `tool_restrictions`, which is how the depth bound
-    // stops recursion: it set `"task": false` and relied on the model not
-    // calling `task` again.
-    //
-    // Refused here rather than by taking the tool out of the registry, because a
-    // model told about a tool it must not use stops more reliably than one the
-    // tool is merely absent from, and the registry is shared by every agent in
-    // the process.
+    // `plan` denies the `edit` *action* and nothing else, so while its prompt
+    // says it does not write files it could `rm -rf` through the shell — a
+    // read-only agent that is not read-only. Subagents hit the same thing
+    // through `tool_restrictions`, which is how the depth bound stops
+    // recursion: it set `"task": false` and relied on the model not calling
+    // `task` again.
     if agent.tools.get(tool.name()).copied() == Some(false) {
         let error = Error::tool(
             call.name.clone(),

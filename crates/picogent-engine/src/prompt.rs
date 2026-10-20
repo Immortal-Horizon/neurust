@@ -145,16 +145,15 @@ pub fn system(
 
     // The catalog, not the bodies.
     //
-    // Every skill's full text used to be inlined here, which meant the cost of a
-    // skill was paid whether or not the turn used it — and paid again on every
-    // later turn, because the system prompt is the longest-lived part of the
-    // conversation. A skill the model never uses still cost a full round of
-    // context forever.
+    // A catalog line is cheap and the `skill` tool turns a line into the body,
+    // so what is paid is the one skill the turn actually needed. A skill the
+    // model never uses still costs a full round of context on every later
+    // turn, and the system prompt is the longest-lived part of the
+    // conversation.
     //
-    // A catalog line is cheap and the `skill` tool turns a line into the body, so
-    // what is paid is the one skill the turn actually needed. `autoinvoke: false`
-    // keeps a body inline for the skill short enough that fetching it would cost
-    // more than sending it, and `@name` in the user's message forces one in.
+    // `autoinvoke: false` keeps a body inline for the skill short enough that
+    // fetching it would cost more than sending it, and `@name` in the user's
+    // message forces one in.
     let eager: Vec<&crate::skill::Skill> = skills.iter().filter(|s| s.is_eager()).collect();
     let lazy: Vec<&crate::skill::Skill> = skills.iter().filter(|s| !s.is_eager()).collect();
     if !lazy.is_empty() {

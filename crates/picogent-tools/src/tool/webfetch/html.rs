@@ -199,8 +199,6 @@ impl<'a> Writer<'a> {
         self.out
     }
 
-    // -- output discipline -------------------------------------------------
-
     /// Ends the current line.
     fn line(&mut self) {
         while self.out.ends_with(' ') {
@@ -228,8 +226,6 @@ impl<'a> Writer<'a> {
             self.out.push_str("> ");
         }
     }
-
-    // -- input -------------------------------------------------------------
 
     fn text(&mut self, raw: &str) {
         if self.skipping.is_some() || raw.is_empty() {
@@ -700,8 +696,6 @@ mod tests {
         to_markdown(html, None)
     }
 
-    // -- the defect that motivated this ----------------------------------
-
     /// The whole reason the module exists. A page about links that returns no
     /// links is worse than no page, because the model will cite it.
     #[test]
@@ -724,8 +718,6 @@ mod tests {
         assert!(!text.contains('['), "text is full of markdown punctuation:\n{text}");
         assert!(markdown.contains("- one"), "markdown lost the list:\n{markdown}");
     }
-
-    // -- structure ---------------------------------------------------------
 
     /// A tag inside a sentence splits the text into separate runs, and the
     /// space after the tag starts a run. Checking only the current run drops it
@@ -824,8 +816,6 @@ mod tests {
         assert!(out.contains("real"), "{out}");
     }
 
-    // -- links ------------------------------------------------------------
-
     /// Search results are usually relative, and an unfollowable link is the one
     /// thing the tool cannot give back.
     #[test]
@@ -857,8 +847,6 @@ mod tests {
         assert!(out.contains("](/a)"), "{out}");
     }
 
-    // -- text -------------------------------------------------------------
-
     #[test]
     fn entities_are_decoded_including_numeric_ones() {
         let out = md("<p>caf&eacute; &#x263A; &amp; &#39;</p>");
@@ -875,8 +863,6 @@ mod tests {
         assert!(out.contains("&lt;div&gt;"), "{out}");
         assert!(!out.contains("<div>"), "an escaped tag became a real one:\n{out}");
     }
-
-    // -- malformed input --------------------------------------------------
 
     /// Half a document is more useful than none, and a panic is never useful.
     #[test]

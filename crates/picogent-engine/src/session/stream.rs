@@ -288,6 +288,10 @@ impl StreamCollector {
     }
 
     /// Publishes the final tool part. The bus projects it; nothing writes here.
+    ///
+    /// No `Result`: publishing to the bus cannot fail, and a signature that
+    /// says it might teaches every caller to write a `?` for a branch that
+    /// cannot be taken.
     pub fn finish_tool(
         &self,
         call: &ToolCall,
@@ -296,10 +300,9 @@ impl StreamCollector {
         output: Option<String>,
         error: Option<String>,
         metadata: Option<Value>,
-    ) -> crate::Result<()> {
+    ) {
         let part = self.tool_part(call, ordinal, status, output, error, metadata);
         self.publish_part(&part);
-        Ok(())
     }
 
     fn publish_part(&self, part: &Part) {

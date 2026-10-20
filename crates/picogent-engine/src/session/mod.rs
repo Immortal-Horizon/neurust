@@ -244,6 +244,12 @@ pub struct SessionManagerRef {
 
 impl SessionManagerRef {
     /// Admits a prompt without starting a turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Json`] if the prompt could not be
+    /// serialised, and [`crate::error::Error::Storage`] if the queue rejected
+    /// the write.
     pub fn admit(
         &self,
         session_id: &str,
@@ -424,6 +430,12 @@ impl SessionManager {
     ///
     /// Returns the durable inbox id, or `None` when this id was already
     /// admitted — re-submitting is a no-op, not a duplicate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Json`] if the prompt could not be
+    /// serialised, and [`crate::error::Error::Storage`] if the queue rejected
+    /// the write.
     pub fn admit(
         &self,
         session_id: &str,
@@ -503,6 +515,11 @@ impl SessionManager {
     }
 
     /// Re-routes a pending prompt between `steer` and `queue`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Storage`] if the queue rejected the
+    /// write.
     pub fn set_inbox_delivery(
         &self,
         session_id: &str,
@@ -671,14 +688,15 @@ impl SessionManager {
                 self.shell.kill(&job.id).await;
             }
         }
-        let handles: Vec<SessionHandle> = self.live.lock().unwrap().values().cloned().collect();
+        let handles: Vec<SessionHandle> =
+            self.live.lock().unwrap_or_else(|err| err.into_inner()).values().cloned().collect();
         for handle in handles {
             // Raise the interrupt before sending: the actor is mid-turn and will
             // not reach its queue until the turn ends.
             handle.interrupted.store(true, Ordering::SeqCst);
             handle.tx.send(Command::Shutdown).ok();
         }
-        self.live.lock().unwrap().clear();
+        self.live.lock().unwrap_or_else(|err| err.into_inner()).clear();
     }
 
     /// True when a turn is executing for this session right now.
@@ -692,7 +710,7 @@ impl SessionManager {
     }
 
     fn idle_signal(&self, session_id: &str) -> Option<Arc<IdleSignal>> {
-        self.idle.lock().unwrap().get(session_id).cloned()
+        self.idle.lock().unwrap_or_else(|err| err.into_inner()).get(session_id).cloned()
     }
 
     /// Resolves once the session has no turn in flight.
@@ -791,7 +809,9 @@ impl SessionManager {
     }
 
     async fn actor(&self, session_id: &str) -> Result<SessionHandle> {
-        if let Some(handle) = self.live.lock().unwrap().get(session_id).cloned() {
+        if let Some(handle) =
+            self.live.lock().unwrap_or_else(|err| err.into_inner()).get(session_id).cloned()
+        {
             return Ok(handle);
         }
         let session = self.get(session_id).await?;
@@ -835,14 +855,17 @@ impl SessionManager {
         let idle = self
             .idle
             .lock()
-            .unwrap()
+            .unwrap_or_else(|err| err.into_inner())
             .entry(session.id.clone())
             .or_insert_with(|| Arc::new(IdleSignal::default()))
             .clone();
         let handle =
             SessionHandle { id: session.id.clone(), tx, interrupted: Arc::clone(&interrupted) };
         // A std mutex is fine here: the lock is held only for a hash insert.
-        self.live.lock().unwrap().insert(session.id.clone(), handle.clone());
+        self.live
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(session.id.clone(), handle.clone());
 
         let runtime = SessionRuntime {
             services: Arc::new(SessionServices {

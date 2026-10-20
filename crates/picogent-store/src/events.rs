@@ -64,6 +64,12 @@ impl Store {
     ///
     /// The projection itself is the engine's: this says what the fact means,
     /// and [`crate::project::write_projection`] says how to write it down.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
     pub fn append_event_and_project(
         &self,
         aggregate_id: &str,

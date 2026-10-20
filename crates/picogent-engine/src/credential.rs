@@ -95,6 +95,10 @@ pub fn expand(value: &str) -> Result<String, Option<String>> {
 /// 2024 and mutating the environment from parallel tests is a race between
 /// them. Neither is a price worth paying to check that `${A}/${B}` becomes
 /// `one/two`.
+///
+/// # Errors
+///
+/// Returns `Err(Some(name))` naming the variable the lookup did not resolve.
 pub fn expand_with(
     value: &str,
     lookup: impl Fn(&str) -> Option<String>,
@@ -151,6 +155,11 @@ pub fn expand_with(
 /// request goes out carrying an `Authorization: Bearer ` that looks like a
 /// credential and authenticates nothing, and the provider answers 401 for a
 /// reason nobody can see.
+///
+/// # Errors
+///
+/// Returns an error naming the header and the variable when one of them refers
+/// to a variable the lookup does not resolve.
 pub fn build_headers(
     headers: &std::collections::HashMap<String, String>,
     lookup: impl Fn(&str) -> Option<String>,

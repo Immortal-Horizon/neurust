@@ -381,6 +381,10 @@ pub fn sse_events(response: reqwest::Response) -> BoxStream<'static, Result<SseE
 }
 
 /// Builds a request with the provider's headers applied.
+///
+/// # Errors
+///
+/// Returns an error if the URL could not be turned into a request.
 pub fn build_request(
     client: &reqwest::Client,
     url: &str,

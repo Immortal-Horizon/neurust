@@ -97,6 +97,11 @@ impl std::fmt::Debug for StdioTransport {
 
 impl StdioTransport {
     /// Spawns `command` and prepares the transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no command was configured, if the program could not
+    /// be started, or if the pipes the transport needs were not handed over.
     pub async fn spawn(
         command: &[String],
         cwd: Option<&str>,
@@ -475,6 +480,12 @@ impl Transport for HttpTransport {
 pub type TransportFuture = BoxFuture<'static, Result<Box<dyn Transport>, String>>;
 
 /// Builds the transport a server configuration asks for.
+///
+/// # Errors
+///
+/// Returns an error if the server's headers name a variable that is not set. A
+/// transport over a command fails later, inside the returned future, rather
+/// than here.
 pub fn transport_for(
     config: &crate::config::McpServerConfig,
     default_timeout: Duration,

@@ -86,10 +86,12 @@ pub fn system(
 
     // The assistant introduces itself as whoever is running it. A harness that
     // says a fixed name cannot be given a different one.
-    out.push_str(&format!(
+    write!(
+        out,
         "You are {}, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n",
-        identity.name()
-    ));
+        identity.name(),
+    )
+    .ok();
 
     out.push_str("# Harness\n");
     out.push_str("- Responses are rendered as GitHub-flavored Markdown in a terminal.\n");

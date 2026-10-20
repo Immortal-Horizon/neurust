@@ -778,8 +778,6 @@ mod tests {
         assert_eq!(failure, Failure::Disabled);
     }
 
-    // -- failover and wait ------------------------------------------------
-
     /// A provider that cannot serve is skipped, and the next one answers.
     #[tokio::test]
     async fn a_broken_provider_fails_over_to_the_next() {
@@ -872,8 +870,6 @@ mod tests {
         assert!(text.contains("retrying will not help"), "{text}");
     }
 
-    // -- provenance --------------------------------------------------------
-
     /// A self-hosted instance does not send anything off the user's network, so
     /// it does not need asking about.
     #[tokio::test]
@@ -884,8 +880,6 @@ mod tests {
         let hosted = Fake::online("tavily", Ok(Results::default()));
         assert!(registry(vec![hosted], Selection::Any).reaches_the_internet());
     }
-
-    // -- retry-after -------------------------------------------------------
 
     #[test]
     fn retry_after_reads_seconds() {
@@ -993,8 +987,6 @@ mod tests {
             secs % 60
         )
     }
-
-    // -- messages ----------------------------------------------------------
 
     /// The one that must never be mistaken for an empty result set.
     #[test]

@@ -359,8 +359,6 @@ mod tests {
         }
     }
 
-    // -- registry wiring -------------------------------------------------
-
     /// Two configured instances must both exist, under their own keys.
     ///
     /// `Provider::id` returned the constant `"searxng"`, so every instance
@@ -464,8 +462,6 @@ mod tests {
         );
     }
 
-    // -- status ----------------------------------------------------------
-
     /// The one that must never be reported as "no results". The docs are
     /// explicit that an unset format returns 403, and that is a config fix on
     /// the server rather than a failed search.
@@ -504,8 +500,6 @@ mod tests {
     fn other_statuses_report_their_number() {
         assert_eq!(classify(500, &reqwest::header::HeaderMap::new()), Err(Failure::Status(500)));
     }
-
-    // -- the query --------------------------------------------------------
 
     #[test]
     fn the_query_carries_json_and_the_options() {
@@ -578,8 +572,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(failure, Failure::Malformed(_)), "{failure:?}");
     }
-
-    // -- the envelope -----------------------------------------------------
 
     /// Taken from `get_json_response`. If this fixture drifts from the real
     /// shape, these tests stop meaning anything — which is why it was copied

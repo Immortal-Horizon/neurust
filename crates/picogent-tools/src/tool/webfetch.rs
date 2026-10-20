@@ -352,8 +352,6 @@ mod tests {
         assert_eq!(title.as_deref(), Some("Docs"));
     }
 
-    // -- classification ---------------------------------------------------
-
     #[test]
     fn a_readable_page_is_accepted() {
         assert_eq!(classify(200, "text/html; charset=utf-8", false), Verdict::Accept);

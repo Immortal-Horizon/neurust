@@ -859,7 +859,7 @@ async fn run_tool(
     let Nesting { depth, ancestors } = nesting;
     let Some(tool) = tool else {
         let error = Error::tool(call.name.clone(), format!("unknown tool `{}`", call.name));
-        return collector.finish_tool(
+        collector.finish_tool(
             &call,
             ordinal,
             ToolStatus::Error,
@@ -867,6 +867,7 @@ async fn run_tool(
             Some(error.to_string()),
             Some(json!({"denied": false})),
         );
+        return Ok(());
     };
 
     // The agent's own tool switches, enforced before anything else runs.
@@ -894,7 +895,7 @@ async fn run_tool(
             call.name.clone(),
             format!("`{}` is not available to this agent", tool.name()),
         );
-        return collector.finish_tool(
+        collector.finish_tool(
             &call,
             ordinal,
             ToolStatus::Error,
@@ -905,6 +906,7 @@ async fn run_tool(
             // make the transcript blame the wrong thing.
             Some(json!({"denied": false, "disabledForAgent": true})),
         );
+        return Ok(());
     }
 
     // Built before the gate, not after: resolving a path into a permission
@@ -943,7 +945,7 @@ async fn run_tool(
             permissions.check(tool.permission_action(), &resources, &collector.session_id).await
         {
             let denied = matches!(err, Error::PermissionDenied { .. });
-            return collector.finish_tool(
+            collector.finish_tool(
                 &call,
                 ordinal,
                 ToolStatus::Error,
@@ -951,6 +953,7 @@ async fn run_tool(
                 Some(err.to_string()),
                 Some(json!({"denied": denied})),
             );
+            return Ok(());
         }
 
         // Escalations the tool takes under their own action, so a blanket allow
@@ -960,7 +963,7 @@ async fn run_tool(
         for (action, resources) in tool.escalation_checks(&context, &call.input) {
             if let Err(err) = permissions.check(&action, &resources, &collector.session_id).await {
                 let denied = matches!(err, Error::PermissionDenied { .. });
-                return collector.finish_tool(
+                collector.finish_tool(
                     &call,
                     ordinal,
                     ToolStatus::Error,
@@ -968,6 +971,7 @@ async fn run_tool(
                     Some(err.to_string()),
                     Some(json!({"denied": denied, "escalation": action})),
                 );
+                return Ok(());
             }
         }
 
@@ -1000,7 +1004,7 @@ async fn run_tool(
                 .await
             {
                 let denied = matches!(err, Error::PermissionDenied { .. });
-                return collector.finish_tool(
+                collector.finish_tool(
                     &call,
                     ordinal,
                     ToolStatus::Error,
@@ -1008,6 +1012,7 @@ async fn run_tool(
                     Some(err.to_string()),
                     Some(json!({"denied": denied, "outsideWorkspace": true})),
                 );
+                return Ok(());
             }
         }
     }
@@ -1044,7 +1049,7 @@ async fn run_tool(
                 Some(output.text),
                 None,
                 Some(Value::Object(metadata)),
-            )
+            );
         }
         Err(err) => {
             let denied = matches!(err, Error::PermissionDenied { .. });
@@ -1069,9 +1074,10 @@ async fn run_tool(
                 None,
                 Some(text),
                 Some(Value::Object(metadata)),
-            )
+            );
         }
     }
+    Ok(())
 }
 
 /// The text to send and the metadata to carry with it.

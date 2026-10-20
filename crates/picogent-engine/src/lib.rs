@@ -8,6 +8,7 @@ pub mod bus;
 pub mod catalog;
 pub mod command;
 pub mod config;
+pub mod conformance;
 pub mod credential;
 pub mod error;
 pub mod id;

@@ -393,15 +393,19 @@ impl SessionManager {
     /// in-memory bookkeeping, because the running turn picks the item up at its
     /// next step boundary. That is what makes a mid-turn prompt survive a crash.
     ///
-    /// Persistence happens by projection, so the bus must be durable. Without a
-    /// store a turn would run, stream, and leave nothing behind — which is the
-    /// silent data loss this refuses to allow.
+    /// **The prompt is admitted even when nothing persists it.** A host with
+    /// no log still gets its turn: the prompt is in the queue the turn reads,
+    /// the model streams, and nothing survives the process. Refusing here
+    /// instead would mean a host that wanted no persistence could not run a
+    /// turn at all, which is the opposite of what "durability can exit" means.
+    ///
+    /// What the host gives up is stated rather than hidden: the bus knows
+    /// whether it is durable, and a caller that needs the prompt to survive
+    /// checks.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::Error::Message`] if the session bus has no
-    /// store, so the prompt could not be persisted, and [`crate::error::Error::Storage`]
-    /// if the store rejected the write.
+    /// Returns [`crate::error::Error::Storage`] if the queue rejected the write.
     pub async fn prompt(&self, session_id: &str, input: PromptInput) -> Result<()> {
         let delivery = input.delivery;
         self.submit(session_id, &input, delivery).await
@@ -411,9 +415,7 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::Error::Message`] if the session bus has no
-    /// store, so the prompt could not be persisted, and [`crate::error::Error::Storage`]
-    /// if the store rejected the write.
+    /// Returns [`crate::error::Error::Storage`] if the queue rejected the write.
     pub async fn queue(&self, session_id: &str, input: PromptInput) -> Result<()> {
         self.submit(session_id, &input, Delivery::Queue).await
     }
@@ -424,11 +426,6 @@ impl SessionManager {
         input: &PromptInput,
         delivery: Delivery,
     ) -> Result<()> {
-        if !self.bus.is_durable() {
-            return Err(Error::msg(
-                "the session bus has no store: the prompt would not be persisted",
-            ));
-        }
         self.admit(session_id, input, delivery)?;
         self.resume(session_id).await
     }
@@ -1299,10 +1296,20 @@ mod tests {
     use super::*;
     use crate::memory::Memory;
 
-    /// A bus with no memory would run the turn and persist nothing. The manager
-    /// must refuse rather than lose a conversation quietly.
+    /// A bus with no log still runs the turn.
+    ///
+    /// It used to refuse: the prompt would not be persisted, and a turn that
+    /// leaves nothing behind is the silent data loss the refusal was there to
+    /// stop. But "durability can exit" means exactly that a host with no
+    /// persistence gets a turn — the prompt is in the queue the turn reads, the
+    /// model streams, and nothing survives the process. The host decides
+    /// whether that is acceptable; the engine does not decide for it.
+    ///
+    /// What the engine still owes the host is the *truth*: the bus knows
+    /// whether it is durable, and a caller that needs the prompt to survive
+    /// checks.
     #[tokio::test]
-    async fn a_non_durable_bus_refuses_to_run_a_turn() {
+    async fn a_bus_with_no_log_still_runs_the_turn() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::default();
         let memory = Arc::new(Memory::new());
@@ -1323,7 +1330,7 @@ mod tests {
                 "prj",
                 &dir.path().to_string_lossy(),
                 crate::permission::Mode::DenyAll,
-                bus,
+                bus.clone(),
                 crate::memory::storage(&memory).state().clone(),
             )),
             dir.path().to_path_buf(),
@@ -1332,10 +1339,11 @@ mod tests {
         );
 
         let session = manager.create(CreateOptions::default()).await.unwrap();
-        let error = manager
-            .prompt(&session.id, PromptInput::new("hi"))
-            .await
-            .expect_err("a non-durable bus must refuse");
-        assert!(error.to_string().contains("not be persisted"), "unhelpful error: {error}");
+        // The turn cannot finish -- there is no model behind it -- but the
+        // prompt was admitted, which is the part the refusal used to stop.
+        let _ = manager.prompt(&session.id, PromptInput::new("hi")).await;
+        let queued = storage.inbox().items(&session.id).unwrap();
+        assert_eq!(queued.len(), 1, "the prompt was admitted to the queue");
+        assert!(!bus.is_durable(), "the bus still says it is not durable");
     }
 }

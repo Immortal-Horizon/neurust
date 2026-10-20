@@ -1,8 +1,8 @@
 //! `read` — print a file with line numbers, or list a directory.
 
 use super::{Tool, ToolContext, ToolOutput, display_path, object_schema, ok, resolve_path};
-use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
+use picogent_engine::error::{Error, Result};
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -70,7 +70,7 @@ impl Tool for ReadTool {
 
             let bytes = std::fs::read(&resolved)
                 .map_err(|err| Error::tool("read", format!("{relative}: {err}")))?;
-            let kind = crate::mime::kind_for(&resolved, &bytes);
+            let kind = picogent_engine::mime::kind_for(&resolved, &bytes);
             if kind.is_binary() {
                 if let Some(attachment) = attachment_for(&resolved, &bytes, &kind) {
                     // `kind` belongs here and used to be built and then dropped
@@ -145,18 +145,18 @@ impl Tool for ReadTool {
     }
 }
 
-fn attachment_text(relative: &str, kind: &crate::mime::Kind) -> String {
+fn attachment_text(relative: &str, kind: &picogent_engine::mime::Kind) -> String {
     format!("[{relative}: {} attached for the model to inspect]", kind.as_str())
 }
 
 fn attachment_for(
     path: &Path,
     bytes: &[u8],
-    kind: &crate::mime::Kind,
+    kind: &picogent_engine::mime::Kind,
 ) -> Option<super::Attachment> {
     let media_type = kind.media_type()?;
     if kind.is_binary() && (kind.is_image() || kind.is_pdf()) {
-        use crate::base64_lite::encode_base64;
+        use picogent_engine::base64_lite::encode_base64;
         Some(super::Attachment {
             kind: if kind.is_image() {
                 super::AttachmentKind::Image
@@ -227,7 +227,7 @@ mod tests {
     fn ctx(cwd: &Path) -> (PathBuf, ToolContext) {
         let root = cwd.to_path_buf();
         let context = ToolContext {
-            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -235,12 +235,12 @@ mod tests {
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),
-            agent: crate::agent::Agent {
+            agent: picogent_engine::agent::Agent {
                 id: "build".to_string(),
                 name: "Build".to_string(),
                 model: None,
                 description: None,
-                mode: crate::config::AgentMode::Primary,
+                mode: picogent_engine::config::AgentMode::Primary,
                 hidden: false,
                 color: None,
                 steps: None,
@@ -255,7 +255,7 @@ mod tests {
             },
             cwd: cwd.to_path_buf(),
             workspace_root: root.clone(),
-            bus: crate::bus::Bus::new(8),
+            bus: picogent_engine::bus::Bus::new(8),
             permissions: None,
         };
         (root, context)

@@ -311,16 +311,6 @@ impl SessionManager {
         }
     }
 
-    /// Builds the search registry the config asks for.
-    ///
-    /// A method rather than a field so the registry is built where the tool
-    /// registry is built — the two have to agree, and two constructors reading
-    /// the same config is two places to forget.
-    #[must_use]
-    pub fn search(&self) -> Arc<crate::search::Registry> {
-        Arc::new(crate::search::from_config(&self.config.websearch, &self.identity.user_agent()))
-    }
-
     /// Creates a session row and starts its actor.
     ///
     /// # Errors
@@ -1324,7 +1314,7 @@ mod tests {
                 crate::catalog::Catalog::bundled(),
                 &crate::identity::Identity::anonymous(),
             )),
-            Arc::new(crate::tool::ToolRegistry::builtin()),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
             Arc::new(crate::permission::Permissions::new(
                 &config,
                 "prj",

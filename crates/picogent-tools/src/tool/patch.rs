@@ -52,9 +52,9 @@
 //! is recoverable and visible; silently removing a capability is neither.
 
 use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
-use crate::error::{Error, Result};
 use crate::util::patch::{self, Hunk};
 use futures_util::future::BoxFuture;
+use picogent_engine::error::{Error, Result};
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};

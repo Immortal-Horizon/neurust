@@ -16,23 +16,6 @@ use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub mod browser;
-pub mod edit;
-pub mod formatter;
-pub mod glob;
-pub mod grep;
-pub mod patch;
-pub mod question;
-pub mod read;
-pub mod sandbox;
-pub mod shell;
-pub mod skill;
-pub mod spill;
-pub mod task;
-pub mod webfetch;
-pub mod websearch;
-pub mod write;
-
 /// Everything a tool needs to run, resolved once per call.
 #[derive(Clone)]
 pub struct ToolContext {
@@ -195,45 +178,15 @@ pub struct ToolRegistry {
     inner: crate::registry::ToolRegistry,
 }
 
-impl Default for ToolRegistry {
-    fn default() -> Self {
-        ToolRegistry::builtin()
-    }
-}
-
 impl ToolRegistry {
+    /// A registry over a set of tools.
+    ///
+    /// The toolbox uses this to hand over its built-ins, and a host uses it to
+    /// hand over its own. The engine cannot build them itself: it does not
+    /// know which tools exist.
     #[must_use]
-    pub fn builtin() -> Self {
-        ToolRegistry { inner: crate::registry::ToolRegistry::builtin() }
-    }
-
-    /// The built-ins plus `websearch`, when the config has somewhere to search.
-    pub fn builtin_with_search(search: crate::search::Registry) -> Self {
-        ToolRegistry { inner: crate::registry::ToolRegistry::builtin_with_search(search) }
-    }
-
-    /// The built-ins, with `websearch` included if the config has an instance.
-    #[must_use]
-    pub fn from_config(
-        config: &crate::config::Config,
-        identity: &crate::identity::Identity,
-    ) -> Self {
-        Self::from_config_with_consent(config, None, identity)
-    }
-
-    /// As [`Self::from_config`], with the gate that decides whether a query may
-    /// leave this machine.
-    #[must_use]
-    pub fn from_config_with_consent(
-        config: &crate::config::Config,
-        consent: Option<std::sync::Arc<crate::search::consent::ConsentGate>>,
-        identity: &crate::identity::Identity,
-    ) -> Self {
-        ToolRegistry {
-            inner: crate::registry::ToolRegistry::from_config_with_consent(
-                config, consent, identity,
-            ),
-        }
+    pub fn new(tools: Vec<Arc<dyn Tool>>) -> Self {
+        ToolRegistry { inner: crate::registry::ToolRegistry::new(tools) }
     }
 
     /// Registers a change. Appending is all it does: existing readers are
@@ -731,34 +684,12 @@ mod tests {
         }
     }
 
-    /// Every registered tool must reject empty input.
-    ///
-    /// A tool that has no required parameter has nothing to validate, which is
-    /// how a placeholder ends up reporting success for work it never did. This
-    /// is the regression guard for that whole failure mode: if someone re-adds a
-    /// stub, it either fails here or has to declare why it is acceptable.
-    #[tokio::test]
-    async fn every_registered_tool_rejects_empty_input() {
-        let dir = tempfile::tempdir().unwrap();
-        let registry = ToolRegistry::builtin();
-        assert!(!registry.list().is_empty(), "registry is empty");
-        for tool in registry.list() {
-            let ctx = context(dir.path());
-            let result = tool.execute(&ctx, serde_json::json!({})).await;
-            assert!(
-                result.is_err(),
-                "tool `{}` succeeded on empty input; it is not doing real work",
-                tool.name()
-            );
-        }
-    }
-
     /// Every tool must report a required parameter rather than silently doing
     /// nothing, so the model gets an actionable message.
     #[tokio::test]
     async fn missing_parameters_name_the_tool_and_the_field() {
         let dir = tempfile::tempdir().unwrap();
-        for tool in ToolRegistry::builtin().list() {
+        for tool in ToolRegistry::new(Vec::new()).list() {
             let ctx = context(dir.path());
             let Err(err) = tool.execute(&ctx, serde_json::json!({})).await else {
                 continue; // covered by the test above

@@ -1,10 +1,10 @@
 //! `grep` — search file contents, honoring .gitignore.
 
 use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
-use crate::error::{Error, Result};
 use crate::util::GlobOptions;
 use futures_util::future::BoxFuture;
 use ignore::WalkBuilder;
+use picogent_engine::error::{Error, Result};
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -183,7 +183,7 @@ mod tests {
 
     fn ctx(cwd: &std::path::Path) -> ToolContext {
         ToolContext {
-            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -191,13 +191,15 @@ mod tests {
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),
-            agent: crate::agent::builtins(&crate::identity::Identity::anonymous())
-                .into_iter()
-                .next()
-                .unwrap(),
+            agent: picogent_engine::agent::builtins(
+                &picogent_engine::identity::Identity::anonymous(),
+            )
+            .into_iter()
+            .next()
+            .unwrap(),
             cwd: cwd.to_path_buf(),
             workspace_root: cwd.to_path_buf(),
-            bus: crate::bus::Bus::new(8),
+            bus: picogent_engine::bus::Bus::new(8),
             permissions: None,
         }
     }

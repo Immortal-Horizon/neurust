@@ -811,35 +811,6 @@ mod tests {
         );
     }
 
-    /// The catalog and the tool must not disagree about what exists, or the model
-    /// is told to load a skill that answers with an error.
-    #[tokio::test]
-    async fn every_catalogued_skill_is_loadable() {
-        use crate::tool::Tool;
-        let dir = tempfile::tempdir().unwrap();
-        for name in ["alpha", "beta"] {
-            write(
-                dir.path(),
-                &format!("{name}/SKILL.md"),
-                &format!("---\ndescription: Does {name}\n---\n\nBody of {name}.\n"),
-            );
-        }
-        let skills = load(dir.path());
-        let tool = crate::tool::skill::SkillTool::new(skills.clone());
-        let ctx = tool_context(dir.path());
-        for skill in &skills {
-            let output = tool
-                .execute(&ctx, serde_json::json!({"id": skill.name}))
-                .await
-                .expect("a catalogued skill must load");
-            assert!(
-                output.text.contains(&format!("Body of {}.", skill.name)),
-                "{} did not return its own body",
-                skill.name
-            );
-        }
-    }
-
     fn test_environment<'a>(dir: &'a Path) -> crate::prompt::Environment<'a> {
         crate::prompt::Environment {
             cwd: dir,
@@ -850,24 +821,6 @@ mod tests {
             git: None,
             instructions: &[],
             agents: &[],
-        }
-    }
-
-    fn tool_context(dir: &Path) -> crate::tool::ToolContext {
-        crate::tool::ToolContext {
-            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
-            session_id: "ses_test".into(),
-            message_id: "msg_test".into(),
-            call_id: "call_1".into(),
-            agent: crate::agent::Agent::fallback(),
-            cwd: dir.to_path_buf(),
-            workspace_root: dir.to_path_buf(),
-            bus: crate::bus::Bus::new(4),
-            permissions: None,
-            subagent: None,
-            interaction: None,
-            interrupt: None,
-            shell: None,
         }
     }
 

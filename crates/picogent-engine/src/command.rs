@@ -395,8 +395,8 @@ fn from_nth_word(input: &str, index: usize) -> String {
 fn run_shell(command: &str) -> Option<String> {
     use std::process::{Command, Stdio};
     let config = crate::config::ShellConfig::default();
-    let program = crate::tool::shell::shell_program(&config);
-    let args = crate::tool::shell::shell_args(&config, command);
+    let program = crate::shell::shell_program(&config);
+    let args = crate::shell::shell_args(&config, command);
     let output = Command::new(program)
         .args(&args)
         .stdin(Stdio::null())

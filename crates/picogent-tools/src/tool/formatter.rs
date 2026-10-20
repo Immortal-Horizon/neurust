@@ -24,25 +24,8 @@
 //! A wrong guess here is worse than no formatter: it reformats a file with
 //! somebody else's rules and the diff becomes noise.
 
-use serde::{Deserialize, Serialize};
+pub use picogent_engine::config::{FormatterConfig as Config, FormatterEntry as Entry};
 use std::path::{Path, PathBuf};
-
-/// A formatter the configuration can turn on, off, or replace.
-///
-/// `command` replaces the built-in's detection *and* its arguments entirely,
-/// which is the escape hatch: a project with an unusual toolchain can say exactly
-/// what to run rather than being second-guessed.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Entry {
-    pub disabled: bool,
-    /// The command line. `$FILE` is replaced with the path being formatted.
-    pub command: Option<Vec<String>>,
-    /// Extra environment for the formatter.
-    pub environment: std::collections::HashMap<String, String>,
-    /// Extensions this formatter claims, overriding the built-in's.
-    pub extensions: Option<Vec<String>>,
-}
 
 /// `formatter = true` runs every built-in; a map configures them by name.
 /// `formatter = true` runs the built-ins; a map configures them by name.
@@ -51,49 +34,6 @@ pub struct Entry {
 /// enums match a unit variant against `null` and nothing else — `formatter = true`
 /// would not deserialise, and the key would parse in nobody's config file and be
 /// reported as unrecognised in everybody's.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Config {
-    /// No key at all.
-    #[default]
-    Disabled,
-    /// `formatter = true` or `formatter = false`.
-    ///
-    /// `false` is kept distinct from `Disabled` so that writing a configuration
-    /// back out does not silently turn an explicit `false` into an absent key —
-    /// which reads to the next person as "never decided" rather than "decided no".
-    Enabled(bool),
-    Named(std::collections::BTreeMap<String, Entry>),
-}
-
-impl Config {
-    /// Whether nothing at all is configured to run.
-    #[must_use]
-    pub fn is_off(&self) -> bool {
-        match self {
-            Config::Disabled => true,
-            Config::Enabled(on) => !on,
-            Config::Named(_) => false,
-        }
-    }
-
-    /// Whether this formatter is on at all.
-    fn enabled(&self, name: &str) -> bool {
-        match self {
-            Config::Disabled | Config::Enabled(false) => false,
-            Config::Enabled(true) => true,
-            Config::Named(map) => !map.get(name).is_some_and(|entry| entry.disabled),
-        }
-    }
-
-    fn entry(&self, name: &str) -> Option<&Entry> {
-        match self {
-            Config::Named(map) => map.get(name),
-            _ => None,
-        }
-    }
-}
-
 /// One thing this project can format.
 #[derive(Clone, Copy, Debug)]
 pub struct Builtin {

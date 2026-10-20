@@ -316,7 +316,7 @@ pub fn retry_after(header: &str) -> Option<Duration> {
     // enough to work out "how far away".
     let at = http_date_seconds(value)?;
     // `now_ms` is milliseconds; the header is seconds.
-    let now = (crate::time::now_ms() / 1000) as i64;
+    let now = (picogent_engine::time::now_ms() / 1000) as i64;
     Some(
         Duration::from_secs(at.saturating_sub(now).max(0) as u64)
             .min(Duration::from_secs(MAX_HEADER_SECONDS)),
@@ -635,8 +635,11 @@ impl Registry {
 /// provider id nobody implements — becomes [`Selection::Provider`], which
 /// fails by name when it is used rather than being quietly ignored.
 #[must_use]
-pub fn from_config(config: &crate::config::WebSearchConfig, user_agent: &str) -> Registry {
-    use crate::config::WebSearchSelection;
+pub fn from_config(
+    config: &picogent_engine::config::WebSearchConfig,
+    user_agent: &str,
+) -> Registry {
+    use picogent_engine::config::WebSearchSelection;
     let selection = match config.provider.as_ref() {
         None => Selection::Any,
         Some(WebSearchSelection::Off) => Selection::Off,
@@ -939,7 +942,7 @@ mod tests {
     /// supporting it.
     #[test]
     fn retry_after_reads_an_http_date() {
-        let now = (crate::time::now_ms() / 1000) as i64;
+        let now = (picogent_engine::time::now_ms() / 1000) as i64;
         let parsed = retry_after(&http_date(now + 45)).expect("a date should parse");
         assert!(
             parsed.as_secs() >= 40 && parsed.as_secs() <= 46,
@@ -949,7 +952,7 @@ mod tests {
 
     #[test]
     fn a_date_in_the_past_parses_to_zero_and_is_clamped_when_used() {
-        let now = (crate::time::now_ms() / 1000) as i64;
+        let now = (picogent_engine::time::now_ms() / 1000) as i64;
         assert_eq!(retry_after(&http_date(now - 600)), Some(Duration::ZERO));
         let disposition = Failure::RateLimited { retry_after: Some(Duration::ZERO) }.disposition();
         assert_eq!(disposition, Some(Disposition::Busy(Duration::from_secs(1))));

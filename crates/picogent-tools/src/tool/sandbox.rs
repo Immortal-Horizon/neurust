@@ -30,9 +30,10 @@
 //! rather than claiming an absolute.
 
 use super::{Tool, ToolContext, ToolOutput, object_schema};
-use crate::config::SandboxConfig;
-use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
+use picogent_engine::config::SandboxConfig;
+use picogent_engine::config::SandboxLimits as Limits;
+use picogent_engine::error::{Error, Result};
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -92,7 +93,7 @@ fn interpreter(language: &str) -> Result<Vec<String>> {
 /// unconfined.
 async fn find_runtime(
     configured: Option<&str>,
-    identity: &crate::identity::Identity,
+    identity: &picogent_engine::identity::Identity,
 ) -> Result<(String, PathBuf)> {
     if let Some(name) = configured {
         let path = lookup(name).ok_or_else(|| {
@@ -121,7 +122,7 @@ async fn find_runtime(
 /// The file is the host's to name, so the message says `<name>.json` rather
 /// than naming one product's configuration: a message that points at a file
 /// the reader does not have is a message that sends them looking for it.
-fn no_runtime(identity: &crate::identity::Identity) -> Error {
+fn no_runtime(identity: &picogent_engine::identity::Identity) -> Error {
     Error::tool(
         "sandbox",
         format!(
@@ -232,7 +233,7 @@ impl SandboxTool {
         argv: &[String],
         limits: &Limits,
         container: &str,
-        identity: &crate::identity::Identity,
+        identity: &picogent_engine::identity::Identity,
     ) -> Vec<String> {
         let mut args: Vec<String> = vec!["run".into(), "--rm".into()];
         if !limits.network {
@@ -327,24 +328,6 @@ async fn remove_container(runtime: &Path, container: &str) -> std::result::Resul
             "`{container}` was not removed within {}s",
             CONTAINER_CLEANUP_TIMEOUT.as_secs()
         )),
-    }
-}
-
-/// The knobs a single run may change.
-#[derive(Clone, Copy, Debug)]
-pub struct Limits {
-    pub network: bool,
-    pub read_write: bool,
-    pub memory_mb: u64,
-    pub cpus: f64,
-    pub pids: u64,
-}
-
-impl Default for Limits {
-    /// The values `SandboxConfig::default()` carries, named once there so there
-    /// is no second copy to drift.
-    fn default() -> Self {
-        crate::config::SandboxConfig::default().limits()
     }
 }
 
@@ -482,7 +465,7 @@ impl Tool for SandboxTool {
             // Named so a timeout can reach the container itself. `docker run`
             // only stops what it started when the *client* asks; killing the
             // client leaves the container running.
-            let container = format!("{}-{}", ctx.identity.name(), crate::id::shell());
+            let container = format!("{}-{}", ctx.identity.name(), picogent_engine::id::shell());
             let args = self.build_run(
                 &runtime,
                 &self.config.image,
@@ -589,8 +572,8 @@ impl Tool for SandboxTool {
                 "pids": limits.pids,
                 "user": "65534:65534",
             });
-            let spilled = super::spill::bounded(
-                &super::spill::root(&ctx.identity),
+            let spilled = picogent_engine::spill::bounded(
+                &picogent_engine::spill::root(&ctx.identity),
                 &body,
                 MAX_OUTPUT_BYTES,
                 &ctx.session_id,
@@ -649,13 +632,13 @@ impl Tool for SandboxTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::Agent;
-    use crate::bus::Bus;
+    use picogent_engine::agent::Agent;
+    use picogent_engine::bus::Bus;
     use std::path::Path;
 
     fn context(dir: &Path) -> ToolContext {
         ToolContext {
-            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -691,7 +674,7 @@ mod tests {
             &["/bin/sh".into(), "-c".into(), "echo hi".into()],
             &Limits::default(),
             "test-container",
-            &crate::identity::Identity::anonymous(),
+            &picogent_engine::identity::Identity::anonymous(),
         );
         let joined = args.join(" ");
 
@@ -719,7 +702,7 @@ mod tests {
             &argv,
             &Limits::default(),
             "test-container",
-            &crate::identity::Identity::anonymous(),
+            &picogent_engine::identity::Identity::anonymous(),
         );
         assert_eq!(arg_of(&args, "-v"), Some("/w:/workspace:ro"));
     }
@@ -736,7 +719,7 @@ mod tests {
             &argv,
             &limits,
             "test-container",
-            &crate::identity::Identity::anonymous(),
+            &picogent_engine::identity::Identity::anonymous(),
         );
         assert_eq!(arg_of(&args, "-v"), Some("/w:/workspace:rw"));
     }
@@ -754,7 +737,7 @@ mod tests {
             &argv,
             &Limits::default(),
             "test-container",
-            &crate::identity::Identity::anonymous(),
+            &picogent_engine::identity::Identity::anonymous(),
         );
         let position = args.len() - 1;
         assert_eq!(args[position], "rm -rf / ; echo $(whoami)");
@@ -781,7 +764,7 @@ mod tests {
             &argv,
             &Limits::default(),
             "abc",
-            &crate::identity::Identity::anonymous(),
+            &picogent_engine::identity::Identity::anonymous(),
         );
         assert_eq!(arg_of(&args, "--name"), Some("abc"));
         assert!(
@@ -831,9 +814,9 @@ mod tests {
     fn a_blanket_sandbox_allow_does_not_concede_the_escapes() {
         let tool = tool();
         let context = context(std::path::Path::new("/w"));
-        let rules = [("sandbox", "*", crate::config::Effect::Allow)];
+        let rules = [("sandbox", "*", picogent_engine::config::Effect::Allow)];
         let effect = |action: &str, resource: &str| {
-            let mut effect = crate::config::Effect::Ask;
+            let mut effect = picogent_engine::config::Effect::Ask;
             for (pattern_action, pattern_resource, rule_effect) in rules {
                 if crate::util::wildcard_match(action, pattern_action)
                     && crate::util::wildcard_match(resource, pattern_resource)
@@ -845,7 +828,7 @@ mod tests {
         };
 
         // The tool itself is allowed, and stays allowed, with no escalation asked for.
-        assert_eq!(effect("sandbox", "*"), crate::config::Effect::Allow);
+        assert_eq!(effect("sandbox", "*"), picogent_engine::config::Effect::Allow);
         let plain = tool.escalation_checks(&context, &json!({"code": "echo hi"}));
         assert!(plain.is_empty(), "a default run asks for no escalation");
 
@@ -856,7 +839,7 @@ mod tests {
         assert_eq!(action, ACTION_SANDBOX_NETWORK);
         assert_eq!(
             effect(action, &resources[0]),
-            crate::config::Effect::Ask,
+            picogent_engine::config::Effect::Ask,
             "`(\"sandbox\", \"*\", allow)` must not concede a network-enabled container"
         );
 
@@ -875,7 +858,7 @@ mod tests {
         assert_ne!(writable[0].0, network[0].0, "the two escalations must not share an action");
         assert_eq!(
             effect(&writable[0].0, &writable[0].1[0]),
-            crate::config::Effect::Ask,
+            picogent_engine::config::Effect::Ask,
             "a blanket allow must not concede a read-write workspace mount either"
         );
     }
@@ -921,7 +904,7 @@ mod tests {
     /// The message has to tell the user what to do, not merely refuse.
     #[test]
     fn the_refusal_explains_how_to_fix_it() {
-        let message = no_runtime(&crate::identity::Identity::anonymous()).to_string();
+        let message = no_runtime(&picogent_engine::identity::Identity::anonymous()).to_string();
         assert!(message.contains("Docker"));
         assert!(message.contains("Podman"));
         assert!(message.contains("sandbox.runtime"));

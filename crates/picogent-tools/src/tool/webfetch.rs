@@ -5,8 +5,8 @@
 //! wrong: a bot check, a binary file, a page far larger than a context window.
 
 use super::{Tool, ToolContext, ToolOutput, object_schema};
-use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
+use picogent_engine::error::{Error, Result};
 use serde_json::{Value, json};
 
 pub mod html;
@@ -242,8 +242,8 @@ impl Tool for WebFetchTool {
             // Spilled rather than dropped: a page too big to send is the case
             // where the model most wants the rest, and it is exactly the case
             // where the bound would otherwise throw the whole thing away.
-            let spilled = super::spill::bounded(
-                &super::spill::root(&ctx.identity),
+            let spilled = picogent_engine::spill::bounded(
+                &picogent_engine::spill::root(&ctx.identity),
                 &rendered,
                 MAX_TEXT_BYTES,
                 &ctx.session_id,

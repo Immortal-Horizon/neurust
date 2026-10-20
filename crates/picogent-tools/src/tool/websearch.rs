@@ -11,7 +11,7 @@
 //! 403, and a proxy in front of a broken one answers 200 with an error page.
 //! Both arrive at the model as "no results" if they are squashed together, and
 //! the model will then rephrase its query, twice, and conclude the topic has no
-//! documentation. See [`crate::search`].
+//! documentation. See [`picogent_engine::search`].
 //!
 //! **A partial answer says so.** If some engines did not answer, that is
 //! reported with their names. Nine of ten engines is not ten of ten.
@@ -27,10 +27,10 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 use super::{Tool, ToolContext, ToolOutput, object_schema};
-use crate::error::{Error, Result};
-use crate::interaction::{Asked, Choice, Outcome, Prompt};
 use crate::search::consent::{Answer, Consent, ConsentGate};
 use crate::search::{Failure, Query, Registry};
+use picogent_engine::error::{Error, Result};
+use picogent_engine::interaction::{Asked, Choice, Outcome, Prompt};
 
 pub struct WebSearchTool {
     pub registry: Arc<Registry>,
@@ -204,7 +204,7 @@ impl WebSearchTool {
         gate.mark_asked_now(provider);
 
         let asked = Asked {
-            id: crate::id::question(),
+            id: picogent_engine::id::question(),
             session_id: ctx.session_id.clone(),
             call_id: ctx.call_id.clone(),
             message_id: ctx.message_id.clone(),

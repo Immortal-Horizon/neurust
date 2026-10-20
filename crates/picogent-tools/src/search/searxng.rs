@@ -32,6 +32,7 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 
 use super::{Failure, Hit, Provider, Query, Results};
+use picogent_engine::config::SearchProviderConfig;
 
 /// Seconds allowed before a query is abandoned. Generous by default: a
 /// meta-search fans out to several engines and is legitimately slow, and a
@@ -43,69 +44,37 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 /// to exhaust memory before anything is checked.
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Config {
-    /// The instance. Nothing is searched without one.
-    pub url: Option<String>,
-    /// Engines to query. Empty uses the instance's own default.
-    ///
-    /// A free-text comma list because that is what SearXNG's own parameter
-    /// takes; inventing a stricter enum here would only mean users needing the
-    /// raw value anyway.
-    pub categories: String,
-    /// Two-letter code. Empty lets the instance decide.
-    pub language: String,
-    /// 0 none, 1 moderate, 2 strict.
-    pub safesearch: u8,
-    /// Ceiling on results handed to the model.
-    pub max_results: usize,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Config {
-            url: None,
-            categories: String::new(),
-            language: String::new(),
-            // Moderate by default. A build agent that fetches arbitrary URLs
-            // should not be able to opt into an unrestricted index by editing
-            // one field, and strict breaks legitimate technical queries.
-            safesearch: 1,
-            max_results: 8,
-        }
+/// The base URL, or why there is nowhere to search.
+///
+/// # Errors
+///
+/// Returns [`crate::search::Failure`] if there is nowhere to search.
+fn endpoint(config: &SearchProviderConfig) -> Result<String, Failure> {
+    let raw = config.url.as_deref().map(str::trim).filter(|url| !url.is_empty());
+    let Some(url) = raw else { return Err(Failure::NotConfigured) };
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(Failure::Malformed(format!("`{url}` is not an http(s) URL")));
     }
-}
-
-impl Config {
-    /// The base URL, or why there is nowhere to search.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::search::Failure`] if there is nowhere to search.
-    pub fn endpoint(&self) -> Result<String, Failure> {
-        let raw = self.url.as_deref().map(str::trim).filter(|url| !url.is_empty());
-        let Some(url) = raw else { return Err(Failure::NotConfigured) };
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err(Failure::Malformed(format!("`{url}` is not an http(s) URL")));
-        }
-        // SearXNG serves the search on `/search`, and instances are commonly
-        // behind a path prefix, so keep whatever path was given and join onto
-        // it rather than assuming the root.
-        Ok(url.trim_end_matches('/').to_string())
-    }
+    // SearXNG serves the search on `/search`, and instances are commonly
+    // behind a path prefix, so keep whatever path was given and join onto
+    // it rather than assuming the root.
+    Ok(url.trim_end_matches('/').to_string())
 }
 
 pub struct Searxng {
     /// The `websearch.providers` key this instance was configured under.
     id: String,
-    config: Config,
+    config: SearchProviderConfig,
     /// The host's user agent, put on every request.
     user_agent: String,
 }
 
 impl Searxng {
-    pub fn new(id: impl Into<String>, config: Config, user_agent: impl Into<String>) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        config: SearchProviderConfig,
+        user_agent: impl Into<String>,
+    ) -> Self {
         Searxng { id: id.into(), config, user_agent: user_agent.into() }
     }
 }
@@ -253,7 +222,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 ///
 /// Built by hand rather than with `reqwest`'s builder so the parameter set is
 /// visible in one place and a test can assert on it exactly.
-fn url_with_query(endpoint: &str, config: &Config, query: &Query) -> String {
+fn url_with_query(endpoint: &str, config: &SearchProviderConfig, query: &Query) -> String {
     let mut url = format!("{}/search?q={}", endpoint, encode(&query.text));
     url.push_str("&format=json");
     if !config.categories.trim().is_empty() {
@@ -288,8 +257,12 @@ fn encode(value: &str) -> String {
     out
 }
 
-async fn run(config: &Config, query: &Query, user_agent: &str) -> Result<Results, Failure> {
-    let endpoint = config.endpoint()?;
+async fn run(
+    config: &SearchProviderConfig,
+    query: &Query,
+    user_agent: &str,
+) -> Result<Results, Failure> {
+    let endpoint = endpoint(config)?;
     let url = url_with_query(&endpoint, config, query);
 
     let response = reqwest::Client::new()
@@ -350,7 +323,7 @@ async fn bounded(mut response: reqwest::Response) -> Result<Vec<u8>, reqwest::Er
 #[must_use]
 pub fn build(
     selection: Option<super::Selection>,
-    configs: &HashMap<String, Config>,
+    configs: &HashMap<String, SearchProviderConfig>,
     user_agent: &str,
 ) -> super::Registry {
     let mut registry = super::Registry::new();
@@ -359,7 +332,7 @@ pub fn build(
     // the file rather than `HashMap` order. `registry.add` replaces by id, so
     // an unsorted walk meant one instance silently won a race — differently on
     // every process, for a decision the user never made.
-    let mut configs: Vec<(&String, &Config)> = configs
+    let mut configs: Vec<(&String, &SearchProviderConfig)> = configs
         .iter()
         .filter(|(_, config)| config.url.as_deref().is_some_and(|url| !url.trim().is_empty()))
         .collect();
@@ -379,8 +352,11 @@ pub fn build(
 mod tests {
     use super::*;
 
-    fn config() -> Config {
-        Config { url: Some("http://searx.local".into()), ..Config::default() }
+    fn config() -> SearchProviderConfig {
+        SearchProviderConfig {
+            url: Some("http://searx.local".into()),
+            ..SearchProviderConfig::default()
+        }
     }
 
     // -- registry wiring -------------------------------------------------
@@ -400,11 +376,17 @@ mod tests {
         let mut configs = HashMap::new();
         configs.insert(
             "alpha".to_string(),
-            Config { url: Some("http://alpha.local".into()), ..Config::default() },
+            SearchProviderConfig {
+                url: Some("http://alpha.local".into()),
+                ..SearchProviderConfig::default()
+            },
         );
         configs.insert(
             "bravo".to_string(),
-            Config { url: Some("http://bravo.local".into()), ..Config::default() },
+            SearchProviderConfig {
+                url: Some("http://bravo.local".into()),
+                ..SearchProviderConfig::default()
+            },
         );
 
         let registry = build(None, &configs, "host/1.0");
@@ -424,7 +406,10 @@ mod tests {
         let mut configs = HashMap::new();
         configs.insert(
             "local".to_string(),
-            Config { url: Some("http://local.local".into()), ..Config::default() },
+            SearchProviderConfig {
+                url: Some("http://local.local".into()),
+                ..SearchProviderConfig::default()
+            },
         );
         let registry = build(None, &configs, "host/1.0");
         assert!(
@@ -441,15 +426,21 @@ mod tests {
     /// instance answers, and therefore what the model is told — moves per run.
     #[test]
     fn the_failover_order_is_deterministic() {
-        let one: HashMap<String, Config> = [(
+        let one: HashMap<String, SearchProviderConfig> = [(
             "alpha".to_string(),
-            Config { url: Some("http://alpha.local".into()), ..Config::default() },
+            SearchProviderConfig {
+                url: Some("http://alpha.local".into()),
+                ..SearchProviderConfig::default()
+            },
         )]
         .into_iter()
         .collect();
-        let two: HashMap<String, Config> = [(
+        let two: HashMap<String, SearchProviderConfig> = [(
             "bravo".to_string(),
-            Config { url: Some("http://bravo.local".into()), ..Config::default() },
+            SearchProviderConfig {
+                url: Some("http://bravo.local".into()),
+                ..SearchProviderConfig::default()
+            },
         )]
         .into_iter()
         .collect();
@@ -556,7 +547,7 @@ mod tests {
     fn a_base_path_is_preserved() {
         let mut config = config();
         config.url = Some("https://example.com/searxng/".into());
-        assert_eq!(config.endpoint().expect("endpoint"), "https://example.com/searxng");
+        assert_eq!(endpoint(&config).expect("endpoint"), "https://example.com/searxng");
         let url = url_with_query(
             "https://example.com/searxng",
             &config,
@@ -567,17 +558,24 @@ mod tests {
 
     #[test]
     fn an_unset_url_is_not_configured() {
-        assert_eq!(Config::default().endpoint().unwrap_err(), Failure::NotConfigured);
+        assert_eq!(endpoint(&SearchProviderConfig::default()).unwrap_err(), Failure::NotConfigured);
         assert_eq!(
-            Config { url: Some("  ".into()), ..Config::default() }.endpoint().unwrap_err(),
+            endpoint(&SearchProviderConfig {
+                url: Some("  ".into()),
+                ..SearchProviderConfig::default()
+            })
+            .unwrap_err(),
             Failure::NotConfigured
         );
     }
 
     #[test]
     fn a_non_http_url_is_refused_before_any_request() {
-        let failure =
-            Config { url: Some("ftp://x".into()), ..Config::default() }.endpoint().unwrap_err();
+        let failure = endpoint(&SearchProviderConfig {
+            url: Some("ftp://x".into()),
+            ..SearchProviderConfig::default()
+        })
+        .unwrap_err();
         assert!(matches!(failure, Failure::Malformed(_)), "{failure:?}");
     }
 

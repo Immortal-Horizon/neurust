@@ -89,7 +89,7 @@ fn the_source_names_no_store() {
             if trimmed.starts_with("//") {
                 continue;
             }
-            if trimmed.contains("picogent_store") {
+            if trimmed.contains("picogent_store") || trimmed.contains("picogent_tools") {
                 offenders.push(format!(
                     "{}:{}: {}",
                     file.strip_prefix(&root).unwrap_or(&file).display(),
@@ -108,6 +108,13 @@ fn the_source_names_no_store() {
     );
 }
 
+/// The engine must not depend on the toolbox either.
+///
+/// The toolbox is built on the engine -- it implements the engine's `Tool`
+/// trait -- so an engine that depended on it would be a cycle. It did once,
+/// because the built-in set was built by the engine's own registry. A host that
+/// wants no tools would have got them anyway.
+///
 /// The engine's dependencies are the ones it can carry on its own.
 ///
 /// A list rather than a check, because the list is the point: these are the
@@ -122,7 +129,7 @@ fn the_dependencies_are_the_portable_ones() {
         .and_then(|section| section.split("\n[").next())
         .unwrap_or_default();
 
-    for forbidden in ["rusqlite", "picogent-store", "tokio-postgres", "sqlx"] {
+    for forbidden in ["rusqlite", "picogent-store", "picogent-tools", "tokio-postgres", "sqlx"] {
         assert!(
             !dependencies.contains(forbidden),
             "the engine depends on {forbidden}, and a consumer of the engine inherits it"

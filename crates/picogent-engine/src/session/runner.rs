@@ -1025,8 +1025,8 @@ async fn run_tool(
             // used `chars().count()` and the truncation `truncate_bytes`, so a
             // body of wide characters passed the guard and then lost two thirds
             // of itself to the cut.
-            let spilled = crate::tool::spill::bounded(
-                &crate::tool::spill::root(&runtime.identity),
+            let spilled = crate::spill::bounded(
+                &crate::spill::root(&runtime.identity),
                 &output.text,
                 TOOL_HISTORY_LIMIT,
                 &context.session_id,
@@ -1051,8 +1051,8 @@ async fn run_tool(
             // Errors are bounded too, and this is the case that matters most. A
             // truncated error is exactly when the model cannot ask for the rest,
             // because the rest is the diagnosis.
-            let (text, spilled_meta) = rendered(crate::tool::spill::bounded(
-                &crate::tool::spill::root(&runtime.identity),
+            let (text, spilled_meta) = rendered(crate::spill::bounded(
+                &crate::spill::root(&runtime.identity),
                 &err.to_string(),
                 TOOL_HISTORY_LIMIT,
                 &context.session_id,
@@ -1079,7 +1079,7 @@ async fn run_tool(
 /// Both halves come out of one [`Spilled`] and neither reads the other after the
 /// split, so the note in the text and the `spilledTo` in the transcript can never
 /// disagree about where the output went.
-fn rendered(spilled: crate::tool::spill::Spilled) -> (String, serde_json::Map<String, Value>) {
+fn rendered(spilled: crate::spill::Spilled) -> (String, serde_json::Map<String, Value>) {
     let mut text = spilled.text.clone();
     if let Some(note) = spilled.note() {
         text.push_str(&note);
@@ -1114,7 +1114,7 @@ fn is_readable_spill(
     identity: &crate::identity::Identity,
 ) -> bool {
     tool.permission_action() == "read"
-        && crate::tool::spill::contains(&crate::tool::spill::root(identity), path)
+        && crate::spill::contains(&crate::spill::root(identity), path)
 }
 
 /// USD cost of one step, from catalog pricing.

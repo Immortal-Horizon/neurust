@@ -700,6 +700,38 @@ where
     }
 }
 
+/// The default wait for a foreground command, in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+
+#[must_use]
+pub fn shell_program(config: &crate::config::ShellConfig) -> String {
+    match &config.path {
+        Some(path) if !path.trim().is_empty() => path.clone(),
+        _ => default_shell_program().to_string(),
+    }
+}
+
+/// The platform default, used when `shell.path` is unset.
+#[must_use]
+pub fn default_shell_program() -> &'static str {
+    if cfg!(windows) { "powershell.exe" } else { "sh" }
+}
+
+#[must_use]
+pub fn shell_args(config: &crate::config::ShellConfig, command: &str) -> Vec<String> {
+    if !config.args.is_empty() {
+        let mut args = config.args.clone();
+        args.push(command.to_string());
+        return args;
+    }
+    let program = shell_program(config);
+    if program.contains("powershell") {
+        vec!["-NoProfile".to_string(), "-Command".to_string(), command.to_string()]
+    } else {
+        vec!["-lc".to_string(), command.to_string()]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -180,112 +180,14 @@ pub struct ToolRegistry {
     cache: Arc<Mutex<Option<(usize, ToolSet)>>>,
 }
 
-impl Default for ToolRegistry {
-    fn default() -> Self {
-        ToolRegistry::builtin()
-    }
-}
-
 impl ToolRegistry {
-    #[must_use]
-    pub fn builtin() -> Self {
-        Self::builtin_with_search(crate::search::Registry::new())
-    }
-
-    /// The built-ins, with `websearch` included if the config has an
-    /// instance to search.
-    #[must_use]
-    pub fn from_config(
-        config: &crate::config::Config,
-        identity: &crate::identity::Identity,
-    ) -> Self {
-        Self::from_config_with_consent(config, None, identity)
-    }
-
-    /// As [`Self::from_config`], and with somewhere to ask the user about
-    /// sending a query off the machine.
-    #[must_use]
-    pub fn from_config_with_consent(
-        config: &crate::config::Config,
-        consent: Option<Arc<crate::search::consent::ConsentGate>>,
-        identity: &crate::identity::Identity,
-    ) -> Self {
-        Self::builtin_with_consent(
-            crate::search::from_config(&config.websearch, &identity.user_agent()),
-            consent,
-            config.sandbox.clone(),
-            config.shell.clone(),
-            config.tools,
-            config.formatter.clone(),
-            &identity.user_agent(),
-        )
-    }
-
-    /// The built-ins plus `websearch`, when the config has somewhere to search.
+    /// A registry over a set of tools.
     ///
-    /// `websearch` is conditional where every other tool is not, because it is
-    /// the only one whose absence is normal: search needs an instance, and most
-    /// configurations do not have one. Advertising it anyway would spend a turn
-    /// discovering that.
-    pub fn builtin_with_search(search: crate::search::Registry) -> Self {
-        let identity = crate::identity::Identity::anonymous();
-        Self::builtin_with_consent(
-            search,
-            None,
-            crate::config::SandboxConfig::default(),
-            crate::config::ShellConfig::default(),
-            crate::config::ToolsConfig::default(),
-            crate::tool::formatter::Config::Disabled,
-            &identity.user_agent(),
-        )
-    }
-
-    /// As [`Self::builtin_with_search`], with the permission gate a hosted
-    /// provider needs before its first query leaves the machine.
-    ///
-    /// `sandbox` is a parameter rather than read from a global because the
-    /// registry is built from a `Config` at the edge and nothing else. It was
-    /// built from `SandboxTool::default()` instead, which made `sandbox.runtime`,
-    /// `sandbox.image` and `sandbox.language` parse, validate and then do
-    /// nothing — while the sandbox tool's own error told users to go and set
-    /// `sandbox.runtime`. A setting the product names in its failure message
-    /// has to be one it reads.
-    pub fn builtin_with_consent(
-        search: crate::search::Registry,
-        consent: Option<Arc<crate::search::consent::ConsentGate>>,
-        sandbox: crate::config::SandboxConfig,
-        config_shell: crate::config::ShellConfig,
-        config_tools: crate::config::ToolsConfig,
-        config_formatter: crate::tool::formatter::Config,
-        user_agent: &str,
-    ) -> Self {
-        use crate::tool::{
-            browser, edit, glob, grep, patch, question, read, sandbox, shell, task, webfetch,
-            websearch, write,
-        };
-        let formatter = config_formatter;
-        let mut base: Vec<Arc<dyn crate::tool::Tool>> = vec![
-            Arc::new(read::ReadTool),
-            Arc::new(write::WriteTool::new(formatter.clone())),
-            Arc::new(edit::EditTool::new(formatter.clone())),
-            Arc::new(patch::PatchTool::new(formatter)),
-            Arc::new(glob::GlobTool),
-            Arc::new(grep::GrepTool),
-            Arc::new(shell::ShellTool::new(config_shell.clone())),
-            Arc::new(webfetch::WebFetchTool::new(config_tools.webfetch_timeout_ms(), user_agent)),
-            Arc::new(sandbox::SandboxTool::new(sandbox)),
-            Arc::new(browser::BrowserTool::new(config_tools.browser_timeout_ms())),
-            Arc::new(task::TaskTool),
-            Arc::new(question::QuestionTool),
-        ];
-        if search.enabled() {
-            let registry = Arc::new(search);
-            let tool = match consent {
-                Some(gate) => websearch::WebSearchTool { registry, consent: Some(gate) },
-                None => websearch::WebSearchTool { registry, consent: None },
-            };
-            base.push(Arc::new(tool));
-        }
+    /// The toolbox uses this to hand over its built-ins. The engine cannot
+    /// build them itself -- it does not know which tools exist -- and a host
+    /// that wants a different set needs somewhere to put its own.
+    #[must_use]
+    pub fn new(base: Vec<Arc<dyn crate::tool::Tool>>) -> Self {
         ToolRegistry {
             base,
             edits: Arc::new(Mutex::new(Vec::new())),
@@ -682,78 +584,6 @@ mod tests {
         assert!(!failed.is_empty(), "a server that would not start is a change");
     }
 
-    /// The sandbox tool must be built from the user's configuration.
-    ///
-    /// It was built from `SandboxTool::default()`, so `sandbox.runtime`,
-    /// `sandbox.image` and `sandbox.language` parsed, validated, serialised and
-    /// were then discarded — and every field inside the tool was read
-    /// *correctly*, from the wrong value, so nothing looked wrong. The tool's
-    /// own error message told users to go and set `sandbox.runtime`.
-    #[test]
-    fn the_sandbox_tool_is_built_from_the_config() {
-        let sandbox_of = |config: &crate::config::Config| {
-            ToolRegistry::from_config(config, &crate::identity::Identity::anonymous())
-                .scope()
-                .get("sandbox")
-                .and_then(|tool| {
-                    let any: &dyn std::any::Any = tool.as_ref();
-                    any.downcast_ref::<crate::tool::sandbox::SandboxTool>()
-                        .map(|s| s.config().clone())
-                })
-                .expect("the sandbox tool is always registered")
-        };
-
-        let mut config = crate::config::Config::default();
-        assert_eq!(
-            sandbox_of(&config).image,
-            crate::config::SandboxConfig::default().image,
-            "an unconfigured config must still produce the default"
-        );
-
-        config.sandbox.image = "python:3.12-slim".to_string();
-        config.sandbox.language = "python".to_string();
-        config.sandbox.runtime = Some("podman".to_string());
-        let built = sandbox_of(&config);
-        assert_eq!(built.image, "python:3.12-slim", "the configured image was discarded");
-        assert_eq!(built.language, "python", "the configured language was discarded");
-        assert_eq!(
-            built.runtime.as_deref(),
-            Some("podman"),
-            "the configured runtime was discarded"
-        );
-    }
-
-    /// `shell.path` and `shell.args` were parsed and never read.
-    ///
-    /// `shell_program()` and `shell_args()` took no arguments and returned
-    /// platform constants, so naming a specific interpreter in the config was
-    /// accepted, serialised, and then ignored without a word.
-    #[test]
-    fn the_shell_tool_is_built_from_the_config() {
-        let shell_of = |config: &crate::config::Config| {
-            ToolRegistry::from_config(config, &crate::identity::Identity::anonymous())
-                .scope()
-                .get("shell")
-                .and_then(|tool| {
-                    let any: &dyn std::any::Any = tool.as_ref();
-                    any.downcast_ref::<crate::tool::shell::ShellTool>().map(|s| s.config().clone())
-                })
-                .expect("the shell tool is always registered")
-        };
-
-        let mut config = crate::config::Config::default();
-        assert!(
-            shell_of(&config).path.is_none(),
-            "an unconfigured config must still produce the default"
-        );
-
-        config.shell.path = Some("bash".to_string());
-        config.shell.args = vec!["-c".to_string()];
-        let built = shell_of(&config);
-        assert_eq!(built.path.as_deref(), Some("bash"), "the configured shell was discarded");
-        assert_eq!(built.args, vec!["-c".to_string()], "the configured args were discarded");
-    }
-
     /// A transform that registers an edit used to deadlock the whole process.
     ///
     /// `ToolEdit::Apply` is an arbitrary caller closure and `std::sync::Mutex`
@@ -763,7 +593,7 @@ mod tests {
     /// regression fails the test instead of wedging the suite.
     #[test]
     fn a_transform_may_register_without_deadlocking() {
-        let registry = std::sync::Arc::new(ToolRegistry::builtin());
+        let registry = std::sync::Arc::new(ToolRegistry::new(vec![named("glob"), named("read")]));
         let outer = Arc::clone(&registry);
         let for_transform = Arc::clone(&registry);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -804,7 +634,7 @@ mod tests {
     /// degrade for as long as it ran.
     #[test]
     fn repeated_reads_are_cached_until_something_changes() {
-        let registry = ToolRegistry::builtin();
+        let registry = ToolRegistry::new(vec![named("glob"), named("read")]);
         let baseline = registry.scope().names();
 
         // Register, then read many times. The cache is keyed on the edit count,

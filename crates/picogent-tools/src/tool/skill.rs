@@ -25,10 +25,10 @@
 //! is nothing for a workspace boundary to check, and claiming one would enforce
 //! a rule about a path the caller never supplied.
 
-use crate::error::{Error, Result};
-use crate::skill::Skill;
 use crate::tool::{Tool, ToolContext, ToolOutput, object_schema, required_param};
 use futures_util::future::BoxFuture;
+use picogent_engine::error::{Error, Result};
+use picogent_engine::skill::Skill;
 use serde_json::{Value, json};
 
 pub struct SkillTool {
@@ -138,14 +138,14 @@ mod tests {
 
     fn context(dir: &Path) -> ToolContext {
         ToolContext {
-            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_1".into(),
-            agent: crate::agent::Agent::fallback(),
+            agent: picogent_engine::agent::Agent::fallback(),
             cwd: dir.to_path_buf(),
             workspace_root: dir.to_path_buf(),
-            bus: crate::bus::Bus::new(4),
+            bus: picogent_engine::bus::Bus::new(4),
             permissions: None,
             subagent: None,
             interaction: None,
@@ -241,5 +241,47 @@ mod tests {
             !tool.requires_permission(),
             "a prompt in front of every skill load is a prompt people stop reading"
         );
+    }
+
+    #[tokio::test]
+    async fn every_catalogued_skill_is_loadable() {
+        use crate::tool::Tool;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["alpha", "beta"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            std::fs::write(
+                dir.path().join(name).join("SKILL.md"),
+                format!("---\ndescription: Does {name}\n---\n\nBody of {name}.\n"),
+            )
+            .unwrap();
+        }
+        let skills = picogent_engine::skill::load(dir.path());
+        let tool = crate::tool::skill::SkillTool::new(skills.clone());
+        let ctx = picogent_engine::tool::ToolContext {
+            session_id: "ses_1".to_string(),
+            message_id: "msg_1".to_string(),
+            call_id: "call_1".to_string(),
+            agent: picogent_engine::agent::Agent::fallback(),
+            cwd: dir.path().to_path_buf(),
+            workspace_root: dir.path().to_path_buf(),
+            bus: picogent_engine::bus::Bus::new(8),
+            permissions: None,
+            subagent: None,
+            interaction: None,
+            interrupt: None,
+            shell: None,
+            identity: std::sync::Arc::new(picogent_engine::Identity::anonymous()),
+        };
+        for skill in &skills {
+            let output = tool
+                .execute(&ctx, serde_json::json!({"id": skill.name}))
+                .await
+                .expect("a catalogued skill must load");
+            assert!(
+                output.text.contains(&format!("Body of {}.", skill.name)),
+                "{} did not return its own body",
+                skill.name
+            );
+        }
     }
 }

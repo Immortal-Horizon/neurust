@@ -14,6 +14,140 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_AGENT: &str = "build";
 
+/// A formatter the configuration can turn on, off, or replace.
+///
+/// The host's schema, not the toolbox's: `formatter` is a key in the
+/// configuration file, so what it means belongs to whoever reads that file.
+/// A formatter the configuration can turn on, off, or replace.
+///
+/// `command` replaces the built-in's detection *and* its arguments entirely,
+/// which is the escape hatch: a project with an unusual toolchain can say exactly
+/// what to run rather than being second-guessed.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FormatterEntry {
+    pub disabled: bool,
+    /// The command line. `$FILE` is replaced with the path being formatted.
+    pub command: Option<Vec<String>>,
+    /// Extra environment for the formatter.
+    pub environment: std::collections::HashMap<String, String>,
+    /// Extensions this formatter claims, overriding the built-in's.
+    pub extensions: Option<Vec<String>>,
+}
+
+/// `formatter = true` runs every built-in; a map configures them by name.
+///
+/// The bool is carried rather than being a unit variant because serde's untagged
+/// enums match a unit variant against `null` and nothing else — `formatter = true`
+/// would not deserialise, and the key would parse in nobody's config file and be
+/// reported as unrecognised in everybody's.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FormatterConfig {
+    /// No key at all.
+    #[default]
+    Disabled,
+    /// `formatter = true` or `formatter = false`.
+    ///
+    /// `false` is kept distinct from `Disabled` so that writing a configuration
+    /// back out does not silently turn an explicit `false` into an absent key —
+    /// which reads to the next person as "never decided" rather than "decided no".
+    Enabled(bool),
+    Named(std::collections::BTreeMap<String, FormatterEntry>),
+}
+
+impl FormatterConfig {
+    /// Whether nothing at all is configured to run.
+    #[must_use]
+    pub fn is_off(&self) -> bool {
+        match self {
+            FormatterConfig::Disabled => true,
+            FormatterConfig::Enabled(on) => !on,
+            FormatterConfig::Named(_) => false,
+        }
+    }
+
+    /// Whether this formatter is on at all.
+    ///
+    /// Public because the toolbox asks it: the table of what runs is the
+    /// toolbox's, and whether a formatter is enabled is the configuration's.
+    #[must_use]
+    pub fn enabled(&self, name: &str) -> bool {
+        match self {
+            FormatterConfig::Disabled | FormatterConfig::Enabled(false) => false,
+            FormatterConfig::Enabled(true) => true,
+            FormatterConfig::Named(map) => !map.get(name).is_some_and(|entry| entry.disabled),
+        }
+    }
+
+    /// The configuration for one formatter, if it has any.
+    #[must_use]
+    pub fn entry(&self, name: &str) -> Option<&FormatterEntry> {
+        match self {
+            FormatterConfig::Named(map) => map.get(name),
+            _ => None,
+        }
+    }
+}
+
+/// The limits a sandboxed run is held to.
+///
+/// Derived from the host's settings, so the schema is the host's.
+/// The knobs a single run may change.
+#[derive(Clone, Copy, Debug)]
+pub struct SandboxLimits {
+    pub network: bool,
+    pub read_write: bool,
+    pub memory_mb: u64,
+    pub cpus: f64,
+    pub pids: u64,
+}
+
+impl Default for SandboxLimits {
+    /// The values `SandboxConfig::default()` carries, named once here so there
+    /// is no second copy to drift.
+    fn default() -> Self {
+        crate::config::SandboxConfig::default().limits()
+    }
+}
+
+/// One configured search instance.
+///
+/// A key under `websearch.providers`, so the host's schema.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SearchProviderConfig {
+    /// The instance. Nothing is searched without one.
+    pub url: Option<String>,
+    /// Engines to query. Empty uses the instance's own default.
+    ///
+    /// A free-text comma list because that is what SearXNG's own parameter
+    /// takes; inventing a stricter enum here would only mean users needing the
+    /// raw value anyway.
+    pub categories: String,
+    /// Two-letter code. Empty lets the instance decide.
+    pub language: String,
+    /// 0 none, 1 moderate, 2 strict.
+    pub safesearch: u8,
+    /// Ceiling on results handed to the model.
+    pub max_results: usize,
+}
+
+impl Default for SearchProviderConfig {
+    fn default() -> Self {
+        SearchProviderConfig {
+            url: None,
+            categories: String::new(),
+            language: String::new(),
+            // Moderate by default. A build agent that fetches arbitrary URLs
+            // should not be able to opt into an unrestricted index by editing
+            // one field, and strict breaks legitimate technical queries.
+            safesearch: 1,
+            max_results: 8,
+        }
+    }
+}
+
 // Permissions
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,8 +484,8 @@ impl SandboxConfig {
     /// that rounds to zero is not a limit, and a pid limit of one makes a
     /// container that cannot run anything at all.
     #[must_use]
-    pub fn limits(&self) -> crate::tool::sandbox::Limits {
-        crate::tool::sandbox::Limits {
+    pub fn limits(&self) -> SandboxLimits {
+        SandboxLimits {
             network: self.network,
             read_write: self.read_write,
             memory_mb: self.memory_mb.clamp(64, 65_536),
@@ -646,7 +780,7 @@ impl<'de> Deserialize<'de> for WebSearchSelection {
 pub struct WebSearchConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<WebSearchSelection>,
-    pub providers: HashMap<String, crate::search::searxng::Config>,
+    pub providers: HashMap<String, SearchProviderConfig>,
     /// Allow a provider that leaves the machine without asking first.
     ///
     /// Only meaningful for hosted providers. A self-hosted SearXNG answers on
@@ -744,7 +878,7 @@ pub struct Config {
     /// `false` (the default) formats nothing. `true` runs every built-in that
     /// claims the file *and* whose marker the project has, and a map configures
     /// them by name.
-    pub formatter: crate::tool::formatter::Config,
+    pub formatter: FormatterConfig,
     pub websearch: WebSearchConfig,
     pub sandbox: SandboxConfig,
     /// Turn, context and output budgets.
@@ -781,7 +915,7 @@ impl Default for Config {
             instructions: Vec::new(),
             disabled_providers: Vec::new(),
             shell: ShellConfig::default(),
-            formatter: crate::tool::formatter::Config::Disabled,
+            formatter: FormatterConfig::Disabled,
             websearch: WebSearchConfig::default(),
             sandbox: SandboxConfig::default(),
             provider: HashMap::new(),
@@ -825,7 +959,7 @@ impl Default for ShellConfig {
             // default-configured command would have a 1s timeout. It surfaced as
             // four shell tests failing only in the full run, where a cold
             // `powershell.exe` cannot start inside a second.
-            timeout_ms: crate::tool::shell::DEFAULT_TIMEOUT_MS,
+            timeout_ms: crate::shell::DEFAULT_TIMEOUT_MS,
         }
     }
 }
@@ -1141,7 +1275,7 @@ mod tests {
     #[test]
     fn the_default_shell_timeout_is_the_previous_constant() {
         let config = ShellConfig::default();
-        assert_eq!(config.timeout_ms, crate::tool::shell::DEFAULT_TIMEOUT_MS);
+        assert_eq!(config.timeout_ms, crate::shell::DEFAULT_TIMEOUT_MS);
         assert!(
             config.resolved_timeout_ms() > 10_000,
             "a default shell timeout of {}ms would fail any cold start",

@@ -1,9 +1,9 @@
 //! The `task` tool: run a scoped job in a child session and hand back the answer.
 
 use super::{Tool, ToolContext, object_schema, required_param};
-use crate::session::subagent::{MAX_SUBAGENT_DEPTH, SubagentHost, SubagentSpec};
 use crate::tool::ToolOutput as Output;
 use futures_util::future::BoxFuture;
+use picogent_engine::session::subagent::{MAX_SUBAGENT_DEPTH, SubagentHost, SubagentSpec};
 use serde_json::{Value, json};
 
 /// How much of a subagent's answer the parent sees.
@@ -54,10 +54,10 @@ impl Tool for TaskTool {
         &'a self,
         ctx: &'a ToolContext,
         input: Value,
-    ) -> BoxFuture<'a, crate::Result<Output>> {
+    ) -> BoxFuture<'a, picogent_engine::Result<Output>> {
         Box::pin(async move {
             let host = ctx.subagent.clone().ok_or_else(|| {
-                crate::Error::tool(
+                picogent_engine::Error::tool(
                     "task",
                     "no session to delegate from; a subagent can only be started from inside a turn",
                 )
@@ -67,12 +67,12 @@ impl Tool for TaskTool {
     }
 }
 
-async fn run(host: &SubagentHost, input: Value) -> crate::Result<Output> {
+async fn run(host: &SubagentHost, input: Value) -> picogent_engine::Result<Output> {
     // Checked here as well as by hiding the definition. The definition carries
     // the bound for every ordinary case; this is the backstop for a caller that
     // hands a host in directly, and it costs one comparison.
     if !host.may_spawn() {
-        return Err(crate::Error::tool(
+        return Err(picogent_engine::Error::tool(
             "task",
             format!("subagents may not nest deeper than {MAX_SUBAGENT_DEPTH}"),
         ));
@@ -115,8 +115,8 @@ async fn run(host: &SubagentHost, input: Value) -> crate::Result<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::Memory;
-    use crate::session::subagent::SubagentHost;
+    use picogent_engine::memory::Memory;
+    use picogent_engine::session::subagent::SubagentHost;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -125,12 +125,14 @@ mod tests {
     /// Built here rather than shared: two of these tests exist to prove the tool
     /// *refuses* before it looks for a session, and a helper would have to decide
     /// what a valid parent looks like — which is the part under test elsewhere.
-    fn services_with_parent(dir: &std::path::Path) -> Arc<crate::session::SessionServices> {
+    fn services_with_parent(
+        dir: &std::path::Path,
+    ) -> Arc<picogent_engine::session::SessionServices> {
         let services = services(dir);
         services
             .storage
             .transcript()
-            .create_session(&crate::model::Session {
+            .create_session(&picogent_engine::model::Session {
                 id: "ses_parent".to_string(),
                 parent_id: None,
                 forked_from: None,
@@ -141,41 +143,41 @@ mod tests {
                 created_at: 0,
                 updated_at: 0,
                 archived_at: None,
-                tokens: crate::model::TokenUsage::default(),
+                tokens: picogent_engine::model::TokenUsage::default(),
                 cost: 0.0,
             })
             .unwrap();
         services
     }
 
-    fn services(dir: &std::path::Path) -> Arc<crate::session::SessionServices> {
+    fn services(dir: &std::path::Path) -> Arc<picogent_engine::session::SessionServices> {
         let memory = Arc::new(Memory::new());
-        let storage = crate::memory::storage(&memory);
-        let config = crate::Config::default();
-        let bus = crate::bus::Bus::new(8);
-        let interaction = Arc::new(crate::interaction::Interaction::new(bus.clone()));
-        let shell = Arc::new(crate::shell::Shell::new(
+        let storage = picogent_engine::memory::storage(&memory);
+        let config = picogent_engine::Config::default();
+        let bus = picogent_engine::bus::Bus::new(8);
+        let interaction = Arc::new(picogent_engine::interaction::Interaction::new(bus.clone()));
+        let shell = Arc::new(picogent_engine::shell::Shell::new(
             bus.clone(),
             std::path::PathBuf::from(dir).join("shell"),
         ));
-        Arc::new(crate::session::SessionServices {
-            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
+        Arc::new(picogent_engine::session::SessionServices {
+            identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
             config: Arc::new(config.clone()),
             storage: Arc::clone(&storage),
             bus: bus.clone(),
-            providers: Arc::new(crate::provider::registry::Registry::build(
+            providers: Arc::new(picogent_engine::provider::registry::Registry::build(
                 &config,
-                crate::catalog::Catalog::bundled(),
-                &crate::identity::Identity::anonymous(),
+                picogent_engine::catalog::Catalog::bundled(),
+                &picogent_engine::identity::Identity::anonymous(),
             )),
-            tools: Arc::new(crate::tool::ToolRegistry::builtin()),
-            permissions: Arc::new(crate::permission::Permissions::new(
+            tools: Arc::new(picogent_engine::tool::ToolRegistry::new(Vec::new())),
+            permissions: Arc::new(picogent_engine::permission::Permissions::new(
                 &config,
                 "prj",
                 &dir.to_string_lossy(),
-                crate::permission::Mode::DenyAll,
+                picogent_engine::permission::Mode::DenyAll,
                 bus,
-                crate::memory::storage(&memory).state().clone(),
+                picogent_engine::memory::storage(&memory).state().clone(),
             )),
             interaction,
             shell,
@@ -202,7 +204,7 @@ mod tests {
     async fn a_task_outside_a_turn_refuses_rather_than_returning_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext {
-            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -210,10 +212,10 @@ mod tests {
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_1".into(),
-            agent: crate::agent::Agent::fallback(),
+            agent: picogent_engine::agent::Agent::fallback(),
             cwd: dir.path().to_path_buf(),
             workspace_root: dir.path().to_path_buf(),
-            bus: crate::bus::Bus::new(8),
+            bus: picogent_engine::bus::Bus::new(8),
             permissions: None,
         };
         let error = TaskTool
@@ -273,7 +275,7 @@ mod tests {
             Vec::new(),
         );
 
-        for primary in [crate::agent::BUILD, crate::agent::PLAN] {
+        for primary in [picogent_engine::agent::BUILD, picogent_engine::agent::PLAN] {
             let error = host
                 .spawn(SubagentSpec {
                     description: "d".into(),

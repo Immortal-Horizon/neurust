@@ -24,8 +24,8 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 use super::{Tool, ToolContext, ToolOutput};
-use crate::error::Result;
-use crate::interaction::{Asked, Choice, Outcome, Prompt};
+use picogent_engine::error::Result;
+use picogent_engine::interaction::{Asked, Choice, Outcome, Prompt};
 
 /// How many questions one call may ask.
 ///
@@ -135,7 +135,7 @@ fn say(text: String) -> Result<ToolOutput> {
 
 async fn run(ctx: &ToolContext, input: Value) -> Result<ToolOutput> {
     let questions =
-        parse(input).map_err(|message| crate::error::Error::tool("question", message))?;
+        parse(input).map_err(|message| picogent_engine::error::Error::tool("question", message))?;
 
     // Reported, never silently skipped. A model told "no questions here" can
     // say what it needed; a model told nothing at all invents an answer.
@@ -149,7 +149,7 @@ async fn run(ctx: &ToolContext, input: Value) -> Result<ToolOutput> {
     };
 
     let asked = Asked {
-        id: crate::id::question(),
+        id: picogent_engine::id::question(),
         session_id: ctx.session_id.clone(),
         call_id: ctx.call_id.clone(),
         message_id: ctx.message_id.clone(),

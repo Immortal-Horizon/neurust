@@ -42,8 +42,8 @@
 //! protocol on top of it would be another thing that looks finished and is not.
 
 use super::{Tool, ToolContext, ToolOutput, object_schema};
-use crate::error::{Error, Result};
 use futures_util::future::BoxFuture;
+use picogent_engine::error::{Error, Result};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -386,8 +386,8 @@ impl Tool for BrowserTool {
                 ));
             }
 
-            let spilled = super::spill::bounded(
-                &super::spill::root(&ctx.identity),
+            let spilled = picogent_engine::spill::bounded(
+                &picogent_engine::spill::root(&ctx.identity),
                 &rendered,
                 MAX_TEXT_BYTES,
                 &ctx.session_id,
@@ -428,12 +428,12 @@ fn find_title(dom: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::Agent;
-    use crate::bus::Bus;
+    use picogent_engine::agent::Agent;
+    use picogent_engine::bus::Bus;
 
     fn context(dir: &std::path::Path) -> ToolContext {
         ToolContext {
-            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,

@@ -2,7 +2,6 @@ pub mod bom;
 pub mod diff;
 pub mod fs;
 pub mod glob;
-pub mod patch;
 pub mod text;
 pub mod wildcard;
 

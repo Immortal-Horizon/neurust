@@ -86,6 +86,96 @@ pub enum AttachmentKind {
 /// trait object — upcasting a `&dyn Tool` to `&dyn Any` and downcasting. Without
 /// it a test cannot see past the registry, and "did the user's configuration
 /// actually reach this tool" is exactly the question that has to be askable.
+///
+/// # Examples
+///
+/// A tool that answers a question. Four methods are required — the name, the
+/// description, the schema and `execute` — and everything else has a default
+/// that suits most tools.
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use futures_util::future::BoxFuture;
+/// use picogent_engine::tool::{Tool, ToolContext, ToolOutput, object_schema};
+/// use serde_json::{Value, json};
+///
+/// struct Echo;
+///
+/// impl Tool for Echo {
+///     fn name(&self) -> &'static str {
+///         "echo"
+///     }
+///
+///     fn description(&self) -> &'static str {
+///         "Repeat the text back."
+///     }
+///
+///     fn schema(&self) -> Value {
+///         object_schema(json!({"text": {"type": "string"}}), &["text"])
+///     }
+///
+///     fn execute<'a>(
+///         &'a self,
+///         _ctx: &'a ToolContext,
+///         input: Value,
+///     ) -> BoxFuture<'a, picogent_engine::Result<ToolOutput>> {
+///         Box::pin(async move {
+///             let text = input["text"].as_str().unwrap_or_default().to_string();
+///             Ok(ToolOutput { text, attachments: Vec::new(), metadata: Value::Null })
+///         })
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A tool that touches the filesystem says which paths it acts on, so the
+/// engine can check them against the workspace boundary without the tool
+/// having to remember to:
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use futures_util::future::BoxFuture;
+/// use picogent_engine::tool::{Tool, ToolContext, ToolOutput};
+/// use serde_json::Value;
+/// use std::path::PathBuf;
+///
+/// struct Read;
+///
+/// impl Tool for Read {
+///     fn name(&self) -> &'static str {
+///         "read"
+///     }
+///
+///     fn description(&self) -> &'static str {
+///         "Read a file."
+///     }
+///
+///     fn schema(&self) -> Value {
+///         serde_json::json!({"type": "object"})
+///     }
+///
+///     fn permission_action(&self) -> &'static str {
+///         "read"
+///     }
+///
+///     fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<PathBuf> {
+///         input.get("path").and_then(Value::as_str).map(|path| ctx.cwd.join(path))
+///     }
+///
+///     fn execute<'a>(
+///         &'a self,
+///         _ctx: &'a ToolContext,
+///         _input: Value,
+///     ) -> BoxFuture<'a, picogent_engine::Result<ToolOutput>> {
+///         Box::pin(async move {
+///             Ok(ToolOutput { text: String::new(), attachments: Vec::new(), metadata: Value::Null })
+///         })
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
 pub trait Tool: Send + Sync + std::any::Any {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;

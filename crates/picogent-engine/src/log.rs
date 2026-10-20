@@ -215,6 +215,55 @@ impl InstructionState {
 /// replaceable. A host with a database but no read model can serve transcripts
 /// by folding the log; a host with a log but no queue loses a prompt admitted
 /// mid-turn and knows it.
+///
+/// # Examples
+///
+/// The engine takes one handle, so a host supplies four implementations and
+/// nothing else. One implementation can fill all four, because they are four
+/// views of the same thing.
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent_engine::log::{EventLog, Inbox, State, Storage, Transcript};
+/// use picogent_engine::memory::Memory;
+/// use std::sync::Arc;
+///
+/// let memory = Arc::new(Memory::new());
+/// let storage = Storage::new(
+///     memory.clone() as Arc<dyn EventLog>,
+///     memory.clone() as Arc<dyn Transcript>,
+///     memory.clone() as Arc<dyn Inbox>,
+///     memory.clone() as Arc<dyn State>,
+/// );
+///
+/// assert_eq!(storage.log().cursor("ses_1")?, 0);
+/// assert_eq!(storage.transcript().sessions("prj_1", 10)?.len(), 0);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A host with a database and a queue but no read model fills three and leaves
+/// the fourth to a different implementation:
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent_engine::log::{EventLog, Inbox, State, Storage, Transcript};
+/// use picogent_engine::memory::Memory;
+/// use std::sync::Arc;
+///
+/// let memory = Arc::new(Memory::new());
+/// let storage = Storage::new(
+///     memory.clone() as Arc<dyn EventLog>,
+///     memory.clone() as Arc<dyn Transcript>,
+///     memory.clone() as Arc<dyn Inbox>,
+///     memory.clone() as Arc<dyn State>,
+/// );
+/// let log = storage.log().clone();
+///
+/// assert_eq!(log.append("ses_1", "session.created", "{}")?.seq, 1);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct Storage {
     log: Arc<dyn EventLog>,
@@ -264,6 +313,130 @@ impl Storage {
 ///
 /// Everything the engine knows about a session that has already happened is
 /// here, and everything else is derived from it.
+///
+/// # The contract
+///
+/// [`EventLog::append`] writes a fact *and* the projection it implies, in one
+/// write. Either both are there or neither is: a fact whose projection failed
+/// would leave a read model that looks right right up until it is not. An
+/// implementation that cannot do both in one transaction must not implement this
+/// trait — it should implement the log and the read model separately, and say
+/// so.
+///
+/// [`EventLog::rebuild`] folds a session's log back into its read model, and
+/// must produce the same result a live subscriber saw. That is the check that
+/// the read model really is a projection.
+///
+/// # Examples
+///
+/// The smallest implementation that satisfies the trait. The read model is left
+/// to the host's own storage; this shows the shape of the log.
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent_engine::log::{Event, EventLog, EventPage, ExecutionClaim, UndoableRevert};
+/// use picogent_engine::Result;
+/// use std::sync::{Mutex, MutexGuard};
+///
+/// #[derive(Default)]
+/// struct MyLog {
+///     events: Mutex<Vec<Event>>,
+/// }
+///
+/// impl MyLog {
+///     fn events(&self) -> MutexGuard<'_, Vec<Event>> {
+///         self.events.lock().expect("not poisoned")
+///     }
+/// }
+///
+/// impl EventLog for MyLog {
+///     fn append(&self, session_id: &str, kind: &str, payload: &str) -> Result<Event> {
+///         let mut events = self.events();
+///         let seq = events.len() as i64 + 1;
+///         let event = Event {
+///             id: format!("evt_{session_id}_{seq}"),
+///             aggregate_id: session_id.to_string(),
+///             seq,
+///             kind: kind.to_string(),
+///             payload: payload.to_string(),
+///             created_at: 0,
+///         };
+///         events.push(event.clone());
+///         Ok(event)
+///     }
+///
+///     fn read_after(&self, session_id: &str, after: i64, limit: usize) -> Result<EventPage> {
+///         let events = self.events();
+///         let events: Vec<Event> = events
+///             .iter()
+///             .filter(|event| event.aggregate_id == session_id && event.seq > after)
+///             .take(limit)
+///             .cloned()
+///             .collect();
+///         let cursor = events.last().map(|event| event.seq).unwrap_or(after);
+///         Ok(EventPage { events, cursor })
+///     }
+///
+///     fn cursor(&self, session_id: &str) -> Result<i64> {
+///         let events = self.events();
+///         Ok(events
+///             .iter()
+///             .filter(|event| event.aggregate_id == session_id)
+///             .map(|event| event.seq)
+///             .max()
+///             .unwrap_or(0))
+///     }
+///
+///     fn count_of_kind(&self, session_id: &str, kind: &str) -> Result<i64> {
+///         let count = self
+///             .events()
+///             .iter()
+///             .filter(|event| event.aggregate_id == session_id && event.kind == kind)
+///             .count();
+///         Ok(i64::try_from(count).unwrap_or(i64::MAX))
+///     }
+///
+///     fn count(&self, kind: Option<&str>) -> Result<u64> {
+///         let count = self
+///             .events()
+///             .iter()
+///             .filter(|event| kind.is_none_or(|kind| event.kind == kind))
+///             .count();
+///         Ok(u64::try_from(count).unwrap_or(u64::MAX))
+///     }
+///
+///     fn rebuild(&self, _session_id: &str) -> Result<usize> {
+///         Ok(0)
+///     }
+///
+///     fn revert_count(&self, _session_id: &str) -> Result<usize> {
+///         Ok(0)
+///     }
+///
+///     fn anything_said_since_last_revert(&self, _session_id: &str) -> Result<bool> {
+///         Ok(false)
+///     }
+///
+///     fn undoable_revert(&self, _session_id: &str) -> Result<Option<UndoableRevert>> {
+///         Ok(None)
+///     }
+///
+///     fn execution_claims(&self) -> Result<Vec<ExecutionClaim>> {
+///         Ok(Vec::new())
+///     }
+/// }
+///
+/// let log = MyLog::default();
+/// let event = log.append("ses_1", "session.created", "{}")?;
+/// assert_eq!(event.seq, 1);
+/// assert_eq!(log.count_of_kind("ses_1", "session.created")?, 1);
+/// assert_eq!(log.read_after("ses_1", 0, 10)?.events.len(), 1);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The engine's own implementation is [`crate::memory::Memory`], and what any
+/// implementation owes is checked by [`crate::conformance::event_log`].
 pub trait EventLog: Send + Sync {
     /// Appends one fact and applies the projection it implies, atomically.
     ///
@@ -426,6 +599,34 @@ pub trait ProjectionSink: Send + Sync {
 /// A projection of the log, and reconstructible from it. A host that does not
 /// implement this serves transcripts by folding the log instead — slower, and
 /// always correct.
+///
+/// # Examples
+///
+/// The engine reads the transcript; the host writes it. The read side is short:
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent_engine::log::Transcript;
+/// use picogent_engine::memory::Memory;
+/// use std::sync::Arc;
+///
+/// let memory = Arc::new(Memory::new());
+/// let transcript = memory.clone() as Arc<dyn Transcript>;
+///
+/// let project = transcript.ensure_project("/w")?;
+/// assert_eq!(
+///     transcript.ensure_project("/w")?,
+///     project,
+///     "the same directory is the same project"
+/// );
+/// assert!(transcript.sessions(&project, 10)?.is_empty());
+/// assert!(!transcript.message_exists("ses_1", "msg_1")?);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The engine's own implementation is [`crate::memory::Memory`], and what any
+/// implementation owes is checked by [`crate::conformance::transcript`].
 pub trait Transcript: Send + Sync {
     /// The id of the project a directory belongs to, created if it does not
     /// exist.
@@ -529,6 +730,37 @@ pub trait Transcript: Send + Sync {
 ///
 /// The one thing here that is not a projection: a queue is not a projection, so
 /// it cannot be rebuilt from the log and has to be its own port.
+///
+/// # Examples
+///
+/// The same id admitted twice is one item. A retried admission must not run
+/// the prompt twice, and the transcript then says something the user never
+/// said.
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent_engine::log::{Delivery, Inbox};
+/// use picogent_engine::memory::Memory;
+/// use std::sync::Arc;
+///
+/// let memory = Arc::new(Memory::new());
+/// let inbox = memory.clone() as Arc<dyn Inbox>;
+///
+/// assert!(inbox.admit("inb_1", "ses_1", "prompt", r#"{"text":"hi"}"#, None, Delivery::Steer, 1)?);
+/// assert!(!inbox.admit("inb_1", "ses_1", "prompt", r#"{"text":"hi"}"#, None, Delivery::Steer, 2)?);
+///
+/// assert_eq!(inbox.pending_count("ses_1")?, 1);
+/// assert_eq!(inbox.next("ses_1", false)?.map(|item| item.id), Some("inb_1".to_string()));
+///
+/// assert!(inbox.deliver("inb_1", "ses_1", 3)?);
+/// assert_eq!(inbox.pending_count("ses_1")?, 0);
+/// assert!(inbox.next("ses_1", false)?.is_none());
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The engine's own implementation is [`crate::memory::Memory`], and what any
+/// implementation owes is checked by [`crate::conformance::inbox`].
 pub trait Inbox: Send + Sync {
     /// Admits a prompt to the queue.
     ///
@@ -612,6 +844,37 @@ pub trait Inbox: Send + Sync {
 /// Neither the log nor the read model: the permission rules the user saved,
 /// whether they consented to a hosted search provider, and which instruction
 /// blobs have already been sent.
+///
+/// # Examples
+///
+/// A key-value store, plus the rules the user saved. A host that wants none of
+/// this can implement it as a no-op — the engine copes with a state that
+/// forgets.
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent_engine::log::State;
+/// use picogent_engine::memory::Memory;
+/// use std::sync::Arc;
+///
+/// let memory = Arc::new(Memory::new());
+/// let state = memory.clone() as Arc<dyn State>;
+///
+/// assert!(state.kv_get("answer")?.is_none());
+/// state.kv_set("answer", &serde_json::json!({"granted": true}))?;
+/// assert_eq!(state.kv_get("answer")?, Some(serde_json::json!({"granted": true})));
+/// state.kv_remove("answer")?;
+/// assert!(state.kv_get("answer")?.is_none());
+///
+/// assert!(state.saved_permissions("prj_1")?.is_empty());
+/// state.save_permission("prj_1", "edit", &["src/**".to_string()])?;
+/// assert_eq!(state.saved_permissions("prj_1")?.len(), 1);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The engine's own implementation is [`crate::memory::Memory`], and what any
+/// implementation owes is checked by [`crate::conformance::state`].
 pub trait State: Send + Sync {
     /// Reads a value from the key-value table.
     ///
@@ -824,6 +1087,40 @@ pub enum Projection {
 ///
 /// A fact that implies nothing returns `None`: most of the log is facts that
 /// matter for replay and recovery rather than rows anybody queries.
+///
+/// # Examples
+///
+/// A fact the read model cares about becomes a typed delta:
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent_engine::bus::kind;
+/// use picogent_engine::log::{project, Projection};
+///
+/// // A message update carries the message itself, under `info`.
+/// let payload = r#"{"info":{"id":"msg_1","sessionId":"ses_1"},"parts":[]}"#;
+/// let Some(Projection::MessageUpdated { info, .. }) =
+///     project("ses_1", kind::MESSAGE_UPDATED, payload)?
+/// else {
+///     panic!("a message update projects a message");
+/// };
+/// assert_eq!(info["id"], "msg_1");
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A fact nobody queries projects into nothing, and is logged anyway for
+/// replay and recovery:
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent_engine::bus::kind;
+/// use picogent_engine::log::project;
+///
+/// assert!(project("ses_1", kind::TEXT_DELTA, "{}")?.is_none());
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// # Errors
 ///

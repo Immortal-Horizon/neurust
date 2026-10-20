@@ -37,6 +37,22 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Everything, in memory.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent_engine::memory::Memory;
+/// use std::sync::Arc;
+///
+/// let memory = Arc::new(Memory::new());
+/// let storage = picogent_engine::memory::storage(&memory);
+///
+/// storage.log().append("ses_1", "session.created", "{}")?;
+/// assert_eq!(storage.log().cursor("ses_1")?, 1);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Default)]
 pub struct Memory {
     log: Mutex<Vec<Event>>,

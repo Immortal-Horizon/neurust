@@ -184,8 +184,28 @@ impl ToolRegistry {
     /// A registry over a set of tools.
     ///
     /// The toolbox uses this to hand over its built-ins. The engine cannot
-    /// build them itself -- it does not know which tools exist -- and a host
+    /// build them itself — it does not know which tools exist — and a host
     /// that wants a different set needs somewhere to put its own.
+    ///
+    /// # Examples
+    ///
+    /// The registry is append-only: an edit is added to the log of changes, not
+    /// applied to the list. A reader holding the current view keeps it, and the
+    /// next read sees the change.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use picogent_engine::registry::{ToolEdit, ToolRegistry};
+    ///
+    /// let registry = ToolRegistry::new(Vec::new());
+    /// assert!(registry.scope().names().is_empty());
+    ///
+    /// // Removing what is not there is a no-op, not an error.
+    /// registry.register(ToolEdit::Remove("nothing"));
+    /// assert!(registry.scope().names().is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     pub fn new(base: Vec<Arc<dyn crate::tool::Tool>>) -> Self {
         ToolRegistry {

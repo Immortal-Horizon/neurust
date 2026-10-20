@@ -19,6 +19,27 @@
 //!
 //! The engine does not depend on this crate. That is the point of the
 //! direction: the toolbox is built on the engine, never the other way round.
+//!
+//! ## Example
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use picogent_engine::config::Config;
+//! use picogent_engine::identity::Identity;
+//! use picogent_tools::toolbox;
+//!
+//! let config = Config::default();
+//! let identity = Identity::anonymous();
+//!
+//! let tools = toolbox::from_config(&config, &identity);
+//! let names = tools.scope().names();
+//!
+//! assert!(names.contains(&"read"));
+//! assert!(names.contains(&"edit"));
+//! assert!(names.contains(&"shell"));
+//! # Ok(())
+//! # }
+//! ```
 
 pub mod search;
 pub mod tool;

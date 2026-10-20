@@ -297,6 +297,30 @@ pub fn state(state: &dyn State) {
 }
 
 /// The whole suite, for an implementation that has all four.
+///
+/// # Examples
+///
+/// A host runs it against its own implementation, and it panics on the first
+/// thing the implementation gets wrong:
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent_engine::conformance;
+/// use picogent_engine::memory::Memory;
+/// use std::sync::Arc;
+///
+/// let memory = Arc::new(Memory::new());
+/// let storage = picogent_engine::memory::storage(&memory);
+///
+/// conformance::all(
+///     storage.log().as_ref(),
+///     storage.transcript().as_ref(),
+///     storage.inbox().as_ref(),
+///     storage.state().as_ref(),
+/// );
+/// # Ok(())
+/// # }
+/// ```
 pub fn all(log: &dyn EventLog, read_model: &dyn Transcript, queue: &dyn Inbox, stored: &dyn State) {
     event_log(log, read_model);
     transcript(read_model);

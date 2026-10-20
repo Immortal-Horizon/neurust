@@ -24,6 +24,21 @@ use crate::tool::{
 ///
 /// The defaults, for a host that wants a filesystem and a shell and has said
 /// nothing else.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent_tools::toolbox;
+///
+/// let tools = toolbox::builtin();
+/// let names = tools.scope().names();
+///
+/// assert!(names.contains(&"read"));
+/// assert!(names.contains(&"shell"));
+/// # Ok(())
+/// # }
+/// ```
 #[must_use]
 pub fn builtin() -> ToolRegistry {
     builtin_with_search(search::Registry::new())
@@ -31,6 +46,30 @@ pub fn builtin() -> ToolRegistry {
 
 /// The built-ins, with `websearch` included if the config has an instance to
 /// search.
+///
+/// The host's configuration reaches the tools it names: `sandbox.runtime` and
+/// `sandbox.image` reach the sandbox, `shell.path` and `shell.args` reach the
+/// shell, `formatter` reaches the tools that format, and `tools` reaches the
+/// tools that wait.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent_engine::config::Config;
+/// use picogent_engine::identity::Identity;
+/// use picogent_tools::toolbox;
+///
+/// let config = Config::default();
+/// let tools = toolbox::from_config(&config, &Identity::anonymous());
+///
+/// // `websearch` is conditional where every other tool is not: it is the only
+/// // one whose absence is normal, because search needs an instance and most
+/// // configurations do not have one.
+/// assert!(!tools.scope().names().contains(&"websearch"));
+/// # Ok(())
+/// # }
+/// ```
 #[must_use]
 pub fn from_config(config: &Config, identity: &Identity) -> ToolRegistry {
     from_config_with_consent(config, None, identity)

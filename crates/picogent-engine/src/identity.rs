@@ -16,6 +16,48 @@
 use std::path::{Path, PathBuf};
 
 /// Who one user of the engine is.
+///
+/// A host builds one and hands it to everything that needs to know who it is.
+/// The name reaches the user agent, the container names, the temporary
+/// directories, the MCP handshake and the project's dot-directory; the paths
+/// reach everything that reads or writes a file.
+///
+/// # Examples
+///
+/// The whole of what a host has to say:
+///
+/// ```
+/// use picogent_engine::identity::{Identity, Paths};
+/// use std::path::PathBuf;
+///
+/// let identity = Identity::new(
+///     "acme",
+///     "2.1.0",
+///     Paths {
+///         home: PathBuf::from("/home/ada"),
+///         config_dir: PathBuf::from("/home/ada/.config/acme"),
+///         data_dir: PathBuf::from("/home/ada/.local/share/acme"),
+///         state_dir: PathBuf::from("/home/ada/.local/state/acme"),
+///         cache_dir: PathBuf::from("/home/ada/.cache/acme"),
+///         database: PathBuf::from("/home/ada/.local/share/acme/state.db"),
+///     },
+/// );
+///
+/// assert_eq!(identity.user_agent(), "acme/2.1.0");
+/// assert_eq!(identity.project_dir(), ".acme");
+/// assert_eq!(identity.paths().database, PathBuf::from("/home/ada/.local/share/acme/state.db"));
+/// ```
+///
+/// A host that keeps everything under one directory says less:
+///
+/// ```
+/// use picogent_engine::identity::Identity;
+///
+/// let identity = Identity::under("acme", "2.1.0", "/var/lib/acme", "/home/ada");
+///
+/// assert_eq!(identity.paths().config_dir, std::path::PathBuf::from("/var/lib/acme/config"));
+/// assert_eq!(identity.paths().data_dir, std::path::PathBuf::from("/var/lib/acme/data"));
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
     /// The name this host is known by.

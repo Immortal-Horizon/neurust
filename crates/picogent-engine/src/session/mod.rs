@@ -283,6 +283,64 @@ impl SessionManagerRef {
     }
 }
 impl SessionManager {
+    /// Builds a manager over a host's wiring.
+    ///
+    /// Everything the engine needs is passed in, and nothing is looked up: the
+    /// configuration, the four ports, the bus, the providers, the tools, the
+    /// permissions, the workspace and the identity.
+    ///
+    /// # Examples
+    ///
+    /// The whole of it, over the engine's own in-memory ports:
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use picogent_engine::bus::Bus;
+    /// use picogent_engine::catalog::Catalog;
+    /// use picogent_engine::config::Config;
+    /// use picogent_engine::identity::Identity;
+    /// use picogent_engine::memory::Memory;
+    /// use picogent_engine::permission::{Mode, Permissions};
+    /// use picogent_engine::provider::registry::Registry;
+    /// use picogent_engine::session::{CreateOptions, SessionManager};
+    /// use picogent_engine::tool::ToolRegistry;
+    /// use std::sync::Arc;
+    ///
+    /// let identity = Arc::new(Identity::anonymous());
+    /// let memory = Arc::new(Memory::new());
+    /// let storage = picogent_engine::memory::storage(&memory);
+    /// let config = Arc::new(Config::default());
+    ///
+    /// // One bus behind everything, so a durable fact is recorded before it
+    /// // is broadcast.
+    /// let bus = Bus::with_log(64, storage.log().clone());
+    /// let permissions = Arc::new(Permissions::new(
+    ///     &config,
+    ///     "prj_1",
+    ///     "/w",
+    ///     Mode::DenyAll,
+    ///     bus.clone(),
+    ///     storage.state().clone(),
+    /// ));
+    ///
+    /// let manager = SessionManager::new(
+    ///     Arc::clone(&config),
+    ///     Arc::clone(&storage),
+    ///     bus,
+    ///     Arc::new(Registry::build(&config, Catalog::bundled(), &identity)),
+    ///     Arc::new(ToolRegistry::new(Vec::new())),
+    ///     permissions,
+    ///     std::path::PathBuf::from("/w"),
+    ///     std::path::PathBuf::from("/w"),
+    ///     identity,
+    /// );
+    ///
+    /// let tokio = tokio::runtime::Runtime::new()?;
+    /// let session = tokio.block_on(manager.create(CreateOptions::default()))?;
+    /// assert!(!session.id.is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: Arc<Config>,

@@ -15,8 +15,8 @@
 //! the model reasoning about a repository state it cannot see, and the tool
 //! result that tells it so is a single word.
 
-use picogent_core::tool::patch::PatchTool;
-use picogent_core::tool::{Tool, ToolContext};
+use picogent_engine::tool::patch::PatchTool;
+use picogent_engine::tool::{Tool, ToolContext};
 use serde_json::json;
 use std::path::Path;
 
@@ -29,10 +29,10 @@ fn ctx(cwd: &Path) -> ToolContext {
         session_id: "ses_1".to_string(),
         message_id: "msg_1".to_string(),
         call_id: "call_1".to_string(),
-        agent: picogent_core::agent::builtins().into_iter().next().unwrap(),
+        agent: picogent_engine::agent::builtins().into_iter().next().unwrap(),
         cwd: cwd.to_path_buf(),
         workspace_root: cwd.to_path_buf(),
-        bus: picogent_core::bus::Bus::new(8),
+        bus: picogent_engine::bus::Bus::new(8),
         permissions: None,
     }
 }
@@ -55,8 +55,8 @@ fn envelope(body: &str) -> String {
 /// contain a single quote, and this is the same exposure every shipped built-in
 /// has; it is a property of substituting a path into a command line, not of this
 /// fixture.
-fn upcaser() -> picogent_core::tool::formatter::Entry {
-    picogent_core::tool::formatter::Entry {
+fn upcaser() -> picogent_engine::tool::formatter::Entry {
+    picogent_engine::tool::formatter::Entry {
         command: Some(if cfg!(windows) {
             vec![
                 "powershell".into(),
@@ -315,7 +315,7 @@ async fn the_formatter_runs_on_every_written_file() {
         // built-in's — which is the behaviour being relied on here, so the
         // fixture has to respect it.
         entries.insert("gofmt".to_string(), upcaser());
-        picogent_core::tool::formatter::Config::Named(entries)
+        picogent_engine::tool::formatter::Config::Named(entries)
     };
 
     let output = PatchTool::new(config)
@@ -393,7 +393,7 @@ fn a_move_is_authorised_at_both_ends() {
 fn patch_is_gated_as_edit() {
     assert_eq!(tool().permission_action(), "edit");
     assert_eq!(
-        picogent_core::tool::edit::EditTool::new(Default::default()).permission_action(),
+        picogent_engine::tool::edit::EditTool::new(Default::default()).permission_action(),
         "edit"
     );
 }
@@ -442,6 +442,6 @@ async fn an_unparseable_patch_writes_nothing_however_few_paths_it_declared() {
 /// tool no model can reach.
 #[test]
 fn the_registry_ships_patch() {
-    let names = picogent_core::registry::ToolRegistry::builtin().scope().names();
+    let names = picogent_engine::registry::ToolRegistry::builtin().scope().names();
     assert!(names.contains(&"patch"), "registered: {names:?}");
 }

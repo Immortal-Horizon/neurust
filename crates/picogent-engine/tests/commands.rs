@@ -4,7 +4,7 @@
 //! command file on disk, discovered, expanded, and the expanded text actually
 //! what would be sent.
 
-use picogent_core::command;
+use picogent_engine::command;
 
 fn write(root: &std::path::Path, name: &str, body: &str) {
     let path = root.join(name);
@@ -113,7 +113,7 @@ fn the_nearest_command_wins() {
     let project = dir.path().join("project");
     write(&project, "commands/release.md", "Project release.\n");
 
-    let commands = picogent_core::session::discover_commands(&project, &project);
+    let commands = picogent_engine::session::discover_commands(&project, &project);
     assert_eq!(commands.len(), 1, "a global and a project command is not two commands");
     assert!(commands[0].template.contains("Project"), "{}", commands[0].template);
 }

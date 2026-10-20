@@ -6,12 +6,12 @@
 //! the model can see is the Phase-3 defect again: code that looks finished and
 //! does nothing.
 
-use picogent_core::agent::Agent;
-use picogent_core::tool::{Tool, ToolContext};
+use picogent_engine::agent::Agent;
+use picogent_engine::tool::{Tool, ToolContext};
 use std::path::{Path, PathBuf};
 
-fn environment(dir: &Path) -> picogent_core::prompt::Environment<'_> {
-    picogent_core::prompt::Environment {
+fn environment(dir: &Path) -> picogent_engine::prompt::Environment<'_> {
+    picogent_engine::prompt::Environment {
         cwd: dir,
         workspace_root: dir,
         platform: "test",
@@ -31,7 +31,7 @@ fn context(dir: &Path) -> ToolContext {
         agent: Agent::fallback(),
         cwd: dir.to_path_buf(),
         workspace_root: dir.to_path_buf(),
-        bus: picogent_core::bus::Bus::new(8),
+        bus: picogent_engine::bus::Bus::new(8),
         permissions: None,
         subagent: None,
         interaction: None,
@@ -70,11 +70,11 @@ async fn a_discovered_skill_is_offered_and_loadable() {
     release_skill(dir.path());
 
     // The same discovery the session runtime uses.
-    let skills = picogent_core::session::discover_skills(dir.path(), dir.path());
+    let skills = picogent_engine::session::discover_skills(dir.path(), dir.path());
     assert!(!skills.is_empty(), "the skill should have been discovered");
 
     let agent = Agent::fallback();
-    let prompt = picogent_core::prompt::system(&agent, &[], &environment(dir.path()), &skills);
+    let prompt = picogent_engine::prompt::system(&agent, &[], &environment(dir.path()), &skills);
 
     assert!(prompt.text().contains("# Skills"), "no skills section");
     assert!(prompt.text().contains("`release`"), "the skill must be named: {prompt}");
@@ -83,7 +83,7 @@ async fn a_discovered_skill_is_offered_and_loadable() {
         "the description is the only thing the model has to go on: {prompt}"
     );
 
-    let tool = picogent_core::tool::skill::SkillTool::new(skills);
+    let tool = picogent_engine::tool::skill::SkillTool::new(skills);
     let output = tool
         .execute(&context(dir.path()), serde_json::json!({"id": "release"}))
         .await
@@ -104,9 +104,9 @@ async fn a_discovered_skill_is_offered_and_loadable() {
 fn an_unused_skill_body_is_not_in_the_prompt() {
     let dir = tempfile::tempdir().unwrap();
     release_skill(dir.path());
-    let skills = picogent_core::session::discover_skills(dir.path(), dir.path());
+    let skills = picogent_engine::session::discover_skills(dir.path(), dir.path());
     let prompt =
-        picogent_core::prompt::system(&Agent::fallback(), &[], &environment(dir.path()), &skills);
+        picogent_engine::prompt::system(&Agent::fallback(), &[], &environment(dir.path()), &skills);
     assert!(
         !prompt.text().contains("Bump the version before tagging."),
         "the body is back in the prompt: {prompt}"
@@ -119,11 +119,11 @@ fn the_prompt_does_not_grow_with_the_number_of_skills() {
     let dir = tempfile::tempdir().unwrap();
     release_skill(dir.path());
     let agent = Agent::fallback();
-    let one = picogent_core::prompt::system(
+    let one = picogent_engine::prompt::system(
         &agent,
         &[],
         &environment(dir.path()),
-        &picogent_core::session::discover_skills(dir.path(), dir.path()),
+        &picogent_engine::session::discover_skills(dir.path(), dir.path()),
     );
 
     for index in 0..20 {
@@ -134,11 +134,11 @@ fn the_prompt_does_not_grow_with_the_number_of_skills() {
             &"detailed guidance that costs a great deal to send. ".repeat(40),
         );
     }
-    let twenty_one = picogent_core::prompt::system(
+    let twenty_one = picogent_engine::prompt::system(
         &agent,
         &[],
         &environment(dir.path()),
-        &picogent_core::session::discover_skills(dir.path(), dir.path()),
+        &picogent_engine::session::discover_skills(dir.path(), dir.path()),
     );
 
     // 20 skills × ~1.8 KiB of body would be ~36 KiB inline. A catalog line each
@@ -166,9 +166,9 @@ fn autoinvoke_false_keeps_the_body_in_the_prompt() {
         "---\ndescription: Deploy\nautoinvoke: false",
         "Run the pipeline.",
     );
-    let skills = picogent_core::session::discover_skills(dir.path(), dir.path());
+    let skills = picogent_engine::session::discover_skills(dir.path(), dir.path());
     let prompt =
-        picogent_core::prompt::system(&Agent::fallback(), &[], &environment(dir.path()), &skills);
+        picogent_engine::prompt::system(&Agent::fallback(), &[], &environment(dir.path()), &skills);
     assert!(prompt.text().contains("Run the pipeline."), "{prompt}");
 }
 
@@ -177,10 +177,10 @@ fn autoinvoke_false_keeps_the_body_in_the_prompt() {
 #[test]
 fn no_skills_on_disk_means_no_section() {
     let dir = tempfile::tempdir().unwrap();
-    let skills = picogent_core::session::discover_skills(dir.path(), dir.path());
+    let skills = picogent_engine::session::discover_skills(dir.path(), dir.path());
     assert!(skills.is_empty());
     let prompt =
-        picogent_core::prompt::system(&Agent::fallback(), &[], &environment(dir.path()), &[]);
+        picogent_engine::prompt::system(&Agent::fallback(), &[], &environment(dir.path()), &[]);
     assert!(!prompt.text().contains("# Skills"), "{prompt}");
 }
 
@@ -191,10 +191,10 @@ fn no_skills_on_disk_means_no_section() {
 fn naming_a_skill_in_the_message_injects_it() {
     let dir = tempfile::tempdir().unwrap();
     release_skill(dir.path());
-    let skills = picogent_core::session::discover_skills(dir.path(), dir.path());
+    let skills = picogent_engine::session::discover_skills(dir.path(), dir.path());
 
     let (text, found) =
-        picogent_core::skill::resolve_mentions("ship it with @release please", &skills);
+        picogent_engine::skill::resolve_mentions("ship it with @release please", &skills);
     assert_eq!(found.matched, vec!["release".to_string()]);
     assert!(text.contains("Bump the version before tagging."), "{text}");
     assert!(text.contains("@release"), "the user must still see what they typed: {text}");

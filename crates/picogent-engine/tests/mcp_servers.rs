@@ -5,10 +5,10 @@
 //! newline-delimited JSON-RPC over real pipes, survives a server that prints a
 //! banner before it speaks, and shuts the process down on close.
 
-use picogent_core::config::McpServerConfig;
-use picogent_core::mcp::McpRegistry;
-use picogent_core::mcp::transport::{StdioTransport, Transport};
-use picogent_core::tool::{ToolContext, ToolRegistry};
+use picogent_engine::config::McpServerConfig;
+use picogent_engine::mcp::McpRegistry;
+use picogent_engine::mcp::transport::{StdioTransport, Transport};
+use picogent_engine::tool::{ToolContext, ToolRegistry};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -47,10 +47,10 @@ fn context() -> ToolContext {
         session_id: "ses_1".into(),
         message_id: "msg_1".into(),
         call_id: "call_1".into(),
-        agent: picogent_core::agent::Agent::fallback(),
+        agent: picogent_engine::agent::Agent::fallback(),
         cwd: PathBuf::from("."),
         workspace_root: PathBuf::from("."),
-        bus: picogent_core::Bus::new(8),
+        bus: picogent_engine::Bus::new(8),
         permissions: None,
     }
 }
@@ -135,7 +135,7 @@ async fn a_real_subprocess_server_is_discovered_and_called() {
     .await
     .expect("the fixture server should start");
 
-    let client = picogent_core::mcp::McpClient::connect(
+    let client = picogent_engine::mcp::McpClient::connect(
         "fixture",
         Box::new(transport),
         Duration::from_secs(10),
@@ -152,7 +152,7 @@ async fn a_real_subprocess_server_is_discovered_and_called() {
         .content
         .iter()
         .filter_map(|block| match block {
-            picogent_core::mcp::protocol::Content::Text { text } => Some(text.clone()),
+            picogent_engine::mcp::protocol::Content::Text { text } => Some(text.clone()),
             _ => None,
         })
         .collect::<String>();
@@ -255,7 +255,7 @@ async fn an_mcp_tool_joins_the_registry_and_works() {
 
     let tools = ToolRegistry::builtin();
     for tool in registry.tools() {
-        tools.register(picogent_core::registry::ToolEdit::add(tool));
+        tools.register(picogent_engine::registry::ToolEdit::add(tool));
     }
     let discovered = tools
         .scope()

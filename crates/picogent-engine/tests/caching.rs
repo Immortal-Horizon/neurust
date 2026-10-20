@@ -6,8 +6,8 @@
 //! not on any internal flag, because a flag nobody reads is the thing this whole
 //! change is about.
 
-use picogent_core::prompt::{self, Environment};
-use picogent_core::provider::{
+use picogent_engine::prompt::{self, Environment};
+use picogent_engine::provider::{
     ChatRequest, Role, SystemBlock, WireContent, WireMessage, anthropic,
 };
 
@@ -21,7 +21,7 @@ fn http() -> anthropic::Request {
     }
 }
 
-fn sections(git: &picogent_core::vcs::RepoState) -> prompt::PromptSections {
+fn sections(git: &picogent_engine::vcs::RepoState) -> prompt::PromptSections {
     let env = Environment {
         cwd: std::path::Path::new("/x"),
         workspace_root: std::path::Path::new("/x"),
@@ -32,14 +32,14 @@ fn sections(git: &picogent_core::vcs::RepoState) -> prompt::PromptSections {
         instructions: &[],
         agents: &[],
     };
-    prompt::system(&picogent_core::agent::Agent::fallback(), &[], &env, &[])
+    prompt::system(&picogent_engine::agent::Agent::fallback(), &[], &env, &[])
 }
 
-fn repo(branch: &str) -> picogent_core::vcs::RepoState {
-    picogent_core::vcs::RepoState {
+fn repo(branch: &str) -> picogent_engine::vcs::RepoState {
+    picogent_engine::vcs::RepoState {
         is_repo: true,
         branch: Some(branch.to_string()),
-        cleanliness: picogent_core::vcs::Cleanliness::Dirty { truncated: false },
+        cleanliness: picogent_engine::vcs::Cleanliness::Dirty { truncated: false },
         ..Default::default()
     }
 }
@@ -58,7 +58,11 @@ fn request(parts: prompt::PromptSections, messages: Vec<WireMessage>, budget: u3
         request.system.push(SystemBlock { text: parts.volatile, cache: false });
     }
     let left = budget.saturating_sub(u32::from(request.system.iter().any(|block| block.cache)));
-    picogent_core::session::history::apply_cache_breakpoints(&mut request.messages, left, 100_000);
+    picogent_engine::session::history::apply_cache_breakpoints(
+        &mut request.messages,
+        left,
+        100_000,
+    );
     request
 }
 
@@ -106,7 +110,7 @@ fn the_breakpoint_covers_the_stable_half_and_not_the_environment() {
 /// place is being wasted.
 #[test]
 fn a_cache_read_is_counted_when_the_provider_reports_one() {
-    let usage = picogent_core::provider::anthropic::usage_from(Some(&serde_json::json!({
+    let usage = picogent_engine::provider::anthropic::usage_from(Some(&serde_json::json!({
         "input_tokens": 100,
         "cache_creation_input_tokens": 4000,
         "cache_read_input_tokens": 12000,
@@ -129,7 +133,7 @@ fn a_short_conversation_is_not_worth_marking() {
         max_tokens: 4096,
         ..Default::default()
     };
-    picogent_core::session::history::apply_cache_breakpoints(&mut request.messages, 3, 10);
+    picogent_engine::session::history::apply_cache_breakpoints(&mut request.messages, 3, 10);
     let body = http().body(&request);
     let marked = body["messages"]
         .as_array()
@@ -179,7 +183,7 @@ fn the_request_never_exceeds_the_provider_allowance() {
 fn zero_breakpoints_means_none_at_all() {
     let repo = repo("main");
     let mut messages = vec![WireMessage::user("go"), tool_result("call_1")];
-    picogent_core::session::history::apply_cache_breakpoints(&mut messages, 0, 100_000);
+    picogent_engine::session::history::apply_cache_breakpoints(&mut messages, 0, 100_000);
     let body = http().body(&request(sections(&repo), messages, 0));
     let markers = body["system"]
         .as_array()
@@ -201,7 +205,7 @@ fn zero_breakpoints_means_none_at_all() {
 /// cache; it is a request the provider refuses.
 #[test]
 fn the_allowance_is_clamped_to_the_provider_ceiling() {
-    let mut config = picogent_core::config::LimitsConfig::default();
+    let mut config = picogent_engine::config::LimitsConfig::default();
     assert_eq!(config.cache_breakpoints, 4, "the default should use the whole allowance");
 
     config.cache_breakpoints = 99;

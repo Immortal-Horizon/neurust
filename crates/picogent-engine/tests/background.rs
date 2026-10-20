@@ -8,12 +8,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use picogent_core::bus::Bus;
-use picogent_core::permission::{Mode, Permissions};
-use picogent_core::provider::registry::Registry;
-use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
-use picogent_core::tool::{ToolContext, ToolOutput, ToolRegistry};
-use picogent_core::{Catalog, Config};
+use picogent_engine::bus::Bus;
+use picogent_engine::permission::{Mode, Permissions};
+use picogent_engine::provider::registry::Registry;
+use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
+use picogent_engine::tool::{ToolContext, ToolOutput, ToolRegistry};
+use picogent_engine::{Catalog, Config};
 use picogent_store::Store;
 use serde_json::{Value, json};
 
@@ -22,7 +22,7 @@ struct Harness {
     /// Kept alive so the working directory outlasts the commands run in it.
     _dir: tempfile::TempDir,
     bus: Bus,
-    shell: Arc<picogent_core::shell::Shell>,
+    shell: Arc<picogent_engine::shell::Shell>,
     /// Where commands actually run.
     cwd: std::path::PathBuf,
     /// A real session, so a completion notice has somewhere to land.
@@ -75,7 +75,7 @@ async fn call(harness: &Harness, input: Value) -> Result<ToolOutput, String> {
         session_id: harness.session.clone(),
         message_id: "msg_1".to_string(),
         call_id: "call_1".to_string(),
-        agent: picogent_core::agent::Agent::fallback(),
+        agent: picogent_engine::agent::Agent::fallback(),
         cwd: harness.cwd.clone(),
         workspace_root: harness.cwd.clone(),
         bus: harness.bus.clone(),
@@ -89,7 +89,7 @@ async fn call(harness: &Harness, input: Value) -> Result<ToolOutput, String> {
     tool.execute(&context, input).await.map_err(|err| err.to_string())
 }
 
-async fn settle(harness: &Harness, id: &str) -> picogent_core::shell::Job {
+async fn settle(harness: &Harness, id: &str) -> picogent_engine::shell::Job {
     for _ in 0..400 {
         let job = harness.shell.get(id).await.expect("the job should be known");
         if !job.running() {
@@ -202,7 +202,7 @@ async fn a_failing_background_job_says_so() {
     let id = output.metadata["shellId"].as_str().expect("id").to_string();
 
     let job = settle(&harness, &id).await;
-    assert_eq!(job.outcome, picogent_core::shell::Outcome::Exited(4));
+    assert_eq!(job.outcome, picogent_engine::shell::Outcome::Exited(4));
     let read = call(&harness, json!({ "id": id })).await.expect("read");
     assert!(read.text.contains("exit code 4"), "{}", read.text);
 }
@@ -314,7 +314,7 @@ async fn interrupting_stops_the_session_s_background_jobs() {
 
     harness.manager.interrupt(&harness.session).await.expect("interrupt");
     let job = settle(&harness, &id).await;
-    assert_eq!(job.outcome, picogent_core::shell::Outcome::Killed, "{}", job.describe());
+    assert_eq!(job.outcome, picogent_engine::shell::Outcome::Killed, "{}", job.describe());
 }
 
 /// One session's jobs are not another's.

@@ -6,8 +6,8 @@
 //! is that `webfetch` returns what the server sent, and `browser` returns what
 //! the page became.
 
-use picogent_core::agent::Agent;
-use picogent_core::tool::{Tool, ToolContext};
+use picogent_engine::agent::Agent;
+use picogent_engine::tool::{Tool, ToolContext};
 use serde_json::json;
 use std::path::Path;
 
@@ -29,7 +29,7 @@ fn context(dir: &Path) -> ToolContext {
         agent: Agent::fallback(),
         cwd: dir.to_path_buf(),
         workspace_root: dir.to_path_buf(),
-        bus: picogent_core::Bus::new(8),
+        bus: picogent_engine::Bus::new(8),
         permissions: None,
     }
 }
@@ -66,12 +66,12 @@ async fn browser_sees_what_webfetch_cannot() {
     let dir = tempfile::tempdir().unwrap();
     let (url, _server) = serve().await;
 
-    let raw = picogent_core::tool::webfetch::WebFetchTool::default()
+    let raw = picogent_engine::tool::webfetch::WebFetchTool::default()
         .execute(&context(dir.path()), json!({"url": url}))
         .await
         .expect("webfetch should fetch the page");
 
-    let rendered = picogent_core::tool::browser::BrowserTool::default()
+    let rendered = picogent_engine::tool::browser::BrowserTool::default()
         .execute(&context(dir.path()), json!({"url": url}))
         .await;
     // A machine with no Chromium-family browser cannot run this, and the
@@ -133,7 +133,7 @@ async fn a_missing_browser_is_an_error_not_a_downgrade() {
     // message the tool produces when discovery fails, which is covered in the
     // unit tests. Here we assert the *positive* requirement: the tool returns
     // rendered content and labels it as such, so a downgrade would be visible.
-    let rendered = picogent_core::tool::browser::BrowserTool::default()
+    let rendered = picogent_engine::tool::browser::BrowserTool::default()
         .execute(&context(dir.path()), json!({"url": url}))
         .await;
     match rendered {
@@ -172,7 +172,7 @@ async fn an_error_page_is_still_rendered_content() {
         }
     });
 
-    let output = picogent_core::tool::browser::BrowserTool::default()
+    let output = picogent_engine::tool::browser::BrowserTool::default()
         .execute(&context(dir.path()), json!({"url": format!("http://127.0.0.1:{port}/")}))
         .await;
     // No browser, no render — skip with the reason named, as the sibling

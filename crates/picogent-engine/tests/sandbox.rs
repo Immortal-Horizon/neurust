@@ -10,8 +10,8 @@
 //! the test: unconfined execution wearing the name of a sandbox is the failure
 //! mode this tool exists to avoid.
 
-use picogent_core::config::SandboxConfig;
-use picogent_core::tool::{Tool, ToolContext, sandbox::Limits, sandbox::SandboxTool};
+use picogent_engine::config::SandboxConfig;
+use picogent_engine::tool::{Tool, ToolContext, sandbox::Limits, sandbox::SandboxTool};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -24,10 +24,10 @@ fn context(dir: &Path) -> ToolContext {
         session_id: "ses_1".into(),
         message_id: "msg_1".into(),
         call_id: "call_1".into(),
-        agent: picogent_core::agent::Agent::fallback(),
+        agent: picogent_engine::agent::Agent::fallback(),
         cwd: dir.to_path_buf(),
         workspace_root: dir.to_path_buf(),
-        bus: picogent_core::Bus::new(8),
+        bus: picogent_engine::Bus::new(8),
         permissions: None,
     }
 }
@@ -292,13 +292,13 @@ fn a_configured_relaxation_is_still_asked_for() {
         .map(|(action, _)| action)
         .collect();
     assert!(
-        actions.iter().any(|a| a == picogent_core::tool::sandbox::ACTION_SANDBOX_NETWORK),
+        actions.iter().any(|a| a == picogent_engine::tool::sandbox::ACTION_SANDBOX_NETWORK),
         "a configured network default must still be asked for: {actions:?}"
     );
     assert!(
         actions
             .iter()
-            .any(|a| a == picogent_core::tool::sandbox::ACTION_SANDBOX_READ_WRITE_WORKSPACE),
+            .any(|a| a == picogent_engine::tool::sandbox::ACTION_SANDBOX_READ_WRITE_WORKSPACE),
         "a configured writable workspace must still be asked for: {actions:?}"
     );
 }

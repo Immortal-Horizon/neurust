@@ -2,13 +2,13 @@
 //! server speaks real SSE so the whole stack is exercised: provider streaming,
 //! tool execution, permission gating, persistence and event publication.
 
-use picogent_core::Bus;
-use picogent_core::catalog::Catalog;
-use picogent_core::config::Config;
-use picogent_core::permission::{Mode, Permissions};
-use picogent_core::provider::registry::Registry;
-use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
-use picogent_core::tool::ToolRegistry;
+use picogent_engine::Bus;
+use picogent_engine::catalog::Catalog;
+use picogent_engine::config::Config;
+use picogent_engine::permission::{Mode, Permissions};
+use picogent_engine::provider::registry::Registry;
+use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
+use picogent_engine::tool::ToolRegistry;
 use picogent_store::inbox::Delivery;
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -286,14 +286,14 @@ fn config_for(url: &str) -> Config {
     let mut config = Config::default();
     config.model = Some("mock/test-model".to_string());
     config.permissions =
-        picogent_core::config::PermissionSpec(vec![picogent_core::config::PermissionRule {
+        picogent_engine::config::PermissionSpec(vec![picogent_engine::config::PermissionRule {
             action: "*".to_string(),
             resource: "*".to_string(),
-            effect: picogent_core::config::Effect::Allow,
+            effect: picogent_engine::config::Effect::Allow,
         }]);
     config.provider.insert(
         "mock".to_string(),
-        picogent_core::config::ProviderConfig {
+        picogent_engine::config::ProviderConfig {
             api: Some("anthropic".to_string()),
             base_url: Some(url.to_string()),
             ..Default::default()
@@ -422,10 +422,10 @@ async fn denied_permissions_surface_as_tool_errors() {
     let mut config = config_for(&server.url);
     // Only reads are permitted.
     config.permissions =
-        picogent_core::config::PermissionSpec(vec![picogent_core::config::PermissionRule {
+        picogent_engine::config::PermissionSpec(vec![picogent_engine::config::PermissionRule {
             action: "read".to_string(),
             resource: "*".to_string(),
-            effect: picogent_core::config::Effect::Allow,
+            effect: picogent_engine::config::Effect::Allow,
         }]);
     let (manager, bus, _store) = manager(config, dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
@@ -1272,7 +1272,11 @@ async fn an_interrupted_session_is_reopened() {
     let session = manager.create(CreateOptions::default()).await.unwrap();
     // Exactly what a crash mid-turn leaves: the execution opened, nothing
     // closed it.
-    bus.publish(picogent_core::bus::kind::SESSION_EXECUTION_STARTED, Some(&session.id), json!({}));
+    bus.publish(
+        picogent_engine::bus::kind::SESSION_EXECUTION_STARTED,
+        Some(&session.id),
+        json!({}),
+    );
     assert!(store.has_execution_claim(&session.id).unwrap());
 
     let recovered = manager.recover().await.unwrap();
@@ -1291,7 +1295,7 @@ async fn an_interrupted_session_is_reopened() {
         store
             .count_events_of_kind(
                 &session.id,
-                picogent_core::bus::kind::SESSION_EXECUTION_RECOVERED
+                picogent_engine::bus::kind::SESSION_EXECUTION_RECOVERED
             )
             .unwrap(),
         1
@@ -1308,10 +1312,10 @@ async fn recovery_eventually_gives_up_on_a_poisoned_session() {
     let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    let kind = picogent_core::bus::kind::SESSION_EXECUTION_STARTED;
-    let recovered_kind = picogent_core::bus::kind::SESSION_EXECUTION_RECOVERED;
+    let kind = picogent_engine::bus::kind::SESSION_EXECUTION_STARTED;
+    let recovered_kind = picogent_engine::bus::kind::SESSION_EXECUTION_RECOVERED;
 
-    for _ in 0..picogent_core::session::MAX_RECOVERIES {
+    for _ in 0..picogent_engine::session::MAX_RECOVERIES {
         bus.publish(kind, Some(&session.id), json!({}));
         let outcome = manager.recover().await.unwrap();
         assert!(outcome[0].resumed);
@@ -1327,13 +1331,13 @@ async fn recovery_eventually_gives_up_on_a_poisoned_session() {
     );
     assert_eq!(
         store.count_events_of_kind(&session.id, recovered_kind).unwrap(),
-        picogent_core::session::MAX_RECOVERIES,
+        picogent_engine::session::MAX_RECOVERIES,
         "recovery must not keep reopening it"
     );
     // The decision is on the record, not just in memory.
     assert_eq!(
         store
-            .count_events_of_kind(&session.id, picogent_core::bus::kind::SESSION_EXECUTION_FAILED)
+            .count_events_of_kind(&session.id, picogent_engine::bus::kind::SESSION_EXECUTION_FAILED)
             .unwrap(),
         1
     );
@@ -1603,14 +1607,14 @@ async fn a_tool_disabled_for_the_agent_is_refused() {
     tools.insert("shell".to_string(), false);
     config.agent.insert(
         "reader".to_string(),
-        picogent_core::config::AgentConfig { tools, ..Default::default() },
+        picogent_engine::config::AgentConfig { tools, ..Default::default() },
     );
     // The configuration under test, checked here rather than inside the mock
     // server: the server's handler runs in its own task, so a failed assertion
     // in there panics that task and the test still reports success.
-    let loaded = picogent_core::agent::load(&config);
+    let loaded = picogent_engine::agent::load(&config);
     let reader =
-        picogent_core::agent::get(&loaded, "reader").expect("the configured agent is missing");
+        picogent_engine::agent::get(&loaded, "reader").expect("the configured agent is missing");
     assert_eq!(
         reader.tools.get("shell"),
         Some(&false),
@@ -1688,7 +1692,7 @@ async fn the_gate_is_per_agent_not_per_process() {
     tools.insert("shell".to_string(), false);
     config.agent.insert(
         "reader".to_string(),
-        picogent_core::config::AgentConfig { tools, ..Default::default() },
+        picogent_engine::config::AgentConfig { tools, ..Default::default() },
     );
     let (manager, bus, _store) = manager(config, dir.path());
 

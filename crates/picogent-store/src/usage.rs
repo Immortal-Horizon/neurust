@@ -14,7 +14,7 @@
 //! [`Store::rolled_up_totals`] exists to prove it: a total that does not match
 //! is drift between two aggregates nobody was watching.
 //!
-//! Days are UTC, matching `picogent_core::time::utc_date` and the rest of the
+//! Days are UTC, matching `picogent_engine::time::utc_date` and the rest of the
 //! store's timestamps. A local-day boundary would put midnight in one report on
 //! one machine and two on another.
 

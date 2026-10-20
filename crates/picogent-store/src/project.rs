@@ -7,7 +7,7 @@
 //! The payloads are already the rows we need — `message.updated` carries a
 //! serialized `Message` under `info`, `message.part.updated` carries a
 //! serialized `Part` — so projection is mechanical and needs no schema of its
-//! own. Keeping it here rather than in `picogent-core` is deliberate: it has to
+//! own. Keeping it here rather than in `picogent-engine` is deliberate: it has to
 //! run inside the store's transaction, and it writes only tables the store owns.
 
 use crate::model::{Message, Part, PartKind, TokenUsage};

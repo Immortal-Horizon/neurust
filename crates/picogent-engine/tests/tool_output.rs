@@ -11,7 +11,7 @@
 //! is written, so the suite does not need to redirect `PICOGENT_DATA` — which it
 //! could not anyway, `set_var` being `unsafe` in edition 2024.
 
-use picogent_core::tool::{Tool, spill};
+use picogent_engine::tool::{Tool, spill};
 
 /// The exemption is keyed on the read action.
 ///
@@ -20,9 +20,9 @@ use picogent_core::tool::{Tool, spill};
 /// is the assertion that says so before that happens.
 #[test]
 fn the_exemption_is_keyed_on_the_read_action() {
-    assert_eq!(picogent_core::tool::read::ReadTool.permission_action(), "read");
+    assert_eq!(picogent_engine::tool::read::ReadTool.permission_action(), "read");
     assert_ne!(
-        picogent_core::tool::write::WriteTool::new(Default::default()).permission_action(),
+        picogent_engine::tool::write::WriteTool::new(Default::default()).permission_action(),
         "read",
         "if writes claimed the read action, `is_readable_spill` would exempt them too"
     );
@@ -43,8 +43,8 @@ fn only_the_spill_directory_is_exempt() {
 
     let parent = root.parent().expect("the spill root has a parent");
     for outside in [
-        picogent_core::paths::data_dir().join("picogent.db"),
-        picogent_core::paths::data_dir().join("sessions"),
+        picogent_engine::paths::data_dir().join("picogent.db"),
+        picogent_engine::paths::data_dir().join("sessions"),
         parent.join("tool-output.txt"),
         parent.join("tool-output-old").join("x.txt"),
         parent.join("tooloutput").join("x.txt"),

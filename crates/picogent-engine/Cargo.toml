@@ -1,6 +1,6 @@
 [package]
-name = "picogent-core"
-description = "Picogent domain core: sessions, tools, agents, permissions, providers"
+name = "picogent-engine"
+description = "The Picogent engine: sessions, agents, permissions, providers, and the tool protocol"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -8,14 +8,14 @@
 //! query, twice, and conclude the topic is undocumented. A model told the
 //! instance has `json` missing from `search.formats` fixes one line.
 
-use picogent_core::config::{WebSearchConfig, WebSearchSelection};
-use picogent_core::interaction::Outcome;
-use picogent_core::search::consent::{Consent, ConsentGate};
-use picogent_core::search::searxng::Config;
-use picogent_core::search::{self, Query, Registry};
-use picogent_core::tool::ToolRegistry;
-use picogent_core::tool::websearch::WebSearchTool;
-use picogent_core::tool::{Tool, ToolContext};
+use picogent_engine::config::{WebSearchConfig, WebSearchSelection};
+use picogent_engine::interaction::Outcome;
+use picogent_engine::search::consent::{Consent, ConsentGate};
+use picogent_engine::search::searxng::Config;
+use picogent_engine::search::{self, Query, Registry};
+use picogent_engine::tool::ToolRegistry;
+use picogent_engine::tool::websearch::WebSearchTool;
+use picogent_engine::tool::{Tool, ToolContext};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,10 +30,10 @@ fn context() -> ToolContext {
         session_id: "ses_1".into(),
         message_id: "msg_1".into(),
         call_id: "call_1".into(),
-        agent: picogent_core::agent::Agent::fallback(),
+        agent: picogent_engine::agent::Agent::fallback(),
         cwd: PathBuf::from("."),
         workspace_root: PathBuf::from("."),
-        bus: picogent_core::Bus::new(8),
+        bus: picogent_engine::Bus::new(8),
         permissions: None,
     }
 }
@@ -393,8 +393,9 @@ fn hosted_tool(provider: Arc<Counting>, gate: Arc<ConsentGate>) -> WebSearchTool
 }
 
 /// A context with a front end attached, and one without.
-fn answerable() -> (ToolContext, Arc<picogent_core::interaction::Interaction>) {
-    let chat = Arc::new(picogent_core::interaction::Interaction::new(picogent_core::Bus::new(64)));
+fn answerable() -> (ToolContext, Arc<picogent_engine::interaction::Interaction>) {
+    let chat =
+        Arc::new(picogent_engine::interaction::Interaction::new(picogent_engine::Bus::new(64)));
     chat.set_answerable(true);
     let mut ctx = context();
     ctx.interaction = Some(Arc::clone(&chat));
@@ -406,7 +407,7 @@ fn answerable() -> (ToolContext, Arc<picogent_core::interaction::Interaction>) {
 /// Polls for the question rather than sleeping a guess, and gives up rather
 /// than hanging: a test that passes because the question never appeared is
 /// worse than one that fails.
-async fn answer_with(chat: Arc<picogent_core::interaction::Interaction>, reply: &'static str) {
+async fn answer_with(chat: Arc<picogent_engine::interaction::Interaction>, reply: &'static str) {
     for _ in 0..400 {
         if let Some(first) = chat.list().await.first() {
             let _ = chat.answer(&first.id, Outcome::Answered(vec![reply.into()])).await;
@@ -532,8 +533,9 @@ async fn nobody_to_ask_reports_rather_than_waits() {
     let tool = hosted_tool(Arc::clone(&provider), Arc::clone(&gate));
     // An `Interaction` with no front end attached: present, but deaf.
     let mut ctx = context();
-    ctx.interaction =
-        Some(Arc::new(picogent_core::interaction::Interaction::new(picogent_core::Bus::new(8))));
+    ctx.interaction = Some(Arc::new(picogent_engine::interaction::Interaction::new(
+        picogent_engine::Bus::new(8),
+    )));
 
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(5),

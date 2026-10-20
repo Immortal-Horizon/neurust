@@ -6,14 +6,14 @@
 //! streams a real `task` tool call, a real child session runs a real turn, and
 //! the parent's next step has to carry the child's words back.
 
-use picogent_core::Bus;
-use picogent_core::catalog::Catalog;
-use picogent_core::config::Config;
-use picogent_core::permission::{Mode, Permissions};
-use picogent_core::provider::registry::Registry;
-use picogent_core::session::subagent::MAX_SUBAGENT_DEPTH;
-use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
-use picogent_core::tool::ToolRegistry;
+use picogent_engine::Bus;
+use picogent_engine::catalog::Catalog;
+use picogent_engine::config::Config;
+use picogent_engine::permission::{Mode, Permissions};
+use picogent_engine::provider::registry::Registry;
+use picogent_engine::session::subagent::MAX_SUBAGENT_DEPTH;
+use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
+use picogent_engine::tool::ToolRegistry;
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
@@ -161,14 +161,14 @@ fn config_for(url: &str) -> Config {
     let mut config = Config::default();
     config.model = Some("mock/test-model".to_string());
     config.permissions =
-        picogent_core::config::PermissionSpec(vec![picogent_core::config::PermissionRule {
+        picogent_engine::config::PermissionSpec(vec![picogent_engine::config::PermissionRule {
             action: "*".to_string(),
             resource: "*".to_string(),
-            effect: picogent_core::config::Effect::Allow,
+            effect: picogent_engine::config::Effect::Allow,
         }]);
     config.provider.insert(
         "mock".to_string(),
-        picogent_core::config::ProviderConfig {
+        picogent_engine::config::ProviderConfig {
             api: Some("anthropic".to_string()),
             base_url: Some(url.to_string()),
             ..Default::default()
@@ -411,7 +411,7 @@ async fn the_offered_task_schema_requires_a_description_and_a_prompt() {
 /// with no context in it.
 #[tokio::test]
 async fn the_task_guidance_warns_that_the_child_cannot_see_the_conversation() {
-    let guidance = ToolRegistry::builtin().guidance(&picogent_core::agent::Agent::fallback());
+    let guidance = ToolRegistry::builtin().guidance(&picogent_engine::agent::Agent::fallback());
     let task =
         guidance.iter().find(|entry| entry.name == "task").expect("no guidance for the task tool");
     assert!(

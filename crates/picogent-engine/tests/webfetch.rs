@@ -9,8 +9,8 @@
 //! content type, a bot check — because a well-behaved page is the case where
 //! nothing has ever gone wrong.
 
-use picogent_core::agent::Agent;
-use picogent_core::tool::{Tool, ToolContext, ToolOutput};
+use picogent_engine::agent::Agent;
+use picogent_engine::tool::{Tool, ToolContext, ToolOutput};
 use serde_json::json;
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,13 +33,13 @@ fn context() -> ToolContext {
         agent: Agent::fallback(),
         cwd: PathBuf::from("."),
         workspace_root: PathBuf::from("."),
-        bus: picogent_core::Bus::new(8),
+        bus: picogent_engine::Bus::new(8),
         permissions: None,
     }
 }
 
 async fn fetch(_url: &str, input: serde_json::Value) -> Result<ToolOutput, String> {
-    let tool = picogent_core::tool::webfetch::WebFetchTool::default();
+    let tool = picogent_engine::tool::webfetch::WebFetchTool::default();
     tool.execute(&context(), input).await.map_err(|err| err.to_string())
 }
 

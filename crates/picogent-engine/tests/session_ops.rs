@@ -5,13 +5,13 @@
 //! invisible in the session list, a revert that runs while a turn is in flight,
 //! a rename that the actor's stale copy silently undoes at the end of the turn.
 
-use picogent_core::Bus;
-use picogent_core::catalog::Catalog;
-use picogent_core::config::Config;
-use picogent_core::permission::{Mode, Permissions};
-use picogent_core::provider::registry::Registry;
-use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
-use picogent_core::tool::ToolRegistry;
+use picogent_engine::Bus;
+use picogent_engine::catalog::Catalog;
+use picogent_engine::config::Config;
+use picogent_engine::permission::{Mode, Permissions};
+use picogent_engine::provider::registry::Registry;
+use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
+use picogent_engine::tool::ToolRegistry;
 use picogent_store::Session;
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -122,14 +122,14 @@ fn config_for(url: &str) -> Config {
     let mut config = Config::default();
     config.model = Some("mock/test-model".to_string());
     config.permissions =
-        picogent_core::config::PermissionSpec(vec![picogent_core::config::PermissionRule {
+        picogent_engine::config::PermissionSpec(vec![picogent_engine::config::PermissionRule {
             action: "*".to_string(),
             resource: "*".to_string(),
-            effect: picogent_core::config::Effect::Allow,
+            effect: picogent_engine::config::Effect::Allow,
         }]);
     config.provider.insert(
         "mock".to_string(),
-        picogent_core::config::ProviderConfig {
+        picogent_engine::config::ProviderConfig {
             api: Some("anthropic".to_string()),
             base_url: Some(url.to_string()),
             ..Default::default()
@@ -478,11 +478,11 @@ async fn a_revert_resets_the_instruction_epoch() {
     let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
 
     let (session, _) = converse(&manager, &bus, &store, 1).await;
-    let before = picogent_core::instructions::epoch(&session.id, store.as_ref()).unwrap();
+    let before = picogent_engine::instructions::epoch(&session.id, store.as_ref()).unwrap();
     assert!(!before.initial_blob_ids.is_empty(), "the fixture recorded no instructions");
 
     manager.revert(&session.id, None).await.unwrap();
-    let after = picogent_core::instructions::epoch(&session.id, store.as_ref()).unwrap();
+    let after = picogent_engine::instructions::epoch(&session.id, store.as_ref()).unwrap();
     assert!(after.initial_blob_ids.is_empty(), "a revert kept the instruction baseline");
     assert!(after.updated_blob_ids.is_empty());
 }

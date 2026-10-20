@@ -11,13 +11,13 @@ use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use picogent_core::bus::{Bus, kind};
-use picogent_core::interaction::{Interaction, Outcome};
-use picogent_core::permission::{Mode, Permissions};
-use picogent_core::provider::registry::Registry;
-use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
-use picogent_core::tool::ToolRegistry;
-use picogent_core::{Catalog, Config};
+use picogent_engine::bus::{Bus, kind};
+use picogent_engine::interaction::{Interaction, Outcome};
+use picogent_engine::permission::{Mode, Permissions};
+use picogent_engine::provider::registry::Registry;
+use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
+use picogent_engine::tool::ToolRegistry;
+use picogent_engine::{Catalog, Config};
 use picogent_store::Store;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -167,7 +167,7 @@ struct Harness {
 fn harness(url: &str) -> Harness {
     // A named provider rather than a `provider/model@url` suffix: the Anthropic
     // dialect requires an auth header, and a bare base_url does not add one.
-    let provider = picogent_core::config::ProviderConfig {
+    let provider = picogent_engine::config::ProviderConfig {
         api: Some("anthropic".to_string()),
         base_url: Some(url.to_string()),
         ..Default::default()

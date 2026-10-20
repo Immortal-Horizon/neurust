@@ -26,8 +26,8 @@
 //! them so that a release and a schema bump happen together — would quietly break
 //! every existing database.
 
-use picogent_core::DATA_VERSION;
-use picogent_core::config::{Config, REMOVED_KEYS, STABLE_KEYS, STABLE_NESTED_KEYS};
+use picogent_engine::DATA_VERSION;
+use picogent_engine::config::{Config, REMOVED_KEYS, STABLE_KEYS, STABLE_NESTED_KEYS};
 use std::path::{Path, PathBuf};
 
 /// The configuration keys frozen at 1.0.0.
@@ -225,7 +225,7 @@ fn the_declared_version_is_a_plain_semver_triple() {
 #[test]
 fn the_user_agent_carries_the_declared_version() {
     let expected = format!("picogent/{}", declared_version());
-    assert_eq!(picogent_core::USER_AGENT, expected);
+    assert_eq!(picogent_engine::USER_AGENT, expected);
 }
 
 /// Every document that quotes a version has to quote this one.

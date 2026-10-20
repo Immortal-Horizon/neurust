@@ -27,11 +27,11 @@
 //! matcher, and comes back on write because the file had it — not because
 //! anything in the turn asked for it.
 
-use picogent_core::tool::edit::EditTool;
-use picogent_core::tool::patch::PatchTool;
-use picogent_core::tool::read::ReadTool;
-use picogent_core::tool::write::WriteTool;
-use picogent_core::tool::{Tool, ToolContext};
+use picogent_engine::tool::edit::EditTool;
+use picogent_engine::tool::patch::PatchTool;
+use picogent_engine::tool::read::ReadTool;
+use picogent_engine::tool::write::WriteTool;
+use picogent_engine::tool::{Tool, ToolContext};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -46,10 +46,10 @@ fn ctx(cwd: &Path) -> ToolContext {
         session_id: "ses_1".into(),
         message_id: "msg_1".into(),
         call_id: "call_1".into(),
-        agent: picogent_core::agent::builtins().into_iter().next().unwrap(),
+        agent: picogent_engine::agent::builtins().into_iter().next().unwrap(),
         cwd: cwd.to_path_buf(),
         workspace_root: cwd.to_path_buf(),
-        bus: picogent_core::bus::Bus::new(8),
+        bus: picogent_engine::bus::Bus::new(8),
         permissions: None,
     }
 }
@@ -422,13 +422,13 @@ fn an_instruction_file_does_not_carry_a_marker_into_the_prompt() {
     bytes.extend_from_slice(b"Always run the tests.\n");
     std::fs::write(&path, bytes).unwrap();
 
-    let instruction = picogent_core::instructions::read(&path).expect("loaded");
+    let instruction = picogent_engine::instructions::read(&path).expect("loaded");
     assert!(!instruction.content.contains(BOM), "{:?}", instruction.content);
     assert_eq!(instruction.content, "Always run the tests.");
 
     // And the same through directory discovery, which is how it is actually
     // reached in a session.
-    let found = picogent_core::instructions::discover_in(&[dir.path().to_path_buf()]);
+    let found = picogent_engine::instructions::discover_in(&[dir.path().to_path_buf()]);
     assert_eq!(found.len(), 1);
     assert!(!found[0].content.contains(BOM), "{:?}", found[0].content);
 }
@@ -444,10 +444,10 @@ async fn a_formatter_that_strips_the_marker_has_it_put_back() {
     let dir = tempfile::tempdir().unwrap();
     let path = marked(dir.path(), "main.go", "package main\n");
 
-    let config = picogent_core::tool::formatter::Config::Named(
+    let config = picogent_engine::tool::formatter::Config::Named(
         [(
             "gofmt".to_string(),
-            picogent_core::tool::formatter::Entry {
+            picogent_engine::tool::formatter::Entry {
                 // Rewrites the file through a method that does not carry a BOM.
                 command: Some(if cfg!(windows) {
                     vec![
@@ -494,10 +494,10 @@ async fn a_formatter_that_adds_the_marker_to_an_unmarked_file_has_it_removed() {
     let dir = tempfile::tempdir().unwrap();
     let path = plain(dir.path(), "main.go", "package main\n");
 
-    let config = picogent_core::tool::formatter::Config::Named(
+    let config = picogent_engine::tool::formatter::Config::Named(
         [(
             "gofmt".to_string(),
-            picogent_core::tool::formatter::Entry {
+            picogent_engine::tool::formatter::Entry {
                 // Rewrites through a path that prepends a marker.
                 command: Some(if cfg!(windows) {
                     vec![

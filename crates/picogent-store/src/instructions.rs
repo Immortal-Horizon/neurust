@@ -28,42 +28,8 @@
 //! fields cannot be read as the wrong one.
 
 use crate::store::{Result, Store, now_ms};
+pub use picogent_engine::log::InstructionState;
 use rusqlite::OptionalExtension;
-use serde::Serialize;
-
-/// One session's instruction state.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct InstructionState {
-    pub session_id: String,
-    pub epoch_id: String,
-    /// Blobs the current epoch opened with, in discovery order.
-    pub initial_blob_ids: Vec<String>,
-    /// Blobs written since the epoch opened, in discovery order.
-    pub updated_blob_ids: Vec<String>,
-    /// The instruction text as the model last received it, once frozen.
-    pub frozen_update_text: Option<String>,
-    pub updated_at: i64,
-}
-
-impl InstructionState {
-    /// Blobs that are new in this epoch, without duplicates and in order.
-    #[must_use]
-    pub fn changed(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = Vec::new();
-        for id in &self.updated_blob_ids {
-            if !self.initial_blob_ids.contains(id) && !out.contains(&id.as_str()) {
-                out.push(id);
-            }
-        }
-        out
-    }
-
-    /// True when nothing has been edited since the epoch opened.
-    #[must_use]
-    pub fn is_unchanged(&self) -> bool {
-        self.changed().is_empty()
-    }
-}
 
 fn split_ids(raw: &str) -> Vec<String> {
     raw.split(',').map(str::trim).filter(|id| !id.is_empty()).map(str::to_string).collect()

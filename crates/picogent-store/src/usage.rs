@@ -385,7 +385,6 @@ mod tests {
                 r#"{"assistantMessageID":"msg_ses_1_anthropic/claude-sonnet-4-6_100",
                     "sessionID":"ses_1","finish":"stop","cost":0.25,
                     "tokens":{"input":100,"output":200,"reasoning":0,"cacheRead":5}}"#,
-                crate::project::project,
             )
             .unwrap();
 

@@ -2,6 +2,7 @@
 //! runtime never blocks on a commit; callers just wait on a reply channel.
 
 use crate::schema;
+pub use picogent_engine::log::UndoableRevert;
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -363,93 +364,6 @@ impl Store {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn opens_and_migrates() {
-        let store = Store::memory().unwrap();
-        let version = store.exec(|connection| {
-            connection.query_row("SELECT value FROM meta WHERE key = 'version'", [], |row| {
-                row.get::<_, String>(0)
-            })
-        });
-        assert_eq!(version.unwrap(), schema::VERSION.to_string());
-    }
-
-    #[test]
-    fn executes_work_on_the_worker_thread() {
-        let store = Store::memory().unwrap();
-        let value = store.exec(|_| Ok(1 + 1)).unwrap();
-        assert_eq!(value, 2);
-    }
-
-    #[test]
-    fn transactions_roll_back_on_error() {
-        let store = Store::memory().unwrap();
-        store
-            .transaction(|connection| {
-                connection
-                    .execute("INSERT INTO kv (key, value, updated_at) VALUES ('a', '1', 0)", [])?;
-                rusqlite::Result::<()>::Err(rusqlite::Error::QueryReturnedNoRows)
-            })
-            .unwrap_err();
-        let rows = store.exec(|connection| {
-            connection.query_row("SELECT count(*) FROM kv", [], |row| row.get::<_, u64>(0))
-        });
-        assert_eq!(rows.unwrap(), 0);
-    }
-
-    #[test]
-    fn opens_files_on_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("picogent.db");
-        let store = Store::open(&path).unwrap();
-        assert!(path.exists());
-        drop(store);
-        Store::open(&path).unwrap();
-    }
-
-    /// A timeout and a closed worker are opposite claims, and conflating them
-    /// is worse than either being wrong alone.
-    ///
-    /// `Closed` says the work will never run. A timeout says only that the
-    /// answer has not arrived — the job was already handed to the worker and is
-    /// very likely executing right now. Reporting a slow write as `Closed` told
-    /// the caller its write failed while the write committed.
-    #[test]
-    fn a_timeout_is_not_reported_as_a_closed_worker() {
-        assert!(
-            matches!(Error::Timeout { seconds: 60 }, Error::Timeout { .. }),
-            "the timeout variant must exist and be distinguishable"
-        );
-        let timeout = Error::Timeout { seconds: 60 }.to_string();
-        let closed = Error::Closed.to_string();
-        assert_ne!(timeout, closed);
-        assert!(timeout.contains("60"), "the timeout must say how long it waited: {timeout}");
-        assert!(
-            !timeout.contains("stopped"),
-            "a timeout must not read as a dead worker: {timeout}"
-        );
-    }
-
-    /// The two failure paths map to the two claims they actually make.
-    #[test]
-    fn recv_timeout_errors_map_to_the_right_variant() {
-        use std::sync::mpsc::RecvTimeoutError;
-        let to_error = |err: RecvTimeoutError| match err {
-            RecvTimeoutError::Timeout => Error::Timeout { seconds: WORKER_TIMEOUT.as_secs() },
-            RecvTimeoutError::Disconnected => Error::Closed,
-        };
-        assert!(matches!(to_error(RecvTimeoutError::Timeout), Error::Timeout { .. }));
-        assert!(matches!(to_error(RecvTimeoutError::Disconnected), Error::Closed));
-
-        // `send` failing is the genuinely-closed case: the queue is gone.
-        assert_eq!(Error::Closed.to_string(), "database worker stopped");
-    }
-}
-
 impl Store {
     /// Update durable instruction state (epoch, blob references).
     ///
@@ -482,25 +396,6 @@ impl Store {
     }
 }
 
-/// A revert that can still be taken back.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct UndoableRevert {
-    /// The message the revert started deleting from. `None` emptied the session.
-    pub from: Option<String>,
-    /// Sequence number of the `session.reverted` event, so undoing it can replay
-    /// the log up to exactly that point.
-    pub seq: i64,
-    /// What the revert reported removing, for the confirmation.
-    pub removed_messages: usize,
-    pub removed_parts: usize,
-}
-
-/// How many times a session has been reverted.
-///
-/// Derived from the log like everything else, so it cannot disagree with the
-/// transcript. Used to tell a session's *first* revert from its later ones -
-/// which is the difference between one the user can take back and one they
-/// cannot.
 impl Store {
     /// How many times a session has been reverted.
     ///
@@ -645,5 +540,92 @@ impl Store {
                     |row| row.get::<_, String>(0),
                 )
                 .optional()})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_and_migrates() {
+        let store = Store::memory().unwrap();
+        let version = store.exec(|connection| {
+            connection.query_row("SELECT value FROM meta WHERE key = 'version'", [], |row| {
+                row.get::<_, String>(0)
+            })
+        });
+        assert_eq!(version.unwrap(), schema::VERSION.to_string());
+    }
+
+    #[test]
+    fn executes_work_on_the_worker_thread() {
+        let store = Store::memory().unwrap();
+        let value = store.exec(|_| Ok(1 + 1)).unwrap();
+        assert_eq!(value, 2);
+    }
+
+    #[test]
+    fn transactions_roll_back_on_error() {
+        let store = Store::memory().unwrap();
+        store
+            .transaction(|connection| {
+                connection
+                    .execute("INSERT INTO kv (key, value, updated_at) VALUES ('a', '1', 0)", [])?;
+                rusqlite::Result::<()>::Err(rusqlite::Error::QueryReturnedNoRows)
+            })
+            .unwrap_err();
+        let rows = store.exec(|connection| {
+            connection.query_row("SELECT count(*) FROM kv", [], |row| row.get::<_, u64>(0))
+        });
+        assert_eq!(rows.unwrap(), 0);
+    }
+
+    #[test]
+    fn opens_files_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("picogent.db");
+        let store = Store::open(&path).unwrap();
+        assert!(path.exists());
+        drop(store);
+        Store::open(&path).unwrap();
+    }
+
+    /// A timeout and a closed worker are opposite claims, and conflating them
+    /// is worse than either being wrong alone.
+    ///
+    /// `Closed` says the work will never run. A timeout says only that the
+    /// answer has not arrived — the job was already handed to the worker and is
+    /// very likely executing right now. Reporting a slow write as `Closed` told
+    /// the caller its write failed while the write committed.
+    #[test]
+    fn a_timeout_is_not_reported_as_a_closed_worker() {
+        assert!(
+            matches!(Error::Timeout { seconds: 60 }, Error::Timeout { .. }),
+            "the timeout variant must exist and be distinguishable"
+        );
+        let timeout = Error::Timeout { seconds: 60 }.to_string();
+        let closed = Error::Closed.to_string();
+        assert_ne!(timeout, closed);
+        assert!(timeout.contains("60"), "the timeout must say how long it waited: {timeout}");
+        assert!(
+            !timeout.contains("stopped"),
+            "a timeout must not read as a dead worker: {timeout}"
+        );
+    }
+
+    /// The two failure paths map to the two claims they actually make.
+    #[test]
+    fn recv_timeout_errors_map_to_the_right_variant() {
+        use std::sync::mpsc::RecvTimeoutError;
+        let to_error = |err: RecvTimeoutError| match err {
+            RecvTimeoutError::Timeout => Error::Timeout { seconds: WORKER_TIMEOUT.as_secs() },
+            RecvTimeoutError::Disconnected => Error::Closed,
+        };
+        assert!(matches!(to_error(RecvTimeoutError::Timeout), Error::Timeout { .. }));
+        assert!(matches!(to_error(RecvTimeoutError::Disconnected), Error::Closed));
+
+        // `send` failing is the genuinely-closed case: the queue is gone.
+        assert_eq!(Error::Closed.to_string(), "database worker stopped");
     }
 }

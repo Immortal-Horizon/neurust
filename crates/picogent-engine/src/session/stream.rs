@@ -1,7 +1,7 @@
 //! Streaming state for one assistant step.
 
 use crate::bus::{Bus, kind};
-use picogent_store::{Part, PartKind, ToolStatus};
+use crate::model::{Part, PartKind, ToolStatus};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -207,8 +207,8 @@ impl StreamCollector {
             tool_error: None,
             tool_status: None,
             tool_metadata: None,
-            created_at: picogent_store::store::now_ms(),
-            completed_at: Some(picogent_store::store::now_ms()),
+            created_at: crate::time::now_ms_i64(),
+            completed_at: Some(crate::time::now_ms_i64()),
         }
     }
 
@@ -227,7 +227,7 @@ impl StreamCollector {
             tool_error: None,
             tool_status: None,
             tool_metadata: None,
-            created_at: picogent_store::store::now_ms(),
+            created_at: crate::time::now_ms_i64(),
             completed_at: None,
         }
     }
@@ -242,7 +242,7 @@ impl StreamCollector {
         error: Option<String>,
         metadata: Option<Value>,
     ) -> Part {
-        let now = picogent_store::store::now_ms();
+        let now = crate::time::now_ms_i64();
         Part {
             id: format!("prt_{}", crate::id::bare(&call.id)),
             message_id: self.message_id.clone(),

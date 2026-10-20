@@ -11,7 +11,6 @@ repository.workspace = true
 futures-util.workspace = true
 globset = "0.4"
 ignore.workspace = true
-picogent-store.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
@@ -23,6 +22,11 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# No store. The store depends on the engine, so a dev-dependency back would be
+# a cycle -- the one Cargo allows, and the one that builds the engine twice, so
+# that a trait from one copy is not a trait from the other. The engine's own
+# tests use the in-memory implementation it carries; the store's tests use the
+# store; the product's tests use both.
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 

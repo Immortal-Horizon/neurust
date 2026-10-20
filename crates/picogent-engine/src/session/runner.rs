@@ -14,9 +14,9 @@ use crate::provider::{
     WireContent,
 };
 
+use crate::log::InboxItem;
+use crate::model::{Message, Part, PartKind, Role as StoreRole, Session, TokenUsage, ToolStatus};
 use crate::tool::{Tool, ToolContext};
-use picogent_store::inbox::InboxItem;
-use picogent_store::{Message, Part, PartKind, Role as StoreRole, Session, TokenUsage, ToolStatus};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -159,7 +159,7 @@ impl SessionRuntime {
         // carries a stale title — which is why this is not `if let`: a store
         // hiccup should not quietly undo a rename the user just made. The write
         // is skipped instead, and said out loud rather than swallowed by `.ok()`.
-        match actor.runtime.store.session(&session_id) {
+        match actor.runtime.storage.transcript().session(&session_id) {
             Ok(Some(current)) => actor.session = current,
             Ok(None) => {}
             Err(err) => tracing::warn!(
@@ -167,8 +167,8 @@ impl SessionRuntime {
                 "could not re-read session {session_id}; leaving its metadata unwritten this turn: {err}"
             ),
         }
-        actor.session.updated_at = picogent_store::store::now_ms();
-        if let Err(err) = actor.runtime.store.update_session(&actor.session) {
+        actor.session.updated_at = crate::time::now_ms_i64();
+        if let Err(err) = actor.runtime.storage.transcript().update_session(&actor.session) {
             tracing::warn!(
                 target: "engine::session",
                 "could not update session {session_id}: {err}"
@@ -210,7 +210,7 @@ impl SessionRuntime {
 /// transaction that records the events. Nothing here touches the store, so the
 /// log is the only place a message comes into being.
 fn user_message(session: &Session, input: &PromptInput) -> (Message, Vec<Part>) {
-    let now = picogent_store::store::now_ms();
+    let now = crate::time::now_ms_i64();
     let message = Message {
         id: crate::id::message(),
         session_id: session.id.clone(),
@@ -312,9 +312,9 @@ impl SessionActor<'_> {
     /// request.
     ///
     /// Owned, because callers hold it across an await.
-    fn request_history(&self, session_id: &str) -> Result<Vec<picogent_store::MessageWithParts>> {
+    fn request_history(&self, session_id: &str) -> Result<Vec<crate::model::MessageWithParts>> {
         let page = self.runtime.config.limits.resolved().history_page_size;
-        let stored = self.runtime.store.messages_with_parts(session_id, page)?;
+        let stored = self.runtime.storage.transcript().messages_with_parts(session_id, page)?;
         Ok(super::compact::window(&stored).to_vec())
     }
 
@@ -361,11 +361,11 @@ impl SessionActor<'_> {
         let force_no_tools = step >= limit;
 
         let assistant_id = crate::id::message();
-        let now = picogent_store::store::now_ms();
+        let now = crate::time::now_ms_i64();
         let assistant = Message {
             id: assistant_id.clone(),
             session_id: session_id.clone(),
-            role: picogent_store::Role::Assistant,
+            role: crate::model::Role::Assistant,
             created_at: now,
             completed_at: None,
             agent_id: Some(self.agent_id.clone()),
@@ -513,7 +513,7 @@ impl SessionActor<'_> {
         // the durable totals are rolled up by the projector.
         self.session.tokens.add(tokens);
         self.session.cost += step_cost;
-        self.session.updated_at = picogent_store::store::now_ms();
+        self.session.updated_at = crate::time::now_ms_i64();
 
         let elapsed = started.elapsed().as_millis() as u64;
         self.runtime.bus.publish(
@@ -547,7 +547,7 @@ impl SessionActor<'_> {
     async fn build_request(
         &self,
         agent: &Agent,
-        history: &[picogent_store::MessageWithParts],
+        history: &[crate::model::MessageWithParts],
         force_no_tools: bool,
     ) -> Result<ChatRequest> {
         // Configured extras first, then what the tree says. `instructions: [...]` had
@@ -559,7 +559,11 @@ impl SessionActor<'_> {
         let mut instructions = instructions::from_config(&self.runtime.config);
         instructions.extend(instructions::discover(&self.runtime.cwd, &self.runtime.identity));
         // Phase 1: durable instruction delta
-        match instructions::persist_delta(&self.session.id, &instructions, &self.runtime.store) {
+        match instructions::persist_delta(
+            &self.session.id,
+            &instructions,
+            self.runtime.storage.state().as_ref(),
+        ) {
             Ok(changed) => {
                 if changed {
                     self.runtime.bus.publish(
@@ -761,7 +765,7 @@ impl SessionActor<'_> {
         }
         self.agent_id = agent_id.to_string();
         self.session.agent_id = Some(agent_id.to_string());
-        self.session.updated_at = picogent_store::store::now_ms();
+        self.session.updated_at = crate::time::now_ms_i64();
         self.persist_session();
         self.runtime.bus.publish(
             kind::SESSION_UPDATED,
@@ -775,7 +779,7 @@ impl SessionActor<'_> {
     /// Not `.ok()`. A switch that silently failed to persist leaves the row
     /// claiming the old agent, and the next turn reports it as the current one.
     fn persist_session(&mut self) {
-        if let Err(err) = self.runtime.store.update_session(&self.session) {
+        if let Err(err) = self.runtime.storage.transcript().update_session(&self.session) {
             tracing::warn!(
                 target: "engine::session",
                 "could not update session {}: {err}",
@@ -788,7 +792,7 @@ impl SessionActor<'_> {
         if let Some(reference) = ModelRef::parse(model) {
             self.model = reference.clone();
             self.session.model_ref = Some(reference.to_string_ref());
-            self.session.updated_at = picogent_store::store::now_ms();
+            self.session.updated_at = crate::time::now_ms_i64();
             self.persist_session();
             self.runtime.bus.publish(
                 kind::SESSION_UPDATED,
@@ -801,7 +805,7 @@ impl SessionActor<'_> {
 
 /// File attachments rendered inline as `<file name="...">` blocks so the model
 /// sees them regardless of provider image support.
-fn attachment_contents(history: &[picogent_store::MessageWithParts]) -> Vec<String> {
+fn attachment_contents(history: &[crate::model::MessageWithParts]) -> Vec<String> {
     let mut out = Vec::new();
     for entry in history {
         for part in &entry.parts {

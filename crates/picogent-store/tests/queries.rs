@@ -136,12 +136,7 @@ fn usage_accumulates_on_sessions() {
             },
         });
         store
-            .append_event_and_project(
-                "ses_1",
-                "session.step.ended",
-                &payload.to_string(),
-                picogent_store::project::project,
-            )
+            .append_event_and_project("ses_1", "session.step.ended", &payload.to_string())
             .unwrap();
     }
 

@@ -5,10 +5,10 @@ use super::runner::Outcome;
 use super::{SessionActor, history};
 use crate::bus::kind;
 use crate::error::Result;
+use crate::model::{Message, Part, PartKind, Role as StoreRole, TokenUsage};
 use crate::provider::{
     ChatRequest, FinishReason, Role, StreamEvent, SystemBlock, Usage, WireContent, WireMessage,
 };
-use picogent_store::{Message, Part, PartKind, Role as StoreRole, TokenUsage};
 use serde_json::json;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -32,7 +32,7 @@ Be concrete and keep file paths verbatim. Use markdown headings. Do not ask ques
 
 /// True when a step's history is close enough to the context limit to compact.
 #[must_use]
-pub fn should_compact(history: &[picogent_store::MessageWithParts], context_limit: u64) -> bool {
+pub fn should_compact(history: &[crate::model::MessageWithParts], context_limit: u64) -> bool {
     should_compact_with(&crate::config::LimitsConfig::default(), history, context_limit)
 }
 
@@ -44,7 +44,7 @@ pub fn should_compact(history: &[picogent_store::MessageWithParts], context_limi
 #[must_use]
 pub fn should_compact_with(
     limits: &crate::config::LimitsConfig,
-    history: &[picogent_store::MessageWithParts],
+    history: &[crate::model::MessageWithParts],
     context_limit: u64,
 ) -> bool {
     if history.len() < 6 {
@@ -77,7 +77,7 @@ pub fn should_compact_with(
 /// at the end as an additional message, which added to the request rather than
 /// replacing anything: the step that triggered the compaction hit the same
 /// context limit on the next turn.
-pub fn window(history: &[picogent_store::MessageWithParts]) -> &[picogent_store::MessageWithParts] {
+pub fn window(history: &[crate::model::MessageWithParts]) -> &[crate::model::MessageWithParts] {
     let Some(start) = history.iter().rposition(is_marker) else {
         return history;
     };
@@ -85,7 +85,7 @@ pub fn window(history: &[picogent_store::MessageWithParts]) -> &[picogent_store:
 }
 
 /// True when this message is a compaction marker.
-fn is_marker(entry: &picogent_store::MessageWithParts) -> bool {
+fn is_marker(entry: &crate::model::MessageWithParts) -> bool {
     entry.parts.iter().any(|part| {
         part.tool_metadata
             .as_ref()
@@ -107,8 +107,11 @@ impl SessionActor<'_> {
             &self.runtime.identity,
         ));
         if !frozen.trim().is_empty()
-            && let Err(err) =
-                crate::instructions::advance_epoch(&self.session.id, &self.runtime.store, frozen)
+            && let Err(err) = crate::instructions::advance_epoch(
+                &self.session.id,
+                self.runtime.storage.state().as_ref(),
+                frozen,
+            )
         {
             // A record that could not be written must not stop the
             // compaction: the summary is the work that matters, and the
@@ -124,7 +127,7 @@ impl SessionActor<'_> {
         );
 
         let page = self.runtime.config.limits.resolved().history_page_size;
-        let history = self.runtime.store.messages_with_parts(&session_id, page)?;
+        let history = self.runtime.storage.transcript().messages_with_parts(&session_id, page)?;
         if history.len() < 4 {
             return Ok(Outcome::Done);
         }
@@ -198,7 +201,7 @@ impl SessionActor<'_> {
         // it. That makes the window a contiguous slice starting at the marker —
         // `window()` is a slice, not a rebuilt list — and puts the summary in
         // the transcript where the conversation it replaces used to be.
-        let now = picogent_store::store::now_ms();
+        let now = crate::time::now_ms_i64();
         let marker_at = recent
             .first()
             .map(|entry| entry.message.created_at.saturating_sub(1).min(now))
@@ -258,7 +261,7 @@ impl SessionActor<'_> {
 }
 
 /// Index of the first message kept after the summary.
-fn split_point(history: &[picogent_store::MessageWithParts], keep_tokens: u64) -> usize {
+fn split_point(history: &[crate::model::MessageWithParts], keep_tokens: u64) -> usize {
     let mut running = 0u64;
     let mut split = history.len();
     for (index, entry) in history.iter().enumerate().rev() {
@@ -272,7 +275,7 @@ fn split_point(history: &[picogent_store::MessageWithParts], keep_tokens: u64) -
     split.min(history.len().saturating_sub(1))
 }
 
-fn render_for_summary(entries: &[picogent_store::MessageWithParts]) -> String {
+fn render_for_summary(entries: &[crate::model::MessageWithParts]) -> String {
     let mut out = String::new();
     for entry in entries {
         match entry.message.role {
@@ -374,7 +377,7 @@ pub type SharedRef<T> = Arc<T>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use picogent_store::TokenUsage;
+    use crate::model::TokenUsage;
 
     fn message(id: &str, role: StoreRole, created_at: i64) -> Message {
         Message {
@@ -397,8 +400,8 @@ mod tests {
         role: StoreRole,
         created_at: i64,
         text: &str,
-    ) -> picogent_store::MessageWithParts {
-        picogent_store::MessageWithParts {
+    ) -> crate::model::MessageWithParts {
+        crate::model::MessageWithParts {
             message: message(id, role, created_at),
             parts: vec![Part {
                 id: format!("prt_{id}"),
@@ -420,7 +423,7 @@ mod tests {
         }
     }
 
-    fn marker(id: &str, created_at: i64) -> picogent_store::MessageWithParts {
+    fn marker(id: &str, created_at: i64) -> crate::model::MessageWithParts {
         let mut entry = entry(id, StoreRole::System, created_at, "## Summary\n…");
         entry.parts[0].tool_metadata = Some(json!({"compaction": true}));
         entry
@@ -486,7 +489,7 @@ mod tests {
     #[test]
     fn the_configured_threshold_decides_when_to_compact() {
         let long = "x".repeat(4_000);
-        let history: Vec<picogent_store::MessageWithParts> =
+        let history: Vec<crate::model::MessageWithParts> =
             (0..20).map(|i| entry(&format!("m{i}"), StoreRole::User, i, &long)).collect();
         // Between the two thresholds, so the choice is what decides.
         // 20 x 4000 chars is ~25k tokens, so 0.2 of 128k (25.6k, less the
@@ -510,7 +513,7 @@ mod tests {
     #[test]
     fn compacting_shrinks_what_the_next_step_sends() {
         let long = "x".repeat(4_000);
-        let mut history: Vec<picogent_store::MessageWithParts> =
+        let mut history: Vec<crate::model::MessageWithParts> =
             (0..20).map(|i| entry(&format!("m{i}"), StoreRole::User, i, &long)).collect();
         let before = history::estimate_tokens(&history);
         assert!(should_compact(&history, 8_000), "this history should be over the ceiling");
@@ -546,7 +549,7 @@ mod tests {
 
     #[test]
     fn split_point_keeps_a_tail_and_leaves_something_to_summarize() {
-        let history: Vec<picogent_store::MessageWithParts> = (0..10)
+        let history: Vec<crate::model::MessageWithParts> = (0..10)
             .map(|i| entry(&format!("m{i}"), StoreRole::User, i, &"y".repeat(200)))
             .collect();
         let split = split_point(&history, 400);

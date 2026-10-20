@@ -25,7 +25,7 @@
 //! nothing should depend on it.
 
 use crate::id;
-use picogent_store::Store;
+use crate::log::EventLog;
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Instant;
@@ -140,8 +140,8 @@ pub struct Bus {
     tx: broadcast::Sender<Event>,
     started: Instant,
     /// `None` means ephemeral-only, which is the right default for a bus that
-    /// has no store: it can never claim to have recorded something.
-    store: Option<Arc<Store>>,
+    /// has no log: it can never claim to have recorded something.
+    log: Option<Arc<dyn EventLog>>,
 }
 
 impl Bus {
@@ -149,14 +149,17 @@ impl Bus {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity);
-        Bus { tx, started: Instant::now(), store: None }
+        Bus { tx, started: Instant::now(), log: None }
     }
 
-    /// A bus that appends durable events to `store`.
+    /// A bus that appends durable events to `log`.
+    ///
+    /// The log applies the projection as well as recording the fact, so the
+    /// bus never has to know what a fact means.
     #[must_use]
-    pub fn with_store(capacity: usize, store: Arc<Store>) -> Self {
+    pub fn with_log(capacity: usize, log: Arc<dyn EventLog>) -> Self {
         let (tx, _) = broadcast::channel(capacity);
-        Bus { tx, started: Instant::now(), store: Some(store) }
+        Bus { tx, started: Instant::now(), log: Some(log) }
     }
 
     /// Publishes a durable fact: appended to the log, then broadcast.
@@ -173,24 +176,21 @@ impl Bus {
 
         // The event insert and its projection share one transaction, so the
         // read model can never drift from the log.
-        let seq = match (durable, &self.store, session_id) {
-            (true, Some(store), Some(session)) => match store.append_event_and_project(
-                session,
-                kind,
-                &payload.to_string(),
-                picogent_store::project::project,
-            ) {
-                Ok(row) => Some(row.seq),
-                Err(err) => {
-                    // The event and its projection are one transaction, so a
-                    // failure loses both. Say so loudly: a durable fact that
-                    // was never recorded must not pass as one.
-                    tracing::error!(
-                        "could not record `{kind}` for {session}; it is broadcast unlogged: {err}"
-                    );
-                    None
+        let seq = match (durable, &self.log, session_id) {
+            (true, Some(log), Some(session)) => {
+                match log.append(session, kind, &payload.to_string()) {
+                    Ok(event) => Some(event.seq),
+                    Err(err) => {
+                        // The event and its projection are one transaction, so a
+                        // failure loses both. Say so loudly: a durable fact that
+                        // was never recorded must not pass as one.
+                        tracing::error!(
+                            "could not record `{kind}` for {session}; it is broadcast unlogged: {err}"
+                        );
+                        None
+                    }
                 }
-            },
+            }
             _ => None,
         };
 
@@ -253,45 +253,49 @@ impl Bus {
     /// True when durable events are actually being recorded.
     #[must_use]
     pub fn is_durable(&self) -> bool {
-        self.store.is_some()
+        self.log.is_some()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::Memory;
 
-    fn bus() -> (Bus, Arc<Store>) {
-        let store = Arc::new(Store::memory().unwrap());
-        (Bus::with_store(64, Arc::clone(&store)), store)
+    fn bus() -> (Bus, Arc<Memory>) {
+        let memory = Arc::new(Memory::new());
+        (Bus::with_log(64, crate::memory::storage(&memory).log().clone()), memory)
     }
 
-    /// A store with one real session in it. Execution events project an
-    /// execution claim, which is foreign-keyed to the session — publishing one
-    /// for a session that does not exist rolls the whole event back.
-    fn bus_with_session() -> (Bus, Arc<Store>) {
-        let (bus, store) = bus();
-        store
-            .exec(|connection| {
-                connection.execute(
-                    "INSERT INTO project (id, directory, created_at) VALUES ('prj_1', '/w', 0)",
-                    [],
-                )?;
-                connection.execute(
-                    "INSERT INTO session (id, project_id, created_at, updated_at)
-                     VALUES ('ses_1', 'prj_1', 0, 0)",
-                    [],
-                )?;
-                Ok(())
+    /// A memory with one real session in it. An execution event claims the
+    /// session, and the claim is what recovery finds.
+    fn bus_with_session() -> (Bus, Arc<Memory>) {
+        let (bus, memory) = bus();
+        let storage = crate::memory::storage(&memory);
+        storage
+            .transcript()
+            .create_session(&crate::model::Session {
+                id: "ses_1".to_string(),
+                parent_id: None,
+                forked_from: None,
+                project_id: "prj_1".to_string(),
+                title: None,
+                agent_id: None,
+                model_ref: None,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+                tokens: crate::model::TokenUsage::default(),
+                cost: 0.0,
             })
             .unwrap();
-        (bus, store)
+        (bus, memory)
     }
 
     /// A durable fact must reach the log with a sequence number.
     #[test]
     fn durable_events_are_logged_with_a_sequence() {
-        let (bus, store) = bus_with_session();
+        let (bus, memory) = bus_with_session();
         let mut rx = bus.subscribe();
         bus.publish(kind::SESSION_EXECUTION_STARTED, Some("ses_1"), serde_json::json!({}));
 
@@ -299,7 +303,7 @@ mod tests {
         assert!(event.durable, "a session fact must be durable");
         assert_eq!(event.seq, Some(1));
 
-        let page = store.events_after("ses_1", 0, 10).unwrap();
+        let page = EventLog::read_after(memory.as_ref(), "ses_1", 0, 10).unwrap();
         assert_eq!(page.events.len(), 1);
         assert_eq!(page.events[0].kind, kind::SESSION_EXECUTION_STARTED);
     }
@@ -307,7 +311,7 @@ mod tests {
     /// Deltas are the whole point of the ephemeral set: broadcast, never stored.
     #[test]
     fn deltas_are_broadcast_but_never_stored() {
-        let (bus, store) = bus();
+        let (bus, memory) = bus();
         let mut rx = bus.subscribe();
         for text in ["Hel", "lo"] {
             bus.publish(kind::TEXT_DELTA, Some("ses_1"), serde_json::json!({"delta": text}));
@@ -317,7 +321,11 @@ mod tests {
         assert!(!first.durable);
         assert_eq!(first.seq, None, "an ephemeral event has no position");
         rx.try_recv().unwrap();
-        assert_eq!(store.count_events(None).unwrap(), 0, "text deltas must never reach the log");
+        assert_eq!(
+            EventLog::count(memory.as_ref(), None).unwrap(),
+            0,
+            "text deltas must never reach the log"
+        );
     }
 
     /// The classification must cover every declared kind, and the two sets must
@@ -369,12 +377,12 @@ mod tests {
     /// An event with no session has no aggregate, so it cannot be sequenced.
     #[test]
     fn sessionless_events_are_not_logged() {
-        let (bus, store) = bus();
+        let (bus, memory) = bus();
         bus.publish(kind::TOAST, None, serde_json::json!({"message": "hi"}));
-        assert_eq!(store.count_events(None).unwrap(), 0);
+        assert_eq!(EventLog::count(memory.as_ref(), None).unwrap(), 0);
     }
 
-    /// A bus with no store must never claim durability.
+    /// A bus with no memory must never claim durability.
     #[test]
     fn a_storeless_bus_is_not_durable() {
         let bus = Bus::new(8);
@@ -387,11 +395,11 @@ mod tests {
 
     #[test]
     fn sequences_increase_in_publication_order() {
-        let (bus, store) = bus();
+        let (bus, memory) = bus();
         for _ in 0..5 {
             bus.publish(kind::STEP_STARTED, Some("ses_1"), serde_json::json!({"step": 1}));
         }
-        let page = store.events_after("ses_1", 0, 10).unwrap();
+        let page = EventLog::read_after(memory.as_ref(), "ses_1", 0, 10).unwrap();
         let seqs: Vec<i64> = page.events.iter().map(|event| event.seq).collect();
         assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
     }

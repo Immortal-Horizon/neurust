@@ -369,12 +369,7 @@ mod usage_tests {
             },
         });
         store
-            .append_event_and_project(
-                "ses_1",
-                "session.step.ended",
-                &payload.to_string(),
-                crate::project::project,
-            )
+            .append_event_and_project("ses_1", "session.step.ended", &payload.to_string())
             .unwrap();
     }
 

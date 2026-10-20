@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use crate::error::Result;
-use picogent_store::Store;
+use crate::log::State;
 
 /// Where a decision is remembered.
 ///
@@ -72,7 +72,7 @@ impl Answer {
 /// are held only for a map lookup.
 #[derive(Clone)]
 pub struct ConsentGate {
-    store: Option<Arc<Store>>,
+    state: Option<Arc<dyn State>>,
     /// Pre-granted by config, so nothing is ever asked.
     pregranted: bool,
     /// This process's decisions. Keyed by provider id.
@@ -86,9 +86,9 @@ pub struct ConsentGate {
 
 impl ConsentGate {
     #[must_use]
-    pub fn new(store: Option<Arc<Store>>, pregranted: bool) -> Self {
+    pub fn new(state: Option<Arc<dyn State>>, pregranted: bool) -> Self {
         ConsentGate {
-            store,
+            state,
             pregranted,
             session: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             asked: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -110,9 +110,9 @@ impl ConsentGate {
             return *decided;
         }
         match self
-            .store
+            .state
             .as_ref()
-            .and_then(|store| store.kv_get(&Self::key(provider)).ok().flatten())
+            .and_then(|state| state.kv_get(&Self::key(provider)).ok().flatten())
         {
             Some(value) if value.as_bool() == Some(true) => Consent::Granted,
             Some(value) if value.as_bool() == Some(false) => Consent::Denied,
@@ -146,9 +146,9 @@ impl ConsentGate {
             .insert(provider.to_string(), decided);
         self.mark_asked(provider);
         if answer.remember
-            && let Some(store) = self.store.as_ref()
+            && let Some(state) = self.state.as_ref()
         {
-            store.kv_set(&Self::key(provider), &serde_json::Value::Bool(answer.granted))?;
+            state.kv_set(&Self::key(provider), &serde_json::Value::Bool(answer.granted))?;
         }
         Ok(())
     }
@@ -175,9 +175,10 @@ impl ConsentGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::Memory;
 
-    fn gate(store: Option<Arc<Store>>, pregranted: bool) -> ConsentGate {
-        ConsentGate::new(store, pregranted)
+    fn gate(state: Option<Arc<dyn State>>, pregranted: bool) -> ConsentGate {
+        ConsentGate::new(state, pregranted)
     }
 
     fn provider() -> &'static str {
@@ -219,20 +220,20 @@ mod tests {
     /// is not a decision.
     #[test]
     fn always_survives_a_new_process() {
-        let store = Arc::new(Store::memory().expect("store"));
-        gate(Some(Arc::clone(&store)), false)
+        let memory = Arc::new(Memory::new());
+        gate(Some(crate::memory::storage(&memory).state().clone()), false)
             .record(provider(), Answer::always(true))
             .expect("record");
-        assert_eq!(gate(Some(store), false).state(provider()), Consent::Granted);
+        assert_eq!(gate(Some(memory), false).state(provider()), Consent::Granted);
     }
 
     #[test]
     fn a_refusal_can_also_be_made_durable() {
-        let store = Arc::new(Store::memory().expect("store"));
-        gate(Some(Arc::clone(&store)), false)
+        let memory = Arc::new(Memory::new());
+        gate(Some(crate::memory::storage(&memory).state().clone()), false)
             .record(provider(), Answer::always(false))
             .expect("record");
-        assert_eq!(gate(Some(store), false).state(provider()), Consent::Denied);
+        assert_eq!(gate(Some(memory), false).state(provider()), Consent::Denied);
     }
 
     /// "Asked" and "answered no" are different, and conflating them either

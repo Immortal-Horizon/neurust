@@ -6,7 +6,8 @@ use crate::bus::Bus;
 use crate::config::{AgentMode, Config, Effect, PermissionRule};
 use crate::error::{Error, Result};
 use crate::id;
-use picogent_store::{SavedPermission, Store};
+use crate::log::State;
+use crate::model::SavedPermission;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -91,7 +92,7 @@ pub struct Permissions {
     project_id: String,
     workspace_root: String,
     bus: Bus,
-    store: Arc<Store>,
+    state: Arc<dyn State>,
     /// Configured rules, in increasing precedence order.
     rules: Vec<PermissionRule>,
     /// Persisted "always" rules.
@@ -135,7 +136,7 @@ impl Permissions {
         workspace_root: &str,
         mode: Mode,
         bus: Bus,
-        store: Arc<Store>,
+        state: Arc<dyn State>,
     ) -> Self {
         let mut rules = vec![PermissionRule {
             action: "*".to_string(),
@@ -143,7 +144,7 @@ impl Permissions {
             effect: Effect::Ask,
         }];
         rules.extend(config.permissions.rules().iter().cloned());
-        let saved: Vec<PermissionRule> = store
+        let saved: Vec<PermissionRule> = state
             .saved_permissions(project_id)
             .unwrap_or_default()
             .into_iter()
@@ -160,7 +161,7 @@ impl Permissions {
             project_id: project_id.to_string(),
             workspace_root: workspace_root.to_string(),
             bus,
-            store,
+            state,
             rules,
             saved,
             approved: std::sync::RwLock::new(Arc::from(Vec::new())),
@@ -270,7 +271,7 @@ impl Permissions {
         }
         let resources = request.save.clone();
         let durable = self
-            .store
+            .state
             .save_permission(&self.project_id, &request.action, &resources)
             .err()
             .map(|err| err.to_string());
@@ -494,10 +495,11 @@ pub fn parse_reply(text: &str) -> Option<Reply> {
 mod tests {
     use super::*;
     use crate::config::PermissionRule;
+    use crate::memory::Memory;
 
-    /// An in-memory store, so the permission tests need no database on disk.
-    fn store() -> Arc<Store> {
-        Arc::new(Store::memory().expect("in-memory store"))
+    /// An in-memory memory, so the permission tests need no database on disk.
+    fn memory() -> Arc<Memory> {
+        Arc::new(Memory::new())
     }
 
     fn rules(entries: &[(&str, &str, Effect)]) -> Vec<PermissionRule> {
@@ -618,7 +620,7 @@ mod tests {
             "/w",
             Mode::Prompt,
             Bus::new(8),
-            store(),
+            memory(),
         ));
         let scoped = Permissions::scoped(
             &permissions,
@@ -734,7 +736,7 @@ mod tests {
             root,
             Mode::Prompt,
             Bus::new(8),
-            store(),
+            memory(),
         ));
         Permissions::scoped(
             &permissions,
@@ -811,14 +813,14 @@ mod tests {
         ask.await.expect("join")
     }
 
-    fn prompting(store: Arc<Store>) -> (std::sync::Arc<Permissions>, SessionPermissions) {
+    fn prompting(memory: Arc<Memory>) -> (std::sync::Arc<Permissions>, SessionPermissions) {
         let permissions = std::sync::Arc::new(Permissions::new(
             &Config::default(),
             "prj_t",
             "/w",
             Mode::Prompt,
             Bus::new(64),
-            store,
+            crate::memory::storage(&memory).state().clone(),
         ));
         let scoped = Permissions::scoped(
             &permissions,
@@ -838,15 +840,15 @@ mod tests {
     /// it — so the write never happened and "always" was a silent "once".
     #[tokio::test]
     async fn answering_always_writes_a_rule_that_outlives_the_session() {
-        let store = store();
-        let (permissions, scoped) = prompting(Arc::clone(&store));
+        let memory = memory();
+        let (permissions, scoped) = prompting(Arc::clone(&memory));
 
         ask_and_reply(&permissions, &scoped, "shell", "git status", REPLY_ALWAYS)
             .await
             .expect("`always` must grant the call");
 
         // The durable half: a rule that is still there on the next run.
-        let saved = store.saved_permissions("prj_t").expect("saved rules");
+        let saved = memory.saved_permissions("prj_t").expect("saved rules");
         assert!(
             saved.iter().any(|rule| rule.action == "shell" && rule.resource == "git status"),
             "`always` must persist a rule; saved: {saved:?}"
@@ -859,25 +861,25 @@ mod tests {
     /// leave a rule behind.
     #[tokio::test]
     async fn answering_once_persists_nothing() {
-        let store = store();
-        let (permissions, scoped) = prompting(Arc::clone(&store));
+        let memory = memory();
+        let (permissions, scoped) = prompting(Arc::clone(&memory));
 
         ask_and_reply(&permissions, &scoped, "shell", "ls", REPLY_ONCE)
             .await
             .expect("`once` must grant the call");
 
-        assert!(store.saved_permissions("prj_t").expect("saved").is_empty());
+        assert!(memory.saved_permissions("prj_t").expect("saved").is_empty());
         assert_eq!(scoped.effect("shell", "ls"), Effect::Ask, "it must ask again");
     }
 
     /// A rejection is not a grant, and it is not persisted either.
     #[tokio::test]
     async fn a_rejection_denies_and_persists_nothing() {
-        let store = store();
-        let (permissions, scoped) = prompting(Arc::clone(&store));
+        let memory = memory();
+        let (permissions, scoped) = prompting(Arc::clone(&memory));
 
         let outcome = ask_and_reply(&permissions, &scoped, "shell", "rm -rf /", REPLY_REJECT).await;
         assert!(outcome.is_err(), "reject must not grant the call");
-        assert!(store.saved_permissions("prj_t").expect("saved").is_empty());
+        assert!(memory.saved_permissions("prj_t").expect("saved").is_empty());
     }
 }

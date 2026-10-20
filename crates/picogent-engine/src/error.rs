@@ -22,8 +22,13 @@ pub enum Error {
     #[error("storage failed: {0}")]
     Store(String),
 
-    #[error(transparent)]
-    Storage(#[from] picogent_store::Error),
+    /// A storage failure, as text.
+    ///
+    /// A string rather than the implementation's own error type: the engine
+    /// does not know what a host's storage is, and a failure that has to be
+    /// shown to a user is shown as text anyway.
+    #[error("storage failed: {0}")]
+    Storage(String),
 
     /// A tool refused to run (bad input, missing file, permission denied).
     #[error("tool {tool} failed: {message}")]

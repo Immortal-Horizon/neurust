@@ -49,7 +49,6 @@ fn publish_turn(store: &Store, index: u32, prompt: &str, answer: &str, input: u6
             "ses_1",
             "message.updated",
             &serde_json::json!({"info": user}).to_string(),
-            picogent_store::project::project,
         )
         .unwrap();
     let part = Part {
@@ -74,7 +73,6 @@ fn publish_turn(store: &Store, index: u32, prompt: &str, answer: &str, input: u6
             "ses_1",
             "message.part.updated",
             &serde_json::to_string(&part).unwrap(),
-            picogent_store::project::project,
         )
         .unwrap();
 
@@ -97,7 +95,6 @@ fn publish_turn(store: &Store, index: u32, prompt: &str, answer: &str, input: u6
             "ses_1",
             "message.updated",
             &serde_json::json!({"info": assistant}).to_string(),
-            picogent_store::project::project,
         )
         .unwrap();
     let answer_part = Part {
@@ -122,7 +119,6 @@ fn publish_turn(store: &Store, index: u32, prompt: &str, answer: &str, input: u6
             "ses_1",
             "message.part.updated",
             &serde_json::to_string(&answer_part).unwrap(),
-            picogent_store::project::project,
         )
         .unwrap();
     store
@@ -137,7 +133,6 @@ fn publish_turn(store: &Store, index: u32, prompt: &str, answer: &str, input: u6
                 "tokens": {"input": input, "output": input * 2, "reasoning": 0, "cacheRead": 1},
             })
             .to_string(),
-            picogent_store::project::project,
         )
         .unwrap();
 }
@@ -177,7 +172,6 @@ fn a_revert_deletes_the_named_message_and_everything_after_it() {
             "ses_1",
             "session.reverted",
             &serde_json::json!({"at": "msg_u1"}).to_string(),
-            picogent_store::project::project,
         )
         .unwrap();
 
@@ -205,7 +199,6 @@ fn a_revert_recomputes_the_bill() {
             "ses_1",
             "session.reverted",
             &serde_json::json!({"at": "msg_u1"}).to_string(),
-            picogent_store::project::project,
         )
         .unwrap();
 
@@ -236,7 +229,6 @@ fn a_revert_with_no_boundary_empties_the_transcript() {
             "ses_1",
             "session.reverted",
             &serde_json::json!({"at": null}).to_string(),
-            picogent_store::project::project,
         )
         .unwrap();
 
@@ -261,7 +253,6 @@ fn a_revert_survives_a_projection_rebuild() {
             "ses_1",
             "session.reverted",
             &serde_json::json!({"at": "msg_a1"}).to_string(),
-            picogent_store::project::project,
         )
         .unwrap();
     let live = message_ids(&store);
@@ -293,7 +284,6 @@ fn a_revert_to_an_unknown_message_changes_nothing() {
             "ses_1",
             "session.reverted",
             &serde_json::json!({"at": "msg_does_not_exist"}).to_string(),
-            picogent_store::project::project,
         )
         .unwrap();
 
@@ -326,7 +316,6 @@ fn a_revert_uses_a_total_order() {
                 "ses_1",
                 "message.updated",
                 &serde_json::json!({"info": message}).to_string(),
-                picogent_store::project::project,
             )
             .unwrap();
         let _ = prompt;
@@ -338,7 +327,6 @@ fn a_revert_uses_a_total_order() {
             "ses_1",
             "session.reverted",
             &serde_json::json!({"at": "msg_a"}).to_string(),
-            picogent_store::project::project,
         )
         .unwrap();
     // `msg_a` is removed *as well as* everything after it. An off-by-one that
@@ -355,7 +343,6 @@ fn a_rename_is_persisted_by_the_event_alone() {
             "ses_1",
             "session.updated",
             &serde_json::json!({"id": "ses_1", "title": "Investigate the flaky test"}).to_string(),
-            picogent_store::project::project,
         )
         .unwrap();
 
@@ -384,7 +371,6 @@ fn a_rename_leaves_the_bill_alone() {
                 "cost": 0.0,
             })
             .to_string(),
-            picogent_store::project::project,
         )
         .unwrap();
 
@@ -431,7 +417,6 @@ fn auto_titling_never_overwrites_a_chosen_title() {
             "ses_1",
             "session.updated",
             &serde_json::json!({"id": "ses_1", "title": "my own name"}).to_string(),
-            picogent_store::project::project,
         )
         .unwrap();
     publish_turn(&store, 0, "why is this failing", "answer", 10, 0.5);
@@ -461,7 +446,6 @@ fn an_assistant_first_message_does_not_name_the_session() {
             "ses_1",
             "message.updated",
             &serde_json::json!({"info": message}).to_string(),
-            picogent_store::project::project,
         )
         .unwrap();
     let part = Part {
@@ -486,7 +470,6 @@ fn an_assistant_first_message_does_not_name_the_session() {
             "ses_1",
             "message.part.updated",
             &serde_json::to_string(&part).unwrap(),
-            picogent_store::project::project,
         )
         .unwrap();
     assert_eq!(title(&store), None);

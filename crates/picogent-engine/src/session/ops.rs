@@ -20,7 +20,7 @@
 use super::{RevertGuard, RevertReport, SessionManager, UndoReport};
 use crate::bus::kind;
 use crate::error::{Error, Result};
-use picogent_store::{Message, MessageWithParts, Part, Session};
+use crate::model::{Message, MessageWithParts, Part, Session};
 use serde_json::json;
 
 /// Upper bound on how much of a transcript one fork copies.
@@ -48,14 +48,14 @@ impl SessionManager {
     pub async fn fork(&self, session_id: &str, at: Option<&str>) -> Result<Session> {
         let source = self.get(session_id).await?;
         if let Some(at) = at
-            && !self.store.message_exists(session_id, at)?
+            && !self.storage.transcript().message_exists(session_id, at)?
         {
             return Err(Error::msg(format!(
                 "`{at}` is not a message of session {session_id}, so there is nothing to fork up to"
             )));
         }
 
-        let prefix = self.store.transcript(session_id, at, MAX_FORK_MESSAGES)?;
+        let prefix = self.storage.transcript().transcript(session_id, at, MAX_FORK_MESSAGES)?;
         if prefix.len() >= MAX_FORK_MESSAGES {
             return Err(Error::msg(format!(
                 "session {session_id} has more than {MAX_FORK_MESSAGES} messages; \
@@ -63,7 +63,7 @@ impl SessionManager {
             )));
         }
 
-        let now = picogent_store::store::now_ms();
+        let now = crate::time::now_ms_i64();
         let fork = Session {
             id: crate::id::session(),
             // A fork is a peer, not a child: it stays out of `parent_id` so it
@@ -80,7 +80,7 @@ impl SessionManager {
             tokens: Default::default(),
             cost: 0.0,
         };
-        self.store.create_session(&fork)?;
+        self.storage.transcript().create_session(&fork)?;
         self.bus.publish(
             kind::SESSION_FORKED,
             Some(&fork.id),
@@ -137,15 +137,16 @@ impl SessionManager {
             )));
         }
         if let Some(from) = from
-            && !self.store.message_exists(session_id, from)?
+            && !self.storage.transcript().message_exists(session_id, from)?
         {
             return Err(Error::msg(format!(
                 "`{from}` is not a message of session {session_id}, so there is nothing to revert from"
             )));
         }
 
-        let (removed_messages, removed_parts) = self.store.count_from(session_id, from)?;
-        let pending_prompts = self.store.pending_inbox_count(session_id)?;
+        let (removed_messages, removed_parts) =
+            self.storage.transcript().count_from(session_id, from)?;
+        let pending_prompts = self.storage.inbox().pending_count(session_id)?;
         // Read *before* the revert, because the revert is what opens the window.
         let undoable = self.revert_guard(session_id).undoable;
 
@@ -161,7 +162,7 @@ impl SessionManager {
         );
         // A revert undoes work, so the instructions derived from the work that
         // is no longer there are not valid for the new transcript.
-        crate::instructions::reset_epoch(session_id, self.store.as_ref())?;
+        crate::instructions::reset_epoch(session_id, self.storage.state().as_ref())?;
 
         Ok(RevertReport {
             session: session_id.to_string(),
@@ -193,7 +194,7 @@ impl SessionManager {
                 "session {session_id} is mid-turn; interrupt it before undoing"
             )));
         }
-        let undoable = self.store.undoable_revert(session_id)?.ok_or_else(|| {
+        let undoable = self.storage.log().undoable_revert(session_id)?.ok_or_else(|| {
             Error::msg(format!(
                 "nothing to undo in {session_id}: no revert, or something has been said since"
             ))
@@ -207,7 +208,7 @@ impl SessionManager {
             Some(session_id),
             json!({"undoing": undoable.seq, "from": undoable.from}),
         );
-        let (messages, parts) = self.store.transcript_counts(session_id)?;
+        let (messages, parts) = self.storage.transcript().transcript_counts(session_id)?;
 
         Ok(UndoReport {
             session: session_id.to_string(),
@@ -221,8 +222,8 @@ impl SessionManager {
     /// Derived from the log on every read rather than cached, so a caller can
     /// never be holding a stale "yes you can" while the window has closed.
     #[must_use]
-    pub fn undoable_revert(&self, session_id: &str) -> Option<picogent_store::UndoableRevert> {
-        self.store.undoable_revert(session_id).ok().flatten()
+    pub fn undoable_revert(&self, session_id: &str) -> Option<crate::log::UndoableRevert> {
+        self.storage.log().undoable_revert(session_id).ok().flatten()
     }
 
     /// Whether reverting this session now would be recoverable.
@@ -241,12 +242,13 @@ impl SessionManager {
     /// irreversible revert is not.
     #[must_use]
     pub fn revert_guard(&self, session_id: &str) -> RevertGuard {
-        let previous_reverts = self.store.revert_count(session_id).unwrap_or(0);
+        let previous_reverts = self.storage.log().revert_count(session_id).unwrap_or(0);
         // Not `undoable_revert`: that asks whether there is an outstanding
         // revert to take back, which is false right after you take it back. This
         // asks whether a *new* revert would be recoverable, which is true in
         // exactly that case.
-        let said_since = self.store.anything_said_since_last_revert(session_id).unwrap_or(true);
+        let said_since =
+            self.storage.log().anything_said_since_last_revert(session_id).unwrap_or(true);
         RevertGuard { undoable: previous_reverts == 0 || !said_since, previous_reverts }
     }
 

@@ -121,9 +121,9 @@ pub fn content_hash(content: &str) -> String {
 pub fn persist_delta(
     session_id: &str,
     instructions: &[Instruction],
-    store: &picogent_store::Store,
+    state: &dyn crate::log::State,
 ) -> crate::error::Result<bool> {
-    let previous = store.instruction_state(session_id)?;
+    let previous = state.instruction_state(session_id)?;
     // A session with no prior state has not had anything edited: these are the
     // instructions it opened with. Filing them as updates would make a brand new
     // session claim the user changed every instruction file before saying
@@ -143,18 +143,18 @@ pub fn persist_delta(
         // Blobs are content-addressed, so an unchanged file reuses its row. An
         // edit — including an edit back to an earlier version — gets the row it
         // had before rather than a duplicate.
-        let existing = store.get_instruction_blob_id(session_id, &key, &hash)?;
+        let existing = state.instruction_blob_id(session_id, &key, &hash)?;
         let blob_id = match existing {
             Some(id) => id,
             None => {
                 let id = crate::id::ascending();
-                store.insert_instruction_blob(
+                state.insert_instruction_blob(
                     &id,
                     session_id,
                     &key,
                     &hash,
                     &instr.content,
-                    picogent_store::store::now_ms(),
+                    crate::time::now_ms_i64(),
                 )?;
                 changed = true;
                 id
@@ -171,13 +171,13 @@ pub fn persist_delta(
         Some(state) if !changed => state.epoch_id.clone(),
         _ => crate::id::ascending(),
     };
-    store.put_instruction_state(&picogent_store::instructions::InstructionState {
+    state.put_instruction_state(&crate::log::InstructionState {
         session_id: session_id.to_string(),
         epoch_id,
         initial_blob_ids: initial_blobs,
         updated_blob_ids: updated_blobs,
         frozen_update_text: previous.and_then(|state| state.frozen_update_text),
-        updated_at: picogent_store::store::now_ms(),
+        updated_at: crate::time::now_ms_i64(),
     })?;
     if changed {
         tracing::trace!("instructions changed for session {session_id}");
@@ -188,9 +188,9 @@ pub fn persist_delta(
 /// The session's current epoch, if it has one.
 pub fn epoch(
     session_id: &str,
-    store: &picogent_store::Store,
-) -> crate::error::Result<picogent_store::instructions::InstructionState> {
-    Ok(store.instruction_state(session_id)?.unwrap_or_default())
+    state: &dyn crate::log::State,
+) -> crate::error::Result<crate::log::InstructionState> {
+    Ok(state.instruction_state(session_id)?.unwrap_or_default())
 }
 
 /// Opens a new epoch, freezing the text the model was last given.
@@ -201,11 +201,11 @@ pub fn epoch(
 /// longer exists.
 pub fn advance_epoch(
     session_id: &str,
-    store: &picogent_store::Store,
+    state: &dyn crate::log::State,
     frozen: String,
 ) -> crate::error::Result<String> {
     let epoch_id = crate::id::ascending();
-    store.advance_instruction_epoch(session_id, &epoch_id, Some(frozen))?;
+    state.advance_instruction_epoch(session_id, &epoch_id, Some(&frozen))?;
     Ok(epoch_id)
 }
 
@@ -219,8 +219,8 @@ pub fn advance_epoch(
 /// # Errors
 ///
 /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
-pub fn reset_epoch(session_id: &str, store: &picogent_store::Store) -> crate::error::Result<()> {
-    store.clear_instruction_state(session_id)?;
+pub fn reset_epoch(session_id: &str, state: &dyn crate::log::State) -> crate::error::Result<()> {
+    state.clear_instruction_state(session_id)?;
     Ok(())
 }
 
@@ -257,6 +257,7 @@ pub fn read(path: &Path) -> Option<Instruction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::Memory;
 
     #[test]
     fn discovers_one_file_per_directory() {
@@ -275,23 +276,28 @@ mod tests {
         assert_eq!(found[1].path, nested.join("AGENTS.md"));
     }
 
-    fn store() -> std::sync::Arc<picogent_store::Store> {
-        let store = std::sync::Arc::new(picogent_store::Store::memory().unwrap());
-        store
-            .exec(|connection| {
-                connection.execute(
-                    "INSERT INTO project (id, directory, created_at) VALUES ('prj_1', '/w', 0)",
-                    [],
-                )?;
-                connection.execute(
-                    "INSERT INTO session (id, project_id, created_at, updated_at)
-                     VALUES ('ses_1', 'prj_1', 0, 0)",
-                    [],
-                )?;
-                Ok(())
+    /// A memory with one real session in it.
+    fn memory() -> std::sync::Arc<Memory> {
+        let memory = std::sync::Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        storage
+            .transcript()
+            .create_session(&crate::model::Session {
+                id: "ses_1".to_string(),
+                parent_id: None,
+                forked_from: None,
+                project_id: "prj_1".to_string(),
+                title: None,
+                agent_id: None,
+                model_ref: None,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+                tokens: crate::model::TokenUsage::default(),
+                cost: 0.0,
             })
             .unwrap();
-        store
+        memory
     }
 
     fn instruction(name: &str, content: &str) -> Instruction {
@@ -307,12 +313,16 @@ mod tests {
     /// instruction file before saying anything.
     #[test]
     fn a_sessions_opening_instructions_are_its_baseline() {
-        let store = store();
+        let memory = memory();
         let files =
             vec![instruction("AGENTS.md", "use tabs"), instruction("CLAUDE.md", "be careful")];
 
-        assert!(persist_delta("ses_1", &files, &store).unwrap(), "the first delta is a change");
-        let state = epoch("ses_1", &store).unwrap();
+        assert!(
+            persist_delta("ses_1", &files, crate::memory::storage(&memory).state().as_ref())
+                .unwrap(),
+            "the first delta is a change"
+        );
+        let state = epoch("ses_1", crate::memory::storage(&memory).state().as_ref()).unwrap();
         assert_eq!(state.initial_blob_ids.len(), 2);
         assert!(
             state.updated_blob_ids.is_empty(),
@@ -326,23 +336,31 @@ mod tests {
     /// nothing at all.
     #[test]
     fn an_unchanged_file_is_not_reported_as_edited() {
-        let store = store();
+        let memory = memory();
         let files = vec![instruction("AGENTS.md", "use tabs")];
-        persist_delta("ses_1", &files, &store).unwrap();
+        persist_delta("ses_1", &files, crate::memory::storage(&memory).state().as_ref()).unwrap();
 
-        let first_epoch = epoch("ses_1", &store).unwrap().epoch_id;
+        let first_epoch =
+            epoch("ses_1", crate::memory::storage(&memory).state().as_ref()).unwrap().epoch_id;
         for _ in 0..5 {
             assert!(
-                !persist_delta("ses_1", &files, &store).unwrap(),
+                !persist_delta("ses_1", &files, crate::memory::storage(&memory).state().as_ref())
+                    .unwrap(),
                 "a no-op step reported a change"
             );
         }
         assert_eq!(
-            epoch("ses_1", &store).unwrap().epoch_id,
+            epoch("ses_1", crate::memory::storage(&memory).state().as_ref()).unwrap().epoch_id,
             first_epoch,
             "the epoch id churned without anything changing"
         );
-        assert!(epoch("ses_1", &store).unwrap().initial_blob_ids.len() == 1);
+        assert!(
+            epoch("ses_1", crate::memory::storage(&memory).state().as_ref())
+                .unwrap()
+                .initial_blob_ids
+                .len()
+                == 1
+        );
     }
 
     /// An edit is reported once, and the *unchanged* file stays in the baseline.
@@ -351,25 +369,31 @@ mod tests {
     /// the moment the files stopped changing.
     #[test]
     fn an_edit_keeps_the_untouched_file_in_the_baseline() {
-        let store = store();
+        let memory = memory();
         let both =
             vec![instruction("AGENTS.md", "use tabs"), instruction("CLAUDE.md", "be careful")];
-        persist_delta("ses_1", &both, &store).unwrap();
+        persist_delta("ses_1", &both, crate::memory::storage(&memory).state().as_ref()).unwrap();
 
         // One file edited, the other not.
         let edited =
             vec![instruction("AGENTS.md", "use spaces"), instruction("CLAUDE.md", "be careful")];
-        assert!(persist_delta("ses_1", &edited, &store).unwrap());
+        assert!(
+            persist_delta("ses_1", &edited, crate::memory::storage(&memory).state().as_ref())
+                .unwrap()
+        );
 
-        let state = epoch("ses_1", &store).unwrap();
+        let state = epoch("ses_1", crate::memory::storage(&memory).state().as_ref()).unwrap();
         assert_eq!(state.initial_blob_ids.len(), 1, "the untouched file left the baseline");
         assert_eq!(state.updated_blob_ids.len(), 1);
         assert_eq!(state.changed().len(), 1);
         assert!(!state.is_unchanged());
 
         // And it stays that way while the file stays edited.
-        assert!(!persist_delta("ses_1", &edited, &store).unwrap());
-        let after = epoch("ses_1", &store).unwrap();
+        assert!(
+            !persist_delta("ses_1", &edited, crate::memory::storage(&memory).state().as_ref())
+                .unwrap()
+        );
+        let after = epoch("ses_1", crate::memory::storage(&memory).state().as_ref()).unwrap();
         assert_eq!(after.initial_blob_ids.len(), 1, "a settled edit must remain recorded");
         assert_eq!(after.changed().len(), 1);
     }
@@ -378,14 +402,19 @@ mod tests {
     /// the new opening text rather than as a fresh set of edits.
     #[test]
     fn a_reset_makes_the_next_delta_an_opening_one_again() {
-        let store = store();
+        let memory = memory();
         let files = vec![instruction("AGENTS.md", "use tabs")];
-        persist_delta("ses_1", &files, &store).unwrap();
-        reset_epoch("ses_1", &store).unwrap();
-        assert!(epoch("ses_1", &store).unwrap().initial_blob_ids.is_empty());
+        persist_delta("ses_1", &files, crate::memory::storage(&memory).state().as_ref()).unwrap();
+        reset_epoch("ses_1", crate::memory::storage(&memory).state().as_ref()).unwrap();
+        assert!(
+            epoch("ses_1", crate::memory::storage(&memory).state().as_ref())
+                .unwrap()
+                .initial_blob_ids
+                .is_empty()
+        );
 
-        persist_delta("ses_1", &files, &store).unwrap();
-        let state = epoch("ses_1", &store).unwrap();
+        persist_delta("ses_1", &files, crate::memory::storage(&memory).state().as_ref()).unwrap();
+        let state = epoch("ses_1", crate::memory::storage(&memory).state().as_ref()).unwrap();
         assert_eq!(state.initial_blob_ids.len(), 1);
         assert!(state.updated_blob_ids.is_empty());
         assert!(state.is_unchanged(), "a revert turned the instructions into an edit");
@@ -395,20 +424,27 @@ mod tests {
     /// instructions the session is living under stop looking like a live edit.
     #[test]
     fn advancing_makes_the_current_text_the_new_baseline() {
-        let store = store();
+        let memory = memory();
         let both =
             vec![instruction("AGENTS.md", "use tabs"), instruction("CLAUDE.md", "be careful")];
-        persist_delta("ses_1", &both, &store).unwrap();
+        persist_delta("ses_1", &both, crate::memory::storage(&memory).state().as_ref()).unwrap();
         persist_delta(
             "ses_1",
             &[instruction("AGENTS.md", "use spaces"), instruction("CLAUDE.md", "be careful")],
-            &store,
+            crate::memory::storage(&memory).state().as_ref(),
         )
         .unwrap();
-        assert_eq!(epoch("ses_1", &store).unwrap().changed().len(), 1);
+        assert_eq!(
+            epoch("ses_1", crate::memory::storage(&memory).state().as_ref())
+                .unwrap()
+                .changed()
+                .len(),
+            1
+        );
 
-        advance_epoch("ses_1", &store, render(&both)).unwrap();
-        let state = epoch("ses_1", &store).unwrap();
+        advance_epoch("ses_1", crate::memory::storage(&memory).state().as_ref(), render(&both))
+            .unwrap();
+        let state = epoch("ses_1", crate::memory::storage(&memory).state().as_ref()).unwrap();
         assert_eq!(state.initial_blob_ids.len(), 2);
         assert!(state.is_unchanged(), "a compaction is not a user edit");
         assert_eq!(state.frozen_update_text.as_deref(), Some(render(&both).as_str()));

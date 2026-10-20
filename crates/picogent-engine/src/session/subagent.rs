@@ -29,7 +29,7 @@ use super::{
     CreateOptions, IdleSignal, SessionActor, SessionManager, SessionRuntime, SessionServices,
 };
 use crate::error::{Error, Result};
-use picogent_store::{Message, Role, Session, TokenUsage};
+use crate::model::{Message, Role, Session, TokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
@@ -139,9 +139,9 @@ impl SubagentHost {
         }
         let parent = self
             .services
-            .store
-            .session(&self.parent)
-            .map_err(Error::from)?
+            .storage
+            .transcript()
+            .session(&self.parent)?
             .ok_or_else(|| Error::msg(format!("session {} no longer exists", self.parent)))?;
 
         let agents = crate::agent::load(&self.services.config, &self.services.identity);
@@ -161,7 +161,7 @@ impl SubagentHost {
             )));
         }
 
-        let now = picogent_store::store::now_ms();
+        let now = crate::time::now_ms_i64();
         let child = Session {
             id: crate::id::session(),
             parent_id: Some(parent.id.clone()),
@@ -180,7 +180,7 @@ impl SubagentHost {
             tokens: TokenUsage::default(),
             cost: 0.0,
         };
-        self.services.store.create_session(&child).map_err(Error::from)?;
+        self.services.storage.transcript().create_session(&child)?;
         self.services.bus.publish(
             crate::bus::kind::SESSION_CREATED,
             Some(&child.id),
@@ -197,19 +197,15 @@ impl SubagentHost {
         // top-level one.
         let input = crate::session::PromptInput::new(prompt);
         let inbox_id = crate::id::inbox();
-        let admitted = self
-            .services
-            .store
-            .admit_inbox(
-                &inbox_id,
-                &child.id,
-                "prompt",
-                &serde_json::to_string(&input)?,
-                None,
-                picogent_store::inbox::Delivery::Steer,
-                now,
-            )
-            .map_err(Error::from)?;
+        let admitted = self.services.storage.inbox().admit(
+            &inbox_id,
+            &child.id,
+            "prompt",
+            &serde_json::to_string(&input)?,
+            None,
+            crate::log::Delivery::Steer,
+            now,
+        )?;
         if !admitted {
             return Err(Error::msg("the subagent prompt was not admitted"));
         }
@@ -233,7 +229,7 @@ impl SubagentHost {
         let token = Arc::clone(&actor.interrupted);
         SessionRuntime::run_prompt(&mut actor, token).await;
 
-        let text = last_assistant_text(&self.services.store, &child.id)?;
+        let text = last_assistant_text(self.services.storage.transcript().as_ref(), &child.id)?;
         Ok(SubagentResult {
             session: child.id,
             agent: agent_id.to_string(),
@@ -254,8 +250,8 @@ impl SubagentHost {
 /// Errors rather than returning an empty string: a subagent that produced
 /// nothing has not answered, and the parent model deserves to be told that
 /// instead of being handed "" and drawing its own conclusion from it.
-fn last_assistant_text(store: &Arc<picogent_store::Store>, session: &str) -> Result<String> {
-    let transcript = store.transcript(session, None, 400).map_err(Error::from)?;
+fn last_assistant_text(transcript: &dyn crate::log::Transcript, session: &str) -> Result<String> {
+    let transcript = transcript.transcript(session, None, 400)?;
     let message: &Message = transcript
         .iter()
         .rev()

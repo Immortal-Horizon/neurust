@@ -9,6 +9,16 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// The current time in epoch milliseconds, as a signed integer.
+///
+/// Signed because the timestamps are stored in signed columns and compared
+/// against signed values; the unsigned one is for arithmetic that cannot go
+/// negative.
+#[must_use]
+pub fn now_ms_i64() -> i64 {
+    now_ms() as i64
+}
+
 #[must_use]
 pub fn now_secs() -> u64 {
     now_ms() / 1000

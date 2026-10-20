@@ -19,72 +19,8 @@
 //! delivered while a turn is still running.
 
 use crate::store::{Result, Store};
+pub use picogent_engine::log::{Delivery, InboxItem};
 use rusqlite::OptionalExtension;
-use serde::{Deserialize, Serialize};
-
-/// When an admitted item is delivered.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Delivery {
-    /// Delivered at the next step boundary of a running turn.
-    #[default]
-    Steer,
-    /// Delivered only when the turn would otherwise end, one item per turn.
-    Queue,
-}
-
-impl Delivery {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Delivery::Steer => "steer",
-            Delivery::Queue => "queue",
-        }
-    }
-
-    /// Parses a stored value. An unrecognised mode is a `steer` rather than an
-    /// error: it is the mode that delivers soonest, so falling back to it can
-    /// only make a prompt land earlier than asked, never later.
-    #[must_use]
-    pub fn parse(text: &str) -> Delivery {
-        match text {
-            "queue" => Delivery::Queue,
-            _ => Delivery::Steer,
-        }
-    }
-}
-
-/// One row of the durable inbox.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InboxItem {
-    pub id: String,
-    /// `prompt`, `compaction`, or anything a future caller admits.
-    pub kind: String,
-    pub payload: String,
-    pub delivery: Delivery,
-    pub enqueued_at: i64,
-    pub delivered_at: Option<i64>,
-    pub cancelled_at: Option<i64>,
-}
-
-impl InboxItem {
-    #[must_use]
-    pub fn is_pending(&self) -> bool {
-        self.delivered_at.is_none() && self.cancelled_at.is_none()
-    }
-
-    /// Terminal state, for display and for assertions.
-    #[must_use]
-    pub fn state(&self) -> &'static str {
-        if self.cancelled_at.is_some() {
-            "cancelled"
-        } else if self.delivered_at.is_some() {
-            "delivered"
-        } else {
-            "pending"
-        }
-    }
-}
 
 const COLUMNS: &str = "id, type, payload, delivery, enqueued_at, delivered_at, cancelled_at";
 

@@ -15,8 +15,11 @@ pub mod identity;
 pub mod instructions;
 pub mod interaction;
 pub mod jsonc;
+pub mod log;
 pub mod mcp;
+pub mod memory;
 pub mod mime;
+pub mod model;
 pub mod permission;
 pub mod prompt;
 pub mod provider;
@@ -38,7 +41,12 @@ pub use catalog::{Catalog, ModelRef};
 pub use config::{Config, Effect, PermissionRule};
 pub use error::{Error, Result};
 pub use identity::{Identity, Paths};
+pub use log::{
+    Archived, Delivery, Event, EventLog, EventPage, ExecutionClaim, Inbox, InboxItem,
+    InstructionState, Projection, ProjectionSink, State, Storage, Transcript, UndoableRevert,
+};
+pub use model::{
+    Message, MessageWithParts, Part, PartKind, Project, Role, SavedPermission, Session, Stats,
+    TokenUsage, ToolStatus,
+};
 pub use permission::{Permissions, Reply, Request as PermissionRequest};
-
-/// Version of the on-disk data model.
-pub const DATA_VERSION: u32 = picogent_store::VERSION;

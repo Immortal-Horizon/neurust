@@ -115,6 +115,7 @@ async fn run(host: &SubagentHost, input: Value) -> crate::Result<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::Memory;
     use crate::session::subagent::SubagentHost;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -127,25 +128,29 @@ mod tests {
     fn services_with_parent(dir: &std::path::Path) -> Arc<crate::session::SessionServices> {
         let services = services(dir);
         services
-            .store
-            .exec(|connection| {
-                connection.execute(
-                    "INSERT INTO project (id, directory, created_at) VALUES ('prj_1', '/w', 0)",
-                    [],
-                )?;
-                connection.execute(
-                    "INSERT INTO session (id, project_id, created_at, updated_at)
-                     VALUES ('ses_parent', 'prj_1', 0, 0)",
-                    [],
-                )?;
-                Ok(())
+            .storage
+            .transcript()
+            .create_session(&crate::model::Session {
+                id: "ses_parent".to_string(),
+                parent_id: None,
+                forked_from: None,
+                project_id: "prj_1".to_string(),
+                title: None,
+                agent_id: None,
+                model_ref: None,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+                tokens: crate::model::TokenUsage::default(),
+                cost: 0.0,
             })
             .unwrap();
         services
     }
 
     fn services(dir: &std::path::Path) -> Arc<crate::session::SessionServices> {
-        let store = Arc::new(picogent_store::Store::memory().unwrap());
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
         let config = crate::Config::default();
         let bus = crate::bus::Bus::new(8);
         let interaction = Arc::new(crate::interaction::Interaction::new(bus.clone()));
@@ -156,7 +161,7 @@ mod tests {
         Arc::new(crate::session::SessionServices {
             identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             config: Arc::new(config.clone()),
-            store: Arc::clone(&store),
+            storage: Arc::clone(&storage),
             bus: bus.clone(),
             providers: Arc::new(crate::provider::registry::Registry::build(
                 &config,
@@ -170,7 +175,7 @@ mod tests {
                 &dir.to_string_lossy(),
                 crate::permission::Mode::DenyAll,
                 bus,
-                Arc::clone(&store),
+                crate::memory::storage(&memory).state().clone(),
             )),
             interaction,
             shell,

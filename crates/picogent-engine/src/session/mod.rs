@@ -13,10 +13,10 @@ use crate::agent::Agent;
 use crate::bus::{Bus, kind};
 use crate::catalog::ModelRef;
 use crate::error::{Error, Result};
+use crate::log::{Delivery, EventPage, InboxItem, Storage};
+use crate::model::{Session, TokenUsage};
 use crate::permission::{Permissions, SessionPermissions};
 use crate::tool::ToolRegistry;
-use picogent_store::inbox::{Delivery, InboxItem};
-use picogent_store::{EventPage, Session, Store, TokenUsage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -199,7 +199,11 @@ impl IdleSignal {
 
 pub struct SessionManager {
     pub config: Arc<Config>,
-    pub store: Arc<Store>,
+    /// Where the engine persists what it knows.
+    ///
+    /// Four ports, one handle. The engine names none of the implementation's
+    /// types, so a host that persists sessions its own way can do it.
+    pub storage: Arc<Storage>,
     pub bus: Bus,
     pub providers: Arc<crate::provider::registry::Registry>,
     pub tools: Arc<ToolRegistry>,
@@ -226,14 +230,15 @@ pub struct SessionManager {
     shutting_down: Arc<AtomicBool>,
 }
 
-/// What a notifier needs: the store to admit into, and the bus to report on.
+/// What a notifier needs: the queue to admit into, and the bus to report on.
 ///
 /// A narrower handle than [`SessionManager`] on purpose. A completion notice
 /// runs on the shell's task, not inside a turn, and handing it the whole manager
 /// would make it look like it could start one.
 #[derive(Clone)]
 pub struct SessionManagerRef {
-    pub store: Arc<Store>,
+    /// The durable prompt queue.
+    pub inbox: Arc<dyn crate::log::Inbox>,
     pub bus: Bus,
 }
 
@@ -249,14 +254,14 @@ impl SessionManagerRef {
         let mut record = input.clone();
         record.id = Some(id.clone());
         let payload = serde_json::to_string(&record)?;
-        let inserted = self.store.admit_inbox(
+        let inserted = self.inbox.admit(
             &id,
             session_id,
             "prompt",
             &payload,
             None,
             delivery,
-            picogent_store::store::now_ms(),
+            crate::time::now_ms_i64(),
         )?;
         if inserted {
             self.bus.publish(
@@ -274,7 +279,7 @@ impl SessionManager {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: Arc<Config>,
-        store: Arc<Store>,
+        storage: Arc<Storage>,
         bus: Bus,
         providers: Arc<crate::provider::registry::Registry>,
         tools: Arc<ToolRegistry>,
@@ -290,7 +295,7 @@ impl SessionManager {
         ));
         SessionManager {
             config,
-            store,
+            storage,
             bus,
             providers,
             tools,
@@ -323,7 +328,7 @@ impl SessionManager {
     /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub async fn create(&self, options: CreateOptions) -> Result<Session> {
         let agents = self.agents();
-        let project_id = self.store.ensure_project(&self.cwd.to_string_lossy())?;
+        let project_id = self.storage.transcript().ensure_project(&self.cwd.to_string_lossy())?;
         let agent_id = options
             .agent
             .clone()
@@ -339,7 +344,7 @@ impl SessionManager {
                     .map(|model| model.to_string_ref())
             });
 
-        let now = picogent_store::store::now_ms();
+        let now = crate::time::now_ms_i64();
         let session = Session {
             id: crate::id::session(),
             parent_id: options.parent_id,
@@ -354,7 +359,7 @@ impl SessionManager {
             tokens: TokenUsage::default(),
             cost: 0.0,
         };
-        self.store.create_session(&session)?;
+        self.storage.transcript().create_session(&session)?;
         self.start_actor(session.clone());
         self.bus.publish(kind::SESSION_CREATED, Some(&session.id), &session);
         Ok(session)
@@ -366,7 +371,10 @@ impl SessionManager {
     ///
     /// Returns [`crate::error::Error::SessionNotFound`] if the session is not in the store, and [`crate::error::Error::Storage`] if the store could not be read.
     pub async fn get(&self, id: &str) -> Result<Session> {
-        self.store.session(id)?.ok_or_else(|| Error::SessionNotFound { session: id.to_string() })
+        self.storage
+            .transcript()
+            .session(id)?
+            .ok_or_else(|| Error::SessionNotFound { session: id.to_string() })
     }
 
     /// The sessions of this project, most recently updated first.
@@ -375,8 +383,8 @@ impl SessionManager {
     ///
     /// Returns [`crate::error::Error::Storage`] if the store could not be read.
     pub async fn list(&self, limit: usize) -> Result<Vec<Session>> {
-        let project = self.store.ensure_project(&self.cwd.to_string_lossy())?;
-        Ok(self.store.sessions(&project, limit)?)
+        let project = self.storage.transcript().ensure_project(&self.cwd.to_string_lossy())?;
+        self.storage.transcript().sessions(&project, limit)
     }
 
     /// Admits a prompt to the durable inbox and makes sure a turn is running.
@@ -439,14 +447,14 @@ impl SessionManager {
         let mut record = input.clone();
         record.id = Some(id.clone());
         let payload = serde_json::to_string(&record)?;
-        let inserted = self.store.admit_inbox(
+        let inserted = self.storage.inbox().admit(
             &id,
             session_id,
             "prompt",
             &payload,
             None,
             delivery,
-            picogent_store::store::now_ms(),
+            crate::time::now_ms_i64(),
         )?;
         if !inserted {
             return Ok(None);
@@ -467,14 +475,14 @@ impl SessionManager {
     /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub fn admit_compaction(&self, session_id: &str) -> Result<Option<String>> {
         let id = crate::id::inbox();
-        let inserted = self.store.admit_inbox(
+        let inserted = self.storage.inbox().admit(
             &id,
             session_id,
             "compaction",
             "{}",
             None,
             Delivery::Steer,
-            picogent_store::store::now_ms(),
+            crate::time::now_ms_i64(),
         )?;
         if inserted {
             self.bus.publish(
@@ -496,7 +504,7 @@ impl SessionManager {
     /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub fn cancel_inbox_item(&self, session_id: &str, inbox_id: &str) -> Result<bool> {
         let cancelled =
-            self.store.cancel_inbox(inbox_id, session_id, picogent_store::store::now_ms())?;
+            self.storage.inbox().cancel(inbox_id, session_id, crate::time::now_ms_i64())?;
         if cancelled {
             self.bus.publish(
                 kind::SESSION_INBOX_CANCELLED,
@@ -514,7 +522,7 @@ impl SessionManager {
         inbox_id: &str,
         delivery: Delivery,
     ) -> Result<bool> {
-        let changed = self.store.set_inbox_delivery(inbox_id, session_id, delivery)?;
+        let changed = self.storage.inbox().set_delivery(inbox_id, session_id, delivery)?;
         if changed {
             self.bus.publish(
                 kind::SESSION_INBOX_DELIVERY_CHANGED,
@@ -531,7 +539,7 @@ impl SessionManager {
     ///
     /// Returns [`crate::error::Error::Storage`] if the store could not be read.
     pub fn inbox(&self, session_id: &str) -> Result<Vec<InboxItem>> {
-        Ok(self.store.inbox_items(session_id)?)
+        self.storage.inbox().items(session_id)
     }
 
     /// Nudges the actor so anything waiting gets a turn.
@@ -625,7 +633,7 @@ impl SessionManager {
     ///
     /// Returns [`crate::error::Error::Storage`] if the store could not be read.
     pub fn replay(&self, session_id: &str, after: i64) -> Result<EventPage> {
-        self.store.events_after(session_id, after, 1000).map_err(Error::from)
+        self.storage.log().read_after(session_id, after, 1000)
     }
 
     /// The highest sequence written for a session; `0` when it has no history.
@@ -634,7 +642,7 @@ impl SessionManager {
     ///
     /// Returns [`crate::error::Error::Storage`] if the store could not be read.
     pub fn replay_cursor(&self, session_id: &str) -> Result<i64> {
-        self.store.event_cursor(session_id).map_err(Error::from)
+        self.storage.log().cursor(session_id)
     }
 
     /// Rebuilds a session's read model from its durable log.
@@ -648,7 +656,7 @@ impl SessionManager {
     ///
     /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub fn rebuild_from_log(&self, session_id: &str) -> Result<usize> {
-        self.store.rebuild_projection(session_id).map_err(Error::from)
+        self.storage.log().rebuild(session_id)
     }
 
     /// Stops every session.
@@ -737,14 +745,14 @@ impl SessionManager {
     /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub async fn recover(&self) -> Result<Vec<Recovery>> {
         let mut out = Vec::new();
-        for claim in self.store.execution_claims()? {
+        for claim in self.storage.log().execution_claims()? {
             // A deleted session takes its claim with it; nothing to reopen.
             let Ok(session) = self.get(&claim.session_id).await else { continue };
             if self.is_running(&session.id) {
                 continue;
             }
             let recoveries =
-                self.store.count_events_of_kind(&session.id, kind::SESSION_EXECUTION_RECOVERED)?;
+                self.storage.log().count_of_kind(&session.id, kind::SESSION_EXECUTION_RECOVERED)?;
 
             if recoveries >= MAX_RECOVERIES {
                 let reason = format!(
@@ -774,7 +782,7 @@ impl SessionManager {
                     "attempt": claim.attempt,
                     "resumed": true,
                     "recoveries": recoveries + 1,
-                    "pending": self.store.pending_inbox_count(&session.id)?,
+                    "pending": self.storage.inbox().pending_count(&session.id)?,
                 }),
             );
             out.push(Recovery {
@@ -819,7 +827,8 @@ impl SessionManager {
         //
         // Set once per session, and safe to set repeatedly: the notifier is a
         // process-wide service holding a handle to the same store and bus.
-        let manager = SessionManagerRef { store: Arc::clone(&self.store), bus: self.bus.clone() };
+        let manager =
+            SessionManagerRef { inbox: Arc::clone(self.storage.inbox()), bus: self.bus.clone() };
         self.shell.set_notifier(move |session_id, notice| {
             let input = PromptInput::queued(notice);
             // A failed admit costs the *notice*, not the result: the outcome
@@ -851,7 +860,7 @@ impl SessionManager {
         let runtime = SessionRuntime {
             services: Arc::new(SessionServices {
                 config: Arc::clone(&self.config),
-                store: Arc::clone(&self.store),
+                storage: Arc::clone(&self.storage),
                 bus: self.bus.clone(),
                 providers: Arc::clone(&self.providers),
                 tools: Arc::clone(&self.tools),
@@ -986,7 +995,8 @@ pub fn discover_commands(
 #[derive(Clone)]
 pub struct SessionServices {
     pub config: Arc<Config>,
-    pub store: Arc<Store>,
+    /// Where the engine persists what it knows.
+    pub storage: Arc<Storage>,
     pub bus: Bus,
     pub providers: Arc<crate::provider::registry::Registry>,
     pub tools: Arc<ToolRegistry>,
@@ -1168,8 +1178,9 @@ impl SessionActor<'_> {
     #[must_use]
     pub fn has_pending_work(&self) -> bool {
         self.runtime
-            .store
-            .pending_inbox_count(&self.session.id)
+            .storage
+            .inbox()
+            .pending_count(&self.session.id)
             .map(|count| count > 0)
             .unwrap_or(false)
     }
@@ -1179,16 +1190,16 @@ impl SessionActor<'_> {
     /// `steers_only` skips queued items, which is what keeps an item that asked
     /// to wait until the turn would otherwise end.
     fn deliver_next(&mut self, steers_only: bool) -> Result<Option<InboxItem>> {
-        let Some(item) = self.runtime.store.next_inbox(&self.session.id, steers_only)? else {
+        let Some(item) = self.runtime.storage.inbox().next(&self.session.id, steers_only)? else {
             return Ok(None);
         };
         // Claiming the row is what makes the delivery real; if it was taken in
         // between the read and the write, another writer got there first and
         // running the prompt now would run it twice.
-        if !self.runtime.store.deliver_inbox(
+        if !self.runtime.storage.inbox().deliver(
             &item.id,
             &self.session.id,
-            picogent_store::store::now_ms(),
+            crate::time::now_ms_i64(),
         )? {
             return Ok(None);
         }
@@ -1216,7 +1227,7 @@ impl SessionActor<'_> {
     /// caused it, so it is logged rather than propagated.
     fn release_unapplied(&mut self, items: &[InboxItem]) {
         for item in items {
-            match self.runtime.store.release_inbox(&item.id, &self.session.id) {
+            match self.runtime.storage.inbox().release(&item.id, &self.session.id) {
                 Ok(true) => {
                     tracing::debug!(
                         target: "engine::session",
@@ -1286,18 +1297,20 @@ use serde_json::json;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::Memory;
 
-    /// A bus with no store would run the turn and persist nothing. The manager
+    /// A bus with no memory would run the turn and persist nothing. The manager
     /// must refuse rather than lose a conversation quietly.
     #[tokio::test]
     async fn a_non_durable_bus_refuses_to_run_a_turn() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::default();
-        let store = Arc::new(picogent_store::Store::memory().unwrap());
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
         let bus = Bus::new(16);
         let manager = SessionManager::new(
             Arc::new(config.clone()),
-            Arc::clone(&store),
+            Arc::clone(&storage),
             bus.clone(),
             Arc::new(crate::provider::registry::Registry::build(
                 &config,
@@ -1311,7 +1324,7 @@ mod tests {
                 &dir.path().to_string_lossy(),
                 crate::permission::Mode::DenyAll,
                 bus,
-                Arc::clone(&store),
+                crate::memory::storage(&memory).state().clone(),
             )),
             dir.path().to_path_buf(),
             dir.path().to_path_buf(),

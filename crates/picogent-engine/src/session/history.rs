@@ -1,7 +1,7 @@
 //! Turns stored messages into provider wire messages.
 
+use crate::model::{MessageWithParts, PartKind, Role as StoreRole};
 use crate::provider::{Role as WireRole, WireContent, WireMessage};
-use picogent_store::{MessageWithParts, PartKind, Role as StoreRole};
 
 // The budget for one tool result is not decided here. A `_TOOL_RESULT_LIMIT`
 // sat in this file with the same value as `runner.rs::TOOL_HISTORY_LIMIT` and
@@ -382,7 +382,7 @@ mod cache_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use picogent_store::{Message, Part, Role, TokenUsage};
+    use crate::model::{Message, Part, Role, TokenUsage};
 
     fn message(id: &str, role: Role) -> Message {
         Message {
@@ -433,7 +433,7 @@ mod tests {
             tool_input: Some("{\"path\":\"a.rs\"}".to_string()),
             tool_output: Some(output.to_string()),
             tool_error: None,
-            tool_status: Some(picogent_store::ToolStatus::Completed),
+            tool_status: Some(crate::model::ToolStatus::Completed),
             tool_metadata: None,
             created_at: 0,
             completed_at: Some(0),

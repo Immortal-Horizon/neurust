@@ -54,7 +54,6 @@ fn turn(store: &Store, index: u32) {
                 "ses_1",
                 "message.updated",
                 &json!({"info": message}).to_string(),
-                picogent_store::project::project,
             )
             .unwrap();
         let part = Part {
@@ -79,7 +78,6 @@ fn turn(store: &Store, index: u32) {
                 "ses_1",
                 "message.part.updated",
                 &serde_json::to_string(&part).unwrap(),
-                picogent_store::project::project,
             )
             .unwrap();
         if role == Role::Assistant {
@@ -95,7 +93,6 @@ fn turn(store: &Store, index: u32) {
                         "tokens": {"input": 100, "output": 50, "reasoning": 0, "cacheRead": 10},
                     })
                     .to_string(),
-                    picogent_store::project::project,
                 )
                 .unwrap();
         }
@@ -109,27 +106,13 @@ fn revert(store: &Store, at: Option<&str>) {
         "removedParts": 2,
         "pendingPrompts": 0,
     });
-    store
-        .append_event_and_project(
-            "ses_1",
-            "session.reverted",
-            &payload.to_string(),
-            picogent_store::project::project,
-        )
-        .unwrap();
+    store.append_event_and_project("ses_1", "session.reverted", &payload.to_string()).unwrap();
 }
 
 fn undo(store: &Store) {
     let undoable = store.undoable_revert("ses_1").unwrap().expect("an undoable revert");
     let payload = json!({"undoing": undoable.seq, "from": undoable.from});
-    store
-        .append_event_and_project(
-            "ses_1",
-            "session.revert.undone",
-            &payload.to_string(),
-            picogent_store::project::project,
-        )
-        .unwrap();
+    store.append_event_and_project("ses_1", "session.revert.undone", &payload.to_string()).unwrap();
 }
 
 /// A session that was never reverted has nothing to undo. Trivial, but the
@@ -310,14 +293,7 @@ fn an_undo_with_no_sequence_changes_nothing() {
     let store = store();
     turn(&store, 0);
     let before = ids(&store);
-    store
-        .append_event_and_project(
-            "ses_1",
-            "session.revert.undone",
-            "{}",
-            picogent_store::project::project,
-        )
-        .unwrap();
+    store.append_event_and_project("ses_1", "session.revert.undone", "{}").unwrap();
     assert_eq!(ids(&store), before, "an undo with no sequence emptied the session");
 }
 

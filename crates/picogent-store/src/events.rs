@@ -11,27 +11,7 @@
 
 use crate::store::Result;
 use crate::store::Store;
-use serde::{Deserialize, Serialize};
-
-/// One durable fact.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EventRow {
-    pub id: String,
-    pub aggregate_id: String,
-    pub seq: i64,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub payload: String,
-    pub created_at: i64,
-}
-
-/// A page of the log, plus the watermark a follower resumes from.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct EventPage {
-    pub events: Vec<EventRow>,
-    /// Highest sequence present in `events`; the cursor for the next page.
-    pub cursor: i64,
-}
+pub use picogent_engine::log::{Event, EventPage};
 
 impl Store {
     /// Appends a durable event, allocating its sequence in the same transaction.
@@ -44,7 +24,7 @@ impl Store {
     /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
     /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
     /// answer within its deadline.
-    pub fn append_event(&self, aggregate_id: &str, kind: &str, payload: &str) -> Result<EventRow> {
+    pub fn append_event(&self, aggregate_id: &str, kind: &str, payload: &str) -> Result<Event> {
         let aggregate_id = aggregate_id.to_string();
         let kind = kind.to_string();
         let payload = payload.to_string();
@@ -70,7 +50,7 @@ impl Store {
                 rusqlite::params![id, aggregate_id, seq, kind, payload, created_at],
             )?;
 
-            Ok(EventRow { id, aggregate_id, seq, kind, payload, created_at })
+            Ok(Event { id, aggregate_id, seq, kind, payload, created_at })
         })
     }
 
@@ -81,16 +61,15 @@ impl Store {
     /// event is rolled back too, and vice versa. That is the whole point — a
     /// log entry with no projection, or a projection with no log entry, is a
     /// corrupt state nothing else would notice.
-    pub fn append_event_and_project<F>(
+    ///
+    /// The projection itself is the engine's: this says what the fact means,
+    /// and [`crate::project::write_projection`] says how to write it down.
+    pub fn append_event_and_project(
         &self,
         aggregate_id: &str,
         kind: &str,
         payload: &str,
-        project: F,
-    ) -> Result<EventRow>
-    where
-        F: FnOnce(&rusqlite::Connection, &str, &str, &str) -> rusqlite::Result<()> + Send + 'static,
-    {
+    ) -> Result<Event> {
         let aggregate_id = aggregate_id.to_string();
         let kind = kind.to_string();
         let payload = payload.to_string();
@@ -111,8 +90,16 @@ impl Store {
                 rusqlite::params![id, aggregate_id, seq, kind, payload, created_at],
             )?;
             // Projection failure rolls the whole thing back.
-            project(connection, &aggregate_id, &kind, &payload)?;
-            Ok(EventRow { id, aggregate_id, seq, kind, payload, created_at })
+            let projection = picogent_engine::log::project(&aggregate_id, &kind, &payload)
+                .map_err(|err| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                        err.to_string(),
+                    )))
+                })?;
+            if let Some(projection) = projection {
+                crate::project::write_projection(connection, &projection)?;
+            }
+            Ok(Event { id, aggregate_id, seq, kind, payload, created_at })
         })
     }
 
@@ -141,7 +128,18 @@ impl Store {
             let mut applied = 0usize;
             for row in rows {
                 let (kind, payload) = row?;
-                crate::project::project(connection, &aggregate_id, &kind, &payload)?;
+                let Some(projection) =
+                    picogent_engine::log::project(&aggregate_id, &kind, &payload).map_err(
+                        |err| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(
+                                std::io::Error::other(err.to_string()),
+                            ))
+                        },
+                    )?
+                else {
+                    continue;
+                };
+                crate::project::write_projection(connection, &projection)?;
                 applied += 1;
             }
             Ok(applied)
@@ -209,7 +207,7 @@ impl Store {
         &self,
         aggregate_id: &str,
         events: &[(&str, String)],
-    ) -> Result<Vec<EventRow>> {
+    ) -> Result<Vec<Event>> {
         let aggregate_id = aggregate_id.to_string();
         // Own the kinds: the closure is `'static`, so nothing borrowed escapes.
         let events: Vec<(String, String)> =
@@ -231,7 +229,7 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     rusqlite::params![id, aggregate_id, seq, kind, payload, created_at],
                 )?;
-                rows.push(EventRow {
+                rows.push(Event {
                     id,
                     aggregate_id: aggregate_id.clone(),
                     seq,
@@ -262,7 +260,7 @@ impl Store {
             )?;
             let rows =
                 statement.query_map(rusqlite::params![aggregate_id, after, limit], |row| {
-                    Ok(EventRow {
+                    Ok(Event {
                         id: row.get(0)?,
                         aggregate_id: row.get(1)?,
                         seq: row.get(2)?,

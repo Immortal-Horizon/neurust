@@ -85,6 +85,7 @@ pub fn backoff_ceiling(attempt: u32) -> Duration {
 ///
 /// A `Retry-After` from the server overrides the local schedule, clamped to the
 /// configured ceiling so a hostile or mistaken header cannot park a turn forever.
+#[must_use]
 pub fn retry_delay_with(config: crate::config::RetryConfig, err: &Error, attempt: u32) -> Duration {
     let ceiling = Duration::from_millis(config.max_backoff_ms);
     err.retry_after_ms()

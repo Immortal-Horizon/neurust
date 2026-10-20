@@ -171,6 +171,7 @@ impl Permissions {
 
     /// Builds a session-scoped view. Callers hold `Permissions` in an `Arc` so
     /// the scoped view can be cloned into spawned tasks.
+    #[must_use]
     pub fn scoped(this: &Arc<Permissions>, policy: SessionPolicy) -> SessionPermissions {
         let mut rules = this.rules.clone();
         rules.extend(policy.rules.iter().cloned());

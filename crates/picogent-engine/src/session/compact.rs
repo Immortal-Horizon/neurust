@@ -77,6 +77,7 @@ pub fn should_compact_with(
 /// at the end as an additional message, which added to the request rather than
 /// replacing anything: the step that triggered the compaction hit the same
 /// context limit on the next turn.
+#[must_use]
 pub fn window(history: &[crate::model::MessageWithParts]) -> &[crate::model::MessageWithParts] {
     let Some(start) = history.iter().rposition(is_marker) else {
         return history;

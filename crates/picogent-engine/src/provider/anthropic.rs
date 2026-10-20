@@ -29,6 +29,7 @@ impl Request {
         format!("{}/messages", self.base_url.trim_end_matches('/'))
     }
 
+    #[must_use]
     pub fn body(&self, request: &ChatRequest) -> Value {
         let mut body = Map::new();
         body.insert("model".into(), json!(request.model));

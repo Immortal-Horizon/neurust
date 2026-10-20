@@ -304,6 +304,7 @@ pub fn inherited_flags(actor: &SessionActor<'_>) -> Vec<Arc<AtomicBool>> {
 
 /// Whether a flag is raised. Shared by the tree so a caller does not reimplement
 /// the ordering.
+#[must_use]
 pub fn is_set(flag: &AtomicBool) -> bool {
     flag.load(Ordering::SeqCst)
 }

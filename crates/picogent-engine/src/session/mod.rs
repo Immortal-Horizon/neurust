@@ -173,6 +173,7 @@ pub struct IdleSignal {
 }
 
 impl IdleSignal {
+    #[must_use]
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }
@@ -569,7 +570,7 @@ impl SessionManager {
         // does not reach a process the turn started ten minutes ago and has
         // already returned from, so without this /interrupt would report that it
         // stopped something while the build carried on.
-        self.shell.kill_session(session_id).await;
+        let _ = self.shell.kill_session(session_id).await;
         let handle = self.actor(session_id).await?;
         // Raise the flag first: the actor may be mid-turn and will not reach its
         // command queue until the turn ends.
@@ -685,7 +686,7 @@ impl SessionManager {
         // off. Either way it reaches the direct child and nothing further.
         for job in self.shell.list(None).await {
             if job.running() {
-                self.shell.kill(&job.id).await;
+                let _ = self.shell.kill(&job.id).await;
             }
         }
         let handles: Vec<SessionHandle> =

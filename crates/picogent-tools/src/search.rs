@@ -453,6 +453,7 @@ impl Registry {
         self.max_results = max_results.max(1);
     }
 
+    #[must_use]
     pub fn max_results(&self) -> usize {
         self.max_results.max(1)
     }
@@ -462,6 +463,7 @@ impl Registry {
         self.order.clone()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.providers.is_empty()
     }
@@ -490,6 +492,7 @@ impl Registry {
     }
 
     /// Whether `websearch` can do anything at all.
+    #[must_use]
     pub fn enabled(&self) -> bool {
         !matches!(self.resolve(), Err(Failure::Disabled) | Err(Failure::NotConfigured))
     }
@@ -499,6 +502,7 @@ impl Registry {
     /// Only checked for the provider that would actually run, so a
     /// self-hosted instance alongside a hosted one does not drag the hosted
     /// one's consent in.
+    #[must_use]
     pub fn reaches_the_internet(&self) -> bool {
         self.resolve().map(|provider| provider.reaches_the_internet()).unwrap_or(false)
     }

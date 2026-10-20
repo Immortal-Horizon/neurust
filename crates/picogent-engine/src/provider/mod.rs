@@ -336,6 +336,7 @@ fn parse_block(block: &str) -> Option<SseEvent> {
 
 /// Wraps a byte stream in an SSE decoder that yields raw events. The parser
 /// persists across chunks because events are routinely split mid-frame.
+#[must_use]
 pub fn sse_events(response: reqwest::Response) -> BoxStream<'static, Result<SseEvent>> {
     let bytes = response.bytes_stream();
     futures_util::stream::unfold(

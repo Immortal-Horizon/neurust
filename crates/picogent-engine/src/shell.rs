@@ -511,6 +511,7 @@ impl Shell {
     }
 
     /// Stops a running job.
+    #[must_use]
     pub async fn kill(&self, id: &str) -> bool {
         let handle = {
             let jobs = self.inner.jobs.lock().await;
@@ -533,6 +534,7 @@ impl Shell {
 
     /// Stops everything running for a session, so an interrupt reaches the
     /// processes the turn started and not just the turn.
+    #[must_use]
     pub async fn kill_session(&self, session: &str) -> usize {
         let ids: Vec<String> = self
             .inner

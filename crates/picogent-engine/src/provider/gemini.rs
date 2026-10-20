@@ -31,6 +31,7 @@ impl Request {
         )
     }
 
+    #[must_use]
     pub fn body(&self, request: &ChatRequest) -> Value {
         let mut body = Map::new();
 

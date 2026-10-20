@@ -82,6 +82,7 @@ static BUNDLED: OnceLock<Catalog> = OnceLock::new();
 
 impl Catalog {
     /// The embedded snapshot, parsed once.
+    #[must_use]
     pub fn bundled() -> &'static Catalog {
         BUNDLED.get_or_init(|| {
             serde_json::from_str(SNAPSHOT)

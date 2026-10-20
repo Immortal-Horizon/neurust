@@ -305,6 +305,7 @@ pub fn all(log: &dyn EventLog, read_model: &dyn Transcript, queue: &dyn Inbox, s
 }
 
 /// A handle over an implementation, for the suites above.
+#[must_use]
 pub fn handle(
     log: Arc<dyn EventLog>,
     transcript: Arc<dyn Transcript>,

@@ -208,6 +208,7 @@ impl Interaction {
     /// and the agent keeps waiting for an answer to a prompt that is still on
     /// screen. Polled rather than selected because the flag is an `AtomicBool`
     /// shared with the rest of the turn, not a `CancellationToken`.
+    #[must_use]
     pub async fn ask(&self, asked: Asked, interrupt: Option<Arc<AtomicBool>>) -> Outcome {
         // Checked before anything is published or registered, so a headless run
         // costs one map lookup rather than a publish and a channel.
@@ -264,6 +265,7 @@ impl Interaction {
 
     /// Answers a question in flight. `false` if the id is unknown or already
     /// answered.
+    #[must_use]
     pub async fn answer(&self, id: &str, outcome: Outcome) -> bool {
         let Some(pending) = self.inner.pending.lock().await.remove(id) else {
             return false;
@@ -295,6 +297,7 @@ impl Interaction {
     /// Exists so the crash path is testable from inside the process: the sender
     /// lives behind an `Arc`, so dropping one handle does not model an exit and
     /// a test that assumed it did would pass for the wrong reason.
+    #[must_use]
     pub async fn discard(&self, id: &str) -> bool {
         self.inner.pending.lock().await.remove(id).is_some()
     }
@@ -440,7 +443,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         // What a process exit looks like from inside: the sender goes away.
-        chat.discard("q1").await;
+        let _ = chat.discard("q1").await;
 
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), asker)
             .await
@@ -510,7 +513,7 @@ mod tests {
         assert_eq!(seen.session_id.as_deref(), Some("ses_1"));
         let value = seen.data.get("questions").and_then(|v| v.as_array()).map(Vec::len);
         assert_eq!(value, Some(1), "{:?}", seen.data);
-        chat.answer("q1", Outcome::Cancelled).await;
+        let _ = chat.answer("q1", Outcome::Cancelled).await;
         let _ = asker.await;
     }
 
@@ -535,7 +538,7 @@ mod tests {
         let ids: Vec<String> = chat.list().await.into_iter().map(|a| a.id).collect();
         assert_eq!(ids, vec!["q1", "q2", "q3"]);
         for id in ["q1", "q2", "q3"] {
-            chat.answer(id, Outcome::Cancelled).await;
+            let _ = chat.answer(id, Outcome::Cancelled).await;
         }
         for handle in handles {
             let _ = handle.await;
@@ -580,7 +583,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert_eq!(chat.list().await.len(), 1, "an attached front end still received nothing");
-        chat.answer("q1", Outcome::Answered(vec!["yes".into()])).await;
+        let _ = chat.answer("q1", Outcome::Answered(vec!["yes".into()])).await;
         assert!(asker.await.expect("ask task").is_answered());
     }
 }

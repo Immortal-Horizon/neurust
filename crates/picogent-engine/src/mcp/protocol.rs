@@ -94,6 +94,7 @@ impl Response {
     }
 
     /// True when this frame is a response to `id`.
+    #[must_use]
     pub fn answers(&self, id: u64) -> bool {
         self.id.as_ref().and_then(Value::as_u64) == Some(id)
     }

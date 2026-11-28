@@ -32,7 +32,7 @@
 //! ## A missing variable is a named error, not an empty header
 //!
 //! A `${VAR}` that is not set has to stop the server starting. Expanding it to
-//! nothing sends `Authorization: Bearer ` — a request that looks
+//! nothing sends `Authorization: Bearer `, a request that looks
 //! authenticated and authenticates nothing, and the provider answers 401 for a
 //! reason nobody can see.
 //!
@@ -44,7 +44,7 @@
 //! in the config is already a `HashMap<String, String>`, and a second way to
 //! say the same thing that no provider resolves is a type to keep in sync with
 //! one that is used. When a provider that needs a structured key exists, it
-//! brings the field with it — and the rule is that a new API with no callers is
+//! brings the field with it, and the rule is that a new API with no callers is
 //! not a feature (`AUDIT.md` §1.8).
 
 /// What went wrong resolving one.
@@ -72,19 +72,16 @@ impl std::fmt::Display for Unresolved {
 
 /// Expands `${NAME}` in a credential-bearing string.
 ///
-/// **Braces are required.** `$NAME` without them is left alone, because a
-/// config file is not a shell and `a$b` in a header is far more likely to be a
-/// literal than a reference to a variable called `b`. An explicit `${...}` is
-/// unambiguous, and a secret in a config file is worth being unambiguous about.
+/// Braces are required: `$NAME` is left alone, because a config file is not a
+/// shell and `a$b` in a header is more likely literal than a variable.
 ///
 /// `$$` is an escaped dollar. Returns `Err(Some(name))` when a referenced
-/// variable is not set, so the caller can name it rather than sending an empty
+/// variable is not set, so the caller can name it rather than send an empty
 /// header.
 ///
 /// # Errors
 ///
-/// Returns `Err(Some(name))` naming the variable that is not set, so
-/// the caller can say which one rather than send an empty header.
+/// Returns `Err(Some(name))` naming the variable that is not set.
 pub fn expand(value: &str) -> Result<String, Option<String>> {
     expand_with(value, |name| std::env::var(name).ok())
 }

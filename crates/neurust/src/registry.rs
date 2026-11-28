@@ -1,52 +1,36 @@
 //! Scoped registries: a base value plus an append-only log of changes, replayed
 //! in registration order to produce the current view.
 //!
-//! ## Why not just mutate the list
+//! ## Why not mutate the list
 //!
-//! A registry is shared by `Arc` across every session and every step. Mutating
-//! it in place means a step that resolves its tools at one moment and looks one
-//! up at another can see a different world between the two — a tool that was in
-//! the definitions it sent, gone when the model called it.
+//! A registry is shared by `Arc` across every session and step. Mutating it in
+//! place lets a step resolve its tools at one moment and look one up at another,
+//! seeing a tool in the definitions it sent but gone when the model calls it.
 //!
-//! An append-only edit log has the opposite property. Nothing is ever changed;
-//! readers derive a fresh [ToolSet] by replaying history. So:
+//! An append-only edit log has the opposite property: nothing changes, and
+//! readers derive a fresh [ToolSet] by replaying history. A held scope cannot
+//! shift, a registered edit never invalidates it, and order is inspectable.
 //!
-//! - A reader takes a scope and reads it many times, and it cannot shift.
-//! - A change is applied by *registering* an edit, which never invalidates a
-//!   scope somebody is already holding.
-//! - Order is preserved and inspectable: "what did the tool set look like after
-//!   the second edit" is a question with an answer.
+//! There is no dynamic loading and no plugin ABI; the tools are compiled in and
+//! only the set is dynamic.
 //!
-//! This is the reference's model — synchronous transforms over an editor,
-//! replayed on registration order on read — adopted in-process. There is no
-//! dynamic loading and no plugin ABI; the tools are compiled in, and only the
-//! *set* is dynamic.
+//! ## Where a plugin system would attach
 //!
-//! ## Where a plugin system would attach, and why it is not here yet
+//! A `plugin` module once existed: a `Plugin` trait, a `NativeCompaction` trait,
+//! and a `load_plugins` that read `.opencode/plugins/`, logged the filenames, and
+//! loaded nothing. It was deleted, because a surface that advertises a capability
+//! and does nothing costs credibility and looks finished, so nobody revisits it.
 //!
-//! There was a `plugin` module: a `Plugin` trait, a `NativeCompaction` trait, and
-//! a `load_plugins` that read `.opencode/plugins/`, logged the filenames it found,
-//! and loaded nothing. It was deleted rather than left in place.
+//! If it is built, this file is where it goes. A plugin adding a tool needs
+//! [`ToolEdit::Add`], dropping one needs [`ToolEdit::Remove`], and computing a
+//! change uses [`ToolEdit::Apply`]. A step takes a [`crate::registry::ToolSet`]
+//! once and reads it many times, so a mid-turn registration cannot move the set
+//! under a step that already advertised its tools.
 //!
-//! A surface that advertises a capability and does nothing is worse than no
-//! surface at all. It costs credibility independently of whether anyone ever
-//! writes a plugin, and it is the kind of code that looks finished, so nobody
-//! revisits it. Every *other* absent feature in this project is absent; that one
-//! was present and hollow, which is a different thing.
-//!
-//! If it is built later, this file is where it goes, and the shape is already
-//! here: a plugin that wants to add a tool needs [`ToolEdit::Add`], one that wants
-//! to drop one needs [`ToolEdit::Remove`], and one that computes a change uses
-//! [`ToolEdit::Apply`]. A step takes a [`crate::registry::ToolSet`] once and
-//! reads it many times, so anything a plugin registers mid-turn cannot move the
-//! tool set underneath the step that already advertised its tools.
-//!
-//! What it would *not* come with is the part that makes the reference's version
-//! worth having: module loading, a JavaScript runtime, per-plugin storage, and
-//! failure supervision with rollback. Those are weeks of work, and a local
-//! single-process app gets little from them. The narrow version worth building —
-//! in-process `tool`, `prompt` and `compaction` hooks — is about a weekend and is
-//! a decision for whenever there is a user for it.
+//! Module loading, a JavaScript runtime, per-plugin storage and failure
+//! supervision are weeks of work a local single-process app does not need. The
+//! narrow version, in-process `tool`, `prompt` and `compaction` hooks, is a
+//! weekend and waits for a user.
 
 use crate::catalog::Catalog;
 use crate::provider::registry::Client;
@@ -184,7 +168,7 @@ impl ToolRegistry {
     /// A registry over a set of tools.
     ///
     /// The toolbox uses this to hand over its built-ins. The engine cannot
-    /// build them itself — it does not know which tools exist — and a host
+    /// build them itself. It does not know which tools exist, and a host
     /// that wants a different set needs somewhere to put its own.
     ///
     /// # Examples
@@ -215,7 +199,7 @@ impl ToolRegistry {
         }
     }
 
-    /// Registers a change. Appending is all it does — existing readers are
+    /// Registers a change. Appending is all it does, existing readers are
     /// unaffected, and the next read sees it.
     pub fn register(&self, edit: ToolEdit) {
         let mut edits = self.edits.lock().unwrap_or_else(|err| err.into_inner());
@@ -285,8 +269,8 @@ pub enum ProviderEdit {
 ///
 /// The base comes from [`crate::provider::registry::Registry::build`], which is
 /// where the credential and dialect resolution happens. What is added here is
-/// the ability to change the set after that without rebuilding it — a runtime
-/// `/provider` command, a reload — while every step still sees one consistent
+/// the ability to change the set after that without rebuilding it, a runtime
+/// `/provider` command, a reload, while every step still sees one consistent
 /// view.
 #[derive(Clone)]
 pub struct ProviderRegistry {
@@ -354,7 +338,7 @@ impl ProviderRegistry {
     }
 }
 
-/// What a reload actually changed. Reported rather than assumed — a reload the
+/// What a reload actually changed. Reported rather than assumed, a reload the
 /// user cannot see the effect of is indistinguishable from one that did nothing.
 #[derive(Clone, Debug, Default)]
 pub struct ReloadReport {
@@ -381,7 +365,7 @@ impl ReloadReport {
 }
 
 /// Drops every tool belonging to MCP servers, so a later reload can re-add
-/// exactly what the new config says — not a superset of everything ever seen.
+/// exactly what the new config says, not a superset of everything ever seen.
 pub fn remove_mcp_tools(set: &mut ToolSet) {
     set.remove_mcp();
 }
@@ -540,7 +524,7 @@ mod tests {
     }
 
     /// The case the whole design exists for: a step resolves its tools and looks
-    /// one up later. A tool added in between must not make those two disagree —
+    /// one up later. A tool added in between must not make those two disagree,
     /// which is what happens with a registry anybody can mutate.
     #[test]
     fn a_step_sees_one_consistent_tool_set() {
@@ -608,7 +592,7 @@ mod tests {
     ///
     /// `ToolEdit::Apply` is an arbitrary caller closure and `std::sync::Mutex`
     /// is not reentrant, so `scope` holding the guard while replaying meant a
-    /// transform calling `register` on the same registry hung forever — not an
+    /// transform calling `register` on the same registry hung forever, not an
     /// error, not a panic, a hang. Run on a thread with a timeout so a
     /// regression fails the test instead of wedging the suite.
     #[test]
@@ -658,7 +642,7 @@ mod tests {
         let baseline = registry.scope().names();
 
         // Register, then read many times. The cache is keyed on the edit count,
-        // so a read with nothing new must not replay — and must stay correct.
+        // so a read with nothing new must not replay, and must stay correct.
         for _ in 0..20 {
             registry.register(ToolEdit::Apply(Arc::new(remove_mcp_tools)));
         }

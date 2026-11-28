@@ -27,7 +27,7 @@ fn store() -> Store {
 ///
 /// Timestamps are real, offset by the turn index. Synthetic timestamps like
 /// `1000` would order correctly and then fall outside every usage window, which
-/// makes a report quietly empty — exactly the kind of fixture that hides a bug.
+/// makes a report quietly empty, exactly the kind of fixture that hides a bug.
 fn publish_turn(store: &Store, index: u32, prompt: &str, answer: &str, input: u64, cost: f64) {
     let at = now_ms() + index as i64;
     let user_id = format!("msg_u{index}");
@@ -217,7 +217,7 @@ fn a_revert_recomputes_the_bill() {
     assert!((report.cost - rolled_cost).abs() < 1e-9);
 }
 
-/// Reverting to nothing is a real operation — start over — and must leave a
+/// Reverting to nothing is a real operation, start over, and must leave a
 /// session that is empty rather than one that kept its first message.
 #[test]
 fn a_revert_with_no_boundary_empties_the_transcript() {
@@ -239,7 +239,7 @@ fn a_revert_with_no_boundary_empties_the_transcript() {
 }
 
 /// The log is authoritative. A revert that only worked on the live read model
-/// would leave a rebuild with the messages back — which is how a "reverted"
+/// would leave a rebuild with the messages back, which is how a "reverted"
 /// conversation reappears after a crash.
 #[test]
 fn a_revert_survives_a_projection_rebuild() {
@@ -259,7 +259,7 @@ fn a_revert_survives_a_projection_rebuild() {
 
     store.rebuild_projection("ses_1").unwrap();
     assert_eq!(message_ids(&store), live, "replay produced a different transcript");
-    // The boundary is `msg_a1`, so `msg_u1` — which comes *before* it —
+    // The boundary is `msg_a1`, so `msg_u1`, which comes *before* it,
     // survives. Reverting to an assistant message leaves the user's question
     // that prompted it in place, which is the point of aiming there.
     assert_eq!(live, vec!["msg_u0", "msg_a0", "msg_u1"]);
@@ -334,7 +334,7 @@ fn a_revert_uses_a_total_order() {
     assert!(message_ids(&store).is_empty(), "{:?}", message_ids(&store));
 }
 
-/// A rename is a fact, so it is a logged event — and the read model follows.
+/// A rename is a fact, so it is a logged event, and the read model follows.
 #[test]
 fn a_rename_is_persisted_by_the_event_alone() {
     let store = store();
@@ -381,7 +381,7 @@ fn a_rename_leaves_the_bill_alone() {
 }
 
 /// A session list full of `(untitled)` is a session list nobody can use. The
-/// title is derived from what the user actually said — and it is derived, so
+/// title is derived from what the user actually said, and it is derived, so
 /// replay produces the same one.
 #[test]
 fn an_untitled_session_is_named_after_its_first_prompt() {

@@ -1,31 +1,27 @@
 //! Instruction epochs: what the model was told, and when.
 //!
-//! An instruction file changes on disk while a session is running. The system
-//! prompt the model is holding is frozen text — re-rendering it mid-conversation
-//! would make the same session describe two different rulebooks, and any claim
-//! the model makes about "the rules" would depend on which turn it is.
+//! An instruction file changes on disk while a session runs. The system prompt
+//! the model holds is frozen text, and re-rendering it mid-conversation would
+//! make one session describe two rulebooks.
 //!
 //! So the durable record is:
 //!
-//! - **blobs** — content-addressed versions of each instruction source, so an
-//!   edit is stored once no matter how many sessions see it.
-//! - **state** — one row per session: the epoch, the blobs the epoch opened
-//!   with, the blobs written since, and the frozen text when the epoch closed.
+//! - **blobs**: content-addressed versions of each instruction source, stored
+//!   once however many sessions see them.
+//! - **state**: one row per session: the epoch, the blobs it opened with, the
+//!   blobs written since, and the frozen text when it closed.
 //!
-//! An epoch **advances** when the transcript is replaced (compaction): the text
-//! the model was reasoning against is no longer in context, so the next frozen
-//! text has to be re-derived from scratch. An epoch **resets** when the
-//! transcript is truncated (revert): the work that motivated those edits is
-//! gone, and attributing them to the surviving conversation would be a fiction.
+//! An epoch advances when the transcript is replaced (compaction): the text the
+//! model reasoned against is no longer in context, so the next frozen text is
+//! re-derived. It resets when the transcript is truncated (revert): the work
+//! that motivated those edits is gone.
 //!
 //! ## The bug this replaced
 //!
-//! `get_instruction_state` returned the row's `epoch_id` column while its
-//! callers treated the value as a comma-separated list of blob ids. A blob id
-//! never equals an epoch id, so "which blobs changed in this epoch" silently
-//! emptied itself the moment the instructions stopped changing — the one case
-//! where the answer mattered most. The struct is the fix: one type, and its
-//! fields cannot be read as the wrong one.
+//! `get_instruction_state` returned the row's `epoch_id` while its callers read
+//! it as a comma-separated list of blob ids, so "which blobs changed" silently
+//! emptied itself once the instructions stopped changing. The struct is the fix:
+//! one type whose fields cannot be read as the wrong one.
 
 use crate::store::{Result, Store, now_ms};
 pub use neurust::log::InstructionState;
@@ -105,7 +101,7 @@ impl Store {
 
     /// Forgets a session's instruction state, keeping the blobs.
     ///
-    /// Used by revert. The blobs are content-addressed history — dropping them
+    /// Used by revert. The blobs are content-addressed history; dropping them
     /// would mean the same instructions are re-stored, under a different id,
     /// every time someone undoes a message.
     ///
@@ -126,7 +122,7 @@ impl Store {
     /// Opens a fresh epoch, optionally freezing the text the model last saw.
     ///
     /// The new epoch starts with the same blobs it had, so a compaction does not
-    /// mark the current instructions as brand new — they are not.
+    /// mark the current instructions as brand new. They are not.
     ///
     /// # Errors
     ///
@@ -172,7 +168,7 @@ mod tests {
     use crate::store::Store;
 
     /// A store with the sessions the foreign keys need. `instruction_blob` and
-    /// `instruction_state` both reference `session(id)`, and foreign keys are on —
+    /// `instruction_state` both reference `session(id)`, and foreign keys are on,
     /// a fixture that skipped this would be testing the constraint, not the code.
     fn store() -> Store {
         let store = Store::memory().unwrap();

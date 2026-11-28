@@ -1,13 +1,13 @@
-//! The execution claim — a crash marker, not a liveness signal.
+//! The execution claim, a crash marker, not a liveness signal.
 //!
 //! A row exists while an execution is in flight and no terminal event has been
-//! recorded for it. It is written and released **by the projector**, inside the
-//! same transaction as `session.execution.started` and its terminal event, so a
-//! claim can never disagree with the log.
+//! recorded for it. It is written and released by the projector, inside the same
+//! transaction as `session.execution.started` and its terminal event, so a claim
+//! can never disagree with the log.
 //!
-//! Nothing here writes: there is deliberately no `insert_execution_claim`. A
-//! hand-written claim could outlive the event that justified it, and recovery
-//! would then resume a session that was never actually interrupted.
+//! Nothing here writes: there is no `insert_execution_claim`. A hand-written
+//! claim could outlive the event that justified it, and recovery would resume a
+//! session that was never interrupted.
 
 use crate::store::{Result, Store};
 use rusqlite::OptionalExtension;
@@ -108,7 +108,7 @@ mod tests {
     }
 
     /// A claim is created by publishing `execution.started`, not by calling a
-    /// store method — that is the invariant that keeps the two in step.
+    /// store method. That is the invariant that keeps the two in step.
     #[test]
     fn the_claim_follows_the_log() {
         let store = seeded();

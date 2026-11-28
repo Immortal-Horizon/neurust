@@ -173,7 +173,7 @@ mod tests {
         assert!(!encoded.contains("null"));
     }
 
-    /// A notification has no id — that is the whole difference, and servers use
+    /// A notification has no id. That is the whole difference, and servers use
     /// the absence of one to tell "fire and forget" from "I am waiting".
     #[test]
     fn notifications_carry_no_id() {

@@ -2,7 +2,7 @@
 //!
 //! ## Why this is its own module
 //!
-//! Models emit diffs. Not because we asked them to — because the format is in
+//! Models emit diffs. Not because we asked them to but because the format is in
 //! their training data, and because producing a whole file to change one line is
 //! the single most expensive mistake a model makes. Every time it rewrites a
 //! 400-line file to fix a 1-line typo it spends the output it did not have and
@@ -51,7 +51,7 @@
 //!
 //! Splitting on `\n` and comparing leaves a trailing `\r` on every line of a
 //! CRLF file. The `rstrip` tier absorbs it, which is why that tier is not
-//! optional — without it no patch would ever apply to a file on Windows, and
+//! optional, without it no patch would ever apply to a file on Windows, and
 //! Windows is where the trailing whitespace is least likely to be intentional.
 
 use std::fmt;
@@ -304,8 +304,8 @@ fn is_boundary(line: &str) -> bool {
 /// way to produce a multi-line string and then forget they are not in a shell.
 ///
 /// Strict on purpose. Anything that does not match the shape exactly is returned
-/// untouched, because the alternative — a lenient scan that finds an `EOF`
-/// somewhere plausible — turns a malformed patch into a *differently* malformed
+/// untouched, because the alternative, a lenient scan that finds an `EOF`
+/// somewhere plausible, turns a malformed patch into a *differently* malformed
 /// one, and the model is left debugging a file it never sent.
 fn strip_heredoc(input: &str) -> &str {
     let rest = input.strip_prefix("cat ").unwrap_or(input);
@@ -553,7 +553,7 @@ fn replacements(
         if chunk.old_lines.is_empty() {
             // Appending: there is no line being replaced, so nothing to indent
             // to. The file's last line is still the anchor for the one thing an
-            // appended line must match — its line ending.
+            // appended line must match, its line ending.
             let anchor = Found { offset: lines.len().saturating_sub(1), loose: false };
             found.push((lines.len(), 0, reindent(&chunk.new_lines, lines, &anchor, "")));
             continue;
@@ -598,29 +598,15 @@ fn replacements(
 
 /// Puts the replacement lines where the needle actually was.
 ///
-/// Two adaptations, both about the file being right rather than the patch being
-/// right. Neither runs on a byte-exact match, because there the patch's text
-/// already agrees with the file and any adjustment would be a change the model
-/// did not ask for.
+/// Two adaptations, neither on a byte-exact match. Indentation: when the needle
+/// matched on a loose tier its leading whitespace differed, and writing the
+/// replacement verbatim would flatten the block. The needle's indentation is
+/// stripped and the file's put in its place, since a model that mis-indented the
+/// needle usually mis-indented the replacement by the same amount.
 ///
-/// **Indentation.** Only when the needle matched on a loose tier, which can only
-/// happen if its leading whitespace differed from the file's. Writing the
-/// replacement verbatim would then flatten a block by exactly the difference —
-/// the patch "applies" and produces code that no longer compiles.
-///
-/// The needle's own indentation is *stripped* and the file's put in its place,
-/// rather than the file's being added on top. A model that mis-indented its
-/// needle has usually mis-indented its replacement by the same amount, so
-/// adding would apply the error twice: the line lands at `file + model` instead
-/// of `file`. The model indented deeper lines of a block relative to the line it
-/// was replacing, and stripping the shared prefix preserves that relationship
-/// while fixing the base.
-///
-/// **Line ending.** A CRLF file has every line carrying a trailing `\r`, so a
-/// needle taken from it never matches byte-exactly against a patch the model
-/// wrote with `\n` — the `rstrip` tier absorbs it, and without reattaching it the
-/// inserted line would be the only LF line in the file. Every diff from then on
-/// shows that line as changed.
+/// Line ending: a CRLF file's needle never matches a patch written with `\n`,
+/// and the `rstrip` tier absorbs it; without reattaching the `\r`, the inserted
+/// line would be the only LF line in the file.
 fn reindent(new_lines: &[String], file: &[String], at: &Found, needle: &str) -> Vec<String> {
     let Some(anchor) = file.get(at.offset) else { return new_lines.to_vec() };
     let crlf = anchor.ends_with('\r');
@@ -665,7 +651,7 @@ fn context_line(context: &str) -> String {
 /// The forgiveness is carried out of the search because it changes what the
 /// caller must do next. A byte-exact match needs its replacement written
 /// verbatim; a match that only survived `trim` means the model mis-indented the
-/// needle, and writing its replacement verbatim would flatten a block — so the
+/// needle, and writing its replacement verbatim would flatten a block, so the
 /// file's own indentation has to be reapplied. See [`derive`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Found {
@@ -721,7 +707,7 @@ fn seek(haystack: &[String], needle: &[String], start: usize, end_of_file: bool)
     if end_of_file {
         // `*** End of File` is a claim about position, not about content. The
         // offset is fixed, so the tiers are tried at that one place rather than
-        // scanning — which is also what stops it being satisfied by an identical
+        // scanning, which is also what stops it being satisfied by an identical
         // copy of the same lines earlier in the file.
         if last < start {
             return None;
@@ -896,7 +882,7 @@ mod tests {
     /// A model that mis-indented its needle has usually mis-indented its
     /// replacement by the same amount, so *adding* the file's indentation applies
     /// the error twice and the line lands at `file + model`. Here that is 8
-    /// columns instead of 4 — a line inside a function body, at the wrong depth,
+    /// columns instead of 4, a line inside a function body, at the wrong depth,
     /// in a file that no longer compiles.
     #[test]
     fn a_mis_indented_replacement_does_not_get_the_error_applied_twice() {
@@ -951,7 +937,7 @@ mod tests {
     #[test]
     fn typographic_substitutions_are_folded() {
         // The needle says em-dash; the file says hyphen. The replacement is the
-        // model's own text and goes in verbatim — only the *search* is folded.
+        // model's own text and goes in verbatim, only the *search* is folded.
         let out = apply(
             &envelope("*** Update File: a.txt\n-\u{2014} old\n+\u{2014} new"),
             "a.txt",
@@ -1109,7 +1095,7 @@ mod tests {
 
     /// An empty line in an update body has lost its prefix. Reading it as an
     /// empty context line keeps the line counts aligned, which is what the
-    /// matcher's offsets depend on — and keeps it in the *replacement* too, so
+    /// matcher's offsets depend on, and keeps it in the *replacement* too, so
     /// it survives rather than being deleted.
     #[test]
     fn an_empty_line_inside_a_chunk_is_a_context_line() {

@@ -19,8 +19,8 @@ use tokio::sync::Mutex;
 pub trait Transport: Send + Sync {
     /// Sends a request and returns the response frame for it.
     ///
-    /// Implementations must tolerate unrelated frames — server-initiated
-    /// requests and notifications share the wire — and skip anything that is
+    /// Implementations must tolerate unrelated frames, server-initiated
+    /// requests and notifications share the wire, and skip anything that is
     /// not the answer.
     fn request<'a>(
         &'a self,
@@ -83,7 +83,7 @@ const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 ///
 /// One lock covers both pipes. A server may interleave its own notifications
 /// with our responses, so reading and writing have to be a single serialised
-/// operation — two concurrent requests would each consume the other's frames.
+/// operation, two concurrent requests would each consume the other's frames.
 pub struct StdioTransport {
     io: Mutex<StdioIo>,
     description: String,
@@ -160,17 +160,10 @@ impl StdioTransport {
 
         for _ in 0..MAX_FRAMES_PER_RESPONSE {
             let mut line = String::new();
-            // `read_line` grows `line` until it finds a newline, so a server
-            // emitting one enormous unterminated line could allocate without
-            // limit. `MAX_FRAMES_PER_RESPONSE` bounds the *number* of frames,
-            // not their size — which is the distinction the HTTP transport got
-            // right and this one did not, on the same untrusted stream.
-            //
-            // One byte over the cap is read so "oversized" is distinguishable
-            // from "exactly at the cap". The bytes are already buffered in the
-            // process either way; this stops the buffer from growing.
-            // A newline would have terminated the read early, so consuming the
-            // whole budget means no newline was found within it.
+            // `read_line` grows the buffer until a newline, so an unterminated
+            // line could allocate without limit; the frame count bounds frames,
+            // not their size. Read one byte over the cap so "oversized" is
+            // distinguishable from "exactly at the cap".
             let mut capped = AsyncReadExt::take(&mut io.stdout, MAX_FRAME_BYTES as u64);
             let read = AsyncBufReadExt::read_line(&mut capped, &mut line)
                 .await
@@ -260,11 +253,10 @@ pub struct HttpTransport {
 
 /// Builds a client that honours the configured timeout.
 ///
-/// It used to take `_timeout` and build `reqwest::Client::new()`, which has no
-/// timeout and no connect timeout. The only limit anywhere was the caller's
-/// `tokio::time::timeout` around `request`, which covers a request but not a
-/// notification — and a notification to a server that never answers hung
-/// forever, silently, with the error swallowed at `debug` level.
+/// `reqwest::Client::new()` has no timeout and no connect timeout, so a request
+/// was bounded only by the caller's `tokio::time::timeout`, which does not cover
+/// a notification. A notification to a server that never answers hung forever,
+/// with the error swallowed at debug level.
 #[must_use]
 pub fn client_with_timeout(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
@@ -336,7 +328,7 @@ impl HttpTransport {
 ///
 /// `response.text()` buffers the whole body before anything can look at it, and
 /// `MAX_FRAMES_PER_RESPONSE` bounds the *number* of frames rather than their
-/// size — so a server that answers with one enormous frame, or one long line
+/// size, so a server that answers with one enormous frame, or one long line
 /// with no blank line in it, was able to allocate without limit. The caller's
 /// timeout bounds duration; this bounds bytes.
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -344,13 +336,13 @@ const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// How long a fire-and-forget notification may take.
 ///
 /// A notification is fire-and-forget by protocol and its failure is only logged,
-/// so this is not a correctness deadline — it exists so that giving up is a
+/// so this is not a correctness deadline. It exists so that giving up is a
 /// decision the code makes rather than something the caller waits forever for.
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Reads at most `limit` bytes of a response body, saying whether there was more.
 ///
-/// The alternative — `text()` then check — is the shape of defect this replaces:
+/// The alternative, `text()` then check, is the shape of defect this replaces:
 /// it rejects an oversized body only after the whole of it has been downloaded.
 async fn read_capped(mut response: reqwest::Response, limit: usize) -> Result<String, String> {
     let mut out: Vec<u8> = Vec::new();
@@ -449,7 +441,7 @@ impl Transport for HttpTransport {
             // Bounded, so a server that accepts the connection and then never
             // answers cannot park the caller indefinitely. A notification is
             // fire-and-forget by protocol, so giving up on it is the only
-            // correct outcome — but it has to *end*.
+            // correct outcome, but it has to *end*.
             let posted = self.post(&frame);
             match tokio::time::timeout(NOTIFY_TIMEOUT, posted).await {
                 Ok(Ok(_)) => {}
@@ -493,7 +485,7 @@ pub fn transport_for(
     if let Some(url) = &config.server_url {
         let url = url.clone();
         // Header values carry credentials, so this is the one place a `${VAR}`
-        // reference is worth expanding — and where sending a literal
+        // reference is worth expanding, and where sending a literal
         // `$EXA_API_KEY` would produce a request that looks authenticated and
         // is not. Only headers, only here; config elsewhere is left alone so a
         // prompt or a shell snippet keeps its dollar signs.

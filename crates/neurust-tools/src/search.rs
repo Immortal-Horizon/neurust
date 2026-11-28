@@ -1,35 +1,28 @@
 //! Web search, behind a provider registry.
 //!
-//! `webfetch` is only useful once you know the URL. Search is how you find
-//! out, and it is a different capability: it talks to somebody else's index.
+//! `webfetch` is only useful once you know the URL. Search finds it, and talks
+//! to somebody else's index.
 //!
-//! ## Failover and wait, not random rotation
+//! ## Fail over and wait, not random rotation
 //!
-//! The reference picks a random provider, cools one down on 429, and retries
-//! the next. That spreads load across paid keys — and it **silently changes
-//! the answer**, because a different index ranks differently and covers
-//! different pages. A model comparing two answers it got from one provider
-//! versus two has no way to know the ground moved.
+//! Picking a random provider spreads load across paid keys and silently changes
+//! the answer, because a different index ranks and covers differently. A model
+//! comparing two answers has no way to know the ground moved.
 //!
-//! So:
+//! - A provider that cannot serve is skipped: wrong key, out of credit,
+//!   misconfigured. Trying the next changes which index answered, and that is
+//!   reported.
+//! - A provider that is merely busy is waited on: 429 means honour
+//!   `Retry-After` and retry the same index, so the answer stays the same answer.
+//! - Only when the wait exceeds the user's patience does the query report busy
+//!   providers rather than sit on the request.
 //!
-//! - **A provider that cannot serve is skipped.** Wrong key, out of credit,
-//!   misconfigured. Trying the next one changes nothing about honesty; it
-//!   changes *which* index answered, and that is reported.
-//! - **A provider that is merely busy is waited on.** 429 means wait sixty
-//!   seconds, not go somewhere else. Honouring `Retry-After` and retrying the
-//!   same index keeps the answer the same answer.
-//! - **Only when waiting is longer than the user's patience** does the query
-//!   report that the providers were busy, rather than sitting on a request.
+//! [`Selection::Any`] therefore means "fail over in a fixed order", not "random".
 //!
-//! [`Selection::Any`] therefore means "fail over in a fixed order", not
-//! "random".
+//! ## Not built yet
 //!
-//! ## What is deliberately not built yet
-//!
-//! No hosted provider. They arrive through MCP config rather than a list
-//! here — see [`crate::search::searxng`] and the MCP server support, which is
-//! the supported route and the one this leaves room for.
+//! No hosted provider. They arrive through MCP config rather than a list here,
+//! see [`crate::search::searxng`].
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -172,7 +165,7 @@ pub enum Failure {
 /// What the registry should do about a failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disposition {
-    /// Busy, not broken. Wait this long and use it again — same index, same
+    /// Busy, not broken. Wait this long and use it again, same index, same
     /// answer.
     Busy(Duration),
     /// Cannot serve right now. Do not come back for this long.
@@ -294,12 +287,12 @@ fn summarise(body: &str) -> String {
 ///
 /// Two forms, both in the wild: seconds, and an HTTP date. A provider that
 /// sends a date 40 seconds out is busy for 40 seconds, and parsing it as the
-/// number `40` would wait 40 *seconds* — accidentally right, which is worse.
+/// number `40` would wait 40 *seconds*, accidentally right, which is worse.
 ///
 /// **Parsing only.** The value is not clamped to [`MAX_WAIT`] here: that is
 /// policy, and it belongs in [`Failure::disposition`], which decides what to
 /// do with it. Clamping here would replace the server's "wait 30s" with a
-/// silent 20 and then wait 20 — which is the provider's rate limit being
+/// silent 20 and then wait 20, which is the provider's rate limit being
 /// exceeded again on the next request.
 #[must_use]
 pub fn retry_after(header: &str) -> Option<Duration> {
@@ -369,7 +362,7 @@ pub trait Provider: Send + Sync + 'static {
     /// Borrowed from the provider rather than `&'static str`, because `websearch.providers`
     /// is a *map*: two instances can be configured, and each is addressed by the
     /// key it was written under. A `&'static str` forces every instance to share
-    /// one key, so `add` — which replaces by id — silently keeps only the last
+    /// one key, so `add`, which replaces by id, silently keeps only the last
     /// one, and with two configs `HashMap` iteration order decides which that is.
     /// The winner would then differ per process, for reasons the user never wrote.
     ///
@@ -471,7 +464,7 @@ impl Registry {
     /// The provider a query would start with, without running it.
     ///
     /// Separate from [`query`](Self::query) because the tool needs to know
-    /// whether search exists at all before the model sees the tool listed —
+    /// whether search exists at all before the model sees the tool listed,
     /// advertising a tool that can only refuse wastes a turn to discover it.
     ///
     /// # Errors
@@ -573,7 +566,7 @@ impl Registry {
                         Some(Disposition::Busy(wait)) => {
                             // Busy is not "this provider cannot serve". It is "this
                             // provider will serve in a moment", and going elsewhere
-                            // answers from a different index — which changes the
+                            // answers from a different index, which changes the
                             // answer without saying so. Stop looking and wait for the
                             // one that will answer.
                             let until = Instant::now() + wait;
@@ -635,8 +628,8 @@ impl Registry {
 /// Builds the registry a config asks for.
 ///
 /// The one place config becomes behaviour. `provider` is a string naming a
-/// provider, `false` to turn search off, and anything else — including a
-/// provider id nobody implements — becomes [`Selection::Provider`], which
+/// provider, `false` to turn search off, and anything else, including a
+/// provider id nobody implements, becomes [`Selection::Provider`], which
 /// fails by name when it is used rather than being quietly ignored.
 #[must_use]
 pub fn from_config(config: &neurust::config::WebSearchConfig, user_agent: &str) -> Registry {
@@ -659,7 +652,7 @@ mod tests {
         /// Outcomes in order; the last one repeats.
         ///
         /// A scripted list rather than one value, because "busy once, then
-        /// answers" is the only way to test that waiting actually happened —
+        /// answers" is the only way to test that waiting actually happened,
         /// a fake that is always busy waits forever, which is a slow test that
         /// proves nothing.
         outcomes: std::sync::Mutex<std::collections::VecDeque<Result<Results, Failure>>>,
@@ -698,7 +691,7 @@ mod tests {
     impl Provider for Fake {
         fn id(&self) -> &str {
             // Borrowed, not leaked. It was `Box::leak(self.id.clone())`, whose
-            // comment claimed the string was "leaked once per test process" —
+            // comment claimed the string was "leaked once per test process",
             // but `id()` is called by `add`, `query`, `park` and `cooldown_for`,
             // so every call leaked a fresh copy. `Provider::id` returns a
             // borrow now, so the whole dance goes away.
@@ -894,7 +887,7 @@ mod tests {
     fn parsing_keeps_the_servers_number_and_policy_clamps_it() {
         assert_eq!(retry_after("30"), Some(Duration::from_secs(30)));
         // "Wait an hour" is read as an hour, not silently shortened to the
-        // patience limit — clamping here would wait *less* than asked and then
+        // patience limit, clamping here would wait *less* than asked and then
         // eat the provider's rate limit again.
         assert_eq!(retry_after("3600"), Some(Duration::from_secs(3600)));
         // Policy: not willing to sit on a query that long.
@@ -903,7 +896,7 @@ mod tests {
         assert_eq!(disposition, Some(Disposition::Busy(MAX_WAIT)));
     }
 
-    /// A zero is not "no wait at all" — that is a hot loop against a provider
+    /// A zero is not "no wait at all". That is a hot loop against a provider
     /// that just said no.
     #[test]
     fn a_zero_wait_becomes_one_second_when_used() {

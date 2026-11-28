@@ -1,4 +1,4 @@
-//! Picogent storage layer: a SQLite database owning sessions, messages, parts,
+//! SQLite storage for the engine's durability ports: sessions, messages, parts,
 //! saved permissions and small key/value state.
 //!
 //! This is the implementation of the engine's durability ports. The engine

@@ -1,12 +1,11 @@
 //! The built-in tools.
 //!
-//! Each module is one tool. They implement the engine's [`Tool`] trait, and
-//! the engine knows nothing else about them.
+//! Each module is one tool. They implement the engine's [`Tool`] trait, and the
+//! engine knows nothing else about them.
 //!
-//! The protocol itself — the trait, the context a tool runs in, the helpers
-//! every path-taking tool shares — lives in the engine, and is re-exported
-//! here so that a tool file reads as one thing rather than as a list of
-//! paths into another crate.
+//! The protocol itself, the trait, the context a tool runs in, and the helpers
+//! every path-taking tool shares, lives in the engine and is re-exported here so
+//! a tool file reads as one thing.
 //!
 //! [`Tool`]: neurust::tool::Tool
 

@@ -1,4 +1,4 @@
-//! `read` — print a file with line numbers, or list a directory.
+//! `read`: print a file with line numbers, or list a directory.
 
 use super::{Tool, ToolContext, ToolOutput, display_path, object_schema, ok, resolve_path};
 use futures_util::future::BoxFuture;
@@ -88,7 +88,7 @@ impl Tool for ReadTool {
 
             // The marker is stripped before the model sees it. Terminals render
             // U+FEFF as zero-width, so the model read `1: use strict` and the
-            // bytes said something else — and whether it reproduced the marker
+            // bytes said something else, and whether it reproduced the marker
             // on the way back was a coin flip. `write`, `edit` and `patch` all
             // put it back, so there is nothing to reproduce.
             let text = crate::util::bom::split(&String::from_utf8_lossy(&bytes)).text;
@@ -116,15 +116,12 @@ impl Tool for ReadTool {
 
             let (body, byte_truncated) = crate::util::truncate_bytes(&body, MAX_BYTES);
             let mut out = body;
-            // Either bound can stop the page, and only the byte bound used to say
-            // so. A file longer than the line cap came back as 2000 lines with no
-            // hint that the rest existed — the model had to guess an `offset`, and
-            // a reader that silently truncates is indistinguishable from one that
-            // read the whole file.
+            // Either bound can stop the page, so both report it: a reader that
+            // silently truncates is indistinguishable from one that read the
+            // whole file.
             //
-            // The offset is counted from the *source* lines, not from the text
-            // that survived: after a byte cut, `out.lines().count()` is a page
-            // count and resuming from it lands in the middle of the file.
+            // The offset counts source lines, not the text that survived, or a
+            // resume after a byte cut lands in the middle of the file.
             let line_truncated = end < lines.len();
             if byte_truncated || line_truncated {
                 let resume = if line_truncated {
@@ -275,11 +272,10 @@ mod tests {
 
     /// A file past the line cap must say there is more, and say where to resume.
     ///
-    /// Only the byte cap used to announce itself. A file of 5,000 short lines
-    /// stops at 2,000 lines — well inside the byte cap — and came back with
-    /// nothing at all to say the other 3,000 existed. A model that does not know
-    /// there is a rest will not ask for it, and a reader that silently truncates
-    /// is indistinguishable from one that read the whole file.
+    /// A 5,000-line file stops at 2,000 lines, well inside the byte cap, and used
+    /// to come back with nothing saying the other 3,000 existed. A model that
+    /// does not know there is a rest will not ask for it, and a silent truncation
+    /// is indistinguishable from a full read.
     #[tokio::test]
     async fn a_page_stopped_by_the_line_cap_says_so() {
         let dir = tempfile::tempdir().unwrap();
@@ -298,7 +294,7 @@ mod tests {
     /// The resume offset has to land on the next real line, not on a guess.
     ///
     /// Following the marker is the whole mechanism, so an offset that is off by
-    /// one either drops a line or repeats it — silently, on every page after the
+    /// one either drops a line or repeats it, silently, on every page after the
     /// first.
     #[tokio::test]
     async fn following_the_marker_walks_the_whole_file_without_gaps() {

@@ -1,29 +1,22 @@
 //! The `skill` tool: loads one skill's body on demand.
 //!
 //! The catalog in the system prompt names every skill and costs a line each;
-//! this is what turns a line into instructions. Without it, "load on demand" is
-//! not a mechanism, it is a way of losing the skills.
+//! this turns a line into instructions.
 //!
 //! ## Why it carries no permission gate
 //!
-//! Reading a markdown file the harness discovered at startup, out of a directory
-//! the user's own configuration points at. There is no file the user did not
-//! already put there, and nothing about the read is visible outside the turn.
-//!
-//! The gate would be the `question` mistake again in a new place: a prompt in
-//! front of every skill load, answered `a` without being read, training the eye
-//! to stop reading prompts. A tool that has no effect worth a decision should not
-//! ask for one. Compare [`crate::tool::question`], which opted out for the same
-//! reason.
+//! It reads a markdown file the harness discovered at startup, from a directory
+//! the user's configuration points at. There is no file the user did not put
+//! there, and the read is not visible outside the turn. A prompt in front of
+//! every skill load would be answered `a` without being read. Compare
+//! [`crate::tool::question`], which opted out for the same reason.
 //!
 //! ## Why it declares no boundary path
 //!
-//! The `Tool` trait is explicit that returning `None` from [`Tool::boundary_path`]
-//! is a decision and not an omission, because a tool that takes a path is
-//! expected to say so. This tool takes a *skill id*, not a path — the path is
-//! chosen by the harness from its own discovery roots, never by the model. There
-//! is nothing for a workspace boundary to check, and claiming one would enforce
-//! a rule about a path the caller never supplied.
+//! [`Tool::boundary_path`] returning `None` is a decision, not an omission. This
+//! tool takes a skill id, not a path; the harness chooses the path from its own
+//! discovery roots, never the model. There is nothing for a workspace boundary
+//! to check.
 
 use crate::tool::{Tool, ToolContext, ToolOutput, object_schema, required_param};
 use futures_util::future::BoxFuture;

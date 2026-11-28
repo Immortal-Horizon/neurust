@@ -1,27 +1,25 @@
 //! The engine's durability ports, implemented on SQLite.
 //!
-//! The engine names four traits and knows nothing about this crate. This
-//! module is where the traits meet the database: the same SQL that was here
-//! before, behind an interface the engine can hold.
+//! The engine names four traits and knows nothing about this crate. This module
+//! is where the traits meet the database.
 //!
 //! ## The projection
 //!
-//! The store used to fold an event into the read model with a `match` over
-//! nine kinds and raw SQL. That match was the engine's *meaning* wearing the
-//! store's *clothes*, and it is now split:
+//! The store used to fold an event into the read model with a `match` over nine
+//! kinds and raw SQL, which was the engine's meaning wearing the store's
+//! clothes. It is now split:
 //!
 //! - the engine says what a fact means, in [`neurust::log::project`];
 //! - this crate says how to write that meaning down.
 //!
-//! So the two halves can disagree only in one direction: this crate can write
-//! a projection the engine did not ask for, never the other way round.
+//! So the two halves can disagree only in one direction: this crate can write a
+//! projection the engine did not ask for, never the other way round.
 //!
 //! ## The transaction
 //!
-//! Appending a fact and applying its projection is one write. The fact is
-//! inserted and the projection applied inside the same transaction, so a
-//! projection that fails takes the fact with it and a fact that fails leaves
-//! no half-written row behind.
+//! Appending a fact and applying its projection is one write. Both happen in
+//! the same transaction, so a projection that fails takes the fact with it and a
+//! fact that fails leaves no half-written row behind.
 
 use crate::store::Store;
 use neurust::log::{

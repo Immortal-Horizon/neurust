@@ -1,4 +1,4 @@
-//! `grep` — search file contents, honoring .gitignore.
+//! `grep`: search file contents, honoring .gitignore.
 
 use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::util::GlobOptions;
@@ -108,13 +108,8 @@ impl Tool for GrepTool {
             let files: Vec<std::path::PathBuf> = if root.is_file() {
                 vec![root.clone()]
             } else {
-                // Built from `options` rather than by hand beside it. The two
-                // used to be written independently and the struct was then
-                // dropped with `let _ = options;`, so the only description of
-                // how far the walk went was a literal next to a struct that
-                // said the same thing — and nothing would notice if they
-                // disagreed. §2.18's shape: `let _ =` on a binding whose name
-                // describes what was supposed to happen.
+                // Built from `options` rather than by hand beside it, so the
+                // walk settings have one source and cannot disagree.
                 let mut builder = WalkBuilder::new(&root);
                 builder
                     .hidden(!options.include_hidden)

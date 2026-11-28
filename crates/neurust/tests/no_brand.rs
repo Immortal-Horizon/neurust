@@ -3,11 +3,10 @@
 //! ## Why this needs a test
 //!
 //! Branding-agnostic is a promise, and a promise nothing checks is a wish. The
-//! engine grew a `paths` module that was entirely one product's file layout, a
-//! `USER_AGENT` constant that was one product's name, a container label that
-//! was one product's name, and a configuration loader that looked for one
-//! product's files. Each of those was a small thing; together they meant that
-//! a second user of the engine got the first user's names.
+//! engine once had a `paths` module holding one product's file layout, a
+//! `USER_AGENT` constant with one product's name, a container label with the
+//! same, and a configuration loader looking for one product's files. Together
+//! they meant a second user of the engine got the first user's names.
 //!
 //! So the check is mechanical: the engine's source is read, its comments are
 //! stripped, and anything left that names a product is a failure.
@@ -15,15 +14,14 @@
 //! ## What counts as a comment
 //!
 //! Doc comments are allowed. A doc comment that says "a headless `picogent
-//! run`" is an example, and an example in a comment does not make the code
-//! depend on the thing it names. A *string literal* does: `format!("picogent-
-//! {}", id)` is the engine calling itself something, and that is what this
-//! test is looking for.
+//! run`" is an example, and an example does not make the code depend on what it
+//! names. A string literal does: `format!("picogent-{}", id)` is the engine
+//! calling itself something, and that is what this test looks for.
 //!
 //! ## Where it looks
 //!
-//! Only the engine. The product is supposed to say "picogent" — that is its
-//! name — and the store is Picogent's storage.
+//! Only the engine. The product is supposed to say "picogent"; the store is
+//! Picogent's storage.
 
 use std::path::{Path, PathBuf};
 
@@ -235,7 +233,7 @@ fn the_engine_does_not_name_a_product() {
 /// The names of the configuration files and of the directories they live in
 /// are the host's. A literal in the engine that says `picogent.json` is the
 /// same mistake as a literal that says `picogent`, and the test above catches
-/// it — this one says so explicitly, so the failure names the reason.
+/// it. This one says so explicitly, so the failure names the reason.
 #[test]
 fn the_engine_names_no_files_on_disk() {
     let src = engine_src();

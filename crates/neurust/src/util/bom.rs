@@ -1,47 +1,35 @@
 //! The UTF-8 BOM, kept out of the text and put back on the way out.
 //!
-//! ## Why it is a module and not a `strip_prefix` at each call site
+//! ## Why a module, not a `strip_prefix` at each call site
 //!
-//! Because the interesting half is the *write*, and the write is the part that
-//! is easy to forget. A tool that strips the BOM on read and forgets to restore
-//! it has silently rewritten the first three bytes of a file it was asked to
-//! change one line of — and nothing fails, nothing is reported, and the damage
-//! is invisible in a diff until the file is closed in another editor.
+//! The interesting half is the write, which is easy to forget. A tool that
+//! strips the BOM on read and forgets to restore it silently rewrites the first
+//! three bytes of a file it was asked to change one line of, and nothing fails
+//! or reports it.
 //!
-//! So the two halves live together and the type carries both: [`Bom`] is text
-//! plus the fact that it was written with a marker, and [`crate::util::bom::write`] takes a `Bom`
-//! rather than a `String`. There is no signature that can forget.
+//! So the two halves live together: [`Bom`] is text plus the fact that it was
+//! written with a marker, and [`crate::util::bom::write`] takes a `Bom` rather
+//! than a `String`. There is no signature that can forget.
 //!
-//! ## What it was doing instead
+//! ## What the tools did instead
 //!
-//! Nothing, in three different tools, with three different failure modes, which
-//! is worse than one consistent one:
+//! Three tools handled it three ways:
 //!
-//! - `write` dropped it. Read a BOM'd file, write new content, and the marker is
-//!   gone.
-//! - `edit` got away with it by accident. The marker is a *prefix*, so a needle
-//!   starting at line 1's content still matches as a substring — but it matches
-//!   three bytes in, mid-line, and every line-anchored comparison against it
-//!   fails.
-//! - `patch` failed outright. Its matcher is line-anchored, so any chunk
-//!   touching line 1 of a BOM'd file could never match, and reported
-//!   "Failed to expected lines" — a message naming neither the marker nor line 1.
+//! - `write` dropped the marker.
+//! - `edit` matched three bytes into line 1, so every line-anchored comparison
+//!   failed.
+//! - `patch` could never match a chunk touching line 1 and reported "Failed to
+//!   expected lines", naming neither the marker nor the line.
 //!
-//! And `read` showed the marker to the model as an invisible character after the
-//! line number. Terminals render U+FEFF as zero-width, so the model read
-//! `1: use strict` and the bytes said something else. Whether it reproduced the
-//! marker on the way back was a coin flip — which is the worst kind of bug, the
-//! one that works on Tuesday.
+//! And `read` showed the marker as a zero-width character after the line number,
+//! so the model read `1: use strict` while the bytes said something else.
 //!
 //! ## The rule
 //!
-//! [`split`] on the way in, [`join`] on the way out, and the decision of *which*
-//! is [`keep`]: the file's own marker wins, and a marker the model supplied is
-//! honoured only when the file did not have one. So a model cannot strip a
-//! marker it cannot see, and a model that deliberately creates a BOM'd file gets
-//! one. That is the same rule the reference uses, and the reasoning is the
-//! obvious one once stated: the marker is a property of the file, not of its
-//! contents, and nothing in this turn asked to change it.
+//! [`split`] on the way in, [`join`] on the way out, and [`keep`] decides which:
+//! the file's own marker wins, and a marker the model supplied is honoured only
+//! when the file had none. The marker is a property of the file, not of its
+//! contents.
 
 use std::path::Path;
 
@@ -49,7 +37,7 @@ use std::path::Path;
 ///
 /// Not whitespace, which is the whole problem. `str::trim` does not remove it,
 /// so a line-anchored comparison of a BOM'd line against an un-marked one fails
-/// even after every line ending has been normalised — which is why this cannot
+/// even after every line ending has been normalised, which is why this cannot
 /// be folded into the CRLF handling and has to be a real module.
 pub const MARK: char = '\u{feff}';
 

@@ -1,4 +1,4 @@
-//! `glob` — find files by pattern.
+//! `glob`: find files by pattern.
 
 use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::util::{GlobOptions, glob_paths};

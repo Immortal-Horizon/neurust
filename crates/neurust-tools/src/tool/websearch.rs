@@ -1,24 +1,22 @@
-//! `websearch` — find pages, so `webfetch` has something to fetch.
+//! `websearch`: find pages, so `webfetch` has something to fetch.
 //!
 //! `webfetch` is only useful once you know the URL, and a model does not know
 //! URLs. Search is the other half.
 //!
 //! ## What this tool is careful about
 //!
-//! **It never reports a failure as an empty result.** A backend can return
-//! nothing because nothing matched, and it can return nothing because the query
-//! never ran — a SearXNG instance whose `search.formats` omits `json` answers
-//! 403, and a proxy in front of a broken one answers 200 with an error page.
-//! Both arrive at the model as "no results" if they are squashed together, and
-//! the model will then rephrase its query, twice, and conclude the topic has no
-//! documentation. See [`crate::search`].
+//! It never reports a failure as an empty result. A backend can return nothing
+//! because nothing matched, or because the query never ran: a SearXNG instance
+//! whose `search.formats` omits `json` answers 403, and a proxy in front of a
+//! broken one answers 200 with an error page. Squashed together, both reach the
+//! model as "no results", and it rephrases the query twice and concludes the
+//! topic has no documentation. See [`crate::search`].
 //!
-//! **A partial answer says so.** If some engines did not answer, that is
-//! reported with their names. Nine of ten engines is not ten of ten.
+//! A partial answer says so. If some engines did not answer, that is reported
+//! with their names. Nine of ten engines is not ten of ten.
 //!
-//! **It does not follow the links.** Results are titles, URLs and snippets.
-//! Reading one is `webfetch`, and quietly fetching ten pages would bury the
-//! conversation in content nobody asked for.
+//! It does not follow the links. Results are titles, URLs and snippets; reading
+//! one is `webfetch`, and fetching ten pages would bury the conversation.
 
 use std::fmt::Write;
 use std::sync::Arc;
@@ -297,7 +295,7 @@ enum Decision {
         remember: bool,
     },
     Refused,
-    /// Closed without answering. Not a refusal — see `interaction`.
+    /// Closed without answering. Not a refusal, see `interaction`.
     Dismissed,
     Unavailable {
         reason: String,
@@ -402,7 +400,7 @@ mod tests {
     }
 
     /// The empty case has to invite a different query, and must not read as a
-    /// failure — an instance that answered with nothing is a real answer.
+    /// failure, an instance that answered with nothing is a real answer.
     #[test]
     fn nothing_found_says_the_query_was_run() {
         let text = render("rust lts 2015", &Results::default());

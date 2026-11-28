@@ -2,41 +2,35 @@
 //!
 //! ## What this is for
 //!
-//! The engine used to name a SQLite database. It named `neurust_store::Store`
-//! in its public API, called two dozen methods on it, and read the projected
-//! rows out of it directly. A product that wanted its own persistence could
-//! not have it: it got Picogent's schema, Picogent's SQL and Picogent's
-//! database file, whether it wanted them or not.
+//! The engine used to name a SQLite database in its public API and read the
+//! projected rows out of it directly, so a product that wanted its own
+//! persistence got the store's schema, SQL and database file whether it wanted
+//! them or not.
 //!
-//! So the seam is here. Four traits, and the engine names none of the
+//! The seam is here: four traits, and the engine names none of the
 //! implementation's types.
 //!
 //! ## The four
 //!
-//! - [`EventLog`] — the durable, ordered record of what happened. Everything
-//!   else is derived from it.
-//! - [`Transcript`] — the read model: the transcript, as the engine reads it.
-//!   A projection of the log, and reconstructible from it.
-//! - [`Inbox`] — the durable prompt queue. The one thing here that is *not* a
-//!   projection, because a queue is not a projection.
-//! - [`State`] — the engine's own small persisted bits: the permission rules
-//!   the user saved, whether they consented to a hosted search provider, and
-//!   which instruction blobs have already been sent.
+//! - [`EventLog`], the durable, ordered record of what happened. Everything else
+//!   is derived from it.
+//! - [`Transcript`], the read model: a projection of the log, reconstructible
+//!   from it.
+//! - [`Inbox`], the durable prompt queue, the one thing here that is not a
+//!   projection.
+//! - [`State`], the engine's own small persisted bits: saved permission rules,
+//!   search consent, and which instruction blobs have been sent.
 //!
-//! Each is independently optional in the sense that matters: a host that
-//! implements none of them runs the engine with nothing persisted, and the
-//! engine's own in-memory implementations make that possible.
+//! A host that implements none of them runs the engine with nothing persisted,
+//! through the engine's own in-memory implementations.
 //!
 //! ## Why `EventLog` has an associated transaction type
 //!
-//! Appending a fact and applying the projection it implies must be one write.
-//! If they were two, a failure between them would leave a transcript that
-//! disagrees with the log, and nothing would notice: the transcript is a
-//! projection, so it looks correct right up until it is not.
-//!
-//! The `Tx` associated type is how that guarantee survives the seam. The
-//! engine never names it — only the implementation does — but the fact and its
-//! projection are written through the same one.
+//! Appending a fact and applying its projection must be one write. Two writes
+//! let a failure between them leave a transcript that disagrees with the log,
+//! and the transcript looks correct right up until it is not. The `Tx` associated
+//! type carries that guarantee across the seam: the engine never names it, but
+//! the fact and its projection go through the same one.
 
 use crate::Result;
 use crate::model::{MessageWithParts, Project, SavedPermission, Session};
@@ -161,7 +155,7 @@ impl InboxItem {
 /// Not a projection of the log: it is bookkeeping about the *model's* side of
 /// the conversation rather than a record of what happened.
 ///
-/// The fields cannot be read as the wrong one — an epoch id is not a blob id,
+/// The fields cannot be read as the wrong one, an epoch id is not a blob id,
 /// and an earlier version of this type made that mistake and emptied itself
 /// exactly when the answer mattered most.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,7 +314,7 @@ impl Storage {
 /// write. Either both are there or neither is: a fact whose projection failed
 /// would leave a read model that looks right right up until it is not. An
 /// implementation that cannot do both in one transaction must not implement this
-/// trait — it should implement the log and the read model separately, and say
+/// trait. It should implement the log and the read model separately, and say
 /// so.
 ///
 /// [`EventLog::rebuild`] folds a session's log back into its read model, and
@@ -440,19 +434,16 @@ impl Storage {
 pub trait EventLog: Send + Sync {
     /// Appends one fact and applies the projection it implies, atomically.
     ///
-    /// The guarantee: a fact whose projection failed is not in the log, and a
-    /// projection whose fact failed is not in the read model. Either both are
-    /// there or neither is, because the implementation writes them in one
-    /// transaction.
+    /// Either both are there or neither is: a fact whose projection failed is
+    /// not in the log, and a projection whose fact failed is not in the read
+    /// model, because the implementation writes them in one transaction.
     ///
-    /// The transaction is the implementation's own — see [`ProjectionSink`] for
-    /// why it is not named here.
+    /// The transaction is the implementation's own, see [`ProjectionSink`].
     ///
     /// # Errors
     ///
-    /// Returns an error if the fact could not be written, or if the projection
-    /// it implies could not be applied. Neither is written when the other
-    /// fails.
+    /// Returns an error if the fact or its projection could not be written;
+    /// neither is written when the other fails.
     fn append(&self, session_id: &str, kind: &str, payload: &str) -> Result<Event>;
 
     /// Reads the facts for a session after `after`, oldest first.
@@ -509,13 +500,11 @@ pub trait EventLog: Send + Sync {
     ///
     /// `false` means a revert written right now would still be recoverable.
     ///
-    /// **A different question from `undoable_revert`, and not interchangeable
-    /// with it.** That one asks "is there an outstanding revert to take back",
-    /// which is `false` once you have taken it back. This asks "would a *new*
-    /// revert be recoverable", which is `true` in exactly that case — taking a
-    /// revert back is not saying something, and the restored messages were
-    /// replayed rather than re-sent. Conflating the two makes every undo look
-    /// like a dead end.
+    /// A different question from `undoable_revert`, not interchangeable with it:
+    /// that asks whether there is an outstanding revert to take back, which is
+    /// `false` once it has been taken back. This asks whether a new revert would
+    /// be recoverable, which is `true` in that case, since taking a revert back
+    /// is not saying something.
     ///
     /// # Errors
     ///
@@ -525,8 +514,8 @@ pub trait EventLog: Send + Sync {
     /// The session's most recent revert, if it can still be undone.
     ///
     /// Derived from the durable log rather than kept as state, because there
-    /// are two questions — "is there one to take back" and "would a new one be
-    /// recoverable" — and they answer differently.
+    /// are two questions, "is there one to take back" and "would a new one be
+    /// recoverable", and they answer differently.
     ///
     /// # Errors
     ///
@@ -545,20 +534,13 @@ pub trait EventLog: Send + Sync {
 ///
 /// ## Why this is a separate trait
 ///
-/// The transaction type has to be *the implementation's*: SQLite's connection,
-/// a host's own handle, a lock. The engine holds a handle over an
-/// implementation it knows nothing about, and a trait with an associated type
-/// cannot be held that way — `dyn EventLog` would need the engine to name the
-/// implementation's transaction type, which is exactly what it must not do.
+/// The transaction type is the implementation's: SQLite's connection, a host's
+/// handle, a lock. A trait with an associated type cannot be held as
+/// `dyn EventLog` without the engine naming that type, which it must not do.
 ///
-/// So the type moved here, to the trait the implementation writes its
-/// projection code against, and the engine-facing [`EventLog`] promises the
-/// guarantee in words instead of in types: `append` writes the fact and its
-/// projection in one transaction, and the conformance suite checks that it
-/// does.
-///
-/// The guarantee did not weaken. It moved from a type the engine could not
-/// hold to a contract the engine can hold and a test can check.
+/// So the type lives on the trait the implementation writes against, and
+/// [`EventLog`] promises the guarantee in words: `append` writes the fact and
+/// its projection in one transaction, and the conformance suite checks it.
 pub trait ProjectionSink: Send + Sync {
     /// The implementation's transaction context.
     type Tx: Send;
@@ -597,7 +579,7 @@ pub trait ProjectionSink: Send + Sync {
 /// The read model: the transcript, as the engine reads it.
 ///
 /// A projection of the log, and reconstructible from it. A host that does not
-/// implement this serves transcripts by folding the log instead — slower, and
+/// implement this serves transcripts by folding the log instead, slower, and
 /// always correct.
 ///
 /// # Examples
@@ -764,7 +746,7 @@ pub trait Transcript: Send + Sync {
 pub trait Inbox: Send + Sync {
     /// Admits a prompt to the queue.
     ///
-    /// Returns `false` when the id is already there — the same prompt admitted
+    /// Returns `false` when the id is already there, the same prompt admitted
     /// twice is one prompt.
     ///
     /// # Errors
@@ -848,7 +830,7 @@ pub trait Inbox: Send + Sync {
 /// # Examples
 ///
 /// A key-value store, plus the rules the user saved. A host that wants none of
-/// this can implement it as a no-op — the engine copes with a state that
+/// this can implement it as a no-op, the engine copes with a state that
 /// forgets.
 ///
 /// ```
@@ -994,8 +976,8 @@ pub enum Archived {
 /// The read-model change a durable fact implies.
 ///
 /// The engine knows what each fact means; the host knows how to write it down.
-/// Each variant carries the *decision* — what changed, and where the boundary
-/// is — and the host's SQL does the writing.
+/// Each variant carries the *decision*, what changed, and where the boundary
+/// is, and the host's SQL does the writing.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Projection {
     /// A message changed, and possibly the parts that came with it.

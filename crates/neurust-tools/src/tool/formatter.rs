@@ -3,26 +3,23 @@
 //! ## Why this exists
 //!
 //! An agent that writes Go or Rust produces files that fail the project's own
-//! checks, and the next turn spends its whole budget fixing formatting it could
-//! have had fixed for free. The reference runs a formatter after `write`, `edit`
-//! and `patch` and re-reads the result. We did not, and nothing else in the
-//! codebase covers it.
+//! checks, and the next turn spends its budget fixing formatting it could have
+//! had for free. The reference runs a formatter after `write`, `edit` and
+//! `patch` and re-reads the result.
 //!
-//! ## Detection is the fiddly part, and is deliberately shallow
+//! ## Detection is deliberately shallow
 //!
-//! The reference ships 26 built-ins, each with a rule — `.clang-format` must
-//! exist before `clang-format` runs, `prettier` must be a dependency in a
+//! The reference ships 26 built-ins, each with a rule: `.clang-format` must
+//! exist before `clang-format` runs, `prettier` must be a dependency in
 //! `package.json`, `ruff` needs a `pyproject.toml` that mentions it. Those rules
-//! encode what each tool does when it is the wrong one for the project, which is
-//! the part that matters and cannot be guessed.
+//! encode what each tool does when it is the wrong one, which cannot be guessed.
 //!
-//! What is here is the part that is not guesswork: a formatter runs when it is
-//! *configured*, or when it is *asked for by name* and is on PATH. Adding a
-//! built-in with its detection rule is a table entry plus its extensions, and the
-//! table is the extension point — not a chain of `if` statements.
+//! What is here is not guesswork: a formatter runs when it is configured, or
+//! when it is asked for by name and is on PATH. Adding a built-in is a table
+//! entry plus its extensions, and the table is the extension point.
 //!
-//! A wrong guess here is worse than no formatter: it reformats a file with
-//! somebody else's rules and the diff becomes noise.
+//! A wrong guess is worse than no formatter: it reformats a file with somebody
+//! else's rules and the diff becomes noise.
 
 pub use neurust::config::{FormatterConfig as Config, FormatterEntry as Entry};
 use std::path::{Path, PathBuf};
@@ -31,7 +28,7 @@ use std::path::{Path, PathBuf};
 /// `formatter = true` runs the built-ins; a map configures them by name.
 ///
 /// The bool is carried rather than being a unit variant because serde's untagged
-/// enums match a unit variant against `null` and nothing else — `formatter = true`
+/// enums match a unit variant against `null` and nothing else, `formatter = true`
 /// would not deserialise, and the key would parse in nobody's config file and be
 /// reported as unrecognised in everybody's.
 /// One thing this project can format.
@@ -44,7 +41,7 @@ pub struct Builtin {
     /// from the file being formatted.
     ///
     /// This is what stops a formatter being applied to a file the project does
-    /// not use it on — the difference between `rustfmt` on a `.rs` file and
+    /// not use it on, the difference between `rustfmt` on a `.rs` file and
     /// `rustfmt` on a `.rs` file in a Rust project that has opinions.
     pub marker: Option<&'static [&'static str]>,
     /// The command line, with `$FILE`.
@@ -101,17 +98,15 @@ pub const BUILTINS: &[Builtin] = &[
 
 /// The formatter that claims a file, if any.
 ///
-/// At most one. The built-in table is checked so that no two entries claim the
-/// same extension — `no_two_builtins_claim_the_same_extension` is what makes
-/// that true, and it is a test rather than a comment because a table that grows
-/// by copy-paste is exactly how it stops being true. The one way two can collide
-/// is an `extensions` override, and then table order decides. That is a coin
-/// toss, so it is also a misconfiguration, and the fix is one `extensions` entry
-/// rather than an argument-ordering rule.
+/// At most one. The built-in table is checked so no two entries claim the same
+/// extension; `no_two_builtins_claim_the_same_extension` is a test rather than a
+/// comment because a table that grows by copy-paste is how it stops being true.
+/// An `extensions` override can still collide, and then table order decides,
+/// which is a misconfiguration fixed by one `extensions` entry.
 ///
-/// Returns `None` when nothing claims the file, which is the common case: most
-/// files in most projects have no formatter, and running one anyway would
-/// reformat them with somebody else's rules.
+/// Returns `None` when nothing claims the file, the common case: most files have
+/// no formatter, and running one anyway would reformat them with somebody else's
+/// rules.
 #[must_use]
 pub fn for_path(config: &Config, path: &Path) -> Option<Plan> {
     if config.is_off() {
@@ -205,21 +200,16 @@ pub struct Reformat {
 /// `bom` about the file's UTF-8 marker.
 ///
 /// The one call every writing tool makes, because the halves have to be
-/// together. Resolving which formatter claims a file and running it are one
-/// operation; agreeing with the marker is a third thing that has to happen
-/// between the run and the model being told what happened, and a caller that
-/// forgets it is indistinguishable from one that decided not to.
+/// together: resolving and running are one operation, and agreeing with the
+/// marker must happen before the model is told what happened.
 ///
-/// `bom` is what the file *should* have, which is the decision `util::bom` made
-/// on the way in. Both directions are enforced, not just the one that adds: a
-/// formatter that strips a marker from a marked file, and a formatter that adds
-/// one to an unmarked file, are the same silent corruption — three bytes
-/// appearing or vanishing that no diff will show and no model asked for.
+/// `bom` is what the file should have, the decision `util::bom` made on the way
+/// in. Both directions are enforced: a formatter that strips a marker from a
+/// marked file and one that adds a marker to an unmarked file are the same
+/// silent corruption, three bytes no diff shows.
 ///
-/// Every shipped built-in preserves a marker in both directions, so this only
-/// fires for a configured command that does not. A formatter that changed the
-/// marker on purpose is not a use case this project has evidence for; one that
-/// does so by accident is the common one.
+/// Every shipped built-in preserves a marker, so this only fires for a
+/// configured command that does not.
 #[must_use]
 pub fn format_file(
     config: &Config,
@@ -238,7 +228,7 @@ pub fn format_file(
 
 /// Runs a formatter over `path`, returning what changed.
 ///
-/// Returns `None` when nothing was reformatted — the common case, and the one
+/// Returns `None` when nothing was reformatted, the common case, and the one
 /// that must not be noisy. A formatter that fails is `None` too: an agent whose
 /// edit landed correctly should not have the edit reported as failed because the
 /// project has a formatter this machine cannot run. The reason goes in the trace,
@@ -323,9 +313,9 @@ mod tests {
 
     /// `formatter = false` and no key at all both mean off.
     ///
-    /// They are separate cases because they arrive by different routes — one is
+    /// They are separate cases because they arrive by different routes, one is
     /// what serde produced from a document, the other is `Config::default()` from
-    /// a call site that never read a file — and a default that meant "on" would
+    /// a call site that never read a file, and a default that meant "on" would
     /// reformat files on a machine that was never asked.
     #[test]
     fn an_explicit_false_means_off_too() {
@@ -366,7 +356,7 @@ mod tests {
         assert!(plan.command.iter().any(|argument| argument == "$FILE"));
     }
 
-    /// And without one it is not — `rustfmt` on a `.rs` file in a project with no
+    /// And without one it is not, `rustfmt` on a `.rs` file in a project with no
     /// opinion is still usually right, but a project that has never heard of
     /// rustfmt should not have its files rewritten by it.
     #[test]
@@ -450,7 +440,7 @@ mod tests {
     /// A shell that exists, exits 0, and does nothing to the file.
     ///
     /// The path arrives by environment rather than by argument so the command is
-    /// identical on both platforms — an argument works, but the argument
+    /// identical on both platforms, an argument works, but the argument
     /// position differs (`sh -c script name arg` versus PowerShell folding
     /// everything after `-Command` into the command text), and a test whose
     /// fixture only holds on one platform has not been checked.

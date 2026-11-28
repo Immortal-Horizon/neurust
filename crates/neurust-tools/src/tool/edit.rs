@@ -1,4 +1,4 @@
-//! `edit` — exact string replacement inside a file.
+//! `edit`: exact string replacement inside a file.
 
 use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use futures_util::future::BoxFuture;
@@ -73,7 +73,7 @@ impl Tool for EditTool {
             let relative = super::display_path(&ctx.workspace_root, &resolved);
             // Split, match against the text, and put the marker back on write.
             // Without the split every line-anchored comparison against line 1
-            // failed — U+FEFF is not whitespace in Rust, so `trim` kept it and
+            // failed, U+FEFF is not whitespace in Rust, so `trim` kept it and
             // the marker was part of the line the model was trying to replace.
             let original = crate::util::bom::read_or_empty(&resolved);
             let before = &original.text;
@@ -118,15 +118,10 @@ impl Tool for EditTool {
             crate::util::bom::write(&resolved, &marked)
                 .map_err(|err| Error::tool("edit", format!("{relative}: {err}")))?;
 
-            // The project's formatter, over the file as it now stands rather
-            // than over the region that was edited: a formatter that only saw the
-            // changed lines would leave the file in a state neither the user's
-            // tools nor the project's checks accept.
-            //
-            // This is where it earns the most. An edit is a model reproducing
-            // text it read a turn or two ago, so its indentation is a guess, and
-            // a project that has opinions will rewrite it. Without this the
-            // model's next `read` disagrees with its own `edit`.
+            // Format the whole file, not the edited region: a formatter that saw
+            // only the changed lines would leave a file the project's checks
+            // reject. An edit reproduces text from a turn ago, so its indentation
+            // is a guess the formatter corrects.
             let formatted = super::formatter::format_file(
                 &self.formatter,
                 &resolved,
@@ -161,7 +156,7 @@ impl Tool for EditTool {
                     // Split, so the pair the diff view renders is comparable.
                     // `before` has no marker and an `after` that still has one
                     // would show line 1 as changed by an edit that did not touch
-                    // it — and it did not, the formatter merely preserved it.
+                    // it, and it did not, the formatter merely preserved it.
                     "after": crate::util::bom::split(
                         formatted.as_ref().map_or(after.as_str(), |f| f.content.as_str())
                     ).text,
@@ -193,12 +188,12 @@ struct Match {
 
 /// Finds every occurrence of `needle` in `source`, in three tiers.
 ///
-/// **Exact, then typographic, then whitespace-tolerant — and always against the
+/// **Exact, then typographic, then whitespace-tolerant, and always against the
 /// LF view.** `read` shows the model text with `\r\n` collapsed to `\n`, so the
 /// needle arrives with `\n` in it; matching it against raw bytes means no edit
 /// to a CRLF file ever matches exactly, and the only tier left is the one that
 /// forgives indentation. The file then gets rewritten with the replacement's
-/// line endings, so a file that was CRLF becomes mixed — which is the bug this
+/// line endings, so a file that was CRLF becomes mixed, which is the bug this
 /// exists to fix, and the reason offsets are mapped back afterwards rather than
 /// used directly.
 fn find_matches(source: &str, needle: &str) -> Vec<Match> {
@@ -305,12 +300,12 @@ fn occurrences(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
 ///
 /// Both ends of each line are trimmed, not just the trailing one. The comparison
 /// was `trim_end()` on each side, so the *only* whitespace drift tolerated was
-/// trailing — while the whole point of the fallback is a model that mis-guessed
+/// trailing, while the whole point of the fallback is a model that mis-guessed
 /// indentation. A needle indented differently from the file is the case this
 /// exists for, and it did not match.
 ///
 /// The returned offsets cover the whole line including its real indentation, and
-/// the match carries that indentation so the replacement can be moved to match —
+/// the match carries that indentation so the replacement can be moved to match,
 /// otherwise tolerating a mismatch on indentation would succeed by flattening the
 /// block it was meant to edit.
 fn line_tolerant(view: &str, search: &str, source: &str, removed: &[usize]) -> Vec<Match> {
@@ -353,7 +348,7 @@ fn leading(line: &str) -> String {
 /// The dominant line ending in `text`, or `fallback` when it has none or no
 /// majority.
 ///
-/// Used only for lines that are genuinely new — a line that keeps a line the
+/// Used only for lines that are genuinely new, a line that keeps a line the
 /// region already had takes *that* line's ending, so a mixed-ending file does
 /// not get flattened to whichever style happens to win the count.
 fn dominant_ending(text: &str, fallback: &'static str) -> &'static str {
@@ -369,21 +364,16 @@ fn dominant_ending(text: &str, fallback: &'static str) -> &'static str {
 /// Joins the replacement's lines using line endings taken from the region they
 /// replace.
 ///
-/// The i-th replacement line takes the i-th region's ending; the last takes none,
-/// because the region's own trailing ending, if it had one, lives outside the
-/// matched span. Lines past the end of the region are genuinely new and take the
-/// file's dominant ending — which is also every line's ending when the region was
-/// a single line, the case where an edit adds lines without replacing any.
+/// The i-th replacement line takes the i-th region's ending; the last takes
+/// none, because the region's trailing ending is outside the matched span. Lines
+/// past the region take the file's dominant ending.
 ///
-/// In a uniformly-CRLF or uniformly-LF file this is exactly right and nothing
-/// else is needed. In a mixed file it keeps each replaced line's own ending rather
-/// than restyling the whole block, so an edit no longer changes the bytes of lines
-/// it was not asked to touch.
+/// In a uniformly-CRLF or uniformly-LF file this is exactly right. In a mixed
+/// file it keeps each replaced line's own ending, so an edit no longer restyles
+/// lines it was not asked to touch.
 ///
-/// The reference aligns these two sequences with a longest-common-subsequence
-/// walk, which additionally handles a replacement that reorders or repeats
-/// lines. An edit does neither — it replaces a span with text in the same order
-/// — and on every case an edit actually produces the two agree line for line.
+/// The reference aligns the sequences with a longest-common-subsequence walk,
+/// which handles reordering and repeats. An edit does neither.
 fn with_region_endings(region: &str, replacement: &str, fallback: &str) -> String {
     let endings: Vec<&str> = region
         .split_inclusive('\n')
@@ -405,8 +395,8 @@ fn with_region_endings(region: &str, replacement: &str, fallback: &str) -> Strin
             if index == lines.len() - 1 {
                 (*line).to_string()
             } else {
-                // The `""` here is what a region with no line ending looks like —
-                // the last line of a single-line region — and it is not an ending.
+                // The `""` here is what a region with no line ending looks like,
+                // the last line of a single-line region, and it is not an ending.
                 // Taking it literally would run two replacement lines together
                 // with nothing between them, which is how an edit that *added* a
                 // line produced `"onetwo"`.
@@ -491,7 +481,7 @@ mod matcher {
     /// `read` shows the model `\n`, so that is what it sends. Matching those
     /// bytes against a `\r\n` file found nothing, every edit fell through to the
     /// whitespace-tolerant tier, and the replacement was spliced in with the
-    /// model's `\n` — leaving the file mixed and the *next* edit to fall through
+    /// model's `\n`, leaving the file mixed and the *next* edit to fall through
     /// the same way, one line at a time.
     #[test]
     fn an_lf_needle_applies_to_a_crlf_file_and_leaves_it_crlf() {
@@ -505,7 +495,7 @@ mod matcher {
     /// The same edit must not shift the bytes around it. An offset that was
     /// computed in the LF view and used on the source without being mapped back
     /// lands one byte early, and the corruption only shows on lines after the
-    /// edit — which is exactly where nobody looks.
+    /// edit, which is exactly where nobody looks.
     #[test]
     fn offsets_map_back_through_every_removed_carriage_return() {
         let source = "a\r\nb\r\nc\r\nd\r\nold\r\ne\r\n";
@@ -540,7 +530,7 @@ mod matcher {
     // tiers
 
     /// The typographic tier is the one that rescues prose. It is the *second*
-    /// tier, so it only runs when the first found nothing — an exact match is
+    /// tier, so it only runs when the first found nothing, an exact match is
     /// never overridden by a folded one.
     #[test]
     fn a_typographic_difference_is_matched_but_only_as_a_second_choice() {
@@ -553,7 +543,7 @@ mod matcher {
     /// One tier wins the whole call, not per occurrence.
     ///
     /// The file has both spellings. The exact tier finds one, so the typographic
-    /// tier never runs and the other line is left alone — which is the point:
+    /// tier never runs and the other line is left alone, which is the point:
     /// a fold is a rescue for "found nothing", never a licence to match more than
     /// the model asked for.
     #[test]
@@ -582,7 +572,7 @@ mod matcher {
         assert_eq!(applied(source, "old();", "new();"), "fn f() {\n    new();\n}\n");
     }
 
-    /// Strip, then prepend — not prepend.
+    /// Strip, then prepend, not prepend.
     ///
     /// A model that mis-indented its needle has usually mis-indented its
     /// replacement by the same amount, so adding the file's indentation on top
@@ -613,8 +603,8 @@ mod matcher {
     /// A multi-line needle, because a single-line one cannot reach this path: a
     /// needle of *n* spaces is a suffix of a run of *m* spaces whenever `m >= n`,
     /// so the exact tier finds it sitting partway into the line's indentation and
-    /// the replacement inherits the rest from the file. That is correct — the
-    /// needle genuinely is a substring — but it means indentation drift on one
+    /// the replacement inherits the rest from the file. That is correct, the
+    /// needle genuinely is a substring, but it means indentation drift on one
     /// line is absorbed by exact matching, and only a needle whose whole shape
     /// differs falls through.
     #[test]
@@ -641,7 +631,7 @@ mod matcher {
     }
 
     /// A blank line stays blank. Indenting it is trailing whitespace, and every
-    /// linter in the project removes it again — which makes the next edit fail
+    /// linter in the project removes it again, which makes the next edit fail
     /// its exact match.
     #[test]
     fn a_blank_line_in_a_moved_block_is_not_indented() {

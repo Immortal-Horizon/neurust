@@ -2,42 +2,33 @@
 //! tools.
 //!
 //! A skill is a directory holding a `SKILL.md` with frontmatter and a body, plus
-//! optional sibling files the skill reads as its own reference material. Cheap
-//! to write, cheap to load, and the highest-value-per-line thing in this phase —
-//! the agent gains a capability the user can write in five minutes.
+//! optional sibling files the skill reads as reference material.
 //!
-//! ## What a skill actually contributes
+//! ## What a skill contributes
 //!
-//! * **instructions** — the body, loaded on demand by the `skill` tool.
-//! * **tools** — named, from the built-in registry. A skill does not invent
-//!   tools it does not have; it gates the ones that exist. That is deliberate:
-//!   a skill declaring a tool that is not registered is a skill that silently
-//!   does nothing.
-//! * **files** — sibling markdown the model can read with `read` when it needs
-//!   the detail. Listed by path so the prompt stays short and the file is only
-//!   fetched if the skill is used.
+//! * **instructions**: the body, loaded on demand by the `skill` tool.
+//! * **tools**: named from the built-in registry. A skill does not invent tools;
+//!   it gates the ones that exist, because a skill declaring an unregistered
+//!   tool silently does nothing.
+//! * **files**: sibling markdown the model reads with `read` when it needs the
+//!   detail, listed by path so the prompt stays short.
 //!
 //! ## Why the body is not in the system prompt
 //!
-//! It used to be. Every skill's full body was inlined into every request
-//! ([`crate::prompt::system`]), which means the cost of a skill is paid whether
-//! or not the turn uses it — and it is paid again on every subsequent turn,
-//! because the system prompt is the longest-lived part of the conversation.
+//! Inlining every body into every request pays for a skill whether or not the
+//! turn uses it, and pays again on every later turn, because the system prompt
+//! is the longest-lived part of the conversation. Ten skills is invisible; forty
+//! is a meaningful fraction of the context window spent re-reading documentation
+//! the model is not using.
 //!
-//! Ten skills is invisible. Forty is a meaningful fraction of the context window
-//! spent re-reading documentation the model is not currently using, and the only
-//! symptom is a bill.
+//! So the prompt carries a catalog, one line per skill, and the body is fetched
+//! when the model decides it is relevant. Two escapes keep the lazy default from
+//! costing anything:
 //!
-//! So the prompt carries a **catalog** — one line per skill — and the body is
-//! fetched when the model decides it is relevant. Two escapes keep the lazy
-//! default from costing anything:
-//!
-//! * `autoinvoke: false` in a skill's frontmatter keeps its body inline. For a
-//!   one-liner that is ten tokens and saves a round trip.
-//! * `@name` in the user's own message injects the body unconditionally — see
-//!   [`crate::skill::resolve_mentions`]. This is the escape hatch for the regression the
-//!   lazy default could otherwise cause: a model that stops reaching for a skill
-//!   it used to get for free.
+//! * `autoinvoke: false` keeps a short skill's body inline, saving a round trip.
+//! * `@name` in the user's message injects the body unconditionally, see
+//!   [`crate::skill::resolve_mentions`], for a model that stops reaching for a
+//!   skill it used to get for free.
 //!
 //! ## Naming
 //!
@@ -66,8 +57,8 @@ pub struct SkillMeta {
     /// Opt out of lazy loading.
     ///
     /// `false` keeps this skill's body in the system prompt on every request
-    /// rather than in the catalog. Named for what it controls — whether the
-    /// model may invoke the skill by itself — so a skill author is deciding
+    /// rather than in the catalog. Named for what it controls, whether the
+    /// model may invoke the skill by itself, so a skill author is deciding
     /// about *autonomy*, not about caching, which is what the field is for.
     ///
     /// Default (absent) is lazy. See the module docs for why.
@@ -98,7 +89,7 @@ impl Skill {
     /// True when this skill's body belongs in the system prompt, not the catalog.
     ///
     /// Only an explicit `autoinvoke: false`. Absent means lazy, so a skill author
-    /// opts *out* of the default rather than into it — the common case, the cheap
+    /// opts *out* of the default rather than into it, the common case, the cheap
     /// one, should not need a frontmatter key to work.
     #[must_use]
     pub fn is_eager(&self) -> bool {
@@ -108,7 +99,7 @@ impl Skill {
     /// One line for the catalog: what it is called and what it is for.
     ///
     /// Under lazy loading this line is the only thing the model has, so the
-    /// description is load-bearing — it decides whether the skill is ever loaded.
+    /// description is load-bearing. It decides whether the skill is ever loaded.
     /// A skill with no description still gets listed, by name, because a nameless
     /// entry is worse than an empty one: the model cannot tell it exists at all.
     #[must_use]
@@ -123,8 +114,8 @@ impl Skill {
 
     /// The full body, wrapped for the model.
     ///
-    /// One shape for both callers — the `skill` tool and an `@name` the user
-    /// typed — so a skill loaded either way is byte-identical. A model that sees
+    /// One shape for both callers, the `skill` tool and an `@name` the user
+    /// typed, so a skill loaded either way is byte-identical. A model that sees
     /// the same text whichever route was taken is one less thing to get wrong.
     #[must_use]
     pub fn content_block(&self) -> String {
@@ -157,8 +148,8 @@ impl Skill {
 /// How many sibling files a skill's content block lists.
 ///
 /// A skill directory is a folder the user dropped in. Listing every file in it
-/// makes the listing as expensive as the problem it solved — the model now has
-/// one more place to spend a turn — and the ones past the first dozen are almost
+/// makes the listing as expensive as the problem it solved, the model now has
+/// one more place to spend a turn, and the ones past the first dozen are almost
 /// never the one it wanted.
 const MAX_LISTED_FILES: usize = 10;
 
@@ -166,7 +157,7 @@ const MAX_LISTED_FILES: usize = 10;
 ///
 /// The wrapper is a convention the model reads, not parsed, but an unescaped
 /// quote in a skill name would produce a malformed tag, and a malformed tag is
-/// indistinguishable from content the model should ignore — which is the worst
+/// indistinguishable from content the model should ignore, which is the worst
 /// way for a skill to fail.
 fn escape_attr(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -318,18 +309,16 @@ pub struct Mentions {
 
 /// Pulls `@name` mentions out of a user message and returns their bodies.
 ///
-/// This is the explicit-invocation path: the user names a skill, and that skill's
-/// instructions are unconditional — loaded whether or not the model would have
-/// chosen it. It is what makes lazy loading safe, because the cost of being lazy
-/// is bounded by what the user can see and do about it.
+/// This is the explicit-invocation path: the user names a skill, and its
+/// instructions are loaded whether or not the model would have chosen it, which
+/// bounds the cost of lazy loading by what the user can see.
 ///
-/// The mentions are **left in the text**. Removing them would silently rewrite
-/// what the user typed, and a user who typed `@release` and did not see it in the
-/// transcript has no way to tell whether it was consumed, misspelled, or dropped.
+/// The mentions are left in the text: removing them would silently rewrite what
+/// the user typed, and a user who typed `@release` and did not see it has no way
+/// to tell whether it was consumed, misspelled, or dropped.
 ///
-/// Only a `@` at the start of the message or after whitespace counts, and the
-/// name has to match a skill exactly. That is what keeps `user@example.com` and
-/// a `@` inside a path from being read as a skill.
+/// Only a `@` at the start or after whitespace counts, and the name must match a
+/// skill exactly, so `user@example.com` and a `@` inside a path are not skills.
 #[must_use]
 pub fn resolve_mentions(text: &str, skills: &[Skill]) -> (String, Mentions) {
     let mut out = String::with_capacity(text.len());
@@ -461,7 +450,7 @@ mod mentions {
         assert_eq!(text, "see src/@lib.rs");
     }
 
-    /// Two mentions, both injected, in the order written — and no infinite loop
+    /// Two mentions, both injected, in the order written, and no infinite loop
     /// on the second.
     #[test]
     fn several_mentions_all_apply() {
@@ -502,7 +491,7 @@ mod mentions {
     }
 
     /// A quote in a skill name must not produce a malformed tag, which a model
-    /// reads as content to ignore — the worst way for a skill to fail.
+    /// reads as content to ignore, the worst way for a skill to fail.
     ///
     /// Exercised through the renderer rather than a mention: the mention grammar
     /// stops at the quote, so a skill named like this can only arrive via the
@@ -634,7 +623,7 @@ mod tests {
         assert_eq!(skill.tools, vec!["shell".to_string(), "read".to_string()]);
     }
 
-    /// A skill gating on a tool the agent disabled does not apply — and that has
+    /// A skill gating on a tool the agent disabled does not apply, and that has
     /// to be visible, or the prompt advertises it anyway.
     #[test]
     fn a_skill_gated_on_a_disabled_tool_does_not_apply() {
@@ -695,7 +684,7 @@ mod tests {
     /// The defect this whole change exists to fix.
     ///
     /// A skill's body in the system prompt is paid on every request, for every
-    /// turn, whether or not the turn uses the skill — and the system prompt is
+    /// turn, whether or not the turn uses the skill, and the system prompt is
     /// the longest-lived part of the conversation, so it is paid again and again.
     /// Forty unused skills is a real fraction of the context window.
     #[test]

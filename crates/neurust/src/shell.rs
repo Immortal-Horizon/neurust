@@ -1,29 +1,24 @@
 //! Commands that keep running after the tool call returns.
 //!
-//! A build takes ten minutes. The turn does not. Forcing the model to either
-//! wait out a ten-minute tool call or give up on the work is the thing this
-//! exists to stop.
+//! A build takes ten minutes; the turn does not. Forcing the model to wait out a
+//! ten-minute tool call or give up is what this exists to stop.
 //!
-//! Four decisions, each of which is a way the obvious implementation lies.
+//! Four decisions:
 //!
-//! **Output is spooled to a file, always, and read back by byte cursor.** Not
-//! held in memory, and not truncated at the end. A background build's output
-//! arrives in pieces over ten minutes and nobody knows at the start how much of
-//! it will matter; a buffer that holds the whole thing grows without bound, and
-//! a buffer that keeps the first N kilobytes throws away the error that
-//! actually happened at the end.
+//! Output is spooled to a file, always, and read back by byte cursor. A
+//! background build's output arrives in pieces, a buffer that holds it all grows
+//! without bound, and one that keeps the first N kilobytes throws away the error
+//! at the end.
 //!
-//! **Nothing is fabricated about state.** A read returns whatever has been
-//! written so far, says whether the job is still running, and hands back the
-//! cursor. There is no "still running, probably fine".
+//! Nothing is fabricated about state. A read returns what has been written so
+//! far, says whether the job is still running, and hands back the cursor.
 //!
-//! **The timeout is on the wait, not on the work.** A foreground command that
-//! overruns is a mistake; a build that takes eleven minutes is Tuesday. A
-//! background job with no explicit wait runs until it ends or is stopped.
+//! The timeout is on the wait, not the work. A foreground command that overruns
+//! is a mistake; a build that takes eleven minutes is normal. A background job
+//! with no explicit wait runs until it ends or is stopped.
 //!
-//! **Finishing is durable.** When a job ends the result goes into the session's
-//! inbox, so it survives the process that started it. A build whose output only
-//! exists in the memory of the process that ran it is a build nobody hears about.
+//! Finishing is durable. When a job ends the result goes into the session's
+//! inbox, so it survives the process that started it.
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -100,11 +95,11 @@ pub struct Job {
     pub session_id: String,
     pub command: String,
     pub workdir: PathBuf,
-    /// Where output is spooled. Not something the model opens — it reads
+    /// Where output is spooled. Not something the model opens. It reads
     /// through the tool, because a path is not an answer.
     pub path: PathBuf,
     pub started_at: u64,
-    /// Monotonic start order. Not the wall clock — see `Inner::started`.
+    /// Monotonic start order. Not the wall clock, see `Inner::started`.
     ///
     /// `pub` because `Job` is handed to the tool and the TUI, and a struct field
     /// that is public is read by someone eventually. It is a sort key, not a
@@ -217,7 +212,7 @@ struct Inner {
     ///
     /// The sweep keeps the newest `EXITED_LIMIT` finished jobs and drops the rest,
     /// and it used to decide "newest" by `started_at` alone. That is a millisecond
-    /// clock, so two jobs started inside the same millisecond tie — and the tie
+    /// clock, so two jobs started inside the same millisecond tie, and the tie
     /// was broken by `HashMap::values()` iteration order, because the sort was
     /// stable. Which background job survived the limit was therefore arbitrary,
     /// and a session that starts a lot of jobs could lose the one it was about to
@@ -293,13 +288,9 @@ impl Shell {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // If this task is ever aborted the `Child` handle is dropped, and
-            // this is what stops the command rather than leaving it running with
-            // nobody reading its output.
-            //
-            // It covers the direct child only. A command that detaches
-            // something of its own — a shell backgrounding a daemon — leaves
-            // that behind, and no amount of waiting on this handle reclaims it.
+            // If the task is aborted the `Child` handle is dropped, which stops
+            // the command. It covers the direct child only: a command that
+            // detaches something of its own leaves it behind.
             .kill_on_drop(true);
         let mut child: Child =
             command.spawn().map_err(|err| format!("failed to start `{}`: {err}", start.command))?;
@@ -341,13 +332,10 @@ impl Shell {
         let shell = self.clone();
         let wait = start.wait;
         tokio::spawn(async move {
-            // The pumps race the process, not each other: the process exits and
-            // its pipes close, which ends them. Waiting on the pumps first would
-            // hang on any child that inherited a pipe and outlived it.
-            //
-            // Which arm ended the wait decides the outcome, so each arm
-            // reports it directly. Asking afterwards by testing whether the stop
-            // handle was taken would race the cleanup in `finish`.
+            // The pumps end when the process exits and closes its pipes; waiting
+            // on them first would hang on a child that inherited one. Each arm
+            // reports which ended the wait, since testing the stop handle later
+            // would race `finish`.
             let (stopped, status) = tokio::select! {
                 status = child.wait() => (false, status.ok()),
                 _ = stop.notified() => {
@@ -468,13 +456,10 @@ impl Shell {
         })?;
         let limit = limit.clamp(1, 1024 * 1024);
         let (text, consumed) = self.read_bytes(&job.path, cursor, limit).await?;
-        // The cursor advances by the bytes *read*, not by the length of the
-        // decoded string. `from_utf8_lossy` turns each invalid byte into a
-        // three-byte replacement character, so the two can differ by a factor of
-        // three; and trimming a split character back off makes the string
-        // shorter than what was consumed. Either way `text.len()` is the wrong
-        // number, and a cursor that is wrong here skips or repeats output for
-        // every later read.
+        // The cursor advances by the bytes read, not by `text.len()`:
+        // `from_utf8_lossy` turns each invalid byte into a three-byte
+        // replacement character, and trimming a split character shortens the
+        // string further. A wrong cursor skips or repeats output on later reads.
         let cursor = cursor.saturating_add(consumed);
         Ok(Chunk {
             remaining: job.bytes.saturating_sub(cursor),
@@ -601,7 +586,7 @@ impl Shell {
     /// The sweep itself, against a supplied `now`.
     ///
     /// Split out so the rule can be tested without a week passing. The
-    /// alternative — waiting — means the test is either skipped or slow, and
+    /// alternative, waiting, means the test is either skipped or slow, and
     /// both of those leave the rule unverified.
     async fn sweep_stale_files_at(&self, now: u64) {
         let Ok(sessions) = tokio::fs::read_dir(&self.inner.root).await else { return };
@@ -649,23 +634,14 @@ async fn sleep_until(duration: Option<Duration>) {
 
 /// Trims `buffer` to whole characters at both ends, then decodes it.
 ///
-/// Returns the text and how many bytes of `buffer` it accounts for, which is
-/// what the next read's cursor must be. Two distinct edges, and the old code
-/// handled only one:
+/// Returns the text and the bytes it accounts for, which is the next read's
+/// cursor. A split tail drops the partial bytes and counts them as consumed, so
+/// the next read starts after them; `from_utf8_lossy` would emit a replacement
+/// character and drop the continuation byte on the next read. A split head
+/// drops leading continuation bytes.
 ///
-/// - **A split at the tail** — the read limit landed in the middle of a
-///   character. `from_utf8` reports this as an incomplete sequence at the end;
-///   the partial bytes are dropped and *counted as consumed*, so the next read
-///   starts after them. Handing the leading byte to `from_utf8_lossy` instead
-///   emits a replacement character for half a character, and the continuation
-///   byte then arrives alone on the next read and is dropped there — the
-///   character disappears and the cursor looks like it advanced.
-/// - **A split at the head** — the cursor landed mid-character, because an
-///   earlier read ended there. Leading continuation bytes are dropped.
-///
-/// Genuinely invalid bytes — a byte that cannot start any sequence — are not
-/// trimmed. They are shown, as a replacement character, and consumed, because
-/// there is no "rest of the character" coming later.
+/// Genuinely invalid bytes are shown as a replacement character and consumed,
+/// because no "rest of the character" is coming.
 fn decode(buffer: &mut Vec<u8>) -> (String, u64) {
     // The tail: only an *incomplete* sequence is held back.
     let end = match std::str::from_utf8(buffer) {
@@ -957,17 +933,10 @@ mod tests {
         for _ in 0..=EXITED_LIMIT {
             ids.push(start(&shell, &exit_with(0), None).await.id);
         }
-        // Wait for every job to finish, tolerating one the sweep has already
-        // dropped. A job that is gone from the map was necessarily finished —
-        // that is the only thing the sweep drops — so "gone" is the answer
-        // this test needs, and asking for the `Job` back is asking for a
-        // race.
-        //
-        // `settle` requires the job to still be in the map, and the sweep is
-        // exactly what takes it out. So the helper and the behaviour under
-        // test fought each other, and the test failed on the fight rather
-        // than on the trimming. The per-job outcomes are not needed here:
-        // what is asserted is which jobs survive.
+        // Wait for each job to leave the map, which is the only thing the sweep
+        // drops, so "gone" means "finished". `settle` requires the job to still
+        // be there, which is exactly what the sweep removes, so the helper and
+        // the behaviour under test fought each other.
         for id in &ids {
             for _ in 0..400 {
                 match shell.get(id).await {
@@ -981,15 +950,8 @@ mod tests {
                 }
             }
         }
-        // The sweep runs on the waiter that finishes each job, so "the row says
-        // finished" and "the trimming has run" are two different moments, in that
-        // order. A fixed sleep raced it, and lost: under a whole-workspace run
-        // this held 26 jobs where the limit is 25, while passing every time it ran
-        // alone. The standing risk is "a red suite proved nothing"; this is the
-        // inverse -- a green one proving nothing either.
-        //
-        // So wait for the observable the trimming is supposed to produce, rather
-        // than for a duration.
+        // The sweep runs after the waiter, so "finished" and "trimmed" are two
+        // moments. Wait for the trimmed count, not a duration: a sleep raced it.
         for _ in 0..600 {
             if shell.list(None).await.len() <= EXITED_LIMIT {
                 break;
@@ -1002,7 +964,7 @@ mod tests {
             "{} finished jobs are still held, limit is {EXITED_LIMIT}",
             kept.len()
         );
-        // Exactly the newest EXITED_LIMIT by start order — not merely "the newest
+        // Exactly the newest EXITED_LIMIT by start order, not merely "the newest
         // one survived". The weaker form is what this asserted while the sweep
         // ordered by `started_at`; see `every_job_gets_a_distinct_start_order` for
         // why that ordering could not be relied on and why "the newest survived"
@@ -1035,7 +997,7 @@ mod tests {
     }
 
     /// Staleness is measured against file mtimes, so a file is aged by backdating
-    /// it rather than by moving the clock forward — advancing `now` would age
+    /// it rather than by moving the clock forward, advancing `now` would age
     /// the fresh file too, and the test would pass for the wrong reason.
     #[tokio::test]
     async fn spool_files_past_retention_are_deleted_and_fresh_ones_are_kept() {
@@ -1120,7 +1082,7 @@ mod tests {
     /// cursor built from it skips or repeats output on every later read.
     ///
     /// Drives `read_bytes` against a file rather than a command, so the bytes are
-    /// exact on every platform — `printf '\xff'` means different things to `sh` and
+    /// exact on every platform, `printf '\xff'` means different things to `sh` and
     /// to PowerShell.
     #[tokio::test]
     async fn the_cursor_advances_by_bytes_read_not_by_decoded_length() {
@@ -1145,7 +1107,7 @@ mod tests {
     }
 
     /// A multi-byte character split across a read must be trimmed at both ends and
-    /// the bytes still counted — otherwise it is lost, or replayed forever.
+    /// the bytes still counted, otherwise it is lost, or replayed forever.
     #[tokio::test]
     async fn a_character_split_across_a_read_survives_the_boundary() {
         let (shell, dir) = shell();

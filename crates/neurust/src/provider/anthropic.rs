@@ -505,8 +505,8 @@ mod tests {
     }
 
     /// An unmarked message must carry nothing. A marker on every message caches
-    /// the whole conversation as one prefix, which is useless and — once the
-    /// conversation stops matching — pure cost.
+    /// the whole conversation as one prefix, which is useless and, once the
+    /// conversation stops matching, pure cost.
     #[test]
     fn an_unmarked_message_carries_nothing() {
         let request = request_with(
@@ -525,7 +525,7 @@ mod tests {
     }
 
     /// The marker goes on the *last emitted* block, not the last of the source
-    /// vector — `content_block` filters, so for a message whose tail is a tool
+    /// vector, `content_block` filters, so for a message whose tail is a tool
     /// use they can differ, and marking the wrong one caches a prefix that ends
     /// mid-turn.
     #[test]

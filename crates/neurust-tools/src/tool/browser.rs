@@ -1,15 +1,15 @@
-//! `browser` — render a page in a real browser and return what a person sees.
+//! `browser`: render a page in a real browser and return what a person sees.
 //!
 //! ## The decision the roadmap asked for
 //!
-//! > Consider whether it is a distinct capability or a `webfetch` mode — decide
+//! > Consider whether it is a distinct capability or a `webfetch` mode, decide
 //! > before writing it, and record the decision here.
 //!
 //! **It is a distinct capability, and it must execute JavaScript.** That is the
 //! whole reason it exists. `webfetch` returns the response body, which for a
 //! modern single-page app is an empty `<div id="root">` and a bundle of
 //! `<script>` tags. An agent that "reads" such a page has read nothing, and
-//! will confidently answer from a page it never saw — the exact failure this
+//! will confidently answer from a page it never saw, the exact failure this
 //! project deleted `browser` for in the first place.
 //!
 //! So a degraded mode is worse than no mode: it would look like reading a page
@@ -33,7 +33,7 @@
 //! A crate like `chromiumoxide` or `headless_chrome` would mean downloading and
 //! managing a ~150 MB browser, on top of a large dependency, for a project whose
 //! premise is "small, fast, local". Driving the browser the user already has
-//! costs no download, no vendored engine, and no version skew — and it fails
+//! costs no download, no vendored engine, and no version skew, and it fails
 //! **loudly** when there is no browser, which is the honest outcome.
 //!
 //! The trade-off is recorded rather than hidden: this cannot click or type. It
@@ -133,7 +133,7 @@ fn lookup(name: &str) -> Option<PathBuf> {
 /// A profile directory name for a URL.
 ///
 /// Hashed, not slugified. A slug of `http://127.0.0.1:8080/` keeps the `:` and
-/// the `//`, and Windows forbids both in a path component — so the "safe" name
+/// the `//`, and Windows forbids both in a path component, so the "safe" name
 /// is not one, and Chrome rejects the whole invocation with an error that has
 /// nothing to do with profiles.
 fn profile_name(url: &str) -> String {
@@ -142,28 +142,22 @@ fn profile_name(url: &str) -> String {
     digest[..8].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The browser **arguments**, as a pure function so the flags can be asserted.
+/// The browser arguments, as a pure function so the flags can be asserted.
 ///
-/// The program is deliberately not part of this: it is passed separately to
-/// `Command::new`. Including it here as well made Chrome see two targets and
-/// refuse to start.
+/// The program is passed separately to `Command::new`; including it here made
+/// Chrome see two targets and refuse to start.
 ///
-/// Three further facts are load-bearing, all found by running Chrome rather
-/// than by reading its documentation:
+/// Three facts found by running Chrome:
 ///
-/// * The URL must come **last**. Chromium reads every argument after it as
-///   another target to open ("Multiple targets are not supported in headless
-///   mode").
-/// * `--virtual-time-budget` cannot be combined with `--dump-dom`; it produces
-///   exactly that same error. It is accepted and ignored elsewhere, which is
-///   worse — it looks like it works.
+/// * The URL must come last, or Chromium reads every later argument as another
+///   target ("Multiple targets are not supported in headless mode").
+/// * `--virtual-time-budget` cannot combine with `--dump-dom`; it produces the
+///   same error, and is silently ignored elsewhere, which looks like it works.
 /// * `--timeout` has the same effect.
 ///
-/// `--dump-dom` waits for the load event and runs the page's scripts before
-/// dumping, so the render is genuinely rendered. What is *not* available is a
-/// settle delay for a page that fetches long after load, and that is why
-/// `scriptBudget` does not exist: a parameter that does nothing is worse than an
-/// absent one.
+/// `--dump-dom` waits for the load event and runs scripts, so the render is
+/// real. There is no settle delay for a page that fetches after load, which is
+/// why `scriptBudget` does not exist.
 #[must_use]
 pub fn build_args(profile: &str, url: &str) -> Vec<String> {
     vec![
@@ -282,7 +276,7 @@ impl Tool for BrowserTool {
                 .args(&args)
                 .stdin(std::process::Stdio::null())
                 // Both streams must be piped. Without this the DOM is written
-                // straight to the parent's console and thrown away — the render
+                // straight to the parent's console and thrown away, the render
                 // happens, and the tool reports an empty page.
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
@@ -292,17 +286,10 @@ impl Tool for BrowserTool {
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
-            // Both pipes must be drained **concurrently**. Chromium writes
-            // heavily to stderr; filling that pipe buffer blocks it, so a
-            // sequential read of stdout-then-stderr deadlocks with the browser
-            // waiting to write. `shell` drains them together for the same reason.
-            // `take`, so the cap bounds the allocation rather than being
-            // compared with it afterwards. `read_to_end` into an unbounded
-            // `Vec` followed by `if out.len() > MAX_DOM_BYTES` is the `webfetch`
-            // defect this tree already fixed once: the check meant to stop a
-            // huge page ran only after the huge page was in memory. One byte
-            // over the cap is read so "too big" stays distinguishable from
-            // "exactly at the cap".
+            // Drain both pipes concurrently: Chromium writes heavily to stderr,
+            // and a sequential read deadlocks once that pipe fills. `take` caps
+            // the allocation up front rather than checking the size afterwards,
+            // and one byte over the cap keeps "too big" distinguishable.
             let read = async {
                 let (out, err_out) = tokio::join!(
                     async {
@@ -341,7 +328,7 @@ impl Tool for BrowserTool {
 
             if out.is_empty() {
                 // Chromium is chatty on stderr for perfectly ordinary reasons
-                // (D-Bus, GPU, sandbox notices), so only the tail is reported —
+                // (D-Bus, GPU, sandbox notices), so only the tail is reported,
                 // but *something* must be reported, because silence would look
                 // like a page with no content.
                 let detail = String::from_utf8_lossy(&err_out);
@@ -372,7 +359,7 @@ impl Tool for BrowserTool {
             let title = find_title(&dom);
             let (rendered, _) = super::webfetch::render_for_model(&dom);
 
-            // An empty render is a real outcome — a JS app that failed to boot —
+            // An empty render is a real outcome, a JS app that failed to boot,
             // and saying so is the difference between an honest answer and a
             // confident one built on a blank page.
             if rendered.trim().is_empty() {
@@ -472,7 +459,7 @@ mod tests {
         }
     }
 
-    /// A URL is not a valid directory name — it contains `:` and `//`, and Windows
+    /// A URL is not a valid directory name. It contains `:` and `//`, and Windows
     /// forbids both in a path component. Chrome rejects the whole invocation when
     /// the profile path is malformed, with an error that mentions neither.
     #[test]
@@ -546,8 +533,8 @@ mod tests {
         assert!(err.to_string().contains("browser"));
     }
 
-    /// No browser means no render, and the message must point at `webfetch` —
-    /// the honest alternative — rather than pretending to have worked.
+    /// No browser means no render, and the message must point at `webfetch`,
+    /// the honest alternative, rather than pretending to have worked.
     #[test]
     fn the_no_browser_message_points_at_the_real_alternative() {
         let message = no_browser().to_string();
@@ -560,7 +547,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_probe() {
         // The same guard the sibling test below uses. Without it this test
-        // failed on every machine without a Chromium-family browser — and the
+        // failed on every machine without a Chromium-family browser, and the
         // failure said "no browser found", which reads like a broken tool
         // rather than a missing capability. A test that cannot run on the
         // machine it is on must skip, with the reason named.

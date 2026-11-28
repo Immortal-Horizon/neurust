@@ -1,55 +1,29 @@
-//! `patch` — apply a multi-file patch in one call.
+//! `patch`: apply a multi-file patch in one call.
 //!
-//! ## Why this exists when `write` and `edit` already do the job
-//!
-//! Because the most expensive mistake a model makes is reproducing a whole file
-//! to change one line. It spends the output budget it did not have, and it risks
-//! every line it did not mean to touch — in a 400-line file, 399 lines of it are
-//! guesswork. The patch format is in every model's training data; `write` and
-//! `edit` are not, because they are ours.
-//!
-//! So this is not a fourth way to change a file. It is the way a model would
-//! have changed it if we had not given it another way.
+//! A model changing one line should not reproduce a 400-line file: that spends
+//! output budget and risks every line it did not mean to touch. The patch format
+//! is in every model's training data, where `write` and `edit` are not.
 //!
 //! ## All or nothing
 //!
-//! Every hunk is resolved against the filesystem *before* anything is written.
-//! A patch that adds a file and then fails to find its context in the third
-//! file must not leave the first file written: the model then has to work out
-//! which half of its patch landed, from a tool result that only says "error",
-//! and the honest answer is usually "re-read everything".
+//! Every hunk resolves against the filesystem before anything is written, so a
+//! patch that fails on its third file leaves the first untouched. Within a file,
+//! all chunks resolve first and the file is written once.
 //!
-//! The same shape holds within one file — all chunks resolve first, then the
-//! file is written once. There is no intermediate state a later chunk's failure
-//! could leave behind.
+//! ## Parsing before permissions
 //!
-//! ## Parsing happens before permissions
+//! [`crate::util::patch::parse`] is pure, so `permission_resources` and
+//! `boundary_paths` can name every file a patch touches before it is allowed to
+//! touch any of them. A parse failure returns nothing, which fails closed: the
+//! patch fails in `execute` before any filesystem access.
 //!
-//! [`crate::util::patch::parse`] is pure, which is what lets `permission_resources` and
-//! `boundary_paths` name every file the patch touches before it is allowed to
-//! touch any of them. A tool whose payload had to be parsed to know what it
-//! would do, and could not be parsed without already having done it, would be a
-//! tool that asks permission for one file and writes to another.
-//!
-//! On a parse failure those two methods return nothing, which means no boundary
-//! check and a check against everything. That is the unsafe direction, and it is
-//! unreachable: a patch that does not parse fails in `execute` before any
-//! filesystem access, so the tool has done nothing by the time the boundary
-//! check would have mattered.
-//!
-//! ## The one reference behaviour deliberately not copied
+//! ## No model-specific tool hiding
 //!
 //! The reference hides `edit` and `write` from models whose id contains `gpt-`,
-//! and hides `patch` from everything else, so a model is offered exactly one way
-//! to change a file. It is a reasonable heuristic — those models are trained on
-//! this exact format — and it is keyed on a substring of a model id this
-//! project cannot enumerate. Two consequences here rather than there: a provider
-//! naming its models `gpt-5` for reasons of its own would silently lose its
-//! editing tools, and a user who wrote a permission rule for `edit` would find
-//! it never consulted, because the tool it names is not in the list.
-//!
-//! Offering three ways to change a file costs the model a turn of choosing. That
-//! is recoverable and visible; silently removing a capability is neither.
+//! and hides `patch` from the rest. That keys on a substring of a model id a
+//! host cannot enumerate, and a user's rule for `edit` would never be consulted
+//! if the tool is absent. Offering all three costs a turn of choosing, which is
+//! visible and recoverable.
 
 use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::util::patch::{self, Hunk};
@@ -89,8 +63,8 @@ struct Prepared {
 
 /// The paths a patch text names, whether or not it parses.
 ///
-/// Never fails. The two callers that want paths — the permission layer and the
-/// boundary check — both run before `execute`, and neither can ask the model to
+/// Never fails. The two callers that want paths, the permission layer and the
+/// boundary check, both run before `execute`, and neither can ask the model to
 /// fix its patch text at that point.
 fn paths_of(patch_text: &str) -> Vec<String> {
     let Ok(hunks) = patch::parse(patch_text) else { return Vec::new() };
@@ -247,7 +221,7 @@ impl Tool for PatchTool {
                         };
                         // Derived against text with no marker in it. Its matcher
                         // is line-anchored, so a marker on line 1 made every
-                        // chunk touching line 1 unmatchable — and the error said
+                        // chunk touching line 1 unmatchable, and the error said
                         // "Failed to expected lines", naming neither the marker
                         // nor line 1.
                         let derived = patch::derive(hunk.path(), &original.text, chunks)
@@ -282,7 +256,7 @@ impl Tool for PatchTool {
             }
 
             // Everything resolved. From here a failure is a real I/O failure,
-            // and the message names what had already landed — because by then
+            // and the message names what had already landed, because by then
             // some of it has, and the model has to know which.
             let mut applied: Vec<(&'static str, String, String)> = Vec::with_capacity(staged.len());
             for change in &staged {
@@ -381,7 +355,7 @@ impl Tool for PatchTool {
             // The transcript's diff view reads `path`/`before`/`after` off the
             // top level, and it is a one-file view. A patch that touched four
             // files has no single diff, and promoting one of the four to fill
-            // the slot would show a real diff for the wrong file — which reads
+            // the slot would show a real diff for the wrong file, which reads
             // as "this is what changed" for a call that changed four things.
             // So the pair is only there when it is true, and `files` always is.
             let mut metadata = json!({"files": &files, "count": files.len()});
@@ -414,7 +388,7 @@ fn read_required(action: &str, path: &Path) -> Result<crate::util::bom::Bom> {
 
 /// What the model is told.
 ///
-/// One line per file with the letter for what happened, matching the reference —
+/// One line per file with the letter for what happened, matching the reference,
 /// a model that has read one patch result can read the other. Then the paths,
 /// because the model has just been told a thing happened and its next move is
 /// almost always to read one of them back.

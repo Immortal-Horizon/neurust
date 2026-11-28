@@ -1,10 +1,10 @@
 //! MCP client: connects to configured servers, discovers their tools, and
 //! exposes each one to the model.
 //!
-//! Scope is deliberately the client side. Picogent does **not** serve MCP —
-//! there is no external consumer, and §2 of the roadmap rules that out. What is
-//! here is the part a local harness genuinely needs: let the user's own tools
-//! join the agent's toolbox.
+//! Scope is deliberately the client side. The engine does not serve MCP; there
+//! is no external consumer, and the roadmap rules that out. What is here is the
+//! part a local harness needs: let the user's own tools join the agent's
+//! toolbox.
 
 pub mod protocol;
 pub mod transport;
@@ -30,7 +30,7 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// One connected MCP server.
 pub struct McpClient {
-    /// Kept for diagnostics — which server a failure came from.
+    /// Kept for diagnostics, which server a failure came from.
     #[allow(dead_code)]
     name: String,
     transport: Box<dyn Transport>,
@@ -42,7 +42,7 @@ impl McpClient {
     /// Runs the initialize handshake and reports the server's protocol version.
     ///
     /// The handshake names the client, and the client is whoever is running
-    /// this — the host, not the crate the host was built from. Two hosts in one
+    /// this, the host, not the crate the host was built from. Two hosts in one
     /// process introduce themselves as two different clients.
     pub async fn connect(
         name: impl Into<String>,
@@ -176,7 +176,7 @@ impl McpRegistry {
     /// Servers that failed to connect, and why.
     ///
     /// A server that cannot start must not take the harness down with it, but
-    /// it must not disappear silently either — the model would otherwise offer
+    /// it must not disappear silently either, the model would otherwise offer
     /// the user a capability that quietly does nothing.
     #[must_use]
     pub fn failures(&self) -> &[McpFailure] {
@@ -199,8 +199,8 @@ impl McpRegistry {
         let mut registry = McpRegistry::new();
         let mut pending = Vec::new();
 
-        // Sorted so startup order — and therefore the order tools are offered
-        // to the model — is stable across runs.
+        // Sorted so startup order, and therefore the order tools are offered
+        // to the model, is stable across runs.
         let mut names: Vec<&str> = config.keys().map(String::as_str).collect();
         names.sort();
 
@@ -274,7 +274,7 @@ impl McpRegistry {
     /// Stops every connected server.
     ///
     /// Only for a runtime that is going away. A reload must keep the new
-    /// connections alive — the tools they exposed still need them to run.
+    /// connections alive, the tools they exposed still need them to run.
     pub async fn shutdown(&self) {
         for client in &self.clients {
             client.transport.close().await;
@@ -301,8 +301,8 @@ pub struct McpTool {
     /// calls `connect_all` again and interns every name and description from
     /// every connected server, so each reload permanently leaked all of them.
     ///
-    /// Interning behind a cache keyed on the text fixes that — one copy per
-    /// distinct string, however many times it is interned — and the old
+    /// Interning behind a cache keyed on the text fixes that, one copy per
+    /// distinct string, however many times it is interned, and the old
     /// justification becomes true.
     name: &'static str,
     description: &'static str,
@@ -333,7 +333,7 @@ impl McpTool {
 /// Process-lifetime store of interned strings, keyed on the text.
 ///
 /// Bounded by the number of *distinct* tool names and descriptions, not by how
-/// many times they are interned — which is the distinction `Box::leak` missed.
+/// many times they are interned, which is the distinction `Box::leak` missed.
 fn intern(text: String) -> &'static str {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
@@ -373,20 +373,17 @@ impl Tool for McpTool {
 
     /// No workspace boundary, stated rather than inherited.
     ///
-    /// The default already returns `None`, so this override changes no
-    /// behaviour — it exists so the one tool in the tree that *knowingly* sits
-    /// outside the boundary says so at the definition, instead of a reader
-    /// having to infer silence from an absent method.
+    /// The default already returns `None`, so this changes no behaviour; it
+    /// exists so the one tool that knowingly sits outside the boundary says so
+    /// at the definition.
     ///
-    /// An MCP server's arguments are whatever the server declared, and no
-    /// general way exists to tell which of them are paths. Guessing would either
-    /// miss the ones that are paths or refuse calls that never touch the disk.
+    /// An MCP server's arguments are whatever it declared, and there is no
+    /// general way to tell which are paths. Guessing would miss real paths or
+    /// refuse calls that never touch disk.
     ///
-    /// What does hold is the permission gate: `permission_action` is the
-    /// server's tool name and `permission_resources` defaults to `["*"]`, so an
-    /// MCP call is `ask` unless the user has written a rule for it by name. The
-    /// boundary is not enforced for a server the user configured themselves and
-    /// already agreed to run; forgetting to ask is the failure this does guard.
+    /// The permission gate does hold: `permission_action` is the server's tool
+    /// name and `permission_resources` defaults to `["*"]`, so a call is `ask`
+    /// unless the user wrote a rule for it.
     fn boundary_path(&self, _ctx: &ToolContext, _input: &Value) -> Option<std::path::PathBuf> {
         None
     }
@@ -553,7 +550,7 @@ mod attachment_tests {
         assert!(kept < 10, "every chunk was accepted, so the cap never bound");
     }
 
-    /// Small results are unaffected — the cap is a ceiling, not a quota.
+    /// Small results are unaffected, the cap is a ceiling, not a quota.
     #[test]
     fn a_small_result_is_untouched() {
         for kept in 0..MAX_ATTACHMENTS {
@@ -741,7 +738,7 @@ mod tests {
     }
 
     /// The whole point: a discovered tool reaches its server with the arguments
-    /// the model supplied — not a reinterpreted version of them.
+    /// the model supplied, not a reinterpreted version of them.
     #[tokio::test]
     async fn a_discovered_tool_reaches_the_server() {
         let transport = Arc::new(FakeTransport::new(&["search"]));
@@ -792,7 +789,7 @@ mod tests {
         assert_eq!(two.name(), "mcp__db__search");
     }
 
-    /// A server's schema is passed through rather than reinterpreted — inventing
+    /// A server's schema is passed through rather than reinterpreted, inventing
     /// our own would disagree with what the server actually accepts.
     #[tokio::test]
     async fn the_servers_schema_is_passed_through() {
@@ -814,7 +811,7 @@ mod tests {
     }
 
     /// A server that cannot start must not take the harness down, and must not
-    /// vanish either — the model would offer a capability that does nothing.
+    /// vanish either, the model would offer a capability that does nothing.
     #[tokio::test]
     async fn a_server_that_will_not_start_is_reported_not_hidden() {
         let mut config = HashMap::new();

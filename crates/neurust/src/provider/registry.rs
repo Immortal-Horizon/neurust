@@ -10,7 +10,7 @@ use std::time::Duration;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Base URLs and dialects for providers Picogent knows about natively. Providers
+/// Base URLs and dialects for providers the engine knows about natively. Providers
 /// missing from this table fall back to OpenAI-compatible at the URL in config.
 const SPECS: &[(&str, Dialect, &str)] = &[
     ("anthropic", Dialect::Anthropic, anthropic::BASE_URL),
@@ -65,12 +65,9 @@ fn spec_for(id: &str, config: &Config, catalog: &Catalog) -> (Dialect, Option<St
             return (dialect, base);
         }
         if let Some(npm) = &configured.npm {
-            // Every npm package maps to the *compatible* dialect, never to
-            // `Dialect::OpenAi`. The distinction that matters upstream is the
+            // Every npm package maps to the compatible dialect, never to
+            // `Dialect::OpenAi`: the distinction that matters upstream is
             // reasoning-family handling, and an npm package is not one of ours.
-            // A `contains("openai")` arm used to sit here and return the same
-            // thing as the fallback, which read as a distinction that was not
-            // there.
             let dialect = if npm.contains("anthropic") {
                 Dialect::Anthropic
             } else if npm.contains("google") {
@@ -311,7 +308,7 @@ impl Registry {
 /// Is this base URL the user's own machine?
 ///
 /// Used only to decide whether a provider with no configured key is still worth
-/// offering — a self-hosted gateway usually needs no credential. So the failure
+/// offering, a self-hosted gateway usually needs no credential. So the failure
 /// that matters is claiming *someone else's* host is local, because that offers
 /// a provider whose requests would be sent to a third party with no key
 /// configured and no indication that it is remote.

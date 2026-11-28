@@ -1,21 +1,18 @@
 //! What the model is told about the repository it is working in.
 //!
 //! A model that knows the branch name and whether the tree is dirty reasons
-//! differently from one that does not: it will not suggest `git checkout main`
-//! on a dirty tree it never saw, and it will not claim a change is committed.
+//! differently: it will not suggest `git checkout main` on a dirty tree it never
+//! saw, and it will not claim a change is committed.
 //!
-//! Two things here are load-bearing and easy to get wrong.
+//! Two things here are load-bearing:
 //!
-//! **`.git` is not always a directory.** In a linked worktree or a submodule it
-//! is a *file* whose only content is `gitdir: <path>`. Reading `.git/HEAD`
-//! directly - which is what this module did before - silently reports "not a
-//! repository" for every worktree, so the agent is told it is somewhere it is
-//! not.
+//! `.git` is not always a directory. In a linked worktree or a submodule it is a
+//! file whose only content is `gitdir: <path>`. Reading `.git/HEAD` directly
+//! silently reports "not a repository" for every worktree.
 //!
-//! **Absent is not clean.** A repository we could not read is reported as
-//! `Unknown`, not as `Clean`. Telling a model a dirty tree is clean because a
-//! subprocess failed is the kind of confident wrong answer this project does
-//! not ship.
+//! Absent is not clean. A repository we could not read is reported as `Unknown`,
+//! not as `Clean`; telling a model a dirty tree is clean because a subprocess
+//! failed is a confident wrong answer.
 
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -257,7 +254,7 @@ fn split_porcelain(text: &str) -> Vec<String> {
 fn parse_line(line: &str) -> Change {
     // Exactly two status bytes then one space. Splitting on the *first* space
     // would read "A  new.rs" as status "A" and leave a leading space in the
-    // path, and " M f.rs" as status "" — both wrong.
+    // path, and " M f.rs" as status "", both wrong.
     if line.len() < 3 || !line.is_char_boundary(3) {
         return Change::Modified(line.to_string());
     }
@@ -608,9 +605,9 @@ mod tests {
 
     /// Running from a subdirectory must still find the repository.
     ///
-    /// This is the ordinary case - `picogent` started in `repo/src/` - and
-    /// before discovery existed it reported "not a git repository", which the
-    /// model would then act on.
+    /// This is the ordinary case, a run started in `repo/src/`, and before
+    /// discovery existed it reported "not a git repository", which the model
+    /// would then act on.
     #[test]
     fn discovery_walks_up_from_a_subdirectory() {
         let dir = temp();

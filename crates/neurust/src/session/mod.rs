@@ -226,7 +226,7 @@ pub struct SessionManager {
     live: LiveSessions,
     idle: Arc<std::sync::Mutex<HashMap<String, Arc<IdleSignal>>>>,
     /// Raised before shutdown commands are sent. The actor only drains commands
-    /// between turns, so this — not a command — is what a turn in flight can
+    /// between turns, so this, not a command, is what a turn in flight can
     /// observe.
     shutting_down: Arc<AtomicBool>,
 }
@@ -444,19 +444,13 @@ impl SessionManager {
 
     /// Admits a prompt to the durable inbox and makes sure a turn is running.
     ///
-    /// The inbox *is* the queue: admitting while a turn is in flight needs no
+    /// The inbox is the queue: admitting while a turn is in flight needs no
     /// in-memory bookkeeping, because the running turn picks the item up at its
-    /// next step boundary. That is what makes a mid-turn prompt survive a crash.
+    /// next step boundary, and a mid-turn prompt survives a crash.
     ///
-    /// **The prompt is admitted even when nothing persists it.** A host with
-    /// no log still gets its turn: the prompt is in the queue the turn reads,
-    /// the model streams, and nothing survives the process. Refusing here
-    /// instead would mean a host that wanted no persistence could not run a
-    /// turn at all, which is the opposite of what "durability can exit" means.
-    ///
-    /// What the host gives up is stated rather than hidden: the bus knows
-    /// whether it is durable, and a caller that needs the prompt to survive
-    /// checks.
+    /// The prompt is admitted even when nothing persists it: a host with no log
+    /// still gets its turn, and the bus says whether it is durable so a caller
+    /// that needs survival can check.
     ///
     /// # Errors
     ///
@@ -488,7 +482,7 @@ impl SessionManager {
     /// Admits a prompt without starting a turn. Useful for batch submission.
     ///
     /// Returns the durable inbox id, or `None` when this id was already
-    /// admitted — re-submitting is a no-op, not a duplicate.
+    /// admitted, re-submitting is a no-op, not a duplicate.
     ///
     /// # Errors
     ///
@@ -607,7 +601,7 @@ impl SessionManager {
 
     /// Nudges the actor so anything waiting gets a turn.
     ///
-    /// Public because admitting without starting is legitimate — batch
+    /// Public because admitting without starting is legitimate, batch
     /// submission, recovery, tests that need to line the session up first.
     ///
     /// # Errors
@@ -712,7 +706,7 @@ impl SessionManager {
     ///
     /// This is the recovery path. It clears the projection and replays every event
     /// through the same projector a live subscriber would have seen, so the result
-    /// is byte-for-byte what the read model was before — which is the property
+    /// is byte-for-byte what the read model was before, which is the property
     /// that makes the log authoritative.
     ///
     /// # Errors
@@ -724,18 +718,13 @@ impl SessionManager {
 
     /// Stops every session.
     ///
-    /// In-flight turns are interrupted, not waited out. Two reasons, and both
-    /// matter:
+    /// In-flight turns are interrupted, not waited out: a person who quit does
+    /// not expect the process to hang until the model finishes, and an
+    /// interrupted execution leaves the claim the next startup recovers from.
     ///
-    /// * A person who quit does not expect the process to hang until the model
-    ///   finishes, and they may be quitting precisely because it is stuck.
-    /// * An interrupted execution leaves its claim behind — that claim is the
-    ///   only evidence a turn was cut off, and it is what the next startup
-    ///   recovers from.
-    ///
-    /// The shutdown flag goes up *before* the commands are sent, because the
-    /// actor only drains its command queue between turns. A turn that is
-    /// streaming right now cannot see a command, but it can see the flag.
+    /// The shutdown flag goes up before the commands are sent, because the actor
+    /// only drains its command queue between turns; a streaming turn cannot see
+    /// a command, but it can see the flag.
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         // Background work must not outlive the process that was asked to stop.
@@ -792,17 +781,13 @@ impl SessionManager {
 
     /// Picks up sessions whose execution was cut off by a shutdown or crash.
     ///
-    /// What recovery can and cannot do is worth being precise about. It **can**
-    /// resolve the indeterminate state: the claim is discharged, the session is
-    /// reopened, and the log records that the turn was lost. It **cannot**
-    /// re-issue the interrupted model call — the request was never recorded, so
-    /// there is nothing to replay. Prompts still waiting in the inbox are
-    /// delivered by the next turn, which is the one part of the work that does
-    /// survive.
+    /// Recovery can resolve the indeterminate state: the claim is discharged,
+    /// the session reopened, and the log records that the turn was lost. It
+    /// cannot re-issue the interrupted model call, which was never recorded.
+    /// Prompts still in the inbox are delivered by the next turn.
     ///
     /// A session that dies mid-turn repeatedly is given up on after
-    /// [`MAX_RECOVERIES`], because reopening it forever would just produce a
-    /// fresh doomed execution on every startup.
+    /// [`MAX_RECOVERIES`].
     ///
     /// # Errors
     ///
@@ -881,25 +866,16 @@ impl SessionManager {
         let (tx, rx) = mpsc::unbounded_channel();
         let interrupted = Arc::new(AtomicBool::new(false));
 
-        // A finished background command has to reach the session that started it,
-        // and it may finish long after the turn that launched it. The inbox is
-        // the only thing that survives both a turn ending and this process
-        // exiting, so a notice that skipped it would be one the user never sees.
-        //
-        // Admitted and *not* resumed. A turn that starts by itself, with nobody
-        // watching, spends tokens on a result the user may not be there for; the
-        // notice waits for the next thing they say, which is also when they are
-        // present.
-        //
-        // Set once per session, and safe to set repeatedly: the notifier is a
-        // process-wide service holding a handle to the same store and bus.
+        // A finished background command may outlive its turn, so the notice goes
+        // to the inbox, which survives both the turn and the process. It is
+        // admitted but not resumed, so no turn runs with nobody watching.
         let manager =
             SessionManagerRef { inbox: Arc::clone(self.storage.inbox()), bus: self.bus.clone() };
         self.shell.set_notifier(move |session_id, notice| {
             let input = PromptInput::queued(notice);
             // A failed admit costs the *notice*, not the result: the outcome
             // stays on the spool file, and the next `shell` read by id reports
-            // it. So the loss is recoverable — but logged, because a notice
+            // it. So the loss is recoverable, but logged, because a notice
             // that never arrives looks exactly like a job that finished and said
             // nothing, and the user has no way to tell those apart. §1.12:
             // `.ok()` on a durability boundary is a lie.
@@ -1054,8 +1030,8 @@ pub fn discover_commands(
 ///
 /// Split out of [`SessionRuntime`] for one reason: a subagent has to be able to
 /// run a turn, and it is invoked from inside a tool call that borrows the
-/// parent's runtime. Handing the tool an `Arc` to the shared parts — rather than
-/// a `Weak` back to a manager, or a reference into the actor — means there is no
+/// parent's runtime. Handing the tool an `Arc` to the shared parts, rather than
+/// a `Weak` back to a manager, or a reference into the actor, means there is no
 /// cycle to leak and no `upgrade()` that can fail at 3am with a tool error
 /// nobody can act on.
 ///
@@ -1143,7 +1119,7 @@ impl SessionRuntime {
     /// flags so `/interrupt` reaches the whole tree.
     ///
     /// Without that, interrupting a parent turn would leave a subagent running
-    /// to completion — and the user, who pressed stop, would be told it stopped.
+    /// to completion, and the user, who pressed stop, would be told it stopped.
     #[must_use]
     pub fn actor_with_ancestors(
         &self,
@@ -1227,7 +1203,7 @@ pub struct SessionActor<'a> {
     /// The working tree as it was when this turn started.
     ///
     /// Read once per turn rather than once per step. Not a cache in the usual
-    /// sense — `git status` is a subprocess, but it is *not* memoised on the
+    /// sense, `git status` is a subprocess, but it is *not* memoised on the
     /// filesystem: editing a tracked file moves neither `HEAD` nor `index`, so an
     /// mtime-keyed cache would report a clean tree for the whole turn, which is
     /// exactly when the agent is dirtying it. Per-turn is the honest interval:
@@ -1287,7 +1263,7 @@ impl SessionActor<'_> {
     /// Hands back items that were claimed but never applied.
     ///
     /// A claim is written before the item is applied, because that is what makes
-    /// delivery real — but it means a failure between the two leaves an item
+    /// delivery real, but it means a failure between the two leaves an item
     /// marked delivered that the model never saw. Nothing would ever return it:
     /// `next_inbox` filters on `delivered_at IS NULL` and the pending count does
     /// not include it, so the user's prompt is gone with no trace.
@@ -1373,7 +1349,7 @@ mod tests {
     /// It used to refuse: the prompt would not be persisted, and a turn that
     /// leaves nothing behind is the silent data loss the refusal was there to
     /// stop. But "durability can exit" means exactly that a host with no
-    /// persistence gets a turn — the prompt is in the queue the turn reads, the
+    /// persistence gets a turn, the prompt is in the queue the turn reads, the
     /// model streams, and nothing survives the process. The host decides
     /// whether that is acceptable; the engine does not decide for it.
     ///
@@ -1411,8 +1387,8 @@ mod tests {
         );
 
         let session = manager.create(CreateOptions::default()).await.unwrap();
-        // The turn cannot finish -- there is no model behind it -- but the
-        // prompt was admitted, which is the part the refusal used to stop.
+        // The turn cannot finish, since there is no model, but the prompt was
+        // admitted, which is the part the refusal used to stop.
         let _ = manager.prompt(&session.id, PromptInput::new("hi")).await;
         let queued = storage.inbox().items(&session.id).unwrap();
         assert_eq!(queued.len(), 1, "the prompt was admitted to the queue");

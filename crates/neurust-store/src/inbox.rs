@@ -1,22 +1,22 @@
 //! Durable prompt admission.
 //!
-//! The inbox is the **only** queue. A prompt submitted while a turn is running
-//! is admitted here rather than pushed onto an in-memory deque, so it survives a
+//! The inbox is the only queue. A prompt submitted while a turn is running is
+//! admitted here rather than pushed onto an in-memory deque, so it survives a
 //! crash and is delivered in the order it was accepted. An in-memory queue is a
-//! second source of truth that disagrees with this one exactly when it matters.
+//! second source of truth that disagrees exactly when it matters.
 //!
 //! ## Delivery order
 //!
 //! At a step boundary the runner asks for the next deliverable item:
 //!
-//! 1. Every undelivered **steer**, oldest first. A steer interrupts the loop,
-//!    so it lands as soon as the current step finishes.
-//! 2. Only when the step loop would otherwise end, the oldest undelivered
-//!    **queue** item — one per turn.
+//! 1. Every undelivered steer, oldest first. A steer interrupts the loop, so it
+//!    lands as soon as the current step finishes.
+//! 2. Only when the step loop would otherwise end, the oldest undelivered queue
+//!    item, one per turn.
 //!
-//! Steers always overtake queued items. That difference is the entire point of
-//! having two modes; an item that waits for the session to go idle must not be
-//! delivered while a turn is still running.
+//! Steers always overtake queued items. That is the point of two modes; an item
+//! that waits for the session to go idle must not be delivered while a turn is
+//! still running.
 
 use crate::store::{Result, Store};
 pub use neurust::log::{Delivery, InboxItem};
@@ -37,14 +37,13 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxItem> {
 }
 
 impl Store {
-    /// Admits an item. **Idempotent**: re-submitting an id that already exists
-    /// is a no-op that returns `false`, so a retried submission cannot turn one
-    /// prompt into two.
+    /// Admits an item. Idempotent: re-submitting an id that already exists is a
+    /// no-op that returns `false`, so a retried submission cannot turn one prompt
+    /// into two.
     ///
     /// Ordering is `rowid`, which SQLite assigns monotonically on insert.
-    /// `enqueued_at` is millisecond-resolution, so three prompts admitted inside
-    /// the same millisecond would otherwise have no defined order — and
-    /// "delivered in the documented order" has to mean something.
+    /// `enqueued_at` is millisecond-resolution, so three prompts admitted in the
+    /// same millisecond would otherwise have no defined order.
     ///
     /// # Errors
     ///
@@ -163,13 +162,12 @@ impl Store {
 
     /// Takes back a delivery that did not happen.
     ///
-    /// The claim is what makes a delivery real, so an item that was claimed and
-    /// then never applied — the apply failed, or the turn ended first — would
-    /// otherwise be invisible to `next_inbox` and `pending_inbox_count`
-    /// forever, with nothing to show for it. The user's prompt simply disappears.
+    /// The claim is what makes a delivery real, so an item claimed and then never
+    /// applied would otherwise be invisible to `next_inbox` and
+    /// `pending_inbox_count` forever, and the user's prompt would disappear.
     ///
-    /// Only a delivered, unapplied row can be released: anything else is left
-    /// alone, so this cannot resurrect a prompt that really was sent.
+    /// Only a delivered, unapplied row can be released, so this cannot resurrect
+    /// a prompt that really was sent.
     ///
     /// # Errors
     ///
@@ -414,7 +412,7 @@ mod tests {
     /// A claim written but never acted on must not strand the prompt.
     ///
     /// The claim is what makes a delivery real, so it is written before the
-    /// item is applied. If the apply then fails — or the turn ends first — the
+    /// item is applied. If the apply then fails, or the turn ends first, the
     /// item is stamped delivered, `next_inbox` skips it, the pending count does
     /// not include it, and the user's prompt is gone with nothing to show for
     /// it. Releasing puts it back.
@@ -447,7 +445,7 @@ mod tests {
         store.cancel_inbox("cancelled", &session_id, 11).unwrap();
 
         // `sent` is indistinguishable from an unapplied claim by timestamp, so
-        // what protects it is that it was already applied — the runner only
+        // what protects it is that it was already applied, the runner only
         // releases what it did not apply. A double release must be a no-op, and
         // a cancelled item must never come back either way.
         assert!(!store.release_inbox("cancelled", &session_id).unwrap());

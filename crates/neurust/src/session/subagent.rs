@@ -1,29 +1,25 @@
 //! Subagents: a child session run inside a parent's turn, for a scoped task.
 //!
-//! ## Why a real session and not a prompt-shaped function
+//! ## Why a real session, not a prompt-shaped function
 //!
-//! A subagent has its own transcript, its own token spend, its own model
-//! resolution and its own recovery. Building it out of those — an actual
-//! `session` row and an actual turn — is what makes it inspectable afterwards
-//! ("what did that thing actually do?") and billable. A helper function that
-//! calls the model and returns a string would be invisible in the session list,
-//! absent from the usage report, and would leave nothing to read when it got the
-//! answer wrong.
+//! A subagent has its own transcript, token spend, model resolution and
+//! recovery. An actual `session` row and turn make it inspectable afterwards and
+//! billable. A helper that calls the model and returns a string would be
+//! invisible in the session list, absent from the usage report, and leave
+//! nothing to read when it got the answer wrong.
 //!
 //! ## Depth is enforced where it matters
 //!
 //! A subagent may spawn a subagent, up to [`MAX_SUBAGENT_DEPTH`]. The bound is
-//! applied to the child's **tool map**, so at the limit the `task` definition is
-//! never sent to the model and the model cannot call it — rather than being sent
-//! and refused at runtime, which spends a turn on a tool call that could only
-//! ever fail. The tool itself still checks, because a bound that exists only in
-//! one place is a bound that gets moved.
+//! applied to the child's tool map, so at the limit the `task` definition is
+//! never sent and the model cannot call it, rather than spending a turn on a
+//! call that could only fail. The tool checks too, because a bound in one place
+//! gets moved.
 //!
 //! ## Interrupts
 //!
 //! The child inherits its ancestors' interrupt flags. Without that, `/interrupt`
-//! would stop the parent while the subagent ran on to completion, and the user
-//! would be told the turn stopped while work was still in flight.
+//! would stop the parent while the subagent ran to completion.
 
 use super::{
     CreateOptions, IdleSignal, SessionActor, SessionManager, SessionRuntime, SessionServices,
@@ -50,8 +46,8 @@ pub struct SubagentSpec {
     pub description: String,
     /// The task itself: a complete, self-contained brief.
     ///
-    /// It has to be self-contained. The child's transcript starts empty — it does
-    /// not inherit the parent's — so anything the child needs to know has to be in
+    /// It has to be self-contained. The child's transcript starts empty. It does
+    /// not inherit the parent's, so anything the child needs to know has to be in
     /// here. Saying so in the guidance below is cheaper than letting a model
     /// discover it.
     pub prompt: String,

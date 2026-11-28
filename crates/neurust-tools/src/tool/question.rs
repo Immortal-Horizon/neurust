@@ -1,24 +1,22 @@
-//! `question` — ask the user something, and continue on the answer.
+//! `question`: ask the user something, and continue on the answer.
 //!
-//! Without this the only way the model can stop and say "I need to know" is to
-//! guess and hope, or to give up and hand the whole task back. Neither is a
-//! choice the model should be making on the user's behalf.
+//! Without this the model can only guess and hope, or give up and hand the task
+//! back, and neither is a choice it should make on the user's behalf.
 //!
-//! Three decisions here, each of which is a way the obvious implementation lies:
+//! Three decisions:
 //!
-//! **Options are suggestions, not a menu.** Nothing validates the answer
-//! against the offered options, because a model that narrows a question to a
-//! list has already decided the answer. The reference adds "type your own
-//! answer" to the form; here it is the only mode.
+//! Options are suggestions, not a menu. Nothing validates the answer against
+//! the offered options, because a model that narrows a question to a list has
+//! already decided the answer. The reference adds "type your own answer" to the
+//! form; here it is the only mode.
 //!
-//! **No "always allow".** A permission can be granted permanently because the
-//! answer does not change. A question's answer changes every time it is asked,
-//! so there is nothing to remember and nothing is persisted.
+//! No "always allow". A permission can be granted permanently because the answer
+//! does not change; a question's answer changes every time, so nothing is
+//! persisted.
 //!
-//! **Nobody to ask is an answer, not a hang.** With no `Interaction` wired —
-//! which is every headless run — this returns immediately and tells the model
-//! the question was never put to anyone, so it can say what it needed instead
-//! of silently proceeding as though it had been told something.
+//! Nobody to ask is an answer, not a hang. With no `Interaction` wired, which is
+//! every headless run, this returns immediately and tells the model the question
+//! was never put to anyone, so it can say what it needed instead.
 
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -336,7 +334,7 @@ mod tests {
         );
     }
 
-    /// Asking is not gated by a permission, and no other tool opts out — so a
+    /// Asking is not gated by a permission, and no other tool opts out, so a
     /// regression here would put a prompt in front of every question.
     #[test]
     fn asking_is_not_gated_by_a_permission() {

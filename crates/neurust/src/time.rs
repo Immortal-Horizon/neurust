@@ -1,4 +1,4 @@
-//! Clock helpers. Everything in Picogent stores epoch milliseconds; date
+//! Clock helpers. Everything in the engine stores epoch milliseconds; date
 //! rendering is done with a small civil-date conversion so we do not need a
 //! date library.
 

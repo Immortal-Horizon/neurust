@@ -24,7 +24,7 @@ pub enum Error {
     ///
     /// Its own variant, not `Closed`. The two are opposite claims: `Closed` says
     /// the worker is gone and the work will never run, while a timeout says only
-    /// that the answer has not arrived yet — and the job is still executing,
+    /// that the answer has not arrived yet, and the job is still executing,
     /// because it was already handed to the worker. Reporting a timeout as
     /// `Closed` told the caller its write failed while the write committed, which
     /// is the worse of the two to get wrong.
@@ -33,8 +33,8 @@ pub enum Error {
     #[error("invalid stored value for {column}")]
     Value { column: &'static str },
     /// A fork or revert named a message the session does not contain. Its own
-    /// error because the three reasonable fallbacks — whole transcript, nothing,
-    /// or silently the nearest message — are all wrong in a different way.
+    /// error because the three reasonable fallbacks, whole transcript, nothing,
+    /// or silently the nearest message, are all wrong in a different way.
     #[error("`{message}` is not in the transcript of session `{session}`")]
     NotInTranscript { session: String, message: String },
 }
@@ -98,8 +98,8 @@ impl Store {
     /// In-memory database, for tests.
     ///
     /// Foreign keys are enabled deliberately. The default in SQLite is off, so
-    /// without this a test would happily write a dangling row that production —
-    /// which does enforce them — would reject. A test that passes only because
+    /// without this a test would happily write a dangling row that production,
+    /// which does enforce them, would reject. A test that passes only because
     /// the constraints are missing is not testing the thing.
     ///
     /// # Errors
@@ -190,7 +190,7 @@ impl Store {
                 let _ = reply_tx.send(work(connection).map_err(Error::from));
             }))
             .map_err(|_| Error::Closed)?;
-        // The job is already with the worker, so a timeout is not a refusal —
+        // The job is already with the worker, so a timeout is not a refusal,
         // reporting it as `Closed` said the work would never happen while it was
         // in fact about to. Distinct variant, distinct claim.
         reply_rx.recv_timeout(WORKER_TIMEOUT).map_err(|err| match err {
@@ -251,7 +251,7 @@ impl Store {
     ///
     /// Returns only the epoch id. Everything about the blobs lives in
     /// [`crate::instructions::InstructionState`], which reads the blob columns
-    /// as blob columns — this narrower accessor exists so a caller that only
+    /// as blob columns. This narrower accessor exists so a caller that only
     /// wants "which epoch is this" does not have to reason about the rest.
     ///
     /// # Errors
@@ -454,15 +454,12 @@ impl Store {
 impl Store {
     /// The session's most recent revert, if it can still be undone.
     ///
-    /// Derived from the durable log rather than kept as state, because there are
-    /// three ways a revert stops being undoable and only one of them is an event:
-    /// it can be undone, or a message can arrive. A separate flag would have to
-    /// be cleared from three places and would eventually miss one.
+    /// Derived from the durable log rather than a flag, because a revert stops
+    /// being undoable in three ways and only one is an event; a flag would have
+    /// to be cleared from three places and would eventually miss one.
     ///
-    /// The window closes when anything new is said. Once the user has written
-    /// into the conversation after the revert, restoring the removed messages
-    /// would splice the old exchange onto the front of a new one and read as
-    /// something they said after the fact.
+    /// The window closes when anything new is said: restoring removed messages
+    /// after that would splice the old exchange onto a new conversation.
     ///
     /// # Errors
     ///
@@ -595,7 +592,7 @@ mod tests {
     /// is worse than either being wrong alone.
     ///
     /// `Closed` says the work will never run. A timeout says only that the
-    /// answer has not arrived — the job was already handed to the worker and is
+    /// answer has not arrived, the job was already handed to the worker and is
     /// very likely executing right now. Reporting a slow write as `Closed` told
     /// the caller its write failed while the write committed.
     #[test]

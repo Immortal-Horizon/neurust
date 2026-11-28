@@ -130,16 +130,12 @@ impl Store {
 
     /// Writes the mutable attributes of a session.
     ///
-    /// `forked_from` and the token counters are deliberately absent: provenance
-    /// is fixed at creation, and usage belongs to the projector, which
-    /// accumulates them from each step's `StepFinished` event.
+    /// `forked_from` and the token counters are absent: provenance is fixed at
+    /// creation, and usage belongs to the projector, which accumulates it from
+    /// each step's `StepFinished` event.
     ///
-    /// This was not what the code did. The `UPDATE` listed
-    /// `tokens_input = ?7, … cost = ?11`, writing whatever the caller's in-memory
-    /// `Session` happened to hold. Every caller was a rename or a switch carrying
-    /// a snapshot, so a stale copy overwrote running totals — and `.ok()` at the
-    /// call sites meant the user never learned. The counters now have exactly
-    /// one writer.
+    /// A stale in-memory `Session` used to overwrite the running totals here,
+    /// and `.ok()` at the call sites hid it. The counters now have one writer.
     ///
     /// # Errors
     ///
@@ -336,17 +332,13 @@ mod usage_tests {
 
     /// Usage totals have exactly one writer.
     ///
-    /// `update_session` used to write `tokens_input = ?7, ... cost = ?11` -
-    /// whatever the caller's in-memory copy held - while `add_session_usage`
-    /// accumulated the same columns additively. A rename or an agent switch
-    /// carries a snapshot, so each of those writes overwrote the running total
-    /// with a stale one, and `.ok()` at the call sites hid it.
+    /// `update_session` used to write the token and cost columns from whatever
+    /// the caller's in-memory copy held, while `add_session_usage` accumulated
+    /// them additively. A rename or agent switch carries a snapshot, so each
+    /// overwrote the running total with a stale one, and `.ok()` hid it.
     ///
-    /// Its own doc comment said the counters were "deliberately absent" and
-    /// warned that "a rename carrying a stale copy of the counters would
-    /// overwrite the running totals". The SQL did the opposite of the comment.
-    /// Seeds usage through the event log, which is the only path that writes
-    /// the counters now that `add_session_usage` is gone.
+    /// Seeds usage through the event log, the only path that writes the counters
+    /// now that `add_session_usage` is gone.
     fn record_usage(
         store: &Store,
         input: u64,

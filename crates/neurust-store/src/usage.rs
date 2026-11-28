@@ -5,18 +5,17 @@
 //! The `session` row carries a running total, which is what a session list
 //! shows. It cannot answer "what did I spend on Tuesday" or "which model is
 //! expensive", because a session's total has no day and its `model_ref` is
-//! whichever model it ended on — a session that switched models three times
+//! whichever model it ended on; a session that switched models three times
 //! reports all of it against the last one.
 //!
-//! So the report is built from `message` rows, each of which has its own
-//! timestamp and its own model. The two views must agree in total, and they are
-//! written in the same transaction by the same projection, so
-//! [`Store::rolled_up_totals`] exists to prove it: a total that does not match
-//! is drift between two aggregates nobody was watching.
+//! So the report is built from `message` rows, each with its own timestamp and
+//! model. The two views are written in the same transaction by the same
+//! projection, and [`Store::rolled_up_totals`] proves they agree: a total that
+//! does not match is drift between two aggregates nobody was watching.
 //!
-//! Days are UTC, matching `neurust::time::utc_date` and the rest of the
-//! store's timestamps. A local-day boundary would put midnight in one report on
-//! one machine and two on another.
+//! Days are UTC, matching `neurust::time::utc_date` and the rest of the store's
+//! timestamps. A local-day boundary would put midnight in one report on one
+//! machine and two on another.
 
 use crate::model::TokenUsage;
 use crate::store::{Result, Store, now_ms};
@@ -114,7 +113,7 @@ impl Store {
         let scope = project.clone().unwrap_or_else(|| "all".to_string());
 
         // One place builds the row, so the totals and the breakdowns cannot
-        // drift apart in their arithmetic — only in their grouping.
+        // drift apart in their arithmetic, only in their grouping.
         let build = |group: Option<&str>| -> Result<Vec<UsageRow>> {
             let group = group.map(str::to_string);
             let project = project.clone();
@@ -211,7 +210,7 @@ impl Store {
     ///
     /// Published next to [`Store::usage_report`] so the two can be compared. They
     /// are maintained by the same projection in the same transaction, so any
-    /// difference is a defect in one of them — not a rounding artefact.
+    /// difference is a defect in one of them, not a rounding artefact.
     ///
     /// # Errors
     ///
@@ -402,7 +401,7 @@ mod tests {
         let store = store();
         assistant(&store, "ses_1", "anthropic/claude-sonnet-4-6", 100, 0.25);
         // Every assistant message is dated now, so a window ending before it
-        // cannot be built through the public API — but a report always uses
+        // cannot be built through the public API, but a report always uses
         // "now" as its upper bound, so the check is that `days` does not throw
         // the whole thing away.
         let report = store.usage_report(None, 1).unwrap();

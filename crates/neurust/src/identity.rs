@@ -1,17 +1,15 @@
 //! Who this is.
 //!
-//! The engine does not know its own name. A host tells it — the name, the
-//! version, and where its files go — and every part of the engine that would
-//! otherwise have said "picogent" says what it was told instead.
+//! The engine does not know its own name. A host tells it the name, the version,
+//! and where its files go, and every part of the engine that would otherwise
+//! have said a product name says what it was told instead.
 //!
 //! Two hosts in one process have two identities and share nothing: two user
-//! agents, two sets of paths, two temporary directories. That is the property
-//! this module exists to make possible, and it is why the identity is carried
-//! rather than read from a global.
+//! agents, two sets of paths, two temporary directories. That is why the
+//! identity is carried rather than read from a global.
 //!
-//! The layout — *which* directories, under *which* names — is the host's
-//! business. This module says what a host has to say, and the product crate
-//! says it.
+//! The layout, which directories under which names, is the host's business.
+//! This module says what a host has to say, and the product crate says it.
 
 use std::path::{Path, PathBuf};
 
@@ -74,7 +72,7 @@ pub struct Identity {
     ///
     /// The names are the host's. An engine that looked for one product's files
     /// would not be branding-agnostic, and a host that wants to read another
-    /// product's files — for compatibility — names them here.
+    /// product's files, for compatibility, names them here.
     config_files: Vec<String>,
     /// The directories inside a project that hold configuration, most preferred
     /// first.
@@ -186,8 +184,7 @@ impl Identity {
 
     /// The project's dot-directory, where commands and skills live.
     ///
-    /// Derived from the name, so a host called `other` looks in `.other` and a
-    /// host called `picogent` looks in `.picogent`.
+    /// Derived from the name, so a host called `other` looks in `.other`.
     #[must_use]
     pub fn project_dir(&self) -> String {
         format!(".{}", self.name)
@@ -234,7 +231,7 @@ impl Identity {
     ///
     /// The name is deliberately not any product's: an engine that defaults to a
     /// particular brand is not branding-agnostic. Two hosts that both take this
-    /// share a name and a directory, so it is for one host per process — which
+    /// share a name and a directory, so it is for one host per process, which
     /// is what a test is, and what a host that has not finished choosing is
     /// not.
     #[must_use]

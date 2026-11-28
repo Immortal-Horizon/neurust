@@ -51,8 +51,8 @@ pub fn discover_in(dirs: &[PathBuf], identity: &crate::identity::Identity) -> Ve
             let content = content.trim();
             // An `AGENTS.md` saved by an editor that writes a marker is the most
             // likely BOM'd file in a repository, and it lands at the very front of
-            // the system prompt. `trim` does not remove U+FEFF — it is not
-            // whitespace in Rust — so without this the prompt began with an
+            // the system prompt. `trim` does not remove U+FEFF. It is not
+            // whitespace in Rust, so without this the prompt began with an
             // invisible character that no amount of model reasoning accounts for.
             let content = crate::util::bom::split(content).text;
             if content.is_empty() {
@@ -107,17 +107,13 @@ pub fn content_hash(content: &str) -> String {
 /// Persists instruction value deltas to durable storage.
 ///
 /// Records what the session is being told and when. Returns true when the
-/// instruction text actually changed — **not** when this call merely happened.
+/// instruction text actually changed, not when this call merely happened: the
+/// caller publishes `session.instructions.updated` on true, and the epoch is the
+/// unit that event means. Reporting "changed" every step would make the event
+/// fire every step and leave the epoch id churning.
 ///
-/// That distinction matters more than it looks. The caller publishes a
-/// `session.instructions.updated` event on `true`, and the epoch is the unit
-/// that event means. Reporting "changed" on every step would make the event
-/// fire on every step and leave the epoch id churning, so "which epoch is this"
-/// would answer a different question every turn.
-///
-/// The frozen text the model receives is untouched here, deliberately: the
-/// system prompt is built once per request and cannot change underneath a
-/// request already in flight.
+/// The frozen text the model receives is untouched here: the system prompt is
+/// built once per request and cannot change underneath an in-flight request.
 pub fn persist_delta(
     session_id: &str,
     instructions: &[Instruction],
@@ -141,7 +137,7 @@ pub fn persist_delta(
         let key = instr.name.clone();
         let hash = content_hash(&instr.content);
         // Blobs are content-addressed, so an unchanged file reuses its row. An
-        // edit — including an edit back to an earlier version — gets the row it
+        // edit, including an edit back to an earlier version, gets the row it
         // had before rather than a duplicate.
         let existing = state.instruction_blob_id(session_id, &key, &hash)?;
         let blob_id = match existing {
@@ -213,7 +209,7 @@ pub fn advance_epoch(
 ///
 /// A revert removes the work those edits were made for. Carrying them forward
 /// would tell the next turn that the user had already been told something they
-/// no longer have in context — which is the kind of confident, wrong claim this
+/// no longer have in context, which is the kind of confident, wrong claim this
 /// project treats as the worst kind of bug.
 ///
 /// # Errors
@@ -331,7 +327,7 @@ mod tests {
         assert!(state.is_unchanged());
     }
 
-    /// Calling again with the same files must report nothing — otherwise the
+    /// Calling again with the same files must report nothing, otherwise the
     /// `session.instructions.updated` event fires on every single step and means
     /// nothing at all.
     #[test]

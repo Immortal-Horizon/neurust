@@ -2,9 +2,9 @@
 //!
 //! The discount is large and invisible: a cached prefix is billed at roughly a
 //! tenth of the input rate, and a miss looks exactly like a hit in the logs. So
-//! these assert on the *request body* — what actually went to the provider — and
-//! not on any internal flag, because a flag nobody reads is the thing this whole
-//! change is about.
+//! these assert on the request body, what actually went to the provider, not on
+//! any internal flag, because a flag nobody reads is the thing this change is
+//! about.
 
 use neurust::prompt::{self, Environment};
 use neurust::provider::{ChatRequest, Role, SystemBlock, WireContent, WireMessage, anthropic};

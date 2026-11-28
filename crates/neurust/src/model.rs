@@ -1,10 +1,10 @@
 //! The vocabulary.
 //!
-//! These are the types the engine's API speaks in: a session, a message, a
-//! part, a piece of token usage. They are the engine's, not the store's —
-//! today they live in the store only because that is where they started, and
-//! `SessionManager::create` returning a `crate::model::Session` is the
-//! coupling in its most visible form.
+//! These are the types the engine's API speaks in: a session, a message, a part,
+//! a piece of token usage. They are the engine's, not the store's; they live in
+//! the store only because that is where they started, and
+//! `SessionManager::create` returning a `crate::model::Session` is the coupling
+//! in its most visible form.
 //!
 //! A host that persists them its own way reads and writes these, and needs
 //! nothing else from the engine's storage layer.

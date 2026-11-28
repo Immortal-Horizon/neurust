@@ -1,24 +1,21 @@
 //! Asking before a query leaves the machine.
 //!
 //! A self-hosted SearXNG instance is the user's own server, on their own
-//! network, answering queries they wrote. Asking before each one would be a
+//! network, answering queries they wrote; asking before each one would be a
 //! dialog nobody wants to dismiss once a day.
 //!
-//! A hosted provider is different: the query is sent to somebody else, on the
-//! user's credit card, on a timer the user did not set. Discovering that from
-//! a bill is the failure mode, and a harness that causes it without asking is
-//! one the user cannot reason about.
+//! A hosted provider is different: the query goes to somebody else, on the
+//! user's credit card, on a timer the user did not set. Discovering that from a
+//! bill is the failure mode, and a harness that causes it without asking is one
+//! the user cannot reason about.
 //!
 //! So the question is asked once per provider, and the answer is remembered:
 //!
-//! - **`websearch.consent = true`** in config pre-grants it, for someone who
-//!   has already decided and does not want to be asked on every session.
-//! - Answering **yes, always** writes a decision to the store, so it survives
-//!   restarts.
-//! - Answering **yes, this time** is remembered for this process only.
-//! - Answering **no** is remembered for this process only, and the provider is
-//!   not asked again in it. A refusal that is forgotten and asked again is
-//!   nagging, not consent.
+//! - `websearch.consent = true` in config pre-grants it.
+//! - Yes, always writes a decision to the store, so it survives restarts.
+//! - Yes, this time is remembered for this process only.
+//! - No is remembered for this process only, and the provider is not asked
+//!   again in it. A refusal that is forgotten and asked again is nagging.
 
 use std::sync::Arc;
 

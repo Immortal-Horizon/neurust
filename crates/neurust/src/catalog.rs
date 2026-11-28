@@ -1,4 +1,4 @@
-//! Model catalog. A compact snapshot of models.dev is embedded so Picogent can
+//! Model catalog. A compact snapshot of models.dev is embedded so a host can
 //! resolve models, context limits and pricing with no network access; the
 //! snapshot can be refreshed from models.dev at runtime.
 

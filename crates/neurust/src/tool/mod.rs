@@ -35,10 +35,10 @@ pub struct ToolContext {
     pub subagent: Option<crate::session::subagent::SubagentHost>,
     /// Where to ask the user something, when there is anybody to ask.
     ///
-    /// `None` when nothing can answer: a headless `picogent run`, a tool
-    /// registry built outside a turn, a subagent with no interactive parent.
+    /// `None` when nothing can answer: a headless run, a tool registry built
+    /// outside a turn, a subagent with no interactive parent.
     /// The `question` tool treats that as an immediate, *reported* no-answer
-    /// rather than waiting — a turn that blocks forever on a prompt nobody can
+    /// rather than waiting, a turn that blocks forever on a prompt nobody can
     /// see is the failure this project already paid for once.
     pub interaction: Option<Arc<crate::interaction::Interaction>>,
     /// This turn's stop flag, so a question in flight ends when the user
@@ -52,7 +52,7 @@ pub struct ToolContext {
     /// Who the host is.
     ///
     /// The engine does not know its own name, so a tool that has to name
-    /// something — a browser profile, a container, a temporary directory —
+    /// something, a browser profile, a container, a temporary directory,
     /// asks the host it is running under. Two hosts in one process get two
     /// different answers, which is the whole point.
     pub identity: Arc<crate::identity::Identity>,
@@ -83,14 +83,14 @@ pub enum AttachmentKind {
 }
 
 /// `Any` is a supertrait so a registry can recover the concrete tool from the
-/// trait object — upcasting a `&dyn Tool` to `&dyn Any` and downcasting. Without
+/// trait object, upcasting a `&dyn Tool` to `&dyn Any` and downcasting. Without
 /// it a test cannot see past the registry, and "did the user's configuration
 /// actually reach this tool" is exactly the question that has to be askable.
 ///
 /// # Examples
 ///
-/// A tool that answers a question. Four methods are required — the name, the
-/// description, the schema and `execute` — and everything else has a default
+/// A tool that answers a question. Four methods are required, the name, the
+/// description, the schema and `execute`, and everything else has a default
 /// that suits most tools.
 ///
 /// ```
@@ -189,7 +189,7 @@ pub trait Tool: Send + Sync + std::any::Any {
     ///
     /// `false` for a tool whose only effect is to talk to the user. Gating
     /// `question` behind a permission would put two prompts in front of every
-    /// question — "may I ask you something?" followed by the question — and the
+    /// question, "may I ask you something?" followed by the question, and the
     /// first one is the kind of thing people learn to answer `a` to without
     /// reading.
     fn requires_permission(&self) -> bool {
@@ -219,7 +219,7 @@ pub trait Tool: Send + Sync + std::any::Any {
     /// and the runner applies the check to whatever comes back.
     ///
     /// Returning `None` means **no boundary is enforced for this tool**, so it
-    /// is not the neutral answer — it is a decision. A tool that takes a path
+    /// is not the neutral answer. It is a decision. A tool that takes a path
     /// must override this, and a tool that knowingly does not (MCP, whose
     /// arguments are whatever the server declared) must say so in the override,
     /// so that "forgot" and "decided" do not look the same.
@@ -230,17 +230,14 @@ pub trait Tool: Send + Sync + std::any::Any {
 
     /// Every path this call acts on.
     ///
-    /// Defaults to the single path [`Self::boundary_path`] reports, so the
-    /// fifteen tools that touch one file do not each restate it. `patch` is what
-    /// this exists for: it acts on every file named in the patch text, and
-    /// checking only the first would mean a patch could name a file outside the
-    /// workspace that nothing ever asked about — the one hole that makes the
-    /// whole check worth having.
+    /// Defaults to the single path [`Self::boundary_path`] reports, so the tools
+    /// that touch one file do not each restate it. `patch` is what this is for:
+    /// it acts on every file in the patch text, and checking only the first would
+    /// leave a file outside the workspace unasked.
     ///
-    /// Returning empty means **no boundary is enforced**, for the same reason
-    /// returning `None` from [`Self::boundary_path`] does, and for the same
-    /// reason that is not neutral here: a tool that takes paths must override
-    /// one of the two, so "forgot" and "decided" do not look the same.
+    /// Returning empty means no boundary is enforced, for the same reason
+    /// returning `None` from [`Self::boundary_path`] does: a tool that takes
+    /// paths must override one of the two, so "forgot" and "decided" differ.
     fn boundary_paths(&self, ctx: &ToolContext, input: &Value) -> Vec<PathBuf> {
         self.boundary_path(ctx, input).into_iter().collect()
     }
@@ -336,7 +333,7 @@ pub fn aliases(name: &'static str) -> &'static [&'static str] {
     }
 }
 
-// Helpers shared by tools ---------------------------------------------------
+// Helpers shared by tools.
 
 /// A successful tool output.
 ///
@@ -362,20 +359,15 @@ pub fn required_param(tool: &str, input: &Value, key: &str) -> Result<String> {
 
 /// Expands `~` and resolves a possibly relative path against `cwd`.
 ///
-/// The result is **lexically normalized**: `.` and `..` are folded away, so
-/// what comes back is the path the filesystem will actually act on.
+/// The result is lexically normalized: `.` and `..` are folded away, so what
+/// comes back is the path the filesystem will act on.
 ///
-/// This is the single choke point every path-taking tool goes through, which is
-/// the only reason normalizing here is enough. The permission rules used to be
-/// matched against the raw string the model supplied, so `src/../../etc/passwd`
-/// matched a rule scoped to `src/**` and then opened `/etc/passwd`. Nothing
-/// downstream re-derived the real path, so normalizing at the one place a path
-/// enters is what closes that.
+/// This is the choke point every path-taking tool goes through, which is why
+/// normalizing here is enough. Permission rules used to match the raw string, so
+/// `src/../../etc/passwd` matched `src/**` and then opened `/etc/passwd`.
 ///
-/// Lexical rather than `canonicalize`, deliberately: `write` is routinely
-/// called for a file that does not exist yet, and resolving symlinks answers a
-/// different question (where the file really lives) than the one being asked
-/// here (where this path points).
+/// Lexical rather than `canonicalize`: `write` is routinely called for a file
+/// that does not exist yet, and resolving symlinks answers a different question.
 #[must_use]
 pub fn resolve_path(cwd: &std::path::Path, home: &std::path::Path, path: &str) -> PathBuf {
     let expanded = expand_home(home, path);
@@ -386,7 +378,7 @@ pub fn resolve_path(cwd: &std::path::Path, home: &std::path::Path, path: &str) -
 
 /// Folds `.` and `..` out of a path without touching the filesystem.
 ///
-/// `..` above the root of an absolute path is dropped rather than escaping it —
+/// `..` above the root of an absolute path is dropped rather than escaping it,
 /// `/..` is `/`, and treating it as anything else would let a crafted path
 /// claim a location that does not exist.
 #[must_use]
@@ -416,7 +408,7 @@ pub fn normalize(path: &std::path::Path) -> PathBuf {
 /// The permission resource for a path: relative to the workspace when it is
 /// inside it, absolute when it is not.
 ///
-/// Relative is what makes a rule like `src/**` mean something — and it is only
+/// Relative is what makes a rule like `src/**` mean something, and it is only
 /// safe because the path has already been normalized. An escaping path keeps
 /// its absolute form, so it cannot quietly match a rule scoped to a subtree.
 #[must_use]
@@ -448,7 +440,7 @@ pub fn expand_home(home: &std::path::Path, path: &str) -> String {
 ///
 /// Two separate defects, one type. The old shape read every line into a
 /// `String` and called `truncate_bytes` at the *end*, which bounds what the model
-/// sees but not what the process allocated — a command writing without bound grew
+/// sees but not what the process allocated, a command writing without bound grew
 /// the buffer until it took the machine down. And truncating the tail away throws
 /// away the part that matters: the error at the end of a build.
 ///
@@ -498,8 +490,8 @@ impl CappedBuffer {
 
     /// The kept text, with a marker where the middle went.
     ///
-    /// Each half is trimmed on the edge that was actually cut — `head_bytes` at
-    /// its end, `tail` at its start — and trimmed *before* decoding, because
+    /// Each half is trimmed on the edge that was actually cut, `head_bytes` at
+    /// its end, `tail` at its start, and trimmed *before* decoding, because
     /// `from_utf8_lossy` on a split character yields a replacement character and
     /// the partial is then indistinguishable from content. Applying the trim to
     /// the already-decoded string cannot work: index 0 and `len()` are always
@@ -531,7 +523,7 @@ impl CappedBuffer {
 /// output that was dropped.
 ///
 /// Bytes that are *genuinely* invalid rather than merely incomplete are left
-/// alone — there is no boundary to find, and dropping them would hide a real
+/// alone. There is no boundary to find, and dropping them would hide a real
 /// encoding problem behind a silently shorter output.
 fn trim_incomplete_end(bytes: &[u8]) -> &[u8] {
     match std::str::from_utf8(bytes) {
@@ -555,7 +547,7 @@ fn trim_incomplete_start(bytes: &[u8]) -> &[u8] {
 /// Reads a child process stream into a [`CappedBuffer`].
 ///
 /// Byte-oriented on purpose. The previous version used `AsyncBufReadExt::lines`,
-/// whose iterator **ends** on the first invalid UTF-8 sequence — so a command
+/// whose iterator **ends** on the first invalid UTF-8 sequence, so a command
 /// writing a single stray byte in the middle of its output had everything after
 /// that point silently dropped, with no error and no marker.
 pub async fn collect_capped<S>(stream: S, limit: usize) -> CappedBuffer
@@ -646,7 +638,7 @@ mod capped_output {
     }
 
     /// The old reader used `AsyncBufReadExt::lines`, whose iterator **ends** at
-    /// the first invalid UTF-8 sequence — one stray byte and everything after it
+    /// the first invalid UTF-8 sequence, one stray byte and everything after it
     /// was dropped silently, with no error and no marker.
     #[tokio::test]
     async fn invalid_utf8_does_not_silently_end_the_output() {
@@ -677,7 +669,7 @@ mod capped_output {
     ///
     /// The limit is chosen so the reserved head is an **odd** number of bytes.
     /// `é` is two bytes, so an even head lands exactly on a boundary and the
-    /// split this is meant to cover never happens — the original test used a
+    /// split this is meant to cover never happens, the original test used a
     /// 64-byte cap (head 16) and passed without exercising anything.
     #[test]
     fn truncation_never_splits_a_character() {
@@ -829,7 +821,7 @@ mod tests {
             resolve_path(cwd, std::path::Path::new("/home/test"), "../sibling/x"),
             PathBuf::from("/workspace/sibling/x")
         );
-        // Above the root is dropped, not honoured — `/..` is `/`.
+        // Above the root is dropped, not honoured, `/..` is `/`.
         assert_eq!(
             resolve_path(
                 std::path::Path::new("/"),

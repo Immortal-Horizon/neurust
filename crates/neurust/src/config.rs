@@ -16,13 +16,9 @@ pub const DEFAULT_AGENT: &str = "build";
 
 /// A formatter the configuration can turn on, off, or replace.
 ///
-/// The host's schema, not the toolbox's: `formatter` is a key in the
-/// configuration file, so what it means belongs to whoever reads that file.
-/// A formatter the configuration can turn on, off, or replace.
-///
-/// `command` replaces the built-in's detection *and* its arguments entirely,
-/// which is the escape hatch: a project with an unusual toolchain can say exactly
-/// what to run rather than being second-guessed.
+/// `formatter` is a key in the configuration file, so its meaning belongs to
+/// whoever reads that file. `command` replaces the built-in's detection and
+/// arguments entirely, the escape hatch for an unusual toolchain.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct FormatterEntry {
@@ -38,7 +34,7 @@ pub struct FormatterEntry {
 /// `formatter = true` runs every built-in; a map configures them by name.
 ///
 /// The bool is carried rather than being a unit variant because serde's untagged
-/// enums match a unit variant against `null` and nothing else — `formatter = true`
+/// enums match a unit variant against `null` and nothing else, `formatter = true`
 /// would not deserialise, and the key would parse in nobody's config file and be
 /// reported as unrecognised in everybody's.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -50,7 +46,7 @@ pub enum FormatterConfig {
     /// `formatter = true` or `formatter = false`.
     ///
     /// `false` is kept distinct from `Disabled` so that writing a configuration
-    /// back out does not silently turn an explicit `false` into an absent key —
+    /// back out does not silently turn an explicit `false` into an absent key,
     /// which reads to the next person as "never decided" rather than "decided no".
     Enabled(bool),
     Named(std::collections::BTreeMap<String, FormatterEntry>),
@@ -536,7 +532,7 @@ pub struct TuiConfig {
     pub mouse: bool,
     /// `"auto"` to open the session panel on demand, `"hidden"` to remove it.
     pub sidebar: String,
-    /// Diff presentation. **Not implemented** — no diff view exists in the TUI
+    /// Diff presentation. **Not implemented**, no diff view exists in the TUI
     /// yet, so any value here currently does nothing.
     pub diff_view: String,
     /// Show the model's reasoning blocks in the transcript.
@@ -569,16 +565,14 @@ impl Default for TuiConfig {
 /// Turn, context and output budgets.
 ///
 /// Every value here was a hardcoded constant with a defensible default and no
-/// way to change it. That is fine until a user hits the edge: a long refactor
-/// that stops at `maxSteps`, a reasoning model capped at 32k output tokens
-/// because a literal said so, a large-context model that compacts far too late
-/// because `0.82` was tuned for a different size.
+/// way to change it, which fails at the edge: a long refactor that stops at
+/// `maxSteps`, a reasoning model capped at 32k output tokens, a large-context
+/// model that compacts far too late.
 ///
 /// Each default is the value that was hardcoded, so a config that says nothing
-/// behaves exactly as before. Values that would break something if set to a
-/// foolish number are clamped rather than trusted: `maxSteps: 0` would abort
-/// every turn before it started, and `compactionThreshold: 0` would compact on
-/// every step.
+/// behaves as before. Values that would break something are clamped:
+/// `maxSteps: 0` would abort every turn, and `compactionThreshold: 0` would
+/// compact on every step.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LimitsConfig {
@@ -627,7 +621,7 @@ impl LimitsConfig {
     /// Clamped, with a floor.
     ///
     /// A zero here is not "no limit", it is "abort every turn" or "compact on
-    /// every step" — the opposite of what someone setting it to zero wants, and
+    /// every step", the opposite of what someone setting it to zero wants, and
     /// a failure mode that looks like the tool is broken.
     #[must_use]
     pub fn resolved(&self) -> Limits {
@@ -662,7 +656,7 @@ pub struct Limits {
 /// Default wall-clock waits for the built-in tools.
 ///
 /// Only used when the model does not pass a `timeout` itself, so these change
-/// the default rather than the ceiling — a model asking for longer still can,
+/// the default rather than the ceiling, a model asking for longer still can,
 /// within the clamp the tool already enforced.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -733,7 +727,7 @@ impl RetryConfig {
 ///
 /// Absent means "the only one configured". `false` turns search off, which
 /// removes the tool from the model's list rather than leaving it there to
-/// refuse every call — a tool that can only fail is a tool that costs a turn to
+/// refuse every call, a tool that can only fail is a tool that costs a turn to
 /// discover.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WebSearchSelection {
@@ -794,7 +788,7 @@ pub struct WebSearchConfig {
 /// Top-level configuration keys, and nested keys one level down.
 ///
 /// A key that is listed but not read is the worst kind of setting: it parses,
-/// validates, serialises, and does nothing — which is how `autoupdate` and
+/// validates, serialises, and does nothing, which is how `autoupdate` and
 /// `share` survived here until an audit found them. So the lists are also checked
 /// against the struct from the other direction in `tests/versioning.rs`.
 pub const STABLE_KEYS: &[&str] = &[
@@ -855,7 +849,7 @@ pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
 /// Keys that were real and are gone.
 ///
 /// Separate from "not a key" because they need different words: "unknown key"
-/// would send a user looking for a typo instead of at a version note. Frozen —
+/// would send a user looking for a typo instead of at a version note. Frozen,
 /// a key that lands here has been live in someone's config, and removing it
 /// silently is the one failure mode a stability promise has to rule out.
 pub const REMOVED_KEYS: &[&str] = &["autoupdate", "share"];
@@ -954,11 +948,8 @@ impl Default for ShellConfig {
         ShellConfig {
             path: None,
             args: Vec::new(),
-            // Named here rather than derived. `#[derive(Default)]` would give
-            // zero, and zero clamped to the floor is one second -- so every
-            // default-configured command would have a 1s timeout. It surfaced as
-            // four shell tests failing only in the full run, where a cold
-            // `powershell.exe` cannot start inside a second.
+            // Named rather than derived: `Default` gives zero, which clamps to
+            // the one-second floor.
             timeout_ms: crate::shell::DEFAULT_TIMEOUT_MS,
         }
     }
@@ -991,7 +982,7 @@ impl Config {
     ///
     /// // A host whose configuration lives in a directory of its own, so the
     /// // example does not read the reader's.
-    /// let dir = std::env::temp_dir().join(format!("picogent-doc-{}", std::process::id()));
+    /// let dir = std::env::temp_dir().join(format!("neurust-doc-{}", std::process::id()));
     /// let identity = Identity::under("host", "0.0.0", &dir, &dir);
     ///
     /// std::fs::create_dir_all(&identity.paths().config_dir)?;
@@ -1060,7 +1051,7 @@ impl Config {
         config.document = Value::Object(document);
         config.sources = sources;
         // The directories agents and instruction files are searched in. This
-        // was built and then dropped, so `config.dirs` was always empty — which
+        // was built and then dropped, so `config.dirs` was always empty, which
         // meant an agent written as a markdown file was never found, and a
         // relative `instructions` entry resolved against the current directory
         // rather than the project.
@@ -1072,7 +1063,7 @@ impl Config {
 
         // A key nothing reads is the failure mode of this file. `autoupdate`,
         // `share` and all seven `tui.*` fields parsed, validated, serialised and
-        // did nothing, and nobody was told — which is how `sandbox.runtime` came
+        // did nothing, and nobody was told, which is how `sandbox.runtime` came
         // to be a setting the product's own error message told users to set.
         for problem in config.unrecognised_keys() {
             tracing::warn!("{problem}");
@@ -1082,18 +1073,13 @@ impl Config {
 
     /// Keys the document sets that nothing reads.
     ///
-    /// Two kinds, and they need different words: a key that never existed is
-    /// almost always a typo, while a key that was *removed* was once real and
-    /// now silently does nothing for a user who still has it in their config.
+    /// A key that never existed is almost always a typo; a key that was removed
+    /// was once real and now silently does nothing for a user who still has it.
     ///
     /// Nested one level, because the sub-structs are where the real settings
-    /// live and where a typo is most likely.
-    ///
-    /// The key lists are [`STABLE_KEYS`] and [`STABLE_NESTED_KEYS`] rather than
-    /// locals, because from 1.0.0 they are a promise: the keys a user can put in
-    /// a config file stay readable. `tests/versioning.rs` freezes the 1.0.0 set
-    /// and fails if one of these disappears, which is the only way that promise
-    /// survives a refactor that renames a field and moves on.
+    /// live. The key lists are [`STABLE_KEYS`] and [`STABLE_NESTED_KEYS`], which
+    /// from 1.0.0 are a promise: `tests/versioning.rs` freezes the set and fails
+    /// if one disappears.
     #[must_use]
     pub fn unrecognised_keys(&self) -> Vec<String> {
         let Some(document) = self.document.as_object() else { return Vec::new() };
@@ -1297,10 +1283,8 @@ mod tests {
         assert_eq!(resolved.history_page_size, 100_000);
     }
 
-    /// A derived `Default` would give `timeout_ms: 0`, which clamps to the
-    /// one-second floor -- so every default-configured command gets a 1s
-    /// timeout. It showed up as shell tests failing only in the full run, where
-    /// a cold `powershell.exe` cannot start inside a second.
+    /// A derived `Default` gives `timeout_ms: 0`, which clamps to the one-second
+    /// floor rather than the intended default.
     #[test]
     fn the_default_shell_timeout_is_the_previous_constant() {
         let config = ShellConfig::default();

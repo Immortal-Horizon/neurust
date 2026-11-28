@@ -2,12 +2,11 @@
 //!
 //! Two kinds of event share one stream, and the difference is load-bearing:
 //!
-//! - **Durable** events are facts. They are appended to the log with a
-//!   per-aggregate sequence number, so replay can reconstruct what happened
-//!   after a crash.
-//! - **Ephemeral** events are live-only deltas — text, reasoning, tool progress.
-//!   They are broadcast and never stored: replaying a delta stream is
-//!   meaningless, and persisting one per token would be ruinous.
+//! - Durable events are facts, appended to the log with a per-aggregate
+//!   sequence number, so replay can reconstruct what happened after a crash.
+//! - Ephemeral events are live-only deltas: text, reasoning, tool progress.
+//!   They are broadcast and never stored, because replaying a delta stream is
+//!   meaningless and persisting one per token would be ruinous.
 //!
 //! Live subscribers see both, in the same order.
 //!
@@ -15,14 +14,13 @@
 //!
 //! Replay folds by identity, last write wins:
 //!
-//! - **Messages** fold by `message.id`.
-//! - **Parts** fold by `part.id`; a part is written on creation, again when its
-//!   text settles, and again when a tool finishes, so the last event for an id
-//!   carries its final state. Intermediate writes are superseded, not errors.
+//! - Messages fold by `message.id`.
+//! - Parts fold by `part.id`; a part is written on creation, again when its text
+//!   settles, and again when a tool finishes, so the last event for an id
+//!   carries its final state.
 //!
 //! Consumers must not require cross-source ordering beyond what `seq` gives them
-//! within one aggregate. Ordering *between* aggregates is not defined, and
-//! nothing should depend on it.
+//! within one aggregate. Ordering between aggregates is not defined.
 
 use crate::id;
 use crate::log::EventLog;
@@ -76,7 +74,7 @@ pub mod kind {
     ///
     /// Ephemeral, like `permission.asked`: it describes a live pause, not a
     /// fact. Replaying "the model is waiting for an answer" after a restart is
-    /// a lie — nothing is waiting, the process that would have answered is gone.
+    /// a lie: nothing is waiting, and the process that would have answered is gone.
     pub const QUESTION_ASKED: &str = "question.asked";
     /// Somebody answered. The *answer itself* is the durable part, and it
     /// reaches the model as the tool result, not as this event.
@@ -203,7 +201,7 @@ impl Bus {
             seq,
             durable: durable && seq.is_some(),
         };
-        // A lagging subscriber is told about it by `try_recv`, not here — see
+        // A lagging subscriber is told about it by `try_recv`, not here; see
         // `emit`. Durable events are in the log either way; the receiver is what
         // decides whether that is enough.
         self.emit(event);
@@ -214,12 +212,12 @@ impl Bus {
     ///
     /// A full ring is deliberately *not* detected or counted here. tokio's
     /// `broadcast` overwrites the oldest slot and reports nothing to the
-    /// publisher — the subscriber is told via `RecvError::Lagged(n)`. The loss
+    /// publisher, the subscriber is told via `RecvError::Lagged(n)`. The loss
     /// is therefore only observable where it happens, on the receiving side, and
     /// counting it here would mean inventing a second, disagreeing count.
     ///
-    /// A caller that must not miss events handles `Lagged`; the TUI drain loop
-    /// in `picogent/src/tui/loop_.rs` is the one that does.
+    /// A caller that must not miss events handles `Lagged`; a TUI drain loop is
+    /// the one that does.
     fn emit(&self, event: Event) {
         let _ = self.tx.send(event);
     }

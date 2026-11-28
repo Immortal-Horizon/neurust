@@ -1,33 +1,28 @@
-//! `sandbox` — run code inside a container with real containment.
+//! `sandbox`: run code inside a container with real containment.
 //!
 //! ## Why this refuses to run code locally
 //!
-//! The version that was deleted in Phase 1 returned a successful
-//! `ToolOutput` while doing nothing. The obvious "cheap" way to bring it back —
-//! spawn `sh -c` on the host and call it a sandbox — is the same lie in a new
-//! outfit. Unconfined execution wearing the name of a sandbox is *worse* than
-//! no sandbox, because the name is the whole promise.
+//! Spawning `sh -c` on the host and calling it a sandbox is unconfined execution
+//! wearing the name, which is worse than no sandbox because the name is the
+//! promise. There is no fallback: with no container runtime this returns an
+//! error naming what is missing and executes nothing.
 //!
-//! So there is no fallback. If no container runtime is available, this returns
-//! an error naming what is missing and executes nothing. That is the honest
-//! outcome, and it is the reason the guard test below can pass at all.
-//!
-//! ## What containment is actually applied
+//! ## What containment is applied
 //!
 //! Every run reports the containment it got, in `metadata` and in the text the
-//! model sees. A sandbox you cannot audit is a claim, not a guarantee.
+//! model sees; a sandbox you cannot audit is a claim, not a guarantee.
 //!
 //! - No network unless explicitly asked for.
 //! - Read-only root filesystem, with a small writable tmpfs at `/tmp`.
 //! - All Linux capabilities dropped, `no-new-privileges` set.
 //! - Memory, CPU and PID ceilings.
-//! - Workspace mounted **read-only** unless `readWriteWorkspace` is set.
+//! - Workspace mounted read-only unless `readWriteWorkspace` is set.
 //! - Non-root user inside the container.
 //! - Wall-clock timeout, and a hard cap on captured output.
 //!
-//! Container isolation is the containment boundary. It is not a perfect one —
-//! kernel and runtime vulnerabilities exist — and the tool's output says so
-//! rather than claiming an absolute.
+//! Container isolation is the boundary, not a perfect one: kernel and runtime
+//! vulnerabilities exist, and the output says so rather than claiming an
+//! absolute.
 
 use super::{Tool, ToolContext, ToolOutput, object_schema};
 use futures_util::future::BoxFuture;
@@ -89,7 +84,7 @@ fn interpreter(language: &str) -> Result<Vec<String>> {
 /// Finds a container runtime, or explains precisely what is missing.
 ///
 /// A configured runtime that is not installed is the same situation as no
-/// runtime at all, so both say the same thing — including the refusal to run
+/// runtime at all, so both say the same thing, including the refusal to run
 /// unconfined.
 async fn find_runtime(
     configured: Option<&str>,
@@ -156,7 +151,7 @@ impl SandboxTool {
     ///
     /// Exists so a test can tell a configured registry from a default one. The
     /// bug it guards against was invisible from outside: the registry built
-    /// `SandboxTool::default()`, so every field was read correctly — from the
+    /// `SandboxTool::default()`, so every field was read correctly, from the
     /// wrong value.
     #[must_use]
     pub fn config(&self) -> &SandboxConfig {
@@ -308,7 +303,7 @@ async fn run_bounded<const N: usize>(
 /// standing between a timed-out run and a container still executing with
 /// whatever network and mounts it was given, so discarding the outcome meant the
 /// tool could report a bare timeout while the thing it exists to contain kept
-/// running — and a bare timeout reads, to both the model and the user, as
+/// running, and a bare timeout reads, to both the model and the user, as
 /// "stopped". A runtime that will not remove it is not a reason to relabel the
 /// failure as something other than a timeout, but it is a reason to say so.
 async fn remove_container(runtime: &Path, container: &str) -> std::result::Result<(), String> {
@@ -364,27 +359,21 @@ impl Tool for SandboxTool {
         )
     }
 
-    /// Network and a writable workspace are the two things that turn a sandbox
-    /// into an ordinary shell, and both used to arrive as ordinary tool
-    /// arguments: the model set them and the permission check saw a single
-    /// resource, `"*"`. A rule written as `("sandbox", "*", Allow)` — "the
-    /// sandbox tool is fine" — therefore waved through a container with no
-    /// network namespace and the workspace mounted read-write.
+    /// Network and a writable workspace turn a sandbox into an ordinary shell,
+    /// and both used to arrive as ordinary tool arguments: the model set them and
+    /// the permission check saw a single resource, `"*"`, so a rule written as
+    /// `("sandbox", "*", Allow)` waved through a container with no network
+    /// namespace and the workspace read-write.
     ///
-    /// They are **separate actions**, not extra resources. A resource would not
-    /// have helped: `*` matches every resource, so a wildcard rule on the tool
-    /// stays as permissive as it was. The action is what a rule is matched
-    /// against, so `("sandbox", "*", Allow)` no longer reaches either escalation.
+    /// They are separate actions, not extra resources: `*` matches every
+    /// resource, so a wildcard rule on the tool stays as permissive as it was.
+    /// The action is what a rule is matched against.
     ///
-    /// Nothing changes for a run that leaves the defaults alone; a run that asks
-    /// for either has to be allowed that specifically.
+    /// A run that leaves the defaults alone is unchanged; one that asks for
+    /// either has to be allowed that specifically.
     fn escalation_checks(&self, _ctx: &ToolContext, input: &Value) -> Vec<(String, Vec<String>)> {
-        // Reads the same source as `execute` -- the call's value falling back to
-        // the configured default. These two used to each read `input` with its
-        // own `unwrap_or(false)`, so setting `sandbox.network` would have made
-        // the tool run with network while the escalation check still believed it
-        // was not asking for one. The permission check has to see the same
-        // decision the container actually gets, or it is checking nothing.
+        // Reads the same source as `execute`, the call's value falling back to
+        // the configured default, so the check sees what the container gets.
         let configured = self.config.limits();
         let mut checks = Vec::new();
         if input.get("network").and_then(Value::as_bool).unwrap_or(configured.network) {
@@ -481,7 +470,7 @@ impl Tool for SandboxTool {
                 .args(&args)
                 .stdin(std::process::Stdio::null())
                 // Both streams must be piped, or `.take()` hands back `None` and
-                // the tool reports an empty success — which is exactly what it did
+                // the tool reports an empty success, which is exactly what it did
                 // the first time this was written.
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
@@ -493,8 +482,8 @@ impl Tool for SandboxTool {
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
-            // Drain both concurrently. Docker reports progress — and on a first
-            // run an entire image pull — on stderr, so filling that pipe blocks
+            // Drain both concurrently. Docker reports progress, and on a first
+            // run an entire image pull, on stderr, so filling that pipe blocks
             // the daemon, and a blocked daemon looks exactly like a hang.
             let read = async {
                 let (out, err_out) = tokio::join!(
@@ -521,7 +510,7 @@ impl Tool for SandboxTool {
                     // Killing the client does not stop the container. `docker run`
                     // only tears it down when the client asks, so a timed-out run
                     // kept executing with its containment intact but nobody
-                    // watching. Remove it by name — the one operation that
+                    // watching. Remove it by name, the one operation that
                     // reaches the container rather than the CLI.
                     if let Err(err) = remove_container(&path, &container).await {
                         tracing::warn!(target: "engine::sandbox", "{err}");
@@ -753,7 +742,7 @@ mod tests {
 
     /// A timeout kills the docker *client*. `docker run` only stops what it
     /// started when the client asks, so without a name the container keeps
-    /// running — with its containment intact and nobody watching.
+    /// running, with its containment intact and nobody watching.
     #[test]
     fn a_run_is_named_so_a_timeout_can_reach_the_container() {
         let argv = vec!["/bin/sh".into(), "-c".into(), "sleep 999".into()];
@@ -807,7 +796,7 @@ mod tests {
     /// This is the case a resource-based split would have failed. `("sandbox",
     /// "*", Allow)` matches every resource, so naming the escalation `"network"`
     /// and listing it alongside the tool's own resources leaves it exactly as
-    /// permissive as before — which is what the first attempt at this fix did.
+    /// permissive as before, which is what the first attempt at this fix did.
     /// Only a separate **action** separates them, because the action is what a
     /// rule is matched against.
     #[test]

@@ -5,9 +5,9 @@
 //! insert. Replay reads this table; the `message`/`part` tables are a projection
 //! of it.
 //!
-//! Sequence allocation is deliberately not `MAX(seq) + 1`: that races and drifts.
-//! A single `UPDATE ... RETURNING` against `event_sequence` keeps the counter and
-//! the log consistent by construction.
+//! Sequence allocation is not `MAX(seq) + 1`, which races and drifts. A single
+//! `UPDATE ... RETURNING` against `event_sequence` keeps the counter and the log
+//! consistent by construction.
 
 use crate::store::Result;
 use crate::store::Store;
@@ -56,14 +56,13 @@ impl Store {
 
     /// Appends a durable event and applies its projection in one transaction.
     ///
-    /// The projector runs inside the same transaction as the event insert, so
-    /// the read model can never drift from the log: if projection fails, the
-    /// event is rolled back too, and vice versa. That is the whole point — a
-    /// log entry with no projection, or a projection with no log entry, is a
-    /// corrupt state nothing else would notice.
+    /// The projector runs inside the same transaction as the insert, so the read
+    /// model cannot drift from the log: if projection fails, the event rolls
+    /// back too. A log entry with no projection, or the reverse, is a corrupt
+    /// state nothing else would notice.
     ///
-    /// The projection itself is the engine's: this says what the fact means,
-    /// and [`crate::project::write_projection`] says how to write it down.
+    /// The projection is the engine's: it says what the fact means, and
+    /// [`crate::project::write_projection`] says how to write it down.
     ///
     /// # Errors
     ///

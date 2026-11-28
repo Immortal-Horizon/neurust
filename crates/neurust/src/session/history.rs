@@ -5,7 +5,7 @@ use crate::provider::{Role as WireRole, WireContent, WireMessage};
 
 // The budget for one tool result is not decided here. A `_TOOL_RESULT_LIMIT`
 // sat in this file with the same value as `runner.rs::TOOL_HISTORY_LIMIT` and
-// was never read — every caller passes the limit in, because the runner's
+// was never read, every caller passes the limit in, because the runner's
 // budget also bounds tool output on the way back. Two names for one number in
 // two files, one of them dead, is how they drift apart without anyone noticing.
 
@@ -104,28 +104,21 @@ pub fn wire_messages(history: &[MessageWithParts], tool_limit: usize) -> Vec<Wir
 /// Marks cacheable prefixes in a conversation.
 ///
 /// Anthropic bills a cached prefix at a tenth of the input rate, but only for
-/// the part of the request that is *byte-identical* to a prefix it has seen,
-/// and only up to a marker it was given. It also refuses to cache a prefix below
-/// a model-dependent minimum — roughly 1024 tokens on Sonnet and Opus, 2048 on
-/// Haiku — silently, so a marker placed too early costs nothing and looks like
-/// it is working.
+/// the byte-identical part up to a marker, and it silently refuses a prefix
+/// below a model-dependent minimum (roughly 1024 tokens on Sonnet and Opus,
+/// 2048 on Haiku).
 ///
-/// Three markers, which is what the four-mark allowance buys once the stable
-/// system prefix has taken one:
+/// Three markers, once the stable system prefix has taken one of the four:
 ///
-/// 1. The last user message. Everything up to it is stable for the rest of this
-///    turn, and it is the marker that grows with the conversation.
-/// 2. The tool result immediately before it. This is the one that pays: tool
-///    output is most of the tokens in a long agent turn, and it is immutable
-///    once written.
-/// 3. The newest message of any kind, so the tail after the last tool result is
-///    covered too.
+/// 1. The last user message, stable for the rest of the turn and growing with
+///    the conversation.
+/// 2. The tool result before it, which pays: tool output is most of the tokens
+///    in a long turn and is immutable once written.
+/// 3. The newest message of any kind, covering the tail after the last result.
 ///
-/// Markers only ever move forward, because they are computed from history that
-/// only grows. A marker that moved *backwards* would invalidate everything after
-/// it, so a `revert` that shortens history is allowed to move them back — at that
-/// point the prefix genuinely has changed and pretending otherwise would be a
-/// lie the next request would catch.
+/// Markers only move forward, because they are computed from history that only
+/// grows. A `revert` that shortens history may move them back, because the
+/// prefix genuinely changed.
 pub fn apply_cache_breakpoints(messages: &mut [WireMessage], budget: u32, tokens: u64) {
     if budget == 0 || messages.is_empty() {
         return;
@@ -256,7 +249,7 @@ mod cache_tests {
     }
 
     /// Marking every message would cache the conversation as one prefix, which
-    /// stops matching the moment the turn changes — and spends the whole
+    /// stops matching the moment the turn changes, and spends the whole
     /// allowance doing it.
     #[test]
     fn the_allowance_is_respected() {
@@ -288,7 +281,7 @@ mod cache_tests {
     }
 
     /// Above the minimum the same conversation does get marked. Together with the
-    /// test above this pins the threshold from both sides — a change that always
+    /// test above this pins the threshold from both sides, a change that always
     /// marks, or never marks, fails one of them.
     #[test]
     fn a_conversation_long_enough_to_cache_is_marked() {

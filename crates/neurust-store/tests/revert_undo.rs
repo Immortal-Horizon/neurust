@@ -1,12 +1,12 @@
 //! Undoing a revert.
 //!
-//! The whole feature rests on one claim: a revert did not destroy anything, it
-//! only moved the read model, so the log can put it back. If that is true, undo
-//! is not a backup-and-restore problem — it is replay.
+//! The feature rests on one claim: a revert did not destroy anything; it only
+//! moved the read model, so the log can put it back. If that is true, undo is
+//! replay, not a backup-and-restore problem.
 //!
 //! And on one rule: the window closes as soon as anything new is said. Splicing
-//! the old exchange onto the front of a new conversation would read as something
-//! the user said *after* the fact, which is worse than losing it.
+//! the old exchange onto a new conversation would read as something the user
+//! said after the fact.
 
 use neurust_store::store::now_ms;
 use neurust_store::{Message, Part, PartKind, Role, Store, TokenUsage};
@@ -125,7 +125,7 @@ fn a_session_with_no_revert_has_nothing_to_undo() {
     assert!(store.undoable_revert("ses_nothing").unwrap().is_none());
 }
 
-/// The headline claim: nothing was destroyed, so everything comes back —
+/// The headline claim: nothing was destroyed, so everything comes back,
 /// messages, parts, *and* the money.
 #[test]
 fn an_undo_puts_the_messages_and_the_bill_back() {
@@ -211,7 +211,7 @@ fn a_revert_can_only_be_undone_once() {
 }
 
 /// Two reverts in a row: undo takes back the most recent one, which leaves the
-/// session where the *first* revert left it — not where it started.
+/// session where the *first* revert left it, not where it started.
 #[test]
 fn undoing_the_last_of_two_reverts_restores_to_the_first() {
     let store = store();

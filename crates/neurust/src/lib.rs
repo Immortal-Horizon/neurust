@@ -1,7 +1,7 @@
 //! The engine: an agentic loop, and the protocol around it.
 //!
-//! It knows how to run a turn — read the configuration, offer the model some
-//! tools, gate what it may do, stream the answer back, keep the transcript —
+//! It knows how to run a turn, read the configuration, offer the model some
+//! tools, gate what it may do, stream the answer back, keep the transcript,
 //! and it knows nothing else. It does not know its own name, where its files
 //! go, which tools exist, or how anything is stored. A host tells it all four.
 //!

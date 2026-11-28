@@ -82,7 +82,7 @@ pub struct WireMessage {
     /// A flag on the *message* rather than on a content block, deliberately.
     /// `WireContent` is a tuple-variant enum constructed in a dozen places, and
     /// the one thing every dialect needs is "put the marker on the last thing
-    /// here" — a position, not a property of any particular block. Anthropic
+    /// here", a position, not a property of any particular block. Anthropic
     /// reads it as `cache_control` on the final content block; a dialect that
     /// wants a header instead reads the same flag.
     ///
@@ -250,7 +250,7 @@ impl SseParser {
     /// Feeds a chunk and returns every complete event it completed.
     ///
     /// Fails when one frame passes `MAX_SSE_FRAME_BYTES`. At that point the
-    /// frame has no terminator and so cannot be recovered — the only honest
+    /// frame has no terminator and so cannot be recovered, the only honest
     /// outcome is to drop it and say so, rather than keep growing. Dropping the
     /// buffer also resynchronises: the next blank line ends whatever the peer
     /// sends next.
@@ -298,7 +298,7 @@ impl SseParser {
 /// the final `\n` of `\r\n\r\n`.
 ///
 /// It used to return `b + 1` for the CRLF case, which is the second byte, not
-/// the last — so draining `..=b + 1` left `\r\n` behind. That was invisible
+/// the last, so draining `..=b + 1` left `\r\n` behind. That was invisible
 /// because `parse_block` skips blank lines, so the leftover parsed as one. The
 /// two spellings were also mixed before being compared: an LF index was compared
 /// against a CRLF index offset by one, so the `min` could pick the wrong
@@ -573,7 +573,7 @@ mod tests {
 
     /// A CRLF terminator must be consumed whole.
     ///
-    /// It returned `b + 1` — the second byte of `\r\n\r\n` — so draining `..=` left
+    /// It returned `b + 1`, the second byte of `\r\n\r\n`, so draining `..=` left
     /// `\r\n` in the buffer. Invisible only because `parse_block` skips blank lines;
     /// any tightening of that tolerance would have started splicing frames.
     #[test]
@@ -610,7 +610,7 @@ mod tests {
         assert_eq!(Usage::default().total(), 0);
     }
 
-    /// Refusing must also leave the parser usable — the buffer is dropped so the
+    /// Refusing must also leave the parser usable, the buffer is dropped so the
     /// next blank line ends whatever the peer sends next.
     #[test]
     fn the_parser_resynchronises_after_refusing_an_oversized_frame() {

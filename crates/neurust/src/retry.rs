@@ -1,21 +1,18 @@
-//! Retry policy: which provider failures are worth another attempt, and how
-//! long to wait.
+//! Retry policy: which provider failures are worth another attempt, and how long
+//! to wait.
 //!
-//! The previous behaviour was `matches!(err, Error::Provider { .. } |
-//! Error::Http(_))` with a fixed `400ms << attempt` backoff. That classified
-//! *every* provider failure as retryable, so a 401 — a wrong API key, which can
-//! never succeed on retry — cost two extra requests and two extra seconds of
-//! waiting before the user was told what was actually wrong.
+//! The previous behaviour treated every provider failure as retryable, so a 401,
+//! a wrong API key that can never succeed on retry, cost two extra requests and
+//! two extra seconds before the user was told what was wrong.
 //!
 //! Three rules, in order of authority:
 //!
-//! 1. **Terminal beats everything.** A rejection of the request itself will not
+//! 1. Terminal beats everything. A rejection of the request itself will not
 //!    change on a second identical attempt.
-//! 2. **The server's own instruction wins.** A `Retry-After` header is a
+//! 2. The server's own instruction wins. A `Retry-After` header is a
 //!    measurement; local backoff is a guess.
-//! 3. **Otherwise, exponential backoff with jitter.** Full jitter, so a fleet of
-//!    clients that all failed on the same rate limit does not return in
-//!    lockstep and fail again.
+//! 3. Otherwise, exponential backoff with full jitter, so a fleet of clients
+//!    that all failed on the same rate limit does not return in lockstep.
 
 use crate::error::Error;
 use std::time::Duration;
@@ -45,7 +42,7 @@ pub fn is_retryable(err: &Error) -> bool {
 fn is_retryable_status(status: u16) -> bool {
     match status {
         // The request itself was not acceptable. Asking again identically
-        // gives the same answer — 400 bad request, 401/403 bad credentials,
+        // gives the same answer, 400 bad request, 401/403 bad credentials,
         // 404 wrong model, 413 too large, 422 unprocessable.
         400 | 401 | 403 | 404 | 405 | 409 | 413 | 422 => false,
         // Told to slow down, or waiting on a dependency.
@@ -101,7 +98,7 @@ pub fn retry_delay(err: &Error, attempt: u32) -> Duration {
 
 /// A concrete delay drawn from the jittered range.
 ///
-/// Full jitter — uniform over `[ceiling/2, ceiling]` — is the standard choice:
+/// Full jitter, uniform over `[ceiling/2, ceiling]`, is the standard choice:
 /// it spreads a herd without ever waiting less than half the ceiling, so a
 /// genuinely slow operation still gets a real pause.
 #[must_use]

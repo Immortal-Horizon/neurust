@@ -2,19 +2,18 @@
 //!
 //! ## Why this needs a test
 //!
-//! The brand test proves the engine does not name *a* product. This proves
+//! The brand test proves the engine does not name a product. This proves
 //! something harder: that the name, the paths and the temporary directories
-//! belong to a *host*, and that two hosts in the same process get different
-//! ones.
+//! belong to a host, and that two hosts in the same process get different ones.
 //!
 //! That matters because a global would be easier. A `static IDENTITY`, a
-//! `OnceLock`, a module-level constant — any of those would make the engine
-//! carry one name and one set of paths, and the brand test would still pass.
-//! The brand test would pass because the constant would be generic; the
-//! second host would still get the first host's name.
+//! `OnceLock`, a module-level constant, any of those would make the engine carry
+//! one name and one set of paths, and the brand test would still pass, because
+//! the constant would be generic while the second host got the first host's
+//! name.
 //!
-//! So the check is not "the engine has no name". It is "the name is carried,
-//! and two carriers can differ".
+//! So the check is not "the engine has no name". It is "the name is carried, and
+//! two carriers can differ".
 
 use neurust::identity::{Identity, Paths};
 use std::path::{Path, PathBuf};
@@ -87,8 +86,8 @@ fn two_hosts_have_two_project_directories() {
 
 /// The identity travels with the tool context.
 ///
-/// A tool that has to name something — a browser profile, a container, a
-/// temporary directory — asks the host it is running under. If the context did
+/// A tool that has to name something, a browser profile, a container, a
+/// temporary directory, asks the host it is running under. If the context did
 /// not carry one, the tool would have to reach for a global, and everything
 /// above would be a promise rather than a fact.
 #[test]

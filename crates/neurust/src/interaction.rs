@@ -1,20 +1,18 @@
 //! Asking the user something, and waiting.
 //!
-//! A permission prompt and a question look alike from here — both park a tool
-//! call until a human answers — and they are deliberately not the same thing.
-//! A permission has a safe default: if nobody answers, deny. A question has no
-//! safe default, because there is no answer that is "refused"; the model asked
-//! for information and refusing to give it reads back as a decision.
+//! A permission prompt and a question look alike from here, both park a tool
+//! call until a human answers, and they are deliberately not the same thing. A
+//! permission has a safe default: if nobody answers, deny. A question has no
+//! safe default, because there is no answer that is "refused"; refusing to give
+//! information reads back as a decision.
 //!
 //! So the two live apart. [`crate::permission`] denies when the channel dies;
-//! this module reports [`Outcome::Unanswered`] and says why. That distinction
-//! is the whole reason this is not a permission with a different shape.
+//! this module reports [`Outcome::Unanswered`] and says why.
 //!
-//! The other load-bearing rule: **a question with nobody to ask never waits.**
-//! `picogent run` has no TUI. A tool that blocks forever on a prompt nobody can
-//! see is the exact failure this project already paid for once, when
-//! `Mode::Prompt` hung an unconfigured run on its first tool call. With no
-//! answerer registered the question returns immediately.
+//! The other rule: a question with nobody to ask never waits. A headless run has
+//! no TUI, and a tool that blocks forever on a prompt nobody can see is the
+//! failure this project already paid for once, when `Mode::Prompt` hung an
+//! unconfigured run on its first tool call.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -161,12 +159,11 @@ struct Inner {
     pending: Mutex<HashMap<String, Pending>>,
     /// Whether anything in this process can answer.
     ///
-    /// Defaults to **false**, so a front end has to opt in. The other default
-    /// would be the dangerous one: a `picogent run` that forgot to declare
-    /// itself headless would park a turn forever on a prompt with nobody to
-    /// read it, which is the exact failure this project already paid for once.
-    /// Getting it wrong in this direction costs a degraded answer the model can
-    /// reason about; getting it wrong in the other direction hangs.
+    /// Defaults to false, so a front end has to opt in. The other default would
+    /// be the dangerous one: a headless run that forgot to declare itself would
+    /// park a turn forever on a prompt with nobody to read it. Getting it wrong
+    /// this way costs a degraded answer the model can reason about; the other
+    /// way hangs.
     answerable: AtomicBool,
 }
 
@@ -236,7 +233,7 @@ impl Interaction {
     ///
     /// `interrupt` is this turn's own stop flag, and it is not optional in
     /// practice. A question parks the turn indefinitely, so without it `Esc`
-    /// would do nothing for as long as the form is up — the user presses stop
+    /// would do nothing for as long as the form is up, the user presses stop
     /// and the agent keeps waiting for an answer to a prompt that is still on
     /// screen. Polled rather than selected because the flag is an `AtomicBool`
     /// shared with the rest of the turn, not a `CancellationToken`.
@@ -578,11 +575,11 @@ mod tests {
     }
     /// A channel nobody can answer must say so rather than wait.
     ///
-    /// The default is deliberately `false`. A front end opts in, so the failure
-    /// for forgetting is a degraded answer the model can reason about. The other
-    /// default would park a headless `picogent run` on a prompt nobody is there
-    /// to read — the failure this project already paid for once, when
-    /// `Mode::Prompt` hung an unconfigured run on its first tool call.
+    /// The default is deliberately `false`. A front end opts in, so forgetting
+    /// costs a degraded answer the model can reason about. The other default
+    /// would park a headless run on a prompt nobody is there to read, the
+    /// failure this project already paid for once, when `Mode::Prompt` hung an
+    /// unconfigured run on its first tool call.
     #[tokio::test]
     async fn nobody_answers_by_default() {
         let chat = Interaction::new(Bus::new(64));

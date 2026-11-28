@@ -181,15 +181,12 @@ impl crate::store::Store {
     /// A session's transcript from the very beginning, optionally stopping after
     /// `upto` (inclusive).
     ///
-    /// `messages_with_parts` keeps the *most recent* `limit` messages, which is
-    /// what building a request wants. A fork wants the opposite — the prefix, so
-    /// a fork that copies the last 400 messages of a 10,000-message session is
-    /// not a fork of the session but of its tail.
+    /// `messages_with_parts` keeps the most recent `limit` messages, which is
+    /// what a request wants; a fork wants the prefix, or it forks the tail.
     ///
-    /// A boundary that is not in this session is an error rather than a shorter
-    /// or longer transcript. Returning the whole session would fork the wrong
-    /// thing; returning nothing would quietly throw the conversation away, and
-    /// the difference between those two is the user's history.
+    /// A boundary not in this session is an error rather than a shorter or
+    /// longer transcript: returning everything forks the wrong thing, and
+    /// returning nothing throws the conversation away.
     ///
     /// # Errors
     ///
@@ -262,10 +259,8 @@ impl crate::store::Store {
     /// Counts what a revert starting at `from` would remove, as `(messages, parts)`.
     ///
     /// `from` is the first message to go, matching the projection exactly.
-    /// Ordered by `(created_at, id)` — a total order — so the number a caller
-    /// reports before acting is the number the projection actually removes. Both
-    /// sides deriving the boundary independently is a disagreement waiting to
-    /// happen.
+    /// Ordered by `(created_at, id)`, a total order, so the number a caller
+    /// reports before acting is the number the projection removes.
     ///
     /// # Errors
     ///

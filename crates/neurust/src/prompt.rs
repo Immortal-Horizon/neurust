@@ -38,19 +38,16 @@ pub struct Environment<'a> {
 /// The system prompt, split so that only the part that rarely changes can be
 /// cached.
 ///
-/// `stable` is everything that is a property of *how picogent works* and *what
-/// this project is*: the harness rules, the tool guidance, the instruction
-/// files, the agent's own prompt. It changes when the user edits a tool, an
-/// `AGENTS.md`, or their agent config — not when the clock ticks.
+/// `stable` is everything that is a property of how the harness works and what
+/// this project is: the harness rules, the tool guidance, the instruction files,
+/// the agent's own prompt. It changes when the user edits a tool, an
+/// `AGENTS.md`, or their agent config, not when the clock ticks.
 ///
-/// `volatile` is everything that changes turn to turn: today's date, the working
-/// directory, and above all the git state. `git.summary` names the files the
-/// model just edited, so this half is different on nearly every request.
+/// `volatile` changes turn to turn: the date, the working directory, and the git
+/// summary naming the files the model just edited.
 ///
-/// The split is what makes a cached system prefix worth anything. A cache
-/// breakpoint at the end of one undivided block would be invalidated by the
-/// branch name changing; a breakpoint at the end of `stable` survives every turn
-/// and every edit the agent makes to the tree.
+/// A breakpoint at the end of one undivided block would be invalidated by the
+/// branch name; at the end of `stable` it survives every turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptSections {
     pub stable: String,
@@ -114,15 +111,9 @@ pub fn system(
     out.push_str("- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n");
     out.push_str("- Never commit changes unless the user explicitly asks.\n");
 
-    // The cut between the two halves comes at the very end, not here: the
-    // instruction files, the agent's own prompt and the skill catalog are all
-    // *stable*. They change when the user edits a file, which is rare, and they
-    // belong inside the cached prefix.
-    //
-    // The environment section is the only part that moves every turn, so it is
-    // built last and appended after the breakpoint. It used to sit in the middle
-    // of the prompt; the reading order is unchanged in substance — the rules come
-    // first and the facts about where they apply come after.
+    // The cut comes at the end: instruction files, the agent's prompt and the
+    // skill catalog are stable and belong in the cached prefix. The environment
+    // is the only part that moves every turn, so it follows the breakpoint.
     if !env.instructions.is_empty() {
         out.push_str("\n# Project instructions\n");
         out.push_str("The following instruction files apply to this working directory:\n\n");
@@ -143,17 +134,11 @@ pub fn system(
         out.push('\n');
     }
 
-    // The catalog, not the bodies.
+    // The catalog, not the bodies: a catalog line is cheap and the `skill` tool
+    // turns it into the body, so a skill the turn never uses costs nothing. A
+    // body inlined here would cost a full round of context on every later turn.
     //
-    // A catalog line is cheap and the `skill` tool turns a line into the body,
-    // so what is paid is the one skill the turn actually needed. A skill the
-    // model never uses still costs a full round of context on every later
-    // turn, and the system prompt is the longest-lived part of the
-    // conversation.
-    //
-    // `autoinvoke: false` keeps a body inline for the skill short enough that
-    // fetching it would cost more than sending it, and `@name` in the user's
-    // message forces one in.
+    // `autoinvoke: false` keeps a short skill inline, and `@name` forces one in.
     let eager: Vec<&crate::skill::Skill> = skills.iter().filter(|s| s.is_eager()).collect();
     let lazy: Vec<&crate::skill::Skill> = skills.iter().filter(|s| !s.is_eager()).collect();
     if !lazy.is_empty() {
@@ -179,8 +164,8 @@ pub fn system(
     let stable = std::mem::take(&mut out);
 
     // The environment goes last, on purpose. It is the only part of the system
-    // prompt that is different on nearly every request — the git summary names
-    // whatever the agent just changed — so putting it after the breakpoint is
+    // prompt that is different on nearly every request, the git summary names
+    // whatever the agent just changed, so putting it after the breakpoint is
     // what keeps the stable half worth caching.
     let mut volatile = environment_section(env);
     volatile.push('\n');
@@ -479,7 +464,7 @@ mod tests {
     }
 
     /// `text()` is what a provider that takes one string sees, and it must be the
-    /// same prompt the split describes — just undivided.
+    /// same prompt the split describes, just undivided.
     #[test]
     fn the_whole_prompt_still_reads_in_order() {
         let repo = dirty_repo("main");

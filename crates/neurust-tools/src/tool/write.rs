@@ -1,4 +1,4 @@
-//! `write` — create or overwrite a file.
+//! `write`: create or overwrite a file.
 
 use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use futures_util::future::BoxFuture;
@@ -92,7 +92,7 @@ impl Tool for WriteTool {
             }
             // A marker in the model's content is honoured; one the model omitted
             // but the file already had is kept. Without this, rewriting a BOM'd
-            // file silently rewrote its first three bytes — the model read the
+            // file silently rewrote its first three bytes, the model read the
             // file through `read`, which never showed it a marker, so it had no
             // way to ask for that and no way to see it happen.
             let incoming = crate::util::bom::split(&content);
@@ -107,16 +107,12 @@ impl Tool for WriteTool {
                 )
             })?;
 
-            // The project's own formatter, if it has one. A file the agent just
-            // wrote in the wrong style fails the project's checks, and the next
-            // turn spends its whole budget fixing formatting that was free to do
-            // correctly here.
+            // Format with the project's own formatter, if it has one: a file the
+            // agent just wrote in the wrong style fails the project's checks.
             //
-            // `after` comes back off disk rather than being assumed equal to
-            // `content`, because a formatter that changed nothing and one that
-            // rewrote the file both succeed, and the model has to be told the
-            // difference: an `after` it did not write is one it will not
-            // recognise if it reads the file back.
+            // `after` comes back off disk because a formatter that changed
+            // nothing and one that rewrote the file both succeed, and the model
+            // has to be told which happened.
             let formatted = super::formatter::format_file(
                 &self.formatter,
                 &resolved,

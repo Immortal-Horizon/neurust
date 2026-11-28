@@ -14,9 +14,9 @@ DROP TABLE IF EXISTS session_event;
 
 /// Separates "forked from" from `parent_id`.
 ///
-/// One column had been doing two jobs, and the session list — which hides
+/// One column had been doing two jobs, and the session list, which hides
 /// `parent_id IS NULL` children so a subagent's transcript does not clutter the
-/// user's sessions — was hiding the forks too. A fork is a session the user
+/// user's sessions, was hiding the forks too. A fork is a session the user
 /// works in; a subagent is a session that exists only for its parent. Giving
 /// forks their own column is the difference between a fork you can get back to
 /// and one that vanishes from the list the moment it is created.
@@ -223,7 +223,7 @@ CREATE TABLE IF NOT EXISTS event_sequence (
 "##;
 
 /// Ordered migration list. Index + 1 is the schema version the entry produces,
-/// so an entry must never be edited after release — append a new one instead.
+/// so an entry must never be edited after release; append a new one instead.
 const STEPS: &[&str] = &[
     BASE,
     MIGRATIONS_V2,

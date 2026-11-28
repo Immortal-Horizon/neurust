@@ -30,17 +30,14 @@ pub const ACTION_EXTERNAL_DIRECTORY: &str = "external_directory";
 
 /// Does this command line run anything beyond the program it names?
 ///
-/// A rule like `("shell", "git *", allow)` is read as "git is fine". That
-/// reading is only sound while `git *` is a complete description of what runs.
-/// The moment the command line carries a separator, a pipe, a redirection or a
-/// substitution, the words after the operator name a *second* program that the
-/// rule never mentioned, and `*` happily matches all of it — the `;` rides
-/// along on the second word, so nothing has to be escaped to get through.
+/// `("shell", "git *", allow)` reads as "git is fine" only while `git *` is a
+/// complete description of what runs. A separator, pipe, redirection or
+/// substitution names a second program the rule never mentioned, and `*` matches
+/// all of it.
 ///
-/// So the verdict is decided on the whole command line, and any line that
-/// shells out is never auto-allowed. This is the one place the evaluator has to
-/// know something about a resource's syntax, and it is deliberately narrow: it
-/// only ever *removes* an `allow`, so a rule can still deny what it names.
+/// So the verdict is decided on the whole command line, and any line that shells
+/// out is never auto-allowed. This only ever removes an `allow`, so a rule can
+/// still deny what it names.
 #[must_use]
 pub fn shells_out(command: &str) -> bool {
     // `&`, `|` and the backtick are PowerShell's background/call/subexpression
@@ -127,20 +124,15 @@ pub struct Permissions {
     /// Rules granted by an "always" reply during this process.
     ///
     /// Separate from `saved` because `SessionPermissions` snapshots the ruleset
-    /// when a session is scoped: a rule saved *after* that would otherwise only
-    /// take effect on the next run, and the user would be asked again for
-    /// something they had already answered "always" to.
+    /// when a session is scoped; a rule saved after that would otherwise take
+    /// effect only on the next run, and the user would be asked again.
     ///
-    /// A std lock around an `Arc` snapshot, not an async lock around the `Vec`.
-    /// Readers are on the hot path (`effect` runs on every tool call) and need no
-    /// await, so an async lock could only ever have been read with `try_read` —
-    /// which returns `Err` when a writer holds the lock, and the caller then
-    /// dropped every approved rule and answered "ask" for a permission the user
-    /// had just granted. The snapshot makes that race impossible: a reader either
-    /// sees a complete list or a slightly stale one, never an empty one.
+    /// A std lock around an `Arc` snapshot, not an async lock around the `Vec`:
+    /// readers are on the hot path and need no await, and an async lock read
+    /// with `try_read` would drop every approved rule while a writer held it.
     ///
-    /// `Arc<[T]>` rather than `Arc<Vec<T>>` because the list is never mutated in
-    /// place. A writer copies, appends and swaps; readers only ever look.
+    /// `Arc<[T]>` because the list is never mutated in place: a writer copies,
+    /// appends and swaps, and readers only look.
     approved: std::sync::RwLock<Arc<[PermissionRule]>>,
     pending: tokio::sync::Mutex<HashMap<String, Pending>>,
 }
@@ -290,7 +282,7 @@ impl Permissions {
     ///
     /// The in-memory half matters as much as the durable one. `SessionPermissions`
     /// snapshots the ruleset when a session is scoped, so a rule saved now would
-    /// otherwise only take effect on the next run — the user answers "always" and
+    /// otherwise only take effect on the next run, the user answers "always" and
     /// is asked the same question again a minute later. Being asked something you
     /// just answered is nagging, not consent.
     async fn persist_always(&self, request: &Request) -> std::result::Result<(), String> {
@@ -315,7 +307,7 @@ impl Permissions {
         for resource in resources {
             let rule =
                 PermissionRule { action: request.action.clone(), resource, effect: Effect::Allow };
-            // Already approved in this process — `save_permission` is keyed on
+            // Already approved in this process, `save_permission` is keyed on
             // (project, action, resource) so a repeat would fail anyway.
             if !next.iter().any(|held| held.action == rule.action && held.resource == rule.resource)
             {
@@ -349,20 +341,10 @@ impl SessionPermissions {
             if crate::util::wildcard_match(action, &rule.action)
                 && crate::util::wildcard_match(resource, &rule.resource)
             {
-                // Downgrade a *broad* allow to an ask, but leave an **exact** one
-                // alone.
-                //
-                // A rule like `git *` describes a family, and the words after
-                // the operator are not in that family, so it cannot speak for
-                // them. A rule whose resource is this exact command line is the
-                // opposite: the user has seen the whole thing, including what
-                // runs after the operator, and named it.
-                //
-                // That distinction is also what makes "always" mean anything for
-                // a chained command. Downgrading unconditionally meant a rule
-                // saved in response to "always" could never take effect, so the
-                // user was re-prompted forever for a permission they had
-                // granted.
+                // Downgrade a broad allow to an ask, but leave an exact one
+                // alone: `git *` cannot speak for the words after the operator,
+                // while a rule naming the whole command line can. Without this,
+                // "always" on a chained command could never take effect.
                 let exact = rule.resource.trim() == resource.trim();
                 effect = if chained && rule.effect == Effect::Allow && !exact {
                     Effect::Ask
@@ -430,20 +412,16 @@ impl SessionPermissions {
         };
         // Held here rather than looked up after `ask` returns. `Permissions::reply`
         // *removes* the pending entry before it sends, and the send is what
-        // unblocks the await — so by the time anything downstream ran, the map was
+        // unblocks the await, so by the time anything downstream ran, the map was
         // already empty and `persist_always` was unreachable. Choosing "always"
         // silently behaved exactly like "once".
         let decided = request.clone();
         match self.inner.ask(request).await? {
             reply if reply == REPLY_ALWAYS => {
                 if let Err(err) = self.inner.persist_always(&decided).await {
-                    // The user was told this decision was permanent. Returning
-                    // `Ok` after a failed write means the tool call proceeds and
-                    // they believe a rule exists when none does — which is the
-                    // "invisible failure" this function was rewritten to remove.
-                    // The in-memory half is applied either way, so the decision
-                    // holds for this run; only the durable half failed, and that
-                    // is what has to be said out loud.
+                    // The user was told this decision was permanent. A failed
+                    // write must not return `Ok`: the in-memory half holds for
+                    // this run, but the durable half has to be reported.
                     tracing::warn!("the permission was granted for this run but not saved: {err}");
                     return Err(Error::tool(
                         "permission",
@@ -466,13 +444,13 @@ impl SessionPermissions {
     /// The comparison is component-wise on normalized paths, which is what makes
     /// it a containment test. It used to be `str::starts_with` on strings, under
     /// which `/home/u/work/app-secrets/.env` reads as being inside
-    /// `/home/u/work/app` — one shared prefix and a dash, and the check said yes.
+    /// `/home/u/work/app`: one shared prefix and a dash, and the check said yes.
     #[must_use]
     pub fn external_directory(&self, path: &std::path::Path) -> Option<String> {
         let raw = self.policy.workspace_root.as_str();
         // Tested before normalizing, because `normalize("")` is `"."` rather
         // than empty and would look like a real root. No root means no boundary
-        // to cross — a bare registry has nothing to protect, and refusing every
+        // to cross, a bare registry has nothing to protect, and refusing every
         // path there would break it rather than guard it.
         if raw.is_empty() || raw == "/" {
             return None;
@@ -623,7 +601,7 @@ mod tests {
     /// went to the shell.
     ///
     /// A rule naming a program means that program. A line that chains runs a
-    /// second one, so it cannot be auto-allowed — it has to be asked about.
+    /// second one, so it cannot be auto-allowed. It has to be asked about.
     ///
     /// This drives the real `SessionPermissions::effect`, not a copy of the
     /// evaluator: a test that re-implements the rule is a test that passes when
@@ -729,7 +707,7 @@ mod tests {
     /// The guard used to downgrade every `allow` on a chained command, so a rule
     /// saved in answer to "always" could never take effect: the user was re-asked
     /// forever about a permission they had granted, and the grant was durable and
-    /// useless. An exact rule is not a family claim — the user saw the whole line,
+    /// useless. An exact rule is not a family claim, the user saw the whole line,
     /// including what runs after the operator, and named it.
     #[test]
     fn an_exact_allow_rule_survives_the_chaining_guard() {
@@ -865,7 +843,7 @@ mod tests {
 
     /// "Always" has to actually persist. It used to look the request back up in
     /// `pending` *after* the reply, by which point `reply` had already removed
-    /// it — so the write never happened and "always" was a silent "once".
+    /// it, so the write never happened and "always" was a silent "once".
     #[tokio::test]
     async fn answering_always_writes_a_rule_that_outlives_the_session() {
         let memory = memory();

@@ -1,52 +1,35 @@
-//! Tool output that was too large to send, kept where the model can come back
-//! for it.
+//! Tool output too large to send, kept where the model can come back for it.
 //!
 //! ## Why this exists
 //!
 //! Tool output is bounded, because an unbounded one takes the machine down. The
-//! defect is what happens to the part that does not fit. It used to be dropped,
-//! and `util/text.rs`'s own comment on the neighbouring helper says why that is
-//! wrong: *"truncating the tail away throws away the part that matters: the error
-//! at the end of a build."*
+//! part that does not fit used to be dropped, which throws away the part that
+//! matters: the error at the end of a build. `shell` and `read` already keep
+//! their output and let the model resume; `webfetch`, `browser`, `sandbox` and
+//! every error message had nowhere to go back to. A truncated error is the worst
+//! case, because the rest is the diagnosis.
 //!
-//! `shell` already solved this — it spools every byte to a file and tells the
-//! model to read again with a cursor — and `read` already solved it with
-//! `offset`/`limit`. What was left was `webfetch`, `browser`, `sandbox`, and
-//! **every error message**, none of which had anywhere to go back to. A
-//! truncated error is the worst case: it is exactly when the model cannot ask
-//! for the rest, because the rest is the diagnosis.
-//!
-//! So the output is kept, and the model is told where it is. The bound stops
-//! costing information; it stops costing tokens.
+//! So the output is kept and the model is told where it is. The bound stops
+//! costing information.
 //!
 //! ## Why this directory is readable
 //!
-//! The file lands outside the workspace, where `read` would normally prompt for
-//! `external_directory` permission — which would defeat the point, because a
-//! prompt per spilled file is a prompt people answer `a` without reading.
+//! The file lands outside the workspace, where `read` would prompt for
+//! `external_directory` permission per spilled file, and people answer such
+//! prompts without reading. The runner exempts this directory and nothing else,
+//! for the read action only:
 //!
-//! So the runner exempts *this directory and nothing else*, for the read action
-//! only. The narrowness is the point:
-//!
-//! * It is a dedicated subtree, not the data directory. The database, the config
-//!   and everything else in `data_dir()` stay outside it.
-//! * Containment is checked after `resolve_path` has normalised the path, so
-//!   `tool-output/../../tool-output/x` and a symlink both resolve to a real
-//!   decision rather than a prefix match.
-//! * No other action is exempt. A `write` naming this directory still fails the
-//!   boundary check; the model may read what the harness wrote and may not write
-//!   to where it writes.
-//!
-//! The alternative — teaching every future tool about this directory — is the
-//! kind of thing that gets forgotten exactly once.
+//! * It is a dedicated subtree, not the data directory; the database and config
+//!   stay outside it.
+//! * Containment is checked after `resolve_path` normalises the path, so `..`
+//!   and symlinks reach a real decision rather than a prefix match.
+//! * No other action is exempt: a `write` here still fails the boundary check.
 //!
 //! ## Why the root is a parameter
 //!
-//! Every function here takes the directory it works in, and the public ones pass
-//! [`root`]. That is so the tests can use a temporary directory instead of
-//! writing into the real one — and `PICOGENT_DATA` cannot be set to arrange it,
-//! because `std::env::set_var` is `unsafe` in edition 2024 and this project
-//! carries a CI gate that forbids introducing any.
+//! Every function takes the directory it works in so tests can use a temporary
+//! one. An environment variable cannot arrange it, because `std::env::set_var` is
+//! `unsafe` in edition 2024 and a CI gate forbids it.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -92,7 +75,7 @@ fn path_for_in(root: &Path, session_id: &str, call_id: &str) -> PathBuf {
 
 /// Whether a resolved path is inside the spill directory.
 ///
-/// Takes an already-resolved path. Callers must normalise first — the whole
+/// Takes an already-resolved path. Callers must normalise first, the whole
 /// point is that this is a containment check on a real path rather than a prefix
 /// match on whatever the model typed.
 #[must_use]
@@ -133,7 +116,7 @@ fn bounded_in(root: &Path, text: &str, limit: usize, session_id: &str, call_id: 
     }
     // A write that fails is not an error. The bound still applies, the model
     // still gets the head of the output, and the reason it cannot have the rest
-    // is that the disk said no — a different failure from "there is no more",
+    // is that the disk said no, a different failure from "there is no more",
     // and one the model cannot act on either way.
     Spilled { text: kept, total, path: write_in(root, session_id, call_id, text) }
 }
@@ -209,7 +192,7 @@ fn write_in(root: &Path, session_id: &str, call_id: &str, text: &str) -> Option<
 /// Reduces a provider-supplied id to one safe path segment.
 ///
 /// Anything outside `[A-Za-z0-9_-]` becomes `_`, and an id that reduces to
-/// nothing becomes `x` — a path needs a segment, and an empty one would resolve
+/// nothing becomes `x`, a path needs a segment, and an empty one would resolve
 /// to the directory rather than to a file inside it.
 fn sanitise(id: &str) -> String {
     let cleaned: String = id
@@ -318,7 +301,7 @@ mod tests {
     }
 
     /// The metadata is the same fact in a place a user is looking, and the two
-    /// cannot disagree — a note pointing somewhere other than the transcript is
+    /// cannot disagree, a note pointing somewhere other than the transcript is
     /// worse than either alone.
     #[test]
     fn the_metadata_and_the_note_agree() {

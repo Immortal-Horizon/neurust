@@ -1,34 +1,26 @@
 //! HTML to something a model can read.
 //!
-//! There used to be one function here, and it was wrong in two ways worth
-//! naming, because both are the kind that passes a test.
+//! An earlier version was wrong in two ways that pass a test:
 //!
-//! **`markdown` and `text` were the same code.** The tool advertised three
-//! formats and its description promised "markdown, plain text or HTML". Two of
-//! them ran the same lines, so one advertised option was a fiction.
+//! `markdown` and `text` ran the same code, so one advertised format was a
+//! fiction. And every link was dropped, because the renderer collected text
+//! characters and never looked at `href`, so a page came back as "See this page
+//! for more" with no URL. That is the worst failure for a tool whose job is
+//! handing the model somewhere else to go.
 //!
-//! **Every link was dropped.** The renderer collected text characters and never
-//! looked at `href`, so a page came back as "See this page for more" with no
-//! URL anywhere. That is the worst possible failure for a tool whose whole job
-//! is handing the model somewhere else to go, and no test that checks "some text
-//! survived" would ever catch it.
+//! ## What is not converted
 //!
-//! ## What is deliberately not converted
+//! Inline emphasis. `<strong>` and `<em>` need open/close tracking that survives
+//! malformed nesting, and a model reading a page needs the links, headings and
+//! code, not which five words were bold. Half-correct emphasis is asterisks the
+//! model has to interpret.
 //!
-//! **Inline emphasis.** `<strong>` and `<em>` need open/close tracking that
-//! survives malformed nesting, and a model reading a page does not need to know
-//! which five words were bold. It needs the links, the headings and the code.
-//! Emphasis rendered correctly is nice; emphasis rendered *half*-correctly is
-//! asterisks the model has to interpret, which is worse than not doing it.
+//! ## Why hand-rolled
 //!
-//! ## Why this is hand-rolled
-//!
-//! The alternative is a dependency. That rule is normally right and is wrong
-//! here only because an HTML parser is most of what a converter needs, and a
-//! conforming one brings a tree, a spec-compliance surface and a recovery
-//! policy for malformed markup that someone reading a search result does not
-//! need. This is one linear pass and a small state machine. The tests below are
-//! the argument that it is correct enough, not that it is complete.
+//! An HTML parser is most of what a converter needs, and a conforming one brings
+//! a tree, a spec surface and a recovery policy someone reading a search result
+//! does not need. This is one linear pass and a small state machine; the tests
+//! argue it is correct enough, not complete.
 
 /// Elements whose contents are never text.
 const SKIPPED: &[&str] = &[
@@ -99,7 +91,7 @@ pub fn to_markdown(html: &str, base: Option<&str>) -> String {
 
 /// Turns a page into flat text: what is on it, without the structure.
 ///
-/// Not markdown, and not a degraded markdown. The two differ on purpose — a
+/// Not markdown, and not a degraded markdown. The two differ on purpose, a
 /// caller asking for text wants prose, and handing back a wall of `[a](b)` is
 /// not prose.
 #[must_use]
@@ -285,7 +277,7 @@ impl<'a> Writer<'a> {
     ///
     /// This has to look at the buffer and not only at the run being pushed.
     /// Whitespace arrives at the start of a run whenever a tag intervenes, so
-    /// `<b>bold</b> text` is pushed as "text" — and a check scoped to the run
+    /// `<b>bold</b> text` is pushed as "text", and a check scoped to the run
     /// alone sees no output yet and drops the space, rendering "boldtext".
     fn separate(&mut self) {
         if !self.out.is_empty() && !self.out.ends_with(' ') && !self.out.ends_with('\n') {
@@ -329,7 +321,7 @@ impl<'a> Writer<'a> {
         self.markdown_tag(closing, lower, body);
     }
 
-    /// Structure only. No `[`, no `|`, no `#` — a caller asking for text gets
+    /// Structure only. No `[`, no `|`, no `#`, a caller asking for text gets
     /// paragraphs, not a wall of punctuation.
     fn plain_tag(&mut self, closing: bool, name: &str, _body: &str) {
         if closing {
@@ -721,7 +713,7 @@ mod tests {
 
     /// A tag inside a sentence splits the text into separate runs, and the
     /// space after the tag starts a run. Checking only the current run drops it
-    /// and glues two words together — which reads as one word to everything
+    /// and glues two words together, which reads as one word to everything
     /// downstream, including search snippets.
     #[test]
     fn a_tag_in_the_middle_of_a_sentence_does_not_glue_words() {

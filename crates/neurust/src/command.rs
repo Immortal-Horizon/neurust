@@ -2,15 +2,15 @@
 //!
 //! ## Why this exists
 //!
-//! There was a command palette, and a test asserting the palette only offers
-//! commands that exist. There was no way for a user to *add* one. Someone who
-//! writes the same four-line prompt every morning — check the diff, run the
-//! suite, summarise — has nowhere to put it, so they type it again, and the cost
-//! is paid in tokens and in typos every single day.
+//! There was a command palette and a test that it only offers commands that
+//! exist, but no way for a user to add one. Someone who writes the same
+//! four-line prompt every morning has nowhere to put it, so they retype it, and
+//! the cost is paid in tokens and typos every day.
 //!
 //! ## The format
 //!
-//! A markdown file under `commands/`, `command/`, or `.picogent/commands/`:
+//! A markdown file under `commands/`, `command/`, or the host's dot-directory
+//! (`.<name>/commands/`):
 //!
 //! ```markdown
 //! ---
@@ -26,13 +26,13 @@
 //!
 //! ## Substitution
 //!
-//! * `$1` … `$9` — positional. The *highest* index used absorbs the rest of the
+//! * `$1` … `$9`, positional. The *highest* index used absorbs the rest of the
 //!   line, so `$1` in a command invoked with three arguments keeps the other two
 //!   attached rather than dropping them on the floor.
-//! * `$ARGUMENTS` — everything after the name.
-//! * Neither present — the arguments are appended after a blank line, because a
+//! * `$ARGUMENTS`: everything after the name.
+//! * Neither present, the arguments are appended after a blank line, because a
 //!   template that ignores its input should still not silently discard it.
-//! * `` !`command` `` — run in the shell, stdout substituted in.
+//! * `` !`command` ``: run in the shell, stdout substituted in.
 //!
 //! Quoted arguments stay together: `$1` given `"two words"` is one argument.
 
@@ -99,7 +99,7 @@ pub fn directories(root: &Path, identity: &crate::identity::Identity) -> Vec<Pat
 
 /// Loads every command under `root`, nearest directory first.
 ///
-/// Duplicates keep the first, which is the closest — the same rule skills use,
+/// Duplicates keep the first, which is the closest, the same rule skills use,
 /// so a project command can shadow a global one on purpose rather than by
 /// accident of ordering.
 #[must_use]
@@ -198,7 +198,7 @@ pub struct Expansion {
 
 /// Expands a leading `/name` if it names a command.
 ///
-/// `None` means "not a command" — which is not an error. `/help` with no `help`
+/// `None` means "not a command", which is not an error. `/help` with no `help`
 /// command is a message the user wants to send, not a typo to refuse.
 pub fn resolve(input: &str, commands: &[Command]) -> Option<Expansion> {
     let trimmed = input.trim();
@@ -371,12 +371,8 @@ fn nth_word(input: &str, index: usize) -> String {
 
 /// Everything from the `N`th word onward.
 ///
-/// This is the catch-all: `$2` in a command given `a b c` is `b c`, not `b` with
-/// `c` dropped on the floor.
-///
-/// Joined from `words` rather than sliced out of the raw input, because a raw
-/// slice starting at a quoted token carries the closing quote with it -- `"two
-/// words"` came back as `two words"`.
+/// `$2` in a command given `a b c` is `b c`. Joined from `words` rather than
+/// sliced from the raw input, which would carry a closing quote into the result.
 fn from_nth_word(input: &str, index: usize) -> String {
     words(input)
         .into_iter()
@@ -390,7 +386,7 @@ fn from_nth_word(input: &str, index: usize) -> String {
 ///
 /// Stderr is dropped rather than folded in: a command that prints progress to
 /// stderr while producing the value would otherwise have the progress pasted into
-/// the prompt. Failure is `None`, which stops the expansion — a prompt missing
+/// the prompt. Failure is `None`, which stops the expansion, a prompt missing
 /// its data is visibly wrong, where a prompt with an error line in it is not.
 fn run_shell(command: &str) -> Option<String> {
     use std::process::{Command, Stdio};
@@ -463,7 +459,7 @@ mod tests {
     }
 
     /// And it does not reach backwards. `$3` in a command given one argument is
-    /// empty, because there is no third argument — expanding it to the last thing
+    /// empty, because there is no third argument, expanding it to the last thing
     /// typed would be guessing.
     #[test]
     fn the_catch_all_does_not_reach_backwards() {

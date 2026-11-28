@@ -38,17 +38,15 @@ impl SessionRuntime {
     /// Drives one turn: deliver what is waiting, step, repeat until the model
     /// stops asking for tools.
     ///
-    /// `token` is the shared interrupt flag. It is cleared here rather than in
-    /// the caller so a flag raised between turns cannot leak into the next one.
+    /// `token` is the shared interrupt flag, cleared here rather than in the
+    /// caller so a flag raised between turns cannot leak into the next one.
     ///
     /// ## Delivery order
     ///
-    /// Before the first step of a turn, anything waiting is fair game — a
-    /// session resumed from idle would otherwise spend a model call on an empty
-    /// history before reaching its queue. After that only a **steer** may cut
-    /// in, and it lands at the step boundary. A **queued** item is delivered when
-    /// the model says it is finished, one item per step, so a backlog drains a
-    /// turn at a time instead of all at once.
+    /// Before the first step, anything waiting is fair game. After that only a
+    /// steer may cut in, at the step boundary; a queued item is delivered when
+    /// the model says it is finished, one per step, so a backlog drains a turn at
+    /// a time.
     pub async fn run_prompt(actor: &mut SessionActor<'_>, token: Arc<AtomicBool>) {
         actor.running = true;
         actor.interrupted = Arc::clone(&token);
@@ -93,7 +91,7 @@ impl SessionRuntime {
             }
             // Everything is claimed as it is drained, and applied afterwards. A failure
             // part-way through used to `break`, leaving the rest of the batch
-            // stamped delivered — invisible to `next_inbox` and not counted by
+            // stamped delivered, invisible to `next_inbox` and not counted by
             // `pending_inbox_count`, so those prompts were gone for good. Each
             // unapplied item is released back into the queue instead.
             let mut applied = 0usize;
@@ -147,18 +145,12 @@ impl SessionRuntime {
         let shutdown = actor.runtime.shutting_down.load(Ordering::SeqCst);
         actor.running = false;
         actor.interrupted.store(false, Ordering::SeqCst);
-        // The actor's copy is what it held when the turn started. Re-read before
-        // writing: a rename, an agent switch or a model switch made from another
-        // thread during this turn is in the row, not here, and writing the
-        // actor's stale copy back would silently undo it.
+        // Re-read before writing: another thread may have renamed the session or
+        // switched its agent or model, and writing the actor's stale copy back
+        // would undo it. The re-read also refreshes the usage counters.
         //
-        // The re-read also refreshes the usage counters, which the projector has
-        // been accumulating while this turn ran.
-        //
-        // A failed read leaves the actor's copy in place, and the write then
-        // carries a stale title — which is why this is not `if let`: a store
-        // hiccup should not quietly undo a rename the user just made. The write
-        // is skipped instead, and said out loud rather than swallowed by `.ok()`.
+        // A failed read skips the write and says so, rather than carrying a stale
+        // title back over a rename.
         match actor.runtime.storage.transcript().session(&session_id) {
             Ok(Some(current)) => actor.session = current,
             Ok(None) => {}
@@ -273,8 +265,8 @@ fn user_message(session: &Session, input: &PromptInput) -> (Message, Vec<Part>) 
 impl SessionActor<'_> {
     /// Turns a delivered inbox item into work for the turn.
     ///
-    /// The payload crossed a process boundary — it was serialised by an earlier
-    /// process and read from the database — so a malformed one is a real error
+    /// The payload crossed a process boundary. It was serialised by an earlier
+    /// process and read from the database, so a malformed one is a real error
     /// to report, not something to skip past silently.
     pub(super) async fn apply_inbox_item(&mut self, item: &InboxItem) -> Result<()> {
         let session_id = self.session.id.clone();
@@ -307,7 +299,7 @@ impl SessionActor<'_> {
     /// and only one of them narrowed it. The windowed copy fed the *compaction
     /// decision* while the request was built from the raw page, so the summary
     /// never replaced the history it stood for and the request was still the
-    /// full 400 messages — the exact defect compaction exists to fix, with a
+    /// full 400 messages, the exact defect compaction exists to fix, with a
     /// passing unit test that called the window directly and never built a
     /// request.
     ///
@@ -406,7 +398,7 @@ impl SessionActor<'_> {
         // Tracked separately from `stream_error` because being stopped is not a
         // failure. It used to be written into `stream_error`, so pressing Esc
         // during a retry backoff published `step.failed`, returned `Err`, and
-        // the turn ended as `SESSION_EXECUTION_FAILED` — the user asked it to
+        // the turn ended as `SESSION_EXECUTION_FAILED`, the user asked it to
         // stop and was told it had broken.
         let mut stream_interrupted = false;
 
@@ -552,7 +544,7 @@ impl SessionActor<'_> {
     ) -> Result<ChatRequest> {
         // Configured extras first, then what the tree says. `instructions: [...]` had
         // a dedicated implementation in `instructions::from_config` and zero
-        // callers, so the setting validated, serialised and did nothing —
+        // callers, so the setting validated, serialised and did nothing,
         // someone adding `"instructions": ["docs/HOUSE_STYLE.md"]` got no error
         // and no effect. Explicit beats discovered, so the configured files
         // lead the system prompt.
@@ -612,15 +604,12 @@ impl SessionActor<'_> {
         let skills = self.runtime.skills();
         let sections =
             prompt::system(agent, &guidance, &environment, &skills, &self.runtime.identity);
-        // Two blocks, not one. The stable half ends at a cache breakpoint; the
-        // volatile half — the date, the cwd, and the git summary naming whatever
-        // the agent just changed — follows it uncached. Undivided, the branch
-        // name alone would invalidate the system prefix on most turns.
+        // Two blocks: the stable half ends at a cache breakpoint, and the date,
+        // cwd and git summary follow uncached, or the branch name alone would
+        // invalidate the prefix.
         //
-        // The budget covers the whole request, including this block. A budget of
-        // zero has to mean *nothing* is marked: it is the escape hatch for a
-        // provider that rejects `cache_control`, and leaving one marker here
-        // would get the request rejected anyway — the worst of both.
+        // A budget of zero marks nothing, the escape hatch for a provider that
+        // rejects `cache_control`.
         let budget = self.runtime.config.limits.resolved().cache_breakpoints;
         request.system = vec![SystemBlock { text: sections.stable, cache: budget > 0 }];
         if !sections.volatile.is_empty() {
@@ -825,7 +814,7 @@ fn attachment_contents(history: &[crate::model::MessageWithParts]) -> Vec<String
 
 /// Which tool call is being run, and where in the step it sits.
 ///
-/// The three were separate parameters, and `ordinal` — which tool of the step —
+/// The three were separate parameters, and `ordinal`, which tool of the step,
 /// is not a free-standing fact: it is meaningless without the call it numbers.
 #[derive(Clone)]
 struct ToolCallSite {
@@ -836,7 +825,7 @@ struct ToolCallSite {
 
 /// Where in the subagent tree a call sits.
 ///
-/// `depth` and `ancestors` are one fact rather than two — how deep this is, and
+/// `depth` and `ancestors` are one fact rather than two, how deep this is, and
 /// the stop flags of everything above it. Passing them apart invited one being
 /// dropped at a call site, and they are only ever consumed together, by
 /// `SubagentHost::new`.
@@ -870,17 +859,12 @@ async fn run_tool(
         return Ok(());
     };
 
-    // The agent's own tool switches, enforced here rather than by hiding the
-    // tool from the registry: the registry is shared by every agent in the
-    // process, and a model told about a tool it must not use stops more
-    // reliably than one the tool is merely absent from.
+    // The agent's tool switches are enforced here, not by hiding tools from the
+    // shared registry: a model told a tool is denied stops more reliably than
+    // one that never saw it.
     //
-    // `plan` denies the `edit` *action* and nothing else, so while its prompt
-    // says it does not write files it could `rm -rf` through the shell — a
-    // read-only agent that is not read-only. Subagents hit the same thing
-    // through `tool_restrictions`, which is how the depth bound stops
-    // recursion: it set `"task": false` and relied on the model not calling
-    // `task` again.
+    // `plan` denies only the `edit` action, so it can still write through the
+    // shell; subagents hit the same gap through `tool_restrictions`.
     if agent.tools.get(tool.name()).copied() == Some(false) {
         let error = Error::tool(
             call.name.clone(),
@@ -966,21 +950,9 @@ async fn run_tool(
             }
         }
 
-        // The workspace boundary, checked separately and afterwards. A tool
-        // declares the paths it acts on and this decides whether they are inside
-        // the workspace, so no tool can forget to ask — the check does not live
-        // in the tool.
-        //
-        // One exemption, and it is deliberately narrow: a path the harness itself
-        // wrote for the model to read back is outside the workspace by
-        // construction, so prompting for it would prompt on every spilled tool
-        // output. Scoped to the read action and to the one directory, so the
-        // model can read what it was given and cannot write to where it is
-        // given. See `tool::spill`.
-        //
-        // Every path, not the first: `patch` names files in its payload rather
-        // than in a field, and a check that stopped at the first would leave the
-        // rest unasked while still reporting that the boundary was enforced.
+        // The boundary is checked here over every path a tool names, because
+        // `patch` lists files in its payload. The spill directory is the one
+        // exemption, read-only, written by the harness for the model to read back.
         for path in tool.boundary_paths(&context, &call.input) {
             if is_readable_spill(tool.as_ref(), &path, &runtime.identity) {
                 continue;
@@ -1089,7 +1061,7 @@ fn rendered(spilled: crate::spill::Spilled) -> (String, serde_json::Map<String, 
 /// The metadata map, or an empty one.
 ///
 /// The previous shape had an `if let Value::Object` and an `else` that *replaced*
-/// a non-object with a fresh map — so a tool that set `metadata` to a string or
+/// a non-object with a fresh map, so a tool that set `metadata` to a string or
 /// an array lost it entirely, silently, on the way into the transcript.
 fn object_or_default(value: Value) -> serde_json::Map<String, Value> {
     match value {
@@ -1101,7 +1073,7 @@ fn object_or_default(value: Value) -> serde_json::Map<String, Value> {
 /// Whether this read of this path is one the harness handed the model.
 ///
 /// Two conditions, both required. The action, because a `write` naming the spill
-/// directory has to fail the boundary like anything else — the model may read
+/// directory has to fail the boundary like anything else, the model may read
 /// what it was given and may not add to it. And containment in the one directory
 /// the harness writes to, checked on the resolved path so `..` and a symlink both
 /// have to resolve to a real answer.

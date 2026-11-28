@@ -124,7 +124,7 @@ mod tests {
     ///
     /// Built here rather than shared: two of these tests exist to prove the tool
     /// *refuses* before it looks for a session, and a helper would have to decide
-    /// what a valid parent looks like — which is the part under test elsewhere.
+    /// what a valid parent looks like, which is the part under test elsewhere.
     fn services_with_parent(dir: &std::path::Path) -> Arc<neurust::session::SessionServices> {
         let services = services(dir);
         services
@@ -225,7 +225,7 @@ mod tests {
     }
 
     /// The depth bound is a host property, and a host at the limit says so before
-    /// a session row is created — checked before the parent is even looked up, so
+    /// a session row is created, checked before the parent is even looked up, so
     /// the failure is about the bound rather than about a missing session.
     #[tokio::test]
     async fn the_depth_bound_is_checked_before_anything_is_created() {
@@ -297,7 +297,7 @@ mod tests {
             0,
             Vec::new(),
         );
-        // No provider is configured, so the turn itself fails — but only *after*
+        // No provider is configured, so the turn itself fails, but only *after*
         // an agent has been chosen, which is the thing under test.
         if let Err(err) = host
             .spawn(SubagentSpec {
@@ -315,7 +315,7 @@ mod tests {
     }
 
     /// A subagent session is a child, not a fork. Getting that backwards hides it
-    /// from the session list — which for a subagent is correct, and for a fork is
+    /// from the session list, which for a subagent is correct, and for a fork is
     /// the bug `forked_from` exists to prevent.
     #[test]
     fn a_child_records_a_parent_not_a_fork() {

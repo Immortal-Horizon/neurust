@@ -1,12 +1,12 @@
 //! The built-in tool set.
 //!
-//! Building it is the toolbox's business, not the engine's: the engine knows
-//! the *protocol* — the [`Tool`] trait, the context a tool runs in, the
-//! configuration the host wrote — and nothing about which tools exist.
+//! Building it is the toolbox's business, not the engine's: the engine knows the
+//! protocol, the [`Tool`] trait, the context a tool runs in and the
+//! configuration the host wrote, and nothing about which tools exist.
 //!
 //! A host that wants a filesystem and a shell takes this crate. A host that
-//! wants an agent that talks to its own service does not, and gets an engine
-//! with no tools in it at all.
+//! wants an agent talking to its own service does not, and gets an engine with
+//! no tools in it.
 
 use neurust::config::{Config, SandboxConfig, ShellConfig, ToolsConfig};
 use neurust::identity::Identity;
@@ -121,7 +121,7 @@ pub fn builtin_with_search(search: search::Registry) -> ToolRegistry {
 /// is built from a `Config` at the edge and nothing else. It was built from
 /// `SandboxTool::default()` instead, which made `sandbox.runtime`,
 /// `sandbox.image` and `sandbox.language` parse, validate and then do
-/// nothing — while the sandbox tool's own error told users to go and set
+/// nothing, while the sandbox tool's own error told users to go and set
 /// `sandbox.runtime`. A setting the product names in its failure message has
 /// to be one it reads.
 #[must_use]

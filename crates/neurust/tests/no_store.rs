@@ -2,27 +2,21 @@
 //!
 //! ## Why this needs a test
 //!
-//! The engine used to name `neurust_store::Store` in its public API, called
-//! two dozen methods on it, and read the projected rows out of it directly. A
-//! product that wanted its own persistence could not have it: it got Picogent's
-//! schema, Picogent's SQL and Picogent's database file, whether it wanted them
-//! or not.
-//!
-//! So the seam is four traits, and the engine names none of the
-//! implementation's types. This is the check that the seam is still a seam.
+//! The engine used to name `neurust_store::Store` in its public API and read the
+//! projected rows directly, so a product that wanted its own persistence got the
+//! store's schema, SQL and database file whether it wanted them or not. The seam
+//! is four traits, and this checks that it is still a seam.
 //!
 //! ## What it checks
 //!
-//! Two things, and the second is the one that bites:
-//!
-//!   * the engine's manifest does not name the store — not even as a
+//!   * the engine's manifest does not name the store, not even as a
 //!     dev-dependency, because a dev-dependency cycle makes Cargo build the
 //!     engine twice, so a trait from one copy is not a trait from the other;
 //!   * the engine's source does not name the store either.
 //!
 //! The second matters because a manifest can be honest and the code not: one
-//! `use neurust_store::Store;` in a module is enough to put the engine's
-//! public types back in the store's hands.
+//! `use neurust_store::Store;` is enough to put the engine's public types back
+//! in the store's hands.
 
 use std::path::{Path, PathBuf};
 
@@ -110,16 +104,11 @@ fn the_source_names_no_store() {
 
 /// The engine must not depend on the toolbox either.
 ///
-/// The toolbox is built on the engine -- it implements the engine's `Tool`
-/// trait -- so an engine that depended on it would be a cycle. It did once,
-/// because the built-in set was built by the engine's own registry. A host that
-/// wants no tools would have got them anyway.
+/// The toolbox implements the engine's `Tool` trait, so the reverse dependency
+/// would be a cycle.
 ///
-/// The engine's dependencies are the ones it can carry on its own.
-///
-/// A list rather than a check, because the list is the point: these are the
-/// crates a consumer of the engine inherits, and `rusqlite` — with its bundled
-/// SQLite — is the one that is not there.
+/// The engine's dependencies are the ones it can carry on its own; `rusqlite`
+/// with its bundled SQLite is the one that is not there.
 #[test]
 fn the_dependencies_are_the_portable_ones() {
     let manifest = std::fs::read_to_string(engine_root().join("Cargo.toml")).expect("manifest");

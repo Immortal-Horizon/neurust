@@ -2,29 +2,20 @@
 //!
 //! ## Why the engine carries these
 //!
-//! Two reasons, and the second is the important one.
+//! A host may want no persistence at all: the engine runs, a turn happens, and
+//! nothing survives the process.
 //!
-//! The first is that a host may want no persistence at all: the engine runs, a
-//! turn happens, the model streams, and nothing survives the process. That is
-//! the "durability can exit" case, and it needs an implementation somebody
-//! provides — the in-memory ones here.
-//!
-//! The second is that the engine cannot depend on any implementation. Its own
-//! tests need a port to talk to, and a test that reached for a real database
-//! would put the engine and the database in a dependency cycle — a cycle Cargo
-//! allows through dev-dependencies, and which produces *two copies* of the
-//! engine, so a trait from one is not a trait from the other. The engine's
-//! tests use these instead, and the store's tests use the store.
+//! The engine also cannot depend on any implementation. Its tests need a port to
+//! talk to, and reaching for a real database would put the engine and the
+//! database in a dependency cycle. Cargo allows that through dev-dependencies,
+//! and it produces two copies of the engine, so a trait from one is not a trait
+//! from the other. The engine's tests use these; the store's tests use the store.
 //!
 //! ## The read model is a projection
 //!
-//! There is one log, and the transcript is folded from it on every read. That
-//! is the same relationship the durable implementation has — the read model is
-//! derived from the log — and it is why the folding code below exists at all
-//! rather than the transcript being a second store.
-//!
-//! It is slower than a table with indexes, and it is always right: there is no
-//! second copy to drift.
+//! There is one log, and the transcript is folded from it on every read, the
+//! same relationship the durable implementation has. It is slower than a table
+//! with indexes and always right: there is no second copy to drift.
 
 use crate::Result;
 use crate::log::{
@@ -58,7 +49,7 @@ pub struct Memory {
     log: Mutex<Vec<Event>>,
     /// The queue, with the session each item is for.
     ///
-    /// The item type does not carry its session — the durable one does not
+    /// The item type does not carry its session, the durable one does not
     /// either, because it filters in SQL. In memory there is no SQL, so the
     /// session is kept beside the item.
     inbox: Mutex<Vec<(String, InboxItem)>>,

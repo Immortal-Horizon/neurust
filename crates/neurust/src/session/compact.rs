@@ -39,7 +39,7 @@ pub fn should_compact(history: &[crate::model::MessageWithParts], context_limit:
 /// As [`should_compact`], with the configured threshold.
 ///
 /// `0.82` was tuned for one context size. On a 1M-token model it compacts far
-/// too late, and on a 32k one it fires almost immediately — both with no way for
+/// too late, and on a 32k one it fires almost immediately, both with no way for
 /// the user to change it, which is what `limits.compactionThreshold` is for.
 #[must_use]
 pub fn should_compact_with(
@@ -70,8 +70,8 @@ pub fn should_compact_with(
 ///
 /// Everything before the most recent compaction marker is represented by that
 /// marker's summary, so sending it again spends context on something the model
-/// has already been told. The stored transcript is untouched — the user can
-/// still scroll back through everything — but the *request* is bounded.
+/// has already been told. The stored transcript is untouched, the user can
+/// still scroll back through everything, but the *request* is bounded.
 ///
 /// This is what makes compaction do its job. The summary used to be appended
 /// at the end as an additional message, which added to the request rather than
@@ -149,16 +149,10 @@ impl SessionActor<'_> {
         let (older, recent) = history.split_at(split);
         let transcript = render_for_summary(older);
 
-        // `small_model`, when set, does the summarizing.
-        //
-        // Summarising is the one job in a session that is genuinely mechanical:
-        // no tools, a fixed instruction, and an 8k ceiling on the answer. Running
-        // it on the session's model means paying frontier-model prices to
-        // compress text the user will never read. Unset falls back to the session
-        // model, which is the previous behaviour and the safe default.
-        //
-        // A malformed reference is reported and ignored rather than quietly
-        // summarizing on the wrong model.
+        // `small_model`, when set, does the summarizing: a mechanical job with no
+        // tools and a fixed instruction, not worth frontier-model prices. Unset
+        // falls back to the session model. A malformed reference is reported and
+        // ignored rather than quietly summarizing on the wrong model.
         let summary_model = match self.runtime.config.small_model.as_deref() {
             Some(reference) => match crate::catalog::ModelRef::parse(reference) {
                 Some(parsed) => parsed.model,
@@ -199,8 +193,8 @@ impl SessionActor<'_> {
         let summary = summarize(self.runtime, &self.model, request).await?;
         // Backdated to just before the oldest retained message, so the marker
         // *replaces* the history it summarizes rather than being appended after
-        // it. That makes the window a contiguous slice starting at the marker —
-        // `window()` is a slice, not a rebuilt list — and puts the summary in
+        // it. That makes the window a contiguous slice starting at the marker,
+        // `window()` is a slice, not a rebuilt list, and puts the summary in
         // the transcript where the conversation it replaces used to be.
         let now = crate::time::now_ms_i64();
         let marker_at = recent
@@ -431,7 +425,7 @@ mod tests {
     }
 
     /// The point of the whole mechanism: a compacted request does not carry the
-    /// history the summary already stands for. It used to — the summary was
+    /// history the summary already stands for. It used to, the summary was
     /// appended as another message, so the step that triggered a compaction hit
     /// the same context limit on the next turn.
     #[test]
@@ -473,7 +467,7 @@ mod tests {
         assert_eq!(ids, ["mk2", "m4"]);
     }
 
-    /// A plain system message is not a marker — instruction text must not be
+    /// A plain system message is not a marker, instruction text must not be
     /// mistaken for a compaction boundary.
     #[test]
     fn an_ordinary_system_message_is_not_a_boundary() {
@@ -530,7 +524,7 @@ mod tests {
 
     /// The bundled catalog contains models whose whole context is smaller than
     /// the output allowance. That arithmetic used to be a plain subtraction: a
-    /// panic in debug, and in release a ceiling near 1.8e19 — so `should_compact`
+    /// panic in debug, and in release a ceiling near 1.8e19, so `should_compact`
     /// never fired and the history grew without bound.
     #[test]
     fn a_context_smaller_than_the_output_allowance_does_not_underflow() {

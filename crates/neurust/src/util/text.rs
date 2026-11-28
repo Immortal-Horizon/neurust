@@ -95,16 +95,15 @@ pub fn render_diff_text(path: &str, before: &str, after: &str) -> String {
 /// Folds the characters a model substitutes without noticing.
 ///
 /// A model that read `"don’t"` and wrote `"don't"` has made a change it did not
-/// intend, and an editing tool that rejects it costs a round trip to explain a
-/// difference the model cannot perceive.
+/// intend, and rejecting it costs a round trip to explain a difference the model
+/// cannot perceive.
 ///
-/// Every fold is one character to one character, which is the property that lets
-/// a caller match against the folded text and still use the offsets it found:
-/// folding never moves anything.
+/// Every fold is one character to one character, so a caller can match against
+/// the folded text and still use the offsets it found.
 ///
-/// Shared by `edit` and `patch` rather than written twice, because two tools
-/// disagreeing about which quotes are the same character is the kind of bug that
-/// only shows up on the one file a user cares about.
+/// Shared by `edit` and `patch`, because two tools disagreeing about which
+/// quotes are the same character only shows up on the one file a user cares
+/// about.
 #[must_use]
 pub fn fold_typography(value: &str) -> String {
     value

@@ -95,7 +95,7 @@ impl Provider for Searxng {
 
 /// What a response's status means.
 ///
-/// Pure, because this is the decision that must never be guessed at runtime —
+/// Pure, because this is the decision that must never be guessed at runtime,
 /// a 403 here is a server misconfiguration with a one-line fix, and the whole
 /// point is that it is reported as one.
 /// Reads a `Retry-After` header off a response.
@@ -112,14 +112,9 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 pub fn classify(status: u16, headers: &reqwest::header::HeaderMap) -> Result<(), Failure> {
     match status {
         200..=299 => Ok(()),
-        // Asked for JSON and refused. On SearXNG this is `search.formats` in
-        // `settings.yml` omitting `json`; the docs are explicit that an unset
-        // format returns 403.
-        //
-        // Deliberately regardless of the body. SearXNG answers that 403 with its
-        // own HTML error page, so "the body looks like HTML" cannot be evidence
-        // of anything — and reading it that way turns the one diagnosis that
-        // matters into a vague "something in front of it is wrong".
+        // Asked for JSON and refused: SearXNG omits `json` from `search.formats`
+        // and answers 403. Judge the status, not the body, which is SearXNG's own
+        // HTML error page and cannot tell the two failures apart.
         403 => Err(Failure::JsonFormatRefused),
         // The instance's own bot-detection limiter.
         429 => Err(Failure::RateLimited { retry_after: retry_after(headers) }),
@@ -317,8 +312,8 @@ async fn bounded(mut response: reqwest::Response) -> Result<Vec<u8>, reqwest::Er
 
 /// Builds the registry this config asks for.
 ///
-/// Separate from the provider so the wiring — which ids exist, which is
-/// selected, whether the tool is offered at all — is testable without a
+/// Separate from the provider so the wiring, which ids exist, which is
+/// selected, whether the tool is offered at all, is testable without a
 /// network.
 #[must_use]
 pub fn build(
@@ -330,7 +325,7 @@ pub fn build(
     let mut ceiling = 0usize;
     // Sorted, so the registry's failover order is the order the user wrote in
     // the file rather than `HashMap` order. `registry.add` replaces by id, so
-    // an unsorted walk meant one instance silently won a race — differently on
+    // an unsorted walk meant one instance silently won a race, differently on
     // every process, for a decision the user never made.
     let mut configs: Vec<(&String, &SearchProviderConfig)> = configs
         .iter()
@@ -368,7 +363,7 @@ mod tests {
     ///
     /// The module's own premise is that swapping providers silently changes the
     /// answer. Deciding *which* provider is in play by hash order breaks that
-    /// premise at the point it is least visible — at startup, before any query.
+    /// premise at the point it is least visible, at startup, before any query.
     #[test]
     fn both_configured_providers_survive_under_their_own_ids() {
         let mut configs = HashMap::new();
@@ -396,7 +391,7 @@ mod tests {
     /// A key the user wrote must be the key that resolves.
     ///
     /// `websearch.providers` is a map and `search.provider` names a key in it.
-    /// With a constant id, `"provider": "local"` could never resolve — the
+    /// With a constant id, `"provider": "local"` could never resolve, the
     /// config was valid and the id was simply unreachable. Every existing test
     /// happened to name its key `"searxng"`, which is why this stayed green.
     #[test]
@@ -420,8 +415,8 @@ mod tests {
     /// The order must not depend on hash iteration.
     ///
     /// Built twice from differently-ordered inputs, the registry has to come
-    /// out the same both times; otherwise failover order — which decides which
-    /// instance answers, and therefore what the model is told — moves per run.
+    /// out the same both times; otherwise failover order, which decides which
+    /// instance answers, and therefore what the model is told, moves per run.
     #[test]
     fn the_failover_order_is_deterministic() {
         let one: HashMap<String, SearchProviderConfig> = [(
@@ -574,7 +569,7 @@ mod tests {
     }
 
     /// Taken from `get_json_response`. If this fixture drifts from the real
-    /// shape, these tests stop meaning anything — which is why it was copied
+    /// shape, these tests stop meaning anything, which is why it was copied
     /// from the source rather than written from memory.
     const ANSWER: &str = r#"{
       "query": "rust",

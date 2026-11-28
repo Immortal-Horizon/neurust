@@ -38,7 +38,7 @@ pub enum Error {
     ///
     /// `status` and `retry_after` are what let the retry policy tell a rate
     /// limit from a bad API key. Without them every provider failure looked
-    /// identical, and the runner retried a 401 twice before reporting it — the
+    /// identical, and the runner retried a 401 twice before reporting it, the
     /// response to a permanently wrong credential can never improve.
     #[error("provider {provider} failed: {message}")]
     Provider {
@@ -73,7 +73,7 @@ impl Error {
         Error::Tool { tool: tool.into(), message: message.into() }
     }
 
-    /// A provider failure with no HTTP status — a stream that died mid-flight or
+    /// A provider failure with no HTTP status, a stream that died mid-flight or
     /// a payload that would not decode.
     pub fn provider(provider: impl Into<String>, message: impl Into<String>) -> Self {
         Error::Provider {

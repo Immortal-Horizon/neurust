@@ -1,4 +1,4 @@
-//! `webfetch` — fetch a URL and turn it into something a model can read.
+//! `webfetch`: fetch a URL and turn it into something a model can read.
 //!
 //! The conversion lives in [`html`]. What is here is the part that decides
 //! whether there is anything to convert, which is where a fetch actually goes
@@ -14,7 +14,7 @@ pub mod html;
 /// Renders a document to markdown, resolving relative links against nothing.
 ///
 /// Kept for callers that already have a DOM and no address. Prefer
-/// [`render_for_model_at`] when the URL is known — unfollowable relative links
+/// [`render_for_model_at`] when the URL is known, unfollowable relative links
 /// are the defect this tool had for its whole life.
 #[must_use]
 pub fn render_for_model(body: &str) -> (String, Option<String>) {
@@ -29,8 +29,8 @@ pub fn render_for_model_at(body: &str, base: Option<&str>) -> (String, Option<St
 
 /// Converts a document for the model, per the requested format.
 ///
-/// `markdown` and `text` used to be the same code, which meant the schema
-/// advertised an option that did not exist.
+/// `markdown` and `text` are separate renderers; sharing one code path used to
+/// advertise an option that did not exist.
 #[must_use]
 pub fn render_document(body: &str, format: &str, base: Option<&str>) -> (String, Option<String>) {
     let title = html::title_of(body);
@@ -72,7 +72,7 @@ fn is_binary(mime: &str) -> bool {
 
 /// Content negotiation for the requested format.
 ///
-/// Without this the server picks, and it picks HTML — so a caller asking for
+/// Without this the server picks, and it picks HTML, so a caller asking for
 /// text on a server that serves both gets HTML and is silently given markdown.
 fn accept_header(format: &str) -> &'static str {
     match format {
@@ -88,8 +88,8 @@ fn accept_header(format: &str) -> &'static str {
 
 /// What to do with a response we just received.
 ///
-/// A pure function so the decisions — which are the ones that turn a blocked
-/// fetch into a wrong explanation — can be tested without a server.
+/// A pure function so the decisions, which are the ones that turn a blocked
+/// fetch into a wrong explanation, can be tested without a server.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Send it on to the converter.
@@ -301,7 +301,7 @@ async fn send(
 /// Reads at most `limit` bytes, saying whether there was more.
 ///
 /// The previous version called `response.bytes()`, which reads the entire body
-/// into memory and *then* checked its length — so the limit rejected a large
+/// into memory and *then* checked its length, so the limit rejected a large
 /// page only after the whole of it had been downloaded. A page could take the
 /// process out before the check that exists to stop that.
 async fn read_capped(

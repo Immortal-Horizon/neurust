@@ -113,7 +113,7 @@ fn sessions_carry_child_sessions_separately() {
 /// because `add_session_usage` was a **second** writer to the very counters
 /// that `update_session` was fixed to stop touching. It had no production
 /// callers, so "exactly one writer" held only because the second one was
-/// unreachable — which is how the original defect came back twice. The method is
+/// unreachable, which is how the original defect came back twice. The method is
 /// gone; the invariant is now structural rather than a fact about reachability.
 #[test]
 fn usage_accumulates_on_sessions() {

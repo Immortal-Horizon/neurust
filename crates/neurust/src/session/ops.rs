@@ -2,20 +2,19 @@
 //!
 //! ## Why the transcript is re-emitted rather than copied
 //!
-//! A fork could copy `message` and `part` rows straight across. It does not,
-//! because those tables are a *projection* of the durable log: copy the rows
-//! and the fork's transcript disappears the first time anything rebuilds it,
-//! and a crash between the copy and the rebuild leaves two different sessions
-//! with the same history.
+//! A fork could copy `message` and `part` rows straight across, but those tables
+//! are a projection of the durable log: copy the rows and the fork's transcript
+//! disappears the first time anything rebuilds it, and a crash between the copy
+//! and the rebuild leaves two sessions with the same history.
 //!
 //! So the prefix is published again, under the fork's own aggregate, with fresh
 //! ids. The fork's transcript is then its own history, reconstructible from its
-//! own log, and deleting the source leaves it untouched. That is what makes the
-//! claim in [`SessionManager::fork`] true — "the fork does not inherit the
-//! source's token counters" — checkable rather than aspirational.
+//! own log, and deleting the source leaves it untouched. That makes the claim in
+//! [`SessionManager::fork`] checkable: "the fork does not inherit the source's
+//! token counters".
 //!
-//! What is deliberately *not* re-emitted is `session.step.ended`. Those events
-//! are what roll cost into the session, and a fork has spent nothing yet.
+//! What is not re-emitted is `session.step.ended`, because those events roll
+//! cost into the session and a fork has spent nothing yet.
 
 use super::{RevertGuard, RevertReport, SessionManager, UndoReport};
 use crate::bus::kind;
@@ -36,9 +35,9 @@ impl SessionManager {
     /// `at` is the message the fork ends at, inclusive; `None` copies the whole
     /// transcript.
     ///
-    /// The fork starts at zero tokens and zero cost. It has spent nothing, and a
-    /// fork that opened showing what the original cost is a number the user will
-    /// eventually add up and find wrong.
+    /// The fork starts at zero tokens and zero cost: it has spent nothing, and a
+    /// fork that opened showing the original's cost is a number the user will
+    /// eventually find wrong.
     ///
     /// # Errors
     ///
@@ -116,13 +115,12 @@ impl SessionManager {
 
     /// Truncates a session's transcript from a message onward.
     ///
-    /// `from` is the first message to **delete**, not the last to keep: pointing
-    /// at a message means you want it gone.
+    /// `from` is the first message to delete, not the last to keep: pointing at
+    /// a message means you want it gone.
     ///
-    /// Refuses while a turn is running. The turn is reading the transcript it is
-    /// halfway through; cutting it out from under a live step produces a
-    /// conversation with a hole in the middle and a model that believes its own
-    /// tool output exists.
+    /// Refuses while a turn is running, because the turn is reading the
+    /// transcript it is halfway through, and cutting it out produces a
+    /// conversation with a hole and a model that believes its tool output exists.
     ///
     /// # Errors
     ///
@@ -176,10 +174,9 @@ impl SessionManager {
 
     /// Takes back the session's most recent revert.
     ///
-    /// Only while nothing has been said since. Once the user has written into the
-    /// conversation again, restoring the removed messages would splice the old
-    /// exchange onto the front of a new one and read as something they said
-    /// afterwards — so the window closes, and it closes loudly rather than by
+    /// Only while nothing has been said since. Once the user has written into
+    /// the conversation again, restoring the removed messages would splice the
+    /// old exchange onto a new one, so the window closes, loudly rather than by
     /// doing nothing.
     ///
     /// # Errors
@@ -228,18 +225,14 @@ impl SessionManager {
 
     /// Whether reverting this session now would be recoverable.
     ///
-    /// The answer that matters is not "how many reverts has this had" but "can
-    /// this one be taken back" — and a revert can always be taken back until
-    /// something is said after it. So a session on its second, third or tenth
-    /// revert that has not spoken since the last one is perfectly safe, while a
-    /// session's *second* revert after a new message is the point of no return.
+    /// The answer that matters is not how many reverts this has had but whether
+    /// this one can be taken back, and a revert can always be taken back until
+    /// something is said after it. A session on its tenth revert that has not
+    /// spoken since the last one is safe; a second revert after a new message is
+    /// the point of no return.
     ///
-    /// A session that has never been reverted is safe by the same argument: this
-    /// would be its first, and nothing can predate it.
-    ///
-    /// Errors resolve to "not undoable". A caller that cannot tell should ask
-    /// rather than proceed — a redundant confirm is a small cost and an
-    /// irreversible revert is not.
+    /// Errors resolve to "not undoable": a redundant confirm is a small cost and
+    /// an irreversible revert is not.
     #[must_use]
     pub fn revert_guard(&self, session_id: &str) -> RevertGuard {
         let previous_reverts = self.storage.log().revert_count(session_id).unwrap_or(0);

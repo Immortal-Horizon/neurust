@@ -1,21 +1,19 @@
 //! Projection: turning durable events back into the read model.
 //!
 //! This is the inverse of the event log. The runner publishes facts; the
-//! projector writes `message` and `part` rows from them. Both happen in one
+//! projector writes `message` and `part` rows from them, in the same
 //! transaction, so the read model can never disagree with the log.
 //!
 //! ## What changed, and why
 //!
-//! This used to match on the event's kind and read its payload field by
-//! field. That was the engine's *meaning* wearing the store's *clothes*: the
-//! rule "a `message.updated` carries a serialized `Message` under `info`" is
-//! a rule about what happened, and it belongs to the engine.
+//! This used to match on the event's kind and read its payload field by field,
+//! which was the engine's meaning wearing the store's clothes: "a
+//! `message.updated` carries a serialized `Message` under `info`" is a rule
+//! about what happened, and belongs to the engine.
 //!
-//! So the two halves are split. The engine says what a fact means — in
-//! [`neurust::log::project`], as a typed [`Projection`] — and this
-//! module says how to write that meaning down. The engine's half cannot be
-//! wrong about the store's schema, and the store's half cannot invent a
-//! meaning the engine did not ask for.
+//! So the halves are split. The engine says what a fact means, in
+//! [`neurust::log::project`], as a typed [`Projection`], and this module says how
+//! to write that meaning down. Neither half can be wrong about the other's job.
 
 use crate::model::{Message, Part, PartKind};
 use crate::store::now_ms;
@@ -83,7 +81,7 @@ pub fn write_projection(connection: &Connection, projection: &Projection) -> rus
         }
         Projection::ExecutionInterrupted { session_id, shutdown } => {
             // An interrupted execution is normally finished, so its claim is
-            // released — except when the process was shut down mid-turn, where
+            // released, except when the process was shut down mid-turn, where
             // the claim is the only evidence that something was in flight.
             if *shutdown { Ok(()) } else { release_execution_claim(connection, session_id) }
         }
@@ -138,20 +136,15 @@ fn project_session_updated(
 
 /// Truncates a session's transcript from a message onward.
 ///
-/// The boundary is the first message to **delete**, not the last to keep. "Revert
-/// to this message" means this message goes too — you pointed at it because you
-/// wanted it gone, and a row that survives the action you took it in is a row you
-/// cannot trust.
+/// The boundary is the first message to delete, not the last to keep: "revert to
+/// this message" means this message goes too.
 ///
-/// Ordering uses `(created_at, id)` — the same total order the transcript is read
-/// in — because messages created in the same millisecond are otherwise ordered
-/// arbitrarily, and a revert that sometimes removes one message too few is worse
-/// than one that never runs.
+/// Ordering uses `(created_at, id)`, the same total order the transcript is read
+/// in, because messages created in the same millisecond are otherwise ordered
+/// arbitrarily.
 ///
-/// The session's usage counters are recomputed rather than decremented. The
-/// removed messages carried cost, and a session that reports money it did not
-/// spend is a number nobody can trust; recomputing from what survives makes the
-/// transcript and its bill agree by construction.
+/// Usage counters are recomputed rather than decremented, so the transcript and
+/// its bill agree by construction.
 fn project_reverted(
     connection: &Connection,
     session_id: &str,
@@ -198,7 +191,7 @@ fn project_reverted(
 
 /// Puts a truncated transcript back.
 ///
-/// Nothing was destroyed — the durable log still holds every message, because
+/// Nothing was destroyed, the durable log still holds every message, because
 /// `session.reverted` only moved the read model. So undoing it is not "restore
 /// from a backup"; it is *rebuild the projection from the log, stopping just
 /// before the revert*. That is why the payload carries the revert's sequence
@@ -268,7 +261,7 @@ fn zero_session_usage(connection: &Connection, session_id: &str) -> rusqlite::Re
 /// assistant messages.
 ///
 /// The two aggregates are written together by `session.step.ended`, so this is
-/// normally a no-op — it exists because a revert is the one operation that
+/// normally a no-op. It exists because a revert is the one operation that
 /// removes the inputs to one of them and not the other.
 fn recompute_session_usage(connection: &Connection, session_id: &str) -> rusqlite::Result<()> {
     connection.execute(
@@ -290,7 +283,7 @@ fn recompute_session_usage(connection: &Connection, session_id: &str) -> rusqlit
 /// A projection, not a one-shot write, so replay produces the same title and a
 /// session whose title was cleared gets it back. Two guards make it safe to
 /// derive rather than to assign: it only considers the first user text, and it
-/// only fires while the title is `NULL` — so a title the user chose is never
+/// only fires while the title is `NULL`, so a title the user chose is never
 /// overwritten by the third message.
 fn title_from_first_prompt(
     connection: &Connection,
@@ -339,7 +332,7 @@ const MAX_TITLE: usize = 60;
 
 /// A one-line title from a prompt.
 ///
-/// Returns `None` for text with nothing to say — whitespace only, or only
+/// Returns `None` for text with nothing to say, whitespace only, or only
 /// punctuation. A session called "(untitled)" that stays "(untitled)" is
 /// better than one called "```".
 pub fn derive_title(text: &str) -> Option<String> {

@@ -1,33 +1,26 @@
 //! What an implementation of the ports has to do.
 //!
-//! ## Why this needs to exist
+//! ## Why this exists
 //!
-//! A port that nothing implements is a port a consumer has been handed and
-//! told to go and write. The engine ships implementations, so that is not this
-//! project's problem — but it *is* this project's problem for the third
-//! implementation, and for the second one, because the contract between them
-//! is currently a paragraph of prose.
-//!
-//! Prose drifts. A suite does not. So the contract is here, as code, and every
-//! implementation runs it: the durable one and the in-memory one. A third
-//! implementation inherits it for free, and cannot be half-right without
-//! failing.
+//! The contract between implementations is otherwise a paragraph of prose, and
+//! prose drifts. The suite is code, and every implementation runs it: the
+//! durable one and the in-memory one. A third implementation inherits it and
+//! cannot be half-right without failing.
 //!
 //! ## What it asserts
 //!
 //! The things that have actually gone wrong, rather than a tidy round trip:
 //!
-//!   * a sequence is allocated once, and never twice;
-//!   * a fact and its projection are one write — a projection that fails
+//!   * a sequence is allocated once, never twice;
+//!   * a fact and its projection are one write, and a projection that fails
 //!     leaves no fact behind;
-//!   * the read model is a projection: it can be rebuilt from the log alone,
-//!     and the rebuild is the same as what a live subscriber saw;
-//!   * a delivery is counted once, and a claim survives the fact that counted
-//!     it being discharged.
+//!   * the read model can be rebuilt from the log alone, and the rebuild matches
+//!     what a live subscriber saw;
+//!   * a delivery is counted once, and a claim survives the fact that counted it
+//!     being discharged.
 //!
-//! The last one is the subtle one. A queue that delivers an item twice runs
-//! the prompt twice, and the transcript then says something the user never
-//! said.
+//! The last is the subtle one: a queue that delivers an item twice runs the
+//! prompt twice, and the transcript says something the user never said.
 
 use crate::Result;
 use crate::log::{Delivery, EventLog, Inbox, State, Transcript};

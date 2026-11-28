@@ -8,9 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-# The engine owns the vocabulary and the ports; the store implements
-# them. The dependency runs this way and not the other, which is the whole
-# point of the ports.
+# The engine owns the vocabulary and the ports; the store implements them. The
+# dependency runs this way, not the other, which is the point of the ports.
 neurust.workspace = true
 rand = "0.9"
 rusqlite.workspace = true

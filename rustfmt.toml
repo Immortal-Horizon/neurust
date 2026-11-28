@@ -1,8 +1,5 @@
-# Formatting is defined here and enforced by `cargo fmt --check` in CI.
-#
-# The tree is written in a denser style than rustfmt's defaults (single-line
-# struct literals, short `where` clauses), and it was formatted that way before
-# it was extracted.
+# Formatting is defined here and enforced by `cargo fmt --check` in CI. The tree
+# uses a denser style than rustfmt's defaults (single-line structs, short `where`).
 
 max_width = 100
 use_small_heuristics = "Max"

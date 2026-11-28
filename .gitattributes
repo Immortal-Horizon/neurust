@@ -1,12 +1,5 @@
-# Normalise line endings in the repository itself.
-#
-# `rustfmt.toml` sets `newline_style = "Unix"`, and rustfmt enforces it. With
-# `core.autocrlf = true` a Windows checkout produces CRLF working files, and
-# `cargo fmt --check` then fails with "Incorrect newline style", against a gate
-# CI always runs.
-#
-# The repository stores LF; the working tree is told to use it too. This is what
-# makes the formatting gate mean the same thing everywhere.
+# Store and check out LF, so `cargo fmt --check` (which enforces
+# `newline_style = "Unix"`) means the same thing on every platform.
 * text=auto eol=lf
 
 # Windows shell scripts need CRLF to run under cmd.exe and PowerShell.

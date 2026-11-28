@@ -13,10 +13,8 @@ env:
 jobs:
   check:
     strategy:
-      # `fail-fast: false` so one broken platform does not hide the state of the
-      # others. With it on, a Windows-only failure cancels the macOS run and the
-      # report says "cancelled", which reads as "not run" rather than "not run
-      # because something else broke".
+      # `fail-fast: false` so one broken platform does not cancel the others:
+      # a cancellation reads as "not run", which hides the real failure.
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -61,9 +59,7 @@ jobs:
       - name: Line endings
         run: |
           # `cargo fmt` does not descend into `include!`d files, so a tracked
-          # .rs file can hold CRLF among LF while every format gate above still
-          # passes. `.gitattributes` normalises at checkout; this catches it
-          # being reintroduced by a later edit.
+          # .rs file can hold CRLF among LF while the format gates still pass.
           found=$(git ls-files '*.rs' | xargs grep -l $'\r' || true)
           if [ -n "$found" ]; then
             echo "CR byte in tracked .rs files, which must be LF:"
@@ -72,17 +68,14 @@ jobs:
           fi
 
   no_unsafe:
-    # There is no `unsafe` in the tree today, so this enforces the status quo
-    # rather than proving anything about existing code -- which is the point.
+    # Nothing in the tree is `unsafe` today; this enforces the status quo.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: No unsafe
         run: |
-          # Match the keyword, not the word: `\bunsafe\b` alone fires on a doc
-          # comment saying set_var "is unsafe" and on an error message reading
-          # "produced an unsafe directory name", both of which exist in this
-          # tree. These are the forms an `unsafe` item can actually take.
+          # Match the keyword, not the word: `\bunsafe\b` alone fires on doc
+          # comments and error messages that merely say "unsafe".
           found=$(git grep -nE '\bunsafe[[:space:]]+(fn|impl|trait|extern)\b|\bunsafe[[:space:]]*\{' -- 'crates/*/src/**/*.rs' || true)
           if [ -n "$found" ]; then
             echo "unsafe introduced:"
@@ -91,9 +84,8 @@ jobs:
           fi
 
   msrv:
-    # `rust-version = "1.98"` is declared in Cargo.toml and nothing tested it, so
-    # a dependency could raise the floor and the declaration would keep lying:
-    # `stable` stays green while the stated minimum stops building.
+    # Tests the declared `rust-version`, so a dependency cannot raise the floor
+    # while the stated minimum quietly stops building.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

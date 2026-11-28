@@ -8,9 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-# The toolbox is built on the engine's protocol -- the `Tool` trait, the context
-# a tool runs in, the config the host wrote -- and on nothing else. The engine
-# does not depend on this crate, so a host that wants no tools takes neither.
+# Built on the engine's protocol (the `Tool` trait, the run context, the host's
+# config) and nothing else; the engine never depends on this crate.
 neurust.workspace = true
 anyhow.workspace = true
 futures-util.workspace = true

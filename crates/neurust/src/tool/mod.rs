@@ -333,8 +333,6 @@ pub fn aliases(name: &'static str) -> &'static [&'static str] {
     }
 }
 
-// Helpers shared by tools.
-
 /// A successful tool output.
 ///
 /// # Errors

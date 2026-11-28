@@ -1,6 +1,5 @@
-# Generates crates/neurust/src/catalog/snapshot.json from a models.dev style
-# catalog. Any models.dev api.json works, as a URL or a local file; this bakes
-# a fresh snapshot into the crate, and the runtime can also refresh one.
+# Bakes a models.dev catalog (api.json, as a URL or a local file) into
+# crates/neurust/src/catalog/snapshot.json.
 #
 # Usage:
 #   pwsh scripts/gen-catalog.ps1 [-Source <path-or-url>] [-Out <path>] [-MaxProviders 80]

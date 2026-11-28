@@ -12,10 +12,8 @@ license = "MIT"
 repository = "https://github.com/SurenaSKQ/neurust"
 
 [workspace.dependencies]
-# The engine, with the version the other crates depend on it under. A path
-# dependency without a version cannot be published: `cargo publish` refuses a
-# manifest whose dependencies have no version to resolve to on the registry.
-# The version here is the same string as `[workspace.package]`.
+# A path dependency without a version cannot be published, so the engine carries
+# one; it must stay the same string as `[workspace.package]`.
 neurust = { path = "crates/neurust", version = "1.0.0" }
 
 anyhow = "1"
@@ -67,7 +65,7 @@ unimplemented = "deny"
 dbg_macro = "deny"
 
 # unsafe-minimize-scope: nothing in the tree is `unsafe` today, so this is a
-#   tripwire for whoever adds some -- as is the `no_unsafe` job in CI.
+#   tripwire for whoever adds some; the CI `no_unsafe` job is the other.
 undocumented_unsafe_blocks = "deny"
 
 # api-must-use: a builder or accessor whose result is dropped is almost always

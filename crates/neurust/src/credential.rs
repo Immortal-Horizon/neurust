@@ -38,14 +38,9 @@
 //!
 //! ## Why there is no `Credential` type
 //!
-//! An earlier draft had `enum Credential { Env(String), Key(String) }` with a
-//! `resolve` method, so a config could write `{ env = "EXA_API_KEY" }` instead
-//! of a string. It was cut. Nothing reads it: the one credential-bearing field
-//! in the config is already a `HashMap<String, String>`, and a second way to
-//! say the same thing that no provider resolves is a type to keep in sync with
-//! one that is used. When a provider that needs a structured key exists, it
-//! brings the field with it, and the rule is that a new API with no callers is
-//! not a feature (`AUDIT.md` §1.8).
+//! A structured key would name what the config's `HashMap<String, String>`
+//! already holds. A provider that needs one brings the field with it; an API
+//! with no caller is not a feature.
 
 /// What went wrong resolving one.
 #[derive(Clone, Debug, PartialEq, Eq)]

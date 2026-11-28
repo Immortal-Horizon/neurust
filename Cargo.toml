@@ -1,0 +1,83 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+# The one place the version is written. Every crate inherits it with
+# `version.workspace = true`.
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+repository = "https://github.com/SurenaSKQ/neurust"
+
+[workspace.dependencies]
+# The engine, with the version the other crates depend on it under. A path
+# dependency without a version cannot be published: `cargo publish` refuses a
+# manifest whose dependencies have no version to resolve to on the registry.
+# The version here is the same string as `[workspace.package]`.
+neurust = { path = "crates/neurust", version = "1.0.0" }
+
+anyhow = "1"
+futures-util = "0.3"
+ignore = "0.4"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip", "http2"] }
+rusqlite = { version = "0.37", features = ["bundled", "modern_sqlite"] }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+
+[workspace.lints.rust]
+# A feature-gate typo must not compile.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(test)'] }
+
+[workspace.lints.clippy]
+# Correctness lints are bugs, not style. Deny them so CI fails rather than warns.
+correctness = { level = "deny", priority = -1 }
+# The default warn-by-default groups, named so the intent is on the record.
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+
+# Everything below is off by default and clean today. Denied, so the classes
+# that cost real debugging time cannot come back unnoticed.
+#
+# async-no-lock-await: a lock held across `.await` is the one concurrency bug
+#   that survives review, because it looks correct.
+await_holding_lock = "deny"
+
+# mem-box-large-variant: a large variant makes every instance of the enum that
+#   big, not just the ones carrying it.
+large_enum_variant = "deny"
+
+# conc-atomic-ordering: `Mutex<AtomicU64>` where an `AtomicU64` would do pays a
+#   lock on every read.
+mutex_atomic = "deny"
+
+# anti-todo / anti-unimplemented / anti-dbg: a `todo!()` or a `dbg!` left in is a
+#   runtime failure or a wall of noise, and neither is caught by any test.
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+# unsafe-minimize-scope: nothing in the tree is `unsafe` today, so this is a
+#   tripwire for whoever adds some -- as is the `no_unsafe` job in CI.
+undocumented_unsafe_blocks = "deny"
+
+# api-must-use: a builder or accessor whose result is dropped is almost always
+#   a mistake, and the compiler can say so.
+return_self_not_must_use = "deny"
+
+# mem-clone-from / anti-format-hot-path: cheap wins that are easy to reintroduce.
+inefficient_to_string = "deny"
+rc_buffer = "deny"
+
+[profile.dev.package."*"]
+# Dependencies are not what is being debugged; the step loop is.
+opt-level = 3

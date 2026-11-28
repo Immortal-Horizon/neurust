@@ -1,0 +1,250 @@
+//! Round-trip tests for the store's queries.
+
+use neurust_store::{Message, Part, PartKind, Role, Session, Store, TokenUsage, ToolStatus};
+
+fn now() -> i64 {
+    neurust_store::store::now_ms()
+}
+
+fn store() -> Store {
+    Store::memory().unwrap()
+}
+
+fn session(id: &str, project: &str) -> Session {
+    Session {
+        id: id.to_string(),
+        parent_id: None,
+        forked_from: None,
+        project_id: project.to_string(),
+        title: Some("Fix the build".to_string()),
+        agent_id: Some("build".to_string()),
+        model_ref: Some("anthropic/claude-sonnet-4-6".to_string()),
+        created_at: now(),
+        updated_at: now(),
+        archived_at: None,
+        tokens: TokenUsage::default(),
+        cost: 0.0,
+    }
+}
+
+fn message(id: &str, session_id: &str, role: Role) -> Message {
+    Message {
+        id: id.to_string(),
+        session_id: session_id.to_string(),
+        role,
+        created_at: now(),
+        completed_at: None,
+        agent_id: None,
+        model_ref: None,
+        finish: None,
+        error: None,
+        tokens: TokenUsage::default(),
+        cost: 0.0,
+    }
+}
+
+fn text_part(id: &str, message_id: &str, ordinal: u32, text: &str) -> Part {
+    Part {
+        id: id.to_string(),
+        message_id: message_id.to_string(),
+        session_id: "ses_1".to_string(),
+        ordinal,
+        kind: PartKind::Text,
+        text: Some(text.to_string()),
+        tool_call_id: None,
+        tool_name: None,
+        tool_input: None,
+        tool_output: None,
+        tool_error: None,
+        tool_status: None,
+        tool_metadata: None,
+        created_at: now(),
+        completed_at: None,
+    }
+}
+
+#[test]
+fn projects_are_created_once() {
+    let store = store();
+    let first = store.ensure_project("/work").unwrap();
+    let second = store.ensure_project("/work").unwrap();
+    assert_eq!(first, second);
+    assert!(first.starts_with("prj_"));
+    let project = store.project(&first).unwrap().unwrap();
+    assert_eq!(project.directory, "/work");
+}
+
+#[test]
+fn sessions_round_trip_and_list_newest_first() {
+    let store = store();
+    let project = store.ensure_project("/repo").unwrap();
+    let mut older = session("ses_1", &project);
+    older.updated_at = now() - 1000;
+    let newer = session("ses_2", &project);
+    store.create_session(&older).unwrap();
+    store.create_session(&newer).unwrap();
+
+    let loaded = store.session("ses_2").unwrap().unwrap();
+    assert_eq!(loaded.model_ref.as_deref(), Some("anthropic/claude-sonnet-4-6"));
+    assert_eq!(loaded.agent_id.as_deref(), Some("build"));
+
+    let list = store.sessions(&project, 10).unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].id, "ses_2");
+}
+
+#[test]
+fn sessions_carry_child_sessions_separately() {
+    let store = store();
+    let project = store.ensure_project("/repo").unwrap();
+    let mut child = session("ses_child", &project);
+    child.parent_id = Some("ses_1".to_string());
+    store.create_session(&session("ses_1", &project)).unwrap();
+    store.create_session(&child).unwrap();
+
+    let list = store.sessions(&project, 10).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, "ses_1");
+}
+
+/// Usage accumulates onto the session through the projector.
+///
+/// Driven by a real `session.step.ended` event rather than a store method,
+/// because `add_session_usage` was a **second** writer to the very counters
+/// that `update_session` was fixed to stop touching. It had no production
+/// callers, so "exactly one writer" held only because the second one was
+/// unreachable — which is how the original defect came back twice. The method is
+/// gone; the invariant is now structural rather than a fact about reachability.
+#[test]
+fn usage_accumulates_on_sessions() {
+    let store = store();
+    let project = store.ensure_project("/repo").unwrap();
+    store.create_session(&session("ses_1", &project)).unwrap();
+
+    for (input, output, reasoning, cache_read, cost) in [(10, 5, 2, 4, 0.01), (1, 1, 0, 0, 0.005)] {
+        let payload = serde_json::json!({
+            "sessionID": "ses_1",
+            "assistantMessageID": "msg_1",
+            "finish": "stop",
+            "cost": cost,
+            "tokens": {
+                "input": input,
+                "output": output,
+                "reasoning": reasoning,
+                "cacheRead": cache_read,
+                "cacheWrite": 0,
+            },
+        });
+        store
+            .append_event_and_project("ses_1", "session.step.ended", &payload.to_string())
+            .unwrap();
+    }
+
+    let loaded = store.session("ses_1").unwrap().unwrap();
+    assert_eq!(loaded.tokens.input, 11);
+    assert_eq!(loaded.tokens.output, 6);
+    assert_eq!(loaded.tokens.reasoning, 2);
+    assert!((loaded.cost - 0.015).abs() < 1e-9);
+}
+
+#[test]
+fn messages_and_parts_round_trip_in_order() {
+    let store = store();
+    let project = store.ensure_project("/repo").unwrap();
+    store.create_session(&session("ses_1", &project)).unwrap();
+
+    let user = message("msg_1", "ses_1", Role::User);
+    let assistant = message("msg_2", "ses_1", Role::Assistant);
+    store.insert_message(&user).unwrap();
+    store.insert_message(&assistant).unwrap();
+
+    store.insert_part(&text_part("prt_1", "msg_2", 0, "Hello")).unwrap();
+    store
+        .insert_part(&Part {
+            id: "prt_2".to_string(),
+            message_id: "msg_2".to_string(),
+            session_id: "ses_1".to_string(),
+            ordinal: 1,
+            kind: PartKind::Tool,
+            text: None,
+            tool_call_id: Some("call_1".to_string()),
+            tool_name: Some("read".to_string()),
+            tool_input: Some("{\"path\":\"a.rs\"}".to_string()),
+            tool_output: Some("file contents".to_string()),
+            tool_error: None,
+            tool_status: Some(ToolStatus::Completed),
+            tool_metadata: Some(serde_json::json!({"lines": 3})),
+            created_at: now(),
+            completed_at: Some(now()),
+        })
+        .unwrap();
+
+    let history = store.messages_with_parts("ses_1", 50).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].parts.len(), 2);
+    assert_eq!(history[1].parts[0].text.as_deref(), Some("Hello"));
+    let tool = &history[1].parts[1];
+    assert_eq!(tool.tool_status, Some(ToolStatus::Completed));
+    assert_eq!(tool.tool_metadata.as_ref().unwrap()["lines"], 3);
+    assert_eq!(tool.tool_input.as_deref(), Some("{\"path\":\"a.rs\"}"));
+}
+
+#[test]
+fn parts_are_upserted_by_id() {
+    let store = store();
+    let project = store.ensure_project("/repo").unwrap();
+    store.create_session(&session("ses_1", &project)).unwrap();
+    store.insert_message(&message("msg_1", "ses_1", Role::Assistant)).unwrap();
+
+    let mut part = text_part("prt_1", "msg_1", 0, "Hello");
+    part.tool_status = None;
+    store.insert_part(&part).unwrap();
+
+    part.text = Some("Hello world".to_string());
+    part.completed_at = Some(now());
+    store.insert_part(&part).unwrap();
+
+    let parts = store.parts("msg_1").unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].text.as_deref(), Some("Hello world"));
+    assert!(parts[0].completed_at.is_some());
+}
+
+#[test]
+fn saved_permissions_deduplicate() {
+    let store = store();
+    let project = store.ensure_project("/repo").unwrap();
+    store.save_permission(&project, "edit", &["*.rs".to_string(), "*.md".to_string()]).unwrap();
+    store.save_permission(&project, "edit", &["*.rs".to_string()]).unwrap();
+
+    let saved = store.saved_permissions(&project).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert!(saved.iter().any(|rule| rule.resource == "*.rs"));
+
+    store.delete_saved_permission(&saved[0].id).unwrap();
+    assert_eq!(store.saved_permissions(&project).unwrap().len(), 1);
+}
+
+#[test]
+fn kv_values_round_trip_json() {
+    let store = store();
+    store.kv_set("theme", &serde_json::json!({"name": "nord", "dark": true})).unwrap();
+    let value = store.kv_get("theme").unwrap().unwrap();
+    assert_eq!(value["name"], "nord");
+    store.kv_remove("theme").unwrap();
+    assert!(store.kv_get("theme").unwrap().is_none());
+}
+
+#[test]
+fn deleting_a_session_cascades_to_messages_and_parts() {
+    let store = store();
+    let project = store.ensure_project("/repo").unwrap();
+    store.create_session(&session("ses_1", &project)).unwrap();
+    store.insert_message(&message("msg_1", "ses_1", Role::User)).unwrap();
+    store.insert_part(&text_part("prt_1", "msg_1", 0, "hi")).unwrap();
+
+    store.delete_session("ses_1").unwrap();
+    assert!(store.session("ses_1").unwrap().is_none());
+    assert!(store.message("msg_1").unwrap().is_none());
+    assert!(store.part("prt_1").unwrap().is_none());
+}

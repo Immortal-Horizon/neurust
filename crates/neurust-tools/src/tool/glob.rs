@@ -1,0 +1,174 @@
+//! `glob` — find files by pattern.
+
+use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
+use crate::util::{GlobOptions, glob_paths};
+use futures_util::future::BoxFuture;
+use neurust::error::{Error, Result};
+use serde_json::{Value, json};
+
+pub struct GlobTool;
+
+impl Tool for GlobTool {
+    fn name(&self) -> &'static str {
+        "glob"
+    }
+
+    fn description(&self) -> &'static str {
+        "Find files and directories matching a glob pattern, respecting .gitignore."
+    }
+
+    fn guidance(&self) -> &'static str {
+        "Find files by glob pattern (e.g. `src/**/*.ts`). Returns paths, newest-ordered by directory."
+    }
+
+    fn schema(&self) -> Value {
+        object_schema(
+            json!({
+                "pattern": {"type": "string", "description": "Glob pattern such as **/*.rs or src/components/*.tsx."},
+                "path": {"type": "string", "description": "Directory to search in. Defaults to the working directory."},
+                "hidden": {"type": "boolean", "description": "Include dotfiles and dot-directories.", "default": false},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}
+            }),
+            &["pattern"],
+        )
+    }
+
+    fn permission_resources(&self, ctx: &ToolContext, input: &Value) -> Vec<String> {
+        // The search root is the boundary; the pattern is matched, not opened.
+        input
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|path| vec![super::path_resource(ctx, path)])
+            .unwrap_or_default()
+    }
+
+    fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<std::path::PathBuf> {
+        Some(match input.get("path").and_then(Value::as_str) {
+            Some(path) => super::resolve_path(&ctx.cwd, ctx.identity.paths().home(), path),
+            None => super::normalize(&ctx.cwd),
+        })
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            let pattern = super::required_param("glob", &input, "pattern")?;
+            let root = match input.get("path").and_then(Value::as_str) {
+                Some(path) => resolve_path(&ctx.cwd, ctx.identity.paths().home(), path),
+                None => ctx.cwd.clone(),
+            };
+            if !root.exists() {
+                return Err(Error::tool(
+                    "glob",
+                    format!("{} does not exist", super::display_path(&ctx.workspace_root, &root)),
+                ));
+            }
+            let limit =
+                input.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000) as usize;
+            let options = GlobOptions {
+                include_hidden: input.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+                ..GlobOptions::default()
+            };
+
+            let found = glob_paths(&root, &pattern, limit, &options);
+            let mut out = String::new();
+            for path in &found {
+                out.push_str(&super::display_path(&root, path));
+                if path.is_dir() {
+                    out.push('/');
+                }
+                out.push('\n');
+            }
+            if found.is_empty() {
+                out.push_str("No files matched\n");
+            }
+            Ok(ToolOutput {
+                text: out,
+                attachments: Vec::new(),
+                metadata: json!({
+                    "count": found.len(),
+                    "files": found.iter().map(|path| super::display_path(&root, path)).collect::<Vec<_>>(),
+                    "pattern": pattern,
+                }),
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool::ToolContext;
+    use std::fs;
+
+    fn ctx(cwd: &std::path::Path) -> ToolContext {
+        ToolContext {
+            identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
+            subagent: None,
+            interaction: None,
+            interrupt: None,
+            shell: None,
+            session_id: "ses_1".to_string(),
+            message_id: "msg_1".to_string(),
+            call_id: "call_1".to_string(),
+            agent: neurust::agent::builtins(&neurust::identity::Identity::anonymous())
+                .into_iter()
+                .next()
+                .unwrap(),
+            cwd: cwd.to_path_buf(),
+            workspace_root: cwd.to_path_buf(),
+            bus: neurust::bus::Bus::new(8),
+            permissions: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn finds_files_by_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "fn a() {}").unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+        let context = ctx(dir.path());
+        let output = GlobTool.execute(&context, json!({"pattern": "**/*.rs"})).await.unwrap();
+        assert!(output.text.contains("src/lib.rs"));
+        assert!(!output.text.contains("Cargo.toml"));
+    }
+
+    #[tokio::test]
+    async fn reports_no_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = ctx(dir.path());
+        let output = GlobTool.execute(&context, json!({"pattern": "**/*.nomatch"})).await.unwrap();
+        assert_eq!(output.metadata["count"], 0);
+        assert!(output.text.contains("No files matched"));
+    }
+
+    #[tokio::test]
+    async fn hidden_files_require_an_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".hidden.rs"), "x").unwrap();
+        let context = ctx(dir.path());
+        assert_eq!(
+            GlobTool.execute(&context, json!({"pattern": "*.rs"})).await.unwrap().metadata["count"],
+            0
+        );
+        assert_eq!(
+            GlobTool
+                .execute(&context, json!({"pattern": "*.rs", "hidden": true}))
+                .await
+                .unwrap()
+                .metadata["count"],
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_root_is_a_tool_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = ctx(dir.path());
+        assert!(GlobTool.execute(&context, json!({"pattern": "*", "path": "nope"})).await.is_err());
+    }
+}

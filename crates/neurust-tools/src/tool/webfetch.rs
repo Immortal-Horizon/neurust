@@ -1,0 +1,418 @@
+//! `webfetch` — fetch a URL and turn it into something a model can read.
+//!
+//! The conversion lives in [`html`]. What is here is the part that decides
+//! whether there is anything to convert, which is where a fetch actually goes
+//! wrong: a bot check, a binary file, a page far larger than a context window.
+
+use super::{Tool, ToolContext, ToolOutput, object_schema};
+use futures_util::future::BoxFuture;
+use neurust::error::{Error, Result};
+use serde_json::{Value, json};
+
+pub mod html;
+
+/// Renders a document to markdown, resolving relative links against nothing.
+///
+/// Kept for callers that already have a DOM and no address. Prefer
+/// [`render_for_model_at`] when the URL is known — unfollowable relative links
+/// are the defect this tool had for its whole life.
+#[must_use]
+pub fn render_for_model(body: &str) -> (String, Option<String>) {
+    render_for_model_at(body, None)
+}
+
+/// Renders a document to markdown, resolving relative links against `base`.
+#[must_use]
+pub fn render_for_model_at(body: &str, base: Option<&str>) -> (String, Option<String>) {
+    (html::to_markdown(body, base), html::title_of(body))
+}
+
+/// Converts a document for the model, per the requested format.
+///
+/// `markdown` and `text` used to be the same code, which meant the schema
+/// advertised an option that did not exist.
+#[must_use]
+pub fn render_document(body: &str, format: &str, base: Option<&str>) -> (String, Option<String>) {
+    let title = html::title_of(body);
+    match format {
+        "html" => (body.to_string(), title),
+        "text" => (html::to_text(body), title),
+        // Anything unrecognised renders as markdown rather than as raw HTML,
+        // because raw HTML in a tool result is unreadable to the thing reading.
+        _ => (html::to_markdown(body, base), title),
+    }
+}
+
+const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
+const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const MAX_TEXT_BYTES: usize = 256 * 1024;
+
+/// Content types that cannot be read as text no matter what they claim.
+///
+/// The list is short on purpose. Rejecting `application/octet-stream` outright
+/// breaks servers that serve perfectly good HTML under it, and a fetch that
+/// fails on a readable page is worse than one that returns something odd.
+fn is_binary(mime: &str) -> bool {
+    let mime = mime.trim().to_ascii_lowercase();
+    mime.starts_with("image/")
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/")
+        || mime.starts_with("font/")
+        || matches!(
+            mime.as_str(),
+            "application/pdf"
+                | "application/zip"
+                | "application/gzip"
+                | "application/x-tar"
+                | "application/x-msdownload"
+                | "application/msword"
+                | "application/vnd.openxmlformats-officedocument"
+        )
+}
+
+/// Content negotiation for the requested format.
+///
+/// Without this the server picks, and it picks HTML — so a caller asking for
+/// text on a server that serves both gets HTML and is silently given markdown.
+fn accept_header(format: &str) -> &'static str {
+    match format {
+        "text" => "text/plain;q=1.0, text/markdown;q=0.9, text/html;q=0.8, */*;q=0.1",
+        "html" => {
+            "text/html;q=1.0, application/xhtml+xml;q=0.9, text/plain;q=0.8, text/markdown;q=0.7, */*;q=0.1"
+        }
+        _ => {
+            "text/markdown;q=1.0, text/x-markdown;q=0.9, text/plain;q=0.8, text/html;q=0.7, */*;q=0.1"
+        }
+    }
+}
+
+/// What to do with a response we just received.
+///
+/// A pure function so the decisions — which are the ones that turn a blocked
+/// fetch into a wrong explanation — can be tested without a server.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Send it on to the converter.
+    Accept,
+    /// Refuse, with something the model can act on.
+    Refuse(String),
+}
+
+/// Decides whether a response is readable.
+#[must_use]
+pub fn classify(status: u16, content_type: &str, cloudflare_challenge: bool) -> Verdict {
+    if cloudflare_challenge {
+        // Named rather than reported as "HTTP 403". A bot check and a missing
+        // page are the same status code and completely different problems, and
+        // the model cannot retry its way out of either one without knowing
+        // which it hit.
+        return Verdict::Refuse(
+            "this page is behind a Cloudflare bot check, so the server would not serve it to \
+             the assistant. It needs a browser, or a fetch that presents itself as one - which \
+             this tool will not do on your behalf."
+                .to_string(),
+        );
+    }
+    if is_binary(content_type) {
+        return Verdict::Refuse(format!(
+            "{content_type} is not text. Read it with a tool that handles that format, or find a \
+             page about it instead."
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Verdict::Refuse(format!("HTTP {status}"));
+    }
+    Verdict::Accept
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WebFetchTool {
+    timeout_ms: u64,
+    /// The host's user agent, put on every request.
+    user_agent: String,
+}
+
+impl WebFetchTool {
+    /// The default wait when the model passes no `timeout`.
+    #[must_use]
+    pub fn new(timeout_ms: u64, user_agent: impl Into<String>) -> Self {
+        WebFetchTool { timeout_ms, user_agent: user_agent.into() }
+    }
+
+    /// The wait this tool was built with.
+    ///
+    /// Public so that a configuration can be checked against what the tool
+    /// actually holds: a setting that parses and is then discarded is a
+    /// setting that looks like it works.
+    #[must_use]
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_ms
+    }
+
+    fn default_timeout_ms(&self) -> u64 {
+        if self.timeout_ms == 0 {
+            DEFAULT_TIMEOUT_MS
+        } else {
+            self.timeout_ms.clamp(1_000, 120_000)
+        }
+    }
+}
+
+impl Tool for WebFetchTool {
+    fn name(&self) -> &'static str {
+        "webfetch"
+    }
+
+    fn description(&self) -> &'static str {
+        "Fetch an HTTP(S) URL and return it as markdown, plain text or HTML."
+    }
+
+    fn guidance(&self) -> &'static str {
+        "Fetch a public web page and return readable content, links included. Use it for docs \
+         and references. For finding pages, use `websearch` first - a URL is only useful once \
+         you know it."
+    }
+
+    fn schema(&self) -> Value {
+        object_schema(
+            json!({
+                "url": {"type": "string", "description": "http(s) URL to fetch."},
+                "format": {"type": "string", "enum": ["markdown", "text", "html"], "default": "markdown"},
+                "timeout": {"type": "integer", "minimum": 1000, "maximum": 120000, "default": 30000}
+            }),
+            &["url"],
+        )
+    }
+
+    fn permission_resources(&self, _ctx: &ToolContext, input: &Value) -> Vec<String> {
+        input
+            .get("url")
+            .and_then(Value::as_str)
+            .map(|url| vec![url.to_string()])
+            .unwrap_or_default()
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            let url = super::required_param("webfetch", &input, "url")?;
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(Error::tool("webfetch", format!("unsupported URL: {url}")));
+            }
+            let format =
+                input.get("format").and_then(Value::as_str).unwrap_or("markdown").to_string();
+            let timeout_ms = match input.get("timeout").and_then(Value::as_u64) {
+                Some(requested) => requested.clamp(1_000, 120_000),
+                None => self.default_timeout_ms(),
+            };
+
+            let client = reqwest::Client::new();
+            let response = send(&client, &url, &format, timeout_ms, &self.user_agent)
+                .await
+                .map_err(|err| Error::tool("webfetch", format!("{url}: {err}")))?;
+
+            let status = response.status().as_u16();
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let challenged = response
+                .headers()
+                .get("cf-mitigated")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.eq_ignore_ascii_case("challenge"));
+            if let Verdict::Refuse(reason) = classify(status, &content_type, challenged) {
+                return Err(Error::tool("webfetch", format!("{url}: {reason}")));
+            }
+
+            // The address after redirects, not the one asked for: a link that
+            // works must resolve against where the page actually came from.
+            let base = response.url().to_string();
+            let (bytes, over_limit) = read_capped(response, MAX_RESPONSE_BYTES)
+                .await
+                .map_err(|err| Error::tool("webfetch", format!("{url}: {err}")))?;
+
+            let body = String::from_utf8_lossy(&bytes).to_string();
+            let (rendered, title) = render_document(&body, &format, Some(&base));
+            // Spilled rather than dropped: a page too big to send is the case
+            // where the model most wants the rest, and it is exactly the case
+            // where the bound would otherwise throw the whole thing away.
+            let spilled = neurust::spill::bounded(
+                &neurust::spill::root(&ctx.identity),
+                &rendered,
+                MAX_TEXT_BYTES,
+                &ctx.session_id,
+                &ctx.call_id,
+            );
+            let mut text = match &title {
+                Some(title) => format!("# {title}\n\n{}", spilled.text),
+                None => spilled.text.clone(),
+            };
+            if let Some(note) = spilled.note() {
+                text.push_str(&note);
+            }
+            let mut metadata = json!({
+                "url": url,
+                "finalUrl": base,
+                "contentType": content_type,
+                "format": format,
+                "bytes": bytes.len(),
+                "overLimit": over_limit,
+                "truncated": spilled.path.is_some(),
+                "title": title,
+            });
+            if let (Value::Object(map), Some(spilled)) =
+                (&mut metadata, spilled.metadata().and_then(|value| value.as_object().cloned()))
+            {
+                for (key, value) in spilled {
+                    map.insert(key, value);
+                }
+            }
+            Ok(ToolOutput { text, attachments: Vec::new(), metadata })
+        })
+    }
+}
+
+async fn send(
+    client: &reqwest::Client,
+    url: &str,
+    format: &str,
+    timeout_ms: u64,
+    user_agent: &str,
+) -> std::result::Result<reqwest::Response, String> {
+    client
+        .get(url)
+        .timeout(std::time::Duration::from_millis(timeout_ms))
+        .header("user-agent", user_agent)
+        .header("accept", accept_header(format))
+        // A page in the wrong language is a page the model cannot use, and the
+        // server has no way to guess.
+        .header("accept-language", "en-US,en;q=0.9")
+        .send()
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// Reads at most `limit` bytes, saying whether there was more.
+///
+/// The previous version called `response.bytes()`, which reads the entire body
+/// into memory and *then* checked its length — so the limit rejected a large
+/// page only after the whole of it had been downloaded. A page could take the
+/// process out before the check that exists to stop that.
+async fn read_capped(
+    response: reqwest::Response,
+    limit: usize,
+) -> std::result::Result<(Vec<u8>, bool), String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut stream = response;
+    loop {
+        match stream.chunk().await {
+            Ok(Some(chunk)) => {
+                if out.len() + chunk.len() > limit {
+                    out.extend_from_slice(&chunk[..limit.saturating_sub(out.len())]);
+                    return Ok((out, true));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok((out, false)),
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The defect that started this: two advertised formats, one behaviour.
+    #[test]
+    fn every_advertised_format_does_something_different() {
+        let html = "<h1>T</h1><p>See <a href=\"/x\">this</a>.</p>";
+        let markdown = render_document(html, "markdown", None).0;
+        let text = render_document(html, "text", None).0;
+        let raw = render_document(html, "html", None).0;
+        assert_ne!(markdown, text);
+        assert_ne!(markdown, raw);
+        assert_eq!(raw, html);
+    }
+
+    #[test]
+    fn markdown_keeps_links_and_resolves_them() {
+        let (out, title) = render_document(
+            "<title>Docs</title><p>See <a href=\"/x\">this</a>.</p>",
+            "markdown",
+            Some("https://example.com/base/"),
+        );
+        assert!(out.contains("[this](https://example.com/x)"), "{out}");
+        assert_eq!(title.as_deref(), Some("Docs"));
+    }
+
+    #[test]
+    fn a_readable_page_is_accepted() {
+        assert_eq!(classify(200, "text/html; charset=utf-8", false), Verdict::Accept);
+    }
+
+    /// A bot check and a missing page share a status code and are different
+    /// problems. Reporting the status alone sends the model off to retry a
+    /// fetch that cannot succeed.
+    #[test]
+    fn a_bot_check_is_named_rather_than_reported_as_403() {
+        let Verdict::Refuse(reason) = classify(403, "text/html", true) else {
+            panic!("a bot check was not refused");
+        };
+        assert!(reason.contains("Cloudflare"), "{reason}");
+        assert!(!reason.contains("HTTP 403"), "the raw status is what it fell back to: {reason}");
+    }
+
+    #[test]
+    fn an_ordinary_403_is_reported_as_one() {
+        let Verdict::Refuse(reason) = classify(403, "text/html", false) else {
+            panic!("a 403 was accepted");
+        };
+        assert_eq!(reason, "HTTP 403");
+    }
+
+    /// Handing back lossy-decoded binary is a page of replacement characters
+    /// that reads like content.
+    #[test]
+    fn binary_is_refused_and_named() {
+        for mime in ["image/png", "application/pdf", "application/zip", "video/mp4"] {
+            let Verdict::Refuse(reason) = classify(200, mime, false) else {
+                panic!("{mime} was accepted");
+            };
+            assert!(reason.contains(mime), "the reason does not name the type: {reason}");
+        }
+    }
+
+    /// Servers label good HTML as this, and refusing it breaks real fetches.
+    #[test]
+    fn octet_stream_and_missing_types_are_still_tried() {
+        for mime in ["application/octet-stream", "text/html", ""] {
+            assert_eq!(classify(200, mime, false), Verdict::Accept, "{mime} was refused");
+        }
+    }
+
+    #[test]
+    fn server_errors_are_reported_with_their_status() {
+        for status in [404, 429, 500, 503] {
+            let Verdict::Refuse(reason) = classify(status, "text/html", false) else {
+                panic!("{status} was accepted");
+            };
+            assert_eq!(reason, format!("HTTP {status}"));
+        }
+    }
+
+    /// Asking for a format has to reach the server, or it picks and picks HTML.
+    #[test]
+    fn the_requested_format_is_negotiated() {
+        assert!(accept_header("markdown").starts_with("text/markdown"));
+        assert!(accept_header("text").starts_with("text/plain"));
+        assert!(accept_header("html").starts_with("text/html"));
+        assert!(!accept_header("markdown").contains("*/*;q=1"), "the preference is meaningless");
+    }
+}

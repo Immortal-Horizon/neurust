@@ -1,0 +1,7 @@
+/target
+*.pdb
+.env
+.DS_Store
+
+# Local cargo overrides. Per-developer, never committed.
+/.cargo/

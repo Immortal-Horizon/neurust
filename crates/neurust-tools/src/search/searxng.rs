@@ -470,10 +470,9 @@ mod tests {
         assert!(reason.contains("search.formats") && reason.contains("json"), "{reason}");
     }
 
-    /// SearXNG's own 403 is an HTML error page. An earlier version of this
-    /// function treated an HTML body as evidence that something *in front of*
-    /// the instance was at fault, and so reported the one diagnosis that has a
-    /// one-line fix as a vague "check the URL". The body proves nothing here.
+    /// SearXNG's own 403 is an HTML error page. An HTML body is not evidence of
+    /// anything in front of the instance: reading it that way trades a one-line
+    /// fix for a vague "check the URL". The body proves nothing here.
     #[test]
     fn a_403_stays_the_json_format_even_when_the_body_is_html() {
         assert_eq!(

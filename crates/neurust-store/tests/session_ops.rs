@@ -152,10 +152,10 @@ fn title(store: &Store) -> Option<String> {
 
 /// The named message goes too.
 ///
-/// "Revert to here" reads as *keep everything up to here*, and the inclusive
-/// boundary that follows from that reading is what this used to do. It is wrong
-/// for this action: you point at a message because you want it gone, and a row
-/// that survives the action you took it in is a row you cannot trust.
+/// "Revert to here" reads as *keep everything up to here*, but that inclusive
+/// boundary is wrong for this action: you point at a message because you want it
+/// gone, and a row that survives the action you took it in is a row you cannot
+/// trust.
 #[test]
 fn a_revert_deletes_the_named_message_and_everything_after_it() {
     let store = store();

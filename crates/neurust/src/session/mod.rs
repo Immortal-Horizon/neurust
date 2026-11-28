@@ -1344,12 +1344,9 @@ mod tests {
 
     /// A bus with no log still runs the turn.
     ///
-    /// It used to refuse: the prompt would not be persisted, and a turn that
-    /// leaves nothing behind is the silent data loss the refusal was there to
-    /// stop. But "durability can exit" means exactly that a host with no
-    /// persistence gets a turn, the prompt is in the queue the turn reads, the
-    /// model streams, and nothing survives the process. The host decides
-    /// whether that is acceptable; the engine does not decide for it.
+    /// "Durability can exit" means a host with no persistence gets a turn: the
+    /// prompt is in the queue the turn reads, the model streams, and nothing
+    /// survives the process. The host decides whether that is acceptable.
     ///
     /// What the engine still owes the host is the *truth*: the bus knows
     /// whether it is durable, and a caller that needs the prompt to survive
@@ -1385,8 +1382,8 @@ mod tests {
         );
 
         let session = manager.create(CreateOptions::default()).await.unwrap();
-        // The turn cannot finish, since there is no model, but the prompt was
-        // admitted, which is the part the refusal used to stop.
+        // The turn cannot finish, since there is no model, but the prompt is
+        // admitted to the queue.
         let _ = manager.prompt(&session.id, PromptInput::new("hi")).await;
         let queued = storage.inbox().items(&session.id).unwrap();
         assert_eq!(queued.len(), 1, "the prompt was admitted to the queue");

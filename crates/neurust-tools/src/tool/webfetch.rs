@@ -29,8 +29,8 @@ pub fn render_for_model_at(body: &str, base: Option<&str>) -> (String, Option<St
 
 /// Converts a document for the model, per the requested format.
 ///
-/// `markdown` and `text` are separate renderers; sharing one code path used to
-/// advertise an option that did not exist.
+/// `markdown` and `text` are separate renderers; a shared code path would
+/// advertise an option that does not exist.
 #[must_use]
 pub fn render_document(body: &str, format: &str, base: Option<&str>) -> (String, Option<String>) {
     let title = html::title_of(body);

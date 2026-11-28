@@ -210,13 +210,10 @@ struct Inner {
     swept: AtomicU64,
     /// A monotonic counter stamped onto each job as it starts.
     ///
-    /// The sweep keeps the newest `EXITED_LIMIT` finished jobs and drops the rest,
-    /// and it used to decide "newest" by `started_at` alone. That is a millisecond
-    /// clock, so two jobs started inside the same millisecond tie, and the tie
-    /// was broken by `HashMap::values()` iteration order, because the sort was
-    /// stable. Which background job survived the limit was therefore arbitrary,
-    /// and a session that starts a lot of jobs could lose the one it was about to
-    /// read. A counter cannot tie, so the invariant is exact rather than probable.
+    /// The sweep keeps the newest `EXITED_LIMIT` finished jobs by this counter,
+    /// not by `started_at`: a millisecond clock ties two jobs started in the same
+    /// millisecond, and the tie breaks on `HashMap::values()` order, so which one
+    /// survived would be arbitrary. A counter cannot tie.
     started: AtomicU64,
 }
 

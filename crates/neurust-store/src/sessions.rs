@@ -134,8 +134,8 @@ impl Store {
     /// creation, and usage belongs to the projector, which accumulates it from
     /// each step's `StepFinished` event.
     ///
-    /// A stale in-memory `Session` used to overwrite the running totals here,
-    /// and `.ok()` at the call sites hid it. The counters now have one writer.
+    /// A caller's in-memory `Session` does not carry the token counters: the
+    /// projector is their only writer, so a stale snapshot cannot overwrite them.
     ///
     /// # Errors
     ///
@@ -332,13 +332,9 @@ mod usage_tests {
 
     /// Usage totals have exactly one writer.
     ///
-    /// `update_session` used to write the token and cost columns from whatever
-    /// the caller's in-memory copy held, while `add_session_usage` accumulated
-    /// them additively. A rename or agent switch carries a snapshot, so each
-    /// overwrote the running total with a stale one, and `.ok()` hid it.
-    ///
-    /// Seeds usage through the event log, the only path that writes the counters
-    /// now that `add_session_usage` is gone.
+    /// A rename or agent switch carries a snapshot; updating the counters from it
+    /// would overwrite the running total with a stale one. Seeds through the event
+    /// log, the only path that writes them.
     fn record_usage(
         store: &Store,
         input: u64,

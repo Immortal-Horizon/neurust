@@ -297,12 +297,10 @@ impl SseParser {
 /// Returns the byte the caller should `drain(..=)` to: the `\n` of `\n\n`, or
 /// the final `\n` of `\r\n\r\n`.
 ///
-/// It used to return `b + 1` for the CRLF case, which is the second byte, not
-/// the last, so draining `..=b + 1` left `\r\n` behind. That was invisible
-/// because `parse_block` skips blank lines, so the leftover parsed as one. The
-/// two spellings were also mixed before being compared: an LF index was compared
-/// against a CRLF index offset by one, so the `min` could pick the wrong
-/// boundary. Returning the end index directly makes both consistent.
+/// Return the end byte directly, never `b + 1`: for the CRLF spelling that is the
+/// second-to-last byte and draining leaves `\r\n` behind, and comparing an LF
+/// index against a CRLF index offset by one lets the `min` pick the wrong
+/// boundary.
 fn find_boundary(buffer: &str) -> Option<usize> {
     let lf = buffer.find("\n\n").map(|at| at + 1);
     let crlf = buffer.find("\r\n\r\n").map(|at| at + 3);
@@ -436,10 +434,9 @@ pub(crate) async fn error_body(response: reqwest::Response) -> String {
 
 /// Builds a typed provider failure from a non-2xx response.
 ///
-/// The status used to be smuggled into the `provider` field as a string, which
-/// left the retry policy nothing to classify on. `retry_after` is the server's
-/// own instruction about when to come back, which is worth more than any local
-/// backoff guess.
+/// The status stays a typed field, not a string in the `provider` field, so the
+/// retry policy has something to classify on. `retry_after` is the server's own
+/// instruction about when to come back, worth more than any local backoff guess.
 #[must_use]
 pub fn error_from_status(
     status: reqwest::StatusCode,

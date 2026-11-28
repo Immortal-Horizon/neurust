@@ -89,11 +89,10 @@ impl SessionRuntime {
             if batch.is_empty() && !stepped {
                 break;
             }
-            // Everything is claimed as it is drained, and applied afterwards. A failure
-            // part-way through used to `break`, leaving the rest of the batch
-            // stamped delivered, invisible to `next_inbox` and not counted by
-            // `pending_inbox_count`, so those prompts were gone for good. Each
-            // unapplied item is released back into the queue instead.
+            // Everything is claimed as it is drained and applied afterwards; a
+            // failure part-way through releases each unapplied item back into the
+            // queue, rather than leaving it stamped delivered and invisible to
+            // `next_inbox`.
             let mut applied = 0usize;
             for item in &batch {
                 if let Err(err) = actor.apply_inbox_item(item).await {
@@ -395,11 +394,10 @@ impl SessionActor<'_> {
         let mut usage = Usage::default();
         let mut finish = None;
         let mut stream_error = None;
-        // Tracked separately from `stream_error` because being stopped is not a
-        // failure. It used to be written into `stream_error`, so pressing Esc
-        // during a retry backoff published `step.failed`, returned `Err`, and
-        // the turn ended as `SESSION_EXECUTION_FAILED`, the user asked it to
-        // stop and was told it had broken.
+        // Tracked separately from `stream_error`: being stopped is not a failure.
+        // Writing it into `stream_error` would publish `step.failed` and end the
+        // turn as `SESSION_EXECUTION_FAILED`, telling a user who pressed Esc that
+        // the turn broke.
         let mut stream_interrupted = false;
 
         let max_attempts = self.runtime.config.retry.resolved().max_attempts;

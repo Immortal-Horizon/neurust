@@ -2,10 +2,9 @@
 //!
 //! ## Why this needs a test
 //!
-//! The engine used to name `neurust_store::Store` in its public API and read the
-//! projected rows directly, so a product that wanted its own persistence got the
-//! store's schema, SQL and database file whether it wanted them or not. The seam
-//! is four traits, and this checks that it is still a seam.
+//! The seam is four traits, and the engine must name the store nowhere: a product
+//! that wants its own persistence must not inherit the store's schema, SQL and
+//! database file.
 //!
 //! ## What it checks
 //!

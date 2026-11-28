@@ -1,8 +1,6 @@
-//! Filesystem helpers that are not about any particular host's layout.
-//!
-//! The engine used to have a `paths` module holding one product's file layout.
-//! That is the host's business now, and what the engine needs from the
-//! filesystem is smaller than that.
+//! Filesystem helpers that are not about any particular host's layout: the
+//! layout is the host's business, and what the engine needs from the filesystem
+//! is small.
 
 use std::path::Path;
 

@@ -1,12 +1,8 @@
 //! HTML to something a model can read.
 //!
-//! An earlier version was wrong in two ways that pass a test:
-//!
-//! `markdown` and `text` ran the same code, so one advertised format was a
-//! fiction. And every link was dropped, because the renderer collected text
-//! characters and never looked at `href`, so a page came back as "See this page
-//! for more" with no URL. That is the worst failure for a tool whose job is
-//! handing the model somewhere else to go.
+//! `markdown` and `text` render differently: one advertised format is a fiction
+//! when both share a code path. Links are kept, because a page that comes back as
+//! "See this page for more" with no URL leaves the model nowhere to go.
 //!
 //! ## What is not converted
 //!

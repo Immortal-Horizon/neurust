@@ -5,15 +5,10 @@
 //!
 //! ## The projection
 //!
-//! The store used to fold an event into the read model with a `match` over nine
-//! kinds and raw SQL, which was the engine's meaning wearing the store's
-//! clothes. It is now split:
-//!
-//! - the engine says what a fact means, in [`neurust::log::project`];
-//! - this crate says how to write that meaning down.
-//!
-//! So the two halves can disagree only in one direction: this crate can write a
-//! projection the engine did not ask for, never the other way round.
+//! The engine says what a fact means, in [`neurust::log::project`]; this crate
+//! says how to write that meaning down. The halves can disagree only one way: this
+//! crate can write a projection the engine did not ask for, never the other way
+//! round.
 //!
 //! ## The transaction
 //!

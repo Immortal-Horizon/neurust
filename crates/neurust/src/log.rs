@@ -2,13 +2,9 @@
 //!
 //! ## What this is for
 //!
-//! The engine used to name a SQLite database in its public API and read the
-//! projected rows out of it directly, so a product that wanted its own
-//! persistence got the store's schema, SQL and database file whether it wanted
-//! them or not.
-//!
 //! The seam is here: four traits, and the engine names none of the
-//! implementation's types.
+//! implementation's types. A product that wants its own persistence is not handed
+//! the store's schema, SQL or database file.
 //!
 //! ## The four
 //!
@@ -155,9 +151,8 @@ impl InboxItem {
 /// Not a projection of the log: it is bookkeeping about the *model's* side of
 /// the conversation rather than a record of what happened.
 ///
-/// The fields cannot be read as the wrong one, an epoch id is not a blob id,
-/// and an earlier version of this type made that mistake and emptied itself
-/// exactly when the answer mattered most.
+/// The fields cannot be read as the wrong one: an epoch id is not a blob id, so
+/// "which blobs changed in this epoch" cannot silently empty itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstructionState {
     /// The session it belongs to.

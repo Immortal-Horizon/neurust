@@ -3,14 +3,9 @@
 //! ## Why this exists
 //!
 //! Tool output is bounded, because an unbounded one takes the machine down. The
-//! part that does not fit used to be dropped, which throws away the part that
-//! matters: the error at the end of a build. `shell` and `read` already keep
-//! their output and let the model resume; `webfetch`, `browser`, `sandbox` and
-//! every error message had nowhere to go back to. A truncated error is the worst
-//! case, because the rest is the diagnosis.
-//!
-//! So the output is kept and the model is told where it is. The bound stops
-//! costing information.
+//! part that does not fit is kept on disk and the model is told where it is, so
+//! the bound stops costing information: a truncated error keeps the diagnosis
+//! that followed.
 //!
 //! ## Why this directory is readable
 //!

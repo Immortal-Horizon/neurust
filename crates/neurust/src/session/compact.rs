@@ -73,10 +73,9 @@ pub fn should_compact_with(
 /// has already been told. The stored transcript is untouched, the user can
 /// still scroll back through everything, but the *request* is bounded.
 ///
-/// This is what makes compaction do its job. The summary used to be appended
-/// at the end as an additional message, which added to the request rather than
-/// replacing anything: the step that triggered the compaction hit the same
-/// context limit on the next turn.
+/// This is what makes compaction do its job. The summary must replace the
+/// history it stands for, not be appended as another message: appending adds to
+/// the request instead of shrinking it, so the next turn hits the same limit.
 #[must_use]
 pub fn window(history: &[crate::model::MessageWithParts]) -> &[crate::model::MessageWithParts] {
     let Some(start) = history.iter().rposition(is_marker) else {
@@ -231,9 +230,8 @@ impl SessionActor<'_> {
             created_at: marker_at,
             completed_at: Some(marker_at),
         };
-        // `recent` is retained in full: the marker stands in for `older`, not
-        // for the tail. It used to be discarded here, which is why nothing was
-        // ever actually replaced.
+        // `recent` is retained in full: the marker stands in for `older`, not for
+        // the tail. Discarding it here would replace nothing.
         self.runtime.bus.publish(
             kind::COMPACTION_ENDED,
             Some(&session_id),
@@ -424,10 +422,9 @@ mod tests {
         entry
     }
 
-    /// The point of the whole mechanism: a compacted request does not carry the
-    /// history the summary already stands for. It used to, the summary was
-    /// appended as another message, so the step that triggered a compaction hit
-    /// the same context limit on the next turn.
+    /// The point of the whole mechanism: a compacted request drops the history
+    /// the summary already stands for, rather than appending the summary and
+    /// hitting the same context limit on the next turn.
     #[test]
     fn the_window_starts_at_the_most_recent_marker() {
         let history = vec![
@@ -523,9 +520,8 @@ mod tests {
     }
 
     /// The bundled catalog contains models whose whole context is smaller than
-    /// the output allowance. That arithmetic used to be a plain subtraction: a
-    /// panic in debug, and in release a ceiling near 1.8e19, so `should_compact`
-    /// never fired and the history grew without bound.
+    /// the output allowance. The subtraction must saturate, or it panics in debug
+    /// and wraps to a ceiling near 1.8e19 in release, so nothing ever compacts.
     #[test]
     fn a_context_smaller_than_the_output_allowance_does_not_underflow() {
         for limit in [1u64, 77, 150, 1_000, 16_383, 16_384] {

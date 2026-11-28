@@ -442,9 +442,8 @@ impl SessionPermissions {
     /// `external_directory` permission.
     ///
     /// The comparison is component-wise on normalized paths, which is what makes
-    /// it a containment test. It used to be `str::starts_with` on strings, under
-    /// which `/home/u/work/app-secrets/.env` reads as being inside
-    /// `/home/u/work/app`: one shared prefix and a dash, and the check said yes.
+    /// it a containment test: `str::starts_with` on strings reads
+    /// `/home/u/work/app-secrets/.env` as inside `/home/u/work/app`.
     #[must_use]
     pub fn external_directory(&self, path: &std::path::Path) -> Option<String> {
         let raw = self.policy.workspace_root.as_str();
@@ -704,11 +703,10 @@ mod tests {
 
     /// A rule naming this exact command line survives the chaining guard.
     ///
-    /// The guard used to downgrade every `allow` on a chained command, so a rule
-    /// saved in answer to "always" could never take effect: the user was re-asked
-    /// forever about a permission they had granted, and the grant was durable and
-    /// useless. An exact rule is not a family claim, the user saw the whole line,
-    /// including what runs after the operator, and named it.
+    /// The guard downgrades every `allow` on a chained command, so an exact rule
+    /// must be the exception; otherwise "always" is saved but never takes effect.
+    /// An exact rule is not a family claim: the user saw the whole line, operator
+    /// and all, and named it.
     #[test]
     fn an_exact_allow_rule_survives_the_chaining_guard() {
         let command = "git status && npm test";
@@ -841,9 +839,9 @@ mod tests {
         (permissions, scoped)
     }
 
-    /// "Always" has to actually persist. It used to look the request back up in
-    /// `pending` *after* the reply, by which point `reply` had already removed
-    /// it, so the write never happened and "always" was a silent "once".
+    /// "Always" has to actually persist. The request must be captured before the
+    /// reply removes it from `pending`, or the rule is never written and "always"
+    /// is a silent "once".
     #[tokio::test]
     async fn answering_always_writes_a_rule_that_outlives_the_session() {
         let memory = memory();

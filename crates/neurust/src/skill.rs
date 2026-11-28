@@ -27,8 +27,8 @@
 //!
 //! * `autoinvoke: false` keeps a short skill's body inline, saving a round trip.
 //! * `@name` in the user's message injects the body unconditionally, see
-//!   [`crate::skill::resolve_mentions`], for a model that stops reaching for a
-//!   skill it used to get for free.
+//!   [`crate::skill::resolve_mentions`], for a model that would not reach for
+//!   that skill on its own.
 //!
 //! ## Naming
 //!

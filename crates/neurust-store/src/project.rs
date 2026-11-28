@@ -4,16 +4,12 @@
 //! projector writes `message` and `part` rows from them, in the same
 //! transaction, so the read model can never disagree with the log.
 //!
-//! ## What changed, and why
+//! ## The split
 //!
-//! This used to match on the event's kind and read its payload field by field,
-//! which was the engine's meaning wearing the store's clothes: "a
-//! `message.updated` carries a serialized `Message` under `info`" is a rule
-//! about what happened, and belongs to the engine.
-//!
-//! So the halves are split. The engine says what a fact means, in
-//! [`neurust::log::project`], as a typed [`Projection`], and this module says how
-//! to write that meaning down. Neither half can be wrong about the other's job.
+//! What a `message.updated` carries is a rule about what happened, so it belongs
+//! to the engine. The engine renders each fact as a typed [`Projection`] in
+//! [`neurust::log::project`]; this module writes that projection down and cannot
+//! invent a meaning the engine did not send.
 
 use crate::model::{Message, Part, PartKind};
 use crate::store::now_ms;

@@ -359,15 +359,11 @@ impl Tool for SandboxTool {
         )
     }
 
-    /// Network and a writable workspace turn a sandbox into an ordinary shell,
-    /// and both used to arrive as ordinary tool arguments: the model set them and
-    /// the permission check saw a single resource, `"*"`, so a rule written as
-    /// `("sandbox", "*", Allow)` waved through a container with no network
-    /// namespace and the workspace read-write.
-    ///
-    /// They are separate actions, not extra resources: `*` matches every
-    /// resource, so a wildcard rule on the tool stays as permissive as it was.
-    /// The action is what a rule is matched against.
+    /// Network and a writable workspace turn a sandbox into an ordinary shell, so
+    /// they are separate actions, not extra resources: `*` matches every resource,
+    /// and a rule written as `("sandbox", "*", Allow)` would otherwise wave
+    /// through a container with no network namespace and the workspace
+    /// read-write. The action is what a rule is matched against.
     ///
     /// A run that leaves the defaults alone is unchanged; one that asks for
     /// either has to be allowed that specifically.

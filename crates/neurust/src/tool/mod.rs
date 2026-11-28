@@ -361,8 +361,8 @@ pub fn required_param(tool: &str, input: &Value, key: &str) -> Result<String> {
 /// comes back is the path the filesystem will act on.
 ///
 /// This is the choke point every path-taking tool goes through, which is why
-/// normalizing here is enough. Permission rules used to match the raw string, so
-/// `src/../../etc/passwd` matched `src/**` and then opened `/etc/passwd`.
+/// normalizing here is enough. Permission rules match the normalized path, not
+/// the raw string, so `src/../../etc/passwd` cannot pass as `src/**`.
 ///
 /// Lexical rather than `canonicalize`: `write` is routinely called for a file
 /// that does not exist yet, and resolving symlinks answers a different question.

@@ -588,13 +588,13 @@ mod tests {
         assert!(!failed.is_empty(), "a server that would not start is a change");
     }
 
-    /// A transform that registers an edit used to deadlock the whole process.
+    /// A transform may register an edit without deadlocking.
     ///
-    /// `ToolEdit::Apply` is an arbitrary caller closure and `std::sync::Mutex`
-    /// is not reentrant, so `scope` holding the guard while replaying meant a
-    /// transform calling `register` on the same registry hung forever, not an
-    /// error, not a panic, a hang. Run on a thread with a timeout so a
-    /// regression fails the test instead of wedging the suite.
+    /// `ToolEdit::Apply` is an arbitrary caller closure and `std::sync::Mutex` is
+    /// not reentrant, so holding the guard while replaying would hang forever if
+    /// the transform called `register` on the same registry, not an error, not a
+    /// panic, a hang. Run on a thread with a timeout so a regression fails the
+    /// test instead of wedging the suite.
     #[test]
     fn a_transform_may_register_without_deadlocking() {
         let registry = std::sync::Arc::new(ToolRegistry::new(vec![named("glob"), named("read")]));

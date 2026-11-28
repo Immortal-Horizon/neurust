@@ -190,12 +190,10 @@ struct Match {
 ///
 /// **Exact, then typographic, then whitespace-tolerant, and always against the
 /// LF view.** `read` shows the model text with `\r\n` collapsed to `\n`, so the
-/// needle arrives with `\n` in it; matching it against raw bytes means no edit
-/// to a CRLF file ever matches exactly, and the only tier left is the one that
-/// forgives indentation. The file then gets rewritten with the replacement's
-/// line endings, so a file that was CRLF becomes mixed, which is the bug this
-/// exists to fix, and the reason offsets are mapped back afterwards rather than
-/// used directly.
+/// needle arrives with `\n` in it; matching raw bytes means no edit to a CRLF
+/// file matches exactly and the only tier left forgives indentation. A CRLF file
+/// must stay CRLF after the edit, which is why offsets are mapped back rather
+/// than used directly.
 fn find_matches(source: &str, needle: &str) -> Vec<Match> {
     let (view, removed) = lf_view(source);
     let search = needle.replace("\r\n", "\n");
@@ -473,8 +471,6 @@ mod matcher {
         out.push_str(&source[cursor..]);
         out
     }
-
-    // the bug this rewrite exists for
 
     /// The case that made every CRLF edit wrong.
     ///

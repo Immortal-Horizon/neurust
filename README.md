@@ -6,7 +6,7 @@
 ▀▄█   ▀▄█ ▀▄▄▄▄▄▄▄█ ▀▄▄▄▄▄▄▄▀ ▀▄█  ▀▄▄█ ▀▄▄▄▄▄▄▄▀ ▀▄▄▄▄▄▄▄▀    █▄█   
 ```
 
-Neurust is the agent development SDK from [Immortal Horizon](immortalhorizon.org).
+Neurust is the agent development SDK from [Immortal Horizon](https://www.immortalhorizon.org).
 
 Building blocks for a Rust AI application: the agent loop, the provider dialects,
 a tool protocol with an optional built-in toolbox, and a store behind ports.
@@ -72,8 +72,8 @@ SQLite store are provided as reference in two optional crates.
 
 neurust is an SDK for building an AI agent in Rust.
 It has no opinion about where a user's files go, and no knowledge of which
-tools exist. It is the engine and the protocol around it, and a host decides
-the rest.
+tools exist. It is the LLM interface and the protocol around it, and a host
+decides the rest.
 
 The engine knows how to:
 

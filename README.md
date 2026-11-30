@@ -138,13 +138,14 @@ the development, however, no formal audit of the security have been done yet.
 
 ## Quick start
 
-The crates are not published to crates.io yet. Depend on them by git:
+The crates are published to crates.io. Add the crates you need to your
+application:
 
 ```toml
 [dependencies]
-neurust = { git = "https://github.com/SurenaSKQ/neurust" }
-neurust-tools = { git = "https://github.com/SurenaSKQ/neurust" }
-neurust-store = { git = "https://github.com/SurenaSKQ/neurust" }
+neurust = "1.0.0"
+neurust-tools = "1.0.0"
+neurust-store = "1.0.0"
 ```
 
 Take only what you need:

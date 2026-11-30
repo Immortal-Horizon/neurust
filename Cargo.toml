@@ -3,8 +3,6 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-# The one place the version is written. Every crate inherits it with
-# `version.workspace = true`.
 version = "1.0.0"
 edition = "2024"
 rust-version = "1.98"
@@ -12,8 +10,7 @@ license = "MIT"
 repository = "https://github.com/SurenaSKQ/neurust"
 
 [workspace.dependencies]
-# A path dependency without a version cannot be published, so the engine carries
-# one; it must stay the same string as `[workspace.package]`.
+
 neurust = { path = "crates/neurust", version = "1.0.0" }
 
 anyhow = "1"
@@ -31,22 +28,21 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 
 [workspace.lints.rust]
-# A feature-gate typo must not compile.
+
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(test)'] }
 
 [workspace.lints.clippy]
 # Correctness lints are bugs, not style. Deny them so CI fails rather than warns.
 correctness = { level = "deny", priority = -1 }
-# The default warn-by-default groups, named so the intent is on the record.
+# The default warn-by-default groups
 suspicious = { level = "warn", priority = -1 }
 style = { level = "warn", priority = -1 }
 complexity = { level = "warn", priority = -1 }
 perf = { level = "warn", priority = -1 }
 
-# Everything below is off by default and clean today. Denied, so the classes
-# that cost real debugging time cannot come back unnoticed.
+# Denied, so the classes that cost real debugging time cannot come back unnoticed.
 #
-# async-no-lock-await: a lock held across `.await` is the one concurrency bug
+# async-no-lock-await: a lock held across `.await` is a concurrency bug
 #   that survives review, because it looks correct.
 await_holding_lock = "deny"
 
@@ -77,5 +73,5 @@ inefficient_to_string = "deny"
 rc_buffer = "deny"
 
 [profile.dev.package."*"]
-# Dependencies are not what is being debugged; the step loop is.
+
 opt-level = 3

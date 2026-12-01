@@ -485,7 +485,13 @@ mod tests {
                         .into(),
                 ]
             } else {
-                vec!["sh".into(), "-c".into(), "sed -i 's/aa/bb/g' \"$FORMATTER_TEST_FILE\"".into()]
+                vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "sed 's/aa/bb/g' \"$FORMATTER_TEST_FILE\" > \"$FORMATTER_TEST_FILE.tmp\" && \
+                     cat \"$FORMATTER_TEST_FILE.tmp\" > \"$FORMATTER_TEST_FILE\""
+                        .into(),
+                ]
             },
             environment: [("FORMATTER_TEST_FILE".to_string(), path.display().to_string())]
                 .into_iter()
@@ -501,12 +507,16 @@ mod tests {
     fn a_formatter_that_changes_the_file_reports_what_it_did() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("note.txt");
-        std::fs::write(&file, "aa aa").unwrap();
+        std::fs::write(&file, "aa aa\n").unwrap();
         let formatted = run(&rewrites_aa_as_bb(&file), &file, dir.path())
             .expect("the formatter ran and changed the file");
         assert_eq!(formatted.name, "rewriter");
-        assert_eq!(formatted.content, "bb bb");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bb bb", "the run is not a simulation");
+        assert_eq!(formatted.content, "bb bb\n");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "bb bb\n",
+            "the run is not a simulation"
+        );
     }
 
     /// A formatter that changes the file is the case; one that does not is
@@ -525,7 +535,7 @@ mod tests {
     fn a_formatter_that_leaves_an_already_formatted_file_alone_is_silent() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("note.txt");
-        std::fs::write(&file, "bb bb").unwrap();
+        std::fs::write(&file, "bb bb\n").unwrap();
         assert!(run(&rewrites_aa_as_bb(&file), &file, dir.path()).is_none());
     }
 

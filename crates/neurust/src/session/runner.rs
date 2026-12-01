@@ -11,7 +11,6 @@ use crate::permission::SessionPermissions;
 use crate::prompt::{self, Environment};
 use crate::provider::{
     ChatRequest, FinishReason, ReasoningOptions, StreamEvent, SystemBlock, ToolChoice, Usage,
-    WireContent,
 };
 
 use crate::log::InboxItem;
@@ -248,7 +247,17 @@ fn user_message(session: &Session, input: &PromptInput) -> (Message, Vec<Part>) 
             text: None,
             tool_call_id: None,
             tool_name: Some("attachment".to_string()),
-            tool_input: Some(json!({"mime": attachment.mime, "name": attachment.name}).to_string()),
+            // Keep the attachment payload with the durable user message so
+            // queued prompts and reopened sessions retain the exact input.
+            tool_input: Some(
+                json!({
+                    "mime": attachment.mime,
+                    "name": attachment.name,
+                    "data": attachment.data,
+                    "kind": attachment.kind,
+                })
+                .to_string(),
+            ),
             tool_output: None,
             tool_error: None,
             tool_status: None,
@@ -620,23 +629,6 @@ impl SessionActor<'_> {
             history::estimate_tokens(history),
         );
 
-        let file_attachments = attachment_contents(history);
-        if !file_attachments.is_empty()
-            && let Some(WireContent::Text(text)) =
-                request.messages.first_mut().and_then(|message| {
-                    message
-                        .content
-                        .first_mut()
-                        .filter(|content| matches!(content, WireContent::Text(_)))
-                })
-        {
-            let mut combined = std::mem::take(text);
-            for attachment in file_attachments {
-                combined.push('\n');
-                combined.push_str(&attachment);
-            }
-            *text = combined;
-        }
         Ok(request)
     }
 
@@ -788,26 +780,6 @@ impl SessionActor<'_> {
             );
         }
     }
-}
-
-/// File attachments rendered inline as `<file name="...">` blocks so the model
-/// sees them regardless of provider image support.
-fn attachment_contents(history: &[crate::model::MessageWithParts]) -> Vec<String> {
-    let mut out = Vec::new();
-    for entry in history {
-        for part in &entry.parts {
-            if part.tool_name.as_deref() == Some("attachment") {
-                let name = part
-                    .tool_metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("attachment");
-                out.push(format!("<file name=\"{name}\"> attached </file>"));
-            }
-        }
-    }
-    out
 }
 
 /// Which tool call is being run, and where in the step it sits.

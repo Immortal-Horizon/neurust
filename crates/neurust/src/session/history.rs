@@ -26,6 +26,44 @@ pub fn wire_messages(history: &[MessageWithParts], tool_limit: usize) -> Vec<Wir
                 if !text.is_empty() {
                     content.push(WireContent::Text(text));
                 }
+                for part in &entry.parts {
+                    if part.tool_name.as_deref() != Some("attachment") {
+                        continue;
+                    }
+                    let Some(input) = part
+                        .tool_input
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    else {
+                        continue;
+                    };
+                    let data =
+                        input.get("data").and_then(serde_json::Value::as_str).unwrap_or_default();
+                    let mime = input
+                        .get("mime")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("application/octet-stream");
+                    let name = input
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("attachment");
+                    match input.get("kind").and_then(serde_json::Value::as_str) {
+                        Some("image") if mime.starts_with("image/") && !data.is_empty() => {
+                            let encoded = data
+                                .strip_prefix("data:")
+                                .and_then(|uri| uri.split_once(',').map(|(_, payload)| payload))
+                                .unwrap_or(data);
+                            content.push(WireContent::Image {
+                                media_type: mime.to_string(),
+                                data: encoded.to_string(),
+                            });
+                        }
+                        Some("file") if !data.is_empty() => content.push(WireContent::Text(
+                            format!("<file name=\"{name}\">\n{data}\n</file>"),
+                        )),
+                        _ => {}
+                    }
+                }
                 if !content.is_empty() {
                     out.push(WireMessage { role: WireRole::User, content, cache_last: false });
                 }

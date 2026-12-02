@@ -822,10 +822,29 @@ impl SessionManager {
     ///
     /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub async fn recover(&self) -> Result<Vec<Recovery>> {
+        self.recover_for_project(None).await
+    }
+
+    /// Picks up interrupted sessions belonging to one project.
+    ///
+    /// Shared per-user stores must recover a workspace's sessions without
+    /// reopening execution claims owned by another workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
+    pub async fn recover_project(&self, project_id: &str) -> Result<Vec<Recovery>> {
+        self.recover_for_project(Some(project_id)).await
+    }
+
+    async fn recover_for_project(&self, project_id: Option<&str>) -> Result<Vec<Recovery>> {
         let mut out = Vec::new();
         for claim in self.storage.log().execution_claims()? {
             // A deleted session takes its claim with it; nothing to reopen.
             let Ok(session) = self.get(&claim.session_id).await else { continue };
+            if project_id.is_some_and(|project_id| session.project_id != project_id) {
+                continue;
+            }
             if self.is_running(&session.id) {
                 continue;
             }

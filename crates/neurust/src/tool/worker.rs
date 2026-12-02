@@ -109,6 +109,86 @@ pub fn decode_response(frame: &[u8]) -> Result<WorkerResponse, String> {
     Ok(response)
 }
 
+/// Read one bounded request from a private worker channel. The size is checked
+/// before allocating the payload buffer.
+pub async fn read_request<R>(reader: &mut R) -> Result<WorkerRequest, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let frame = read_frame(reader, MAX_REQUEST_FRAME_BYTES).await?;
+    decode_request(&frame)
+}
+
+/// Write one request to a private worker channel.
+pub async fn write_request<W>(writer: &mut W, request: &WorkerRequest) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    write_frame(writer, &encode_request(request)?).await
+}
+
+/// Read one bounded response from a private worker channel.
+pub async fn read_response<R>(
+    reader: &mut R,
+    request: &WorkerRequest,
+) -> Result<WorkerResponse, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let frame = read_frame(reader, MAX_RESPONSE_FRAME_BYTES).await?;
+    let response = decode_response(&frame)?;
+    validate_reply(request, &response)?;
+    Ok(response)
+}
+
+/// Write one response to a private worker channel.
+pub async fn write_response<W>(
+    writer: &mut W,
+    request: &WorkerRequest,
+    response: &WorkerResponse,
+) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    validate_reply(request, response)?;
+    write_frame(writer, &encode_response(response)?).await
+}
+
+async fn read_frame<R>(reader: &mut R, limit: usize) -> Result<Vec<u8>, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut length = [0_u8; 4];
+    reader
+        .read_exact(&mut length)
+        .await
+        .map_err(|error| format!("cannot read worker frame length: {error}"))?;
+    let body_len = u32::from_be_bytes(length) as usize;
+    if body_len == 0 || body_len > limit {
+        return Err(format!("worker frame length is invalid or exceeds {limit} bytes"));
+    }
+    let mut frame = Vec::with_capacity(4 + body_len);
+    frame.extend_from_slice(&length);
+    frame.resize(4 + body_len, 0);
+    reader
+        .read_exact(&mut frame[4..])
+        .await
+        .map_err(|error| format!("cannot read worker frame payload: {error}"))?;
+    Ok(frame)
+}
+
+async fn write_frame<W>(writer: &mut W, frame: &[u8]) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+
+    writer.write_all(frame).await.map_err(|error| format!("cannot write worker frame: {error}"))?;
+    writer.flush().await.map_err(|error| format!("cannot flush worker frame: {error}"))
+}
+
 /// Ensure the reply belongs to the outstanding request, not another or stale
 /// execution on a reused channel.
 pub fn validate_reply(request: &WorkerRequest, response: &WorkerResponse) -> Result<(), String> {
@@ -296,5 +376,52 @@ mod tests {
         frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
         frame.extend_from_slice(&body);
         assert!(decode_request(&frame).unwrap_err().contains("unknown field"));
+    }
+
+    #[tokio::test]
+    async fn private_channel_transports_a_request_and_response() {
+        use tokio::io::duplex;
+
+        let request = request();
+        let response = WorkerResponse {
+            protocol: PROTOCOL_VERSION,
+            execution_id: request.execution_id.clone(),
+            fence_generation: request.fence_generation,
+            call_id: request.call_id.clone(),
+            outcome: WorkerOutcome::Completed {
+                output: ToolOutput { text: "fetched".into(), ..ToolOutput::default() },
+            },
+        };
+        let (mut client, mut worker) = duplex(4096);
+        let server = tokio::spawn(async move {
+            let received = read_request(&mut worker).await.expect("worker reads request");
+            let reply = WorkerResponse {
+                protocol: PROTOCOL_VERSION,
+                execution_id: received.execution_id.clone(),
+                fence_generation: received.fence_generation,
+                call_id: received.call_id.clone(),
+                outcome: response.outcome,
+            };
+            write_response(&mut worker, &received, &reply).await.expect("worker writes response");
+        });
+
+        write_request(&mut client, &request).await.expect("client writes request");
+        let _received = read_response(&mut client, &request).await.expect("client reads response");
+        server.await.expect("worker task completes");
+    }
+
+    #[tokio::test]
+    async fn async_reader_rejects_oversized_frame_before_payload_arrives() {
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        let (mut writer, mut reader) = duplex(8);
+        writer
+            .write_all(&((MAX_REQUEST_FRAME_BYTES as u32) + 1).to_be_bytes())
+            .await
+            .expect("length prefix writes");
+
+        let error = read_request(&mut reader).await.unwrap_err();
+
+        assert!(error.contains("exceeds"));
     }
 }

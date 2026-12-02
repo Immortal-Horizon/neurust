@@ -3,6 +3,48 @@
 use crate::{Error, Result, Store};
 use rusqlite::{OptionalExtension, params};
 
+/// Durable lifecycle state for one scheduled occurrence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    TimedOut,
+    Cancelled,
+    Skipped,
+    OutcomeUnknown,
+}
+
+impl RunState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+            Self::Cancelled => "cancelled",
+            Self::Skipped => "skipped",
+            Self::OutcomeUnknown => "outcome_unknown",
+        }
+    }
+
+    fn from_str(value: &str) -> rusqlite::Result<Self> {
+        match value {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            "timed_out" => Ok(Self::TimedOut),
+            "cancelled" => Ok(Self::Cancelled),
+            "skipped" => Ok(Self::Skipped),
+            "outcome_unknown" => Ok(Self::OutcomeUnknown),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
+}
+
 /// One validated task definition stored in a configuration generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Definition {
@@ -19,11 +61,19 @@ pub struct Run {
     pub task_id: String,
     pub generation: u64,
     pub occurrence_utc: i64,
-    pub state: String,
+    pub state: RunState,
     pub created_at: i64,
     pub session_id: Option<String>,
     pub effective_policy_json: Option<String>,
     pub error: Option<String>,
+}
+
+/// A worker's fenced lease on a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub run: Run,
+    pub owner: String,
+    pub fence: u64,
 }
 
 impl Store {
@@ -127,7 +177,7 @@ impl Store {
                     run.task_id,
                     generation,
                     run.occurrence_utc,
-                    run.state,
+                    run.state.as_str(),
                     run.created_at,
                     run.session_id,
                     run.effective_policy_json,
@@ -163,7 +213,7 @@ impl Store {
                             generation: u64::try_from(generation)
                                 .map_err(|_| rusqlite::Error::InvalidQuery)?,
                             occurrence_utc: row.get(3)?,
-                            state: row.get(4)?,
+                            state: RunState::from_str(&row.get::<_, String>(4)?)?,
                             created_at: row.get(5)?,
                             session_id: row.get(6)?,
                             effective_policy_json: row.get(7)?,
@@ -172,6 +222,92 @@ impl Store {
                     },
                 )
                 .optional()
+        })
+    }
+
+    /// Claims a queued run or reclaims a running run whose lease expired.
+    /// The monotonically increasing fence prevents an expired worker from
+    /// completing work after another worker has reclaimed it.
+    pub fn claim_task_run(
+        &self,
+        id: &str,
+        owner: &str,
+        now: i64,
+        lease_seconds: i64,
+    ) -> Result<Option<Claim>> {
+        if owner.is_empty() || lease_seconds <= 0 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "owner and positive lease are required".to_owned(),
+            )
+            .into());
+        }
+        let id = id.to_owned();
+        let owner = owner.to_owned();
+        self.transaction(move |connection| {
+            let changed = connection.execute(
+                "UPDATE scheduled_task_run
+                 SET state = 'running', claim_owner = ?2, claimed_at = ?3,
+                     fence = fence + 1, started_at = COALESCE(started_at, ?3)
+                 WHERE id = ?1 AND (state = 'queued' OR
+                     (state = 'running' AND claimed_at <= ?4))",
+                params![id, owner, now, now.saturating_sub(lease_seconds)],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            let (fence, run) = connection.query_row(
+                "SELECT fence, id, task_id, generation, occurrence_utc, state, created_at,
+                        session_id, effective_policy_json, error
+                 FROM scheduled_task_run WHERE id = ?1",
+                [&id],
+                |row| {
+                    let generation: i64 = row.get(3)?;
+                    Ok((
+                        u64::try_from(row.get::<_, i64>(0)?)
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        Run {
+                            id: row.get(1)?,
+                            task_id: row.get(2)?,
+                            generation: u64::try_from(generation)
+                                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                            occurrence_utc: row.get(4)?,
+                            state: RunState::from_str(&row.get::<_, String>(5)?)?,
+                            created_at: row.get(6)?,
+                            session_id: row.get(7)?,
+                            effective_policy_json: row.get(8)?,
+                            error: row.get(9)?,
+                        },
+                    ))
+                },
+            )?;
+            Ok(Some(Claim { run, owner, fence }))
+        })
+    }
+
+    /// Completes a run only when the caller still owns the current fence.
+    pub fn finish_task_run(
+        &self,
+        claim: &Claim,
+        state: RunState,
+        finished_at: i64,
+        error: Option<&str>,
+    ) -> Result<bool> {
+        if matches!(state, RunState::Queued | RunState::Running) {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "finish state must be terminal".to_owned(),
+            )
+            .into());
+        }
+        let fence = i64::try_from(claim.fence).map_err(|_| Error::Value { column: "fence" })?;
+        let id = claim.run.id.clone();
+        let owner = claim.owner.clone();
+        let error = error.map(str::to_owned);
+        self.exec(move |connection| {
+            Ok(connection.execute(
+                "UPDATE scheduled_task_run SET state = ?4, finished_at = ?5, error = ?6
+             WHERE id = ?1 AND state = 'running' AND claim_owner = ?2 AND fence = ?3",
+                params![id, owner, fence, state.as_str(), finished_at, error],
+            )? == 1)
         })
     }
 }
@@ -195,7 +331,7 @@ mod tests {
             task_id: "daily".to_owned(),
             generation: 1,
             occurrence_utc: 100,
-            state: "queued".to_owned(),
+            state: RunState::Queued,
             created_at: 90,
             session_id: None,
             effective_policy_json: None,
@@ -243,6 +379,32 @@ mod tests {
         assert_eq!(
             reopened.active_task_generation().expect("config").1[0].next_fire_utc,
             Some(200)
+        );
+    }
+
+    #[test]
+    fn expired_claims_are_fenced_from_finishing_after_reclaim() {
+        let store = Store::memory().expect("a store");
+        store.activate_task_generation(1, vec![definition("daily")], 10).expect("activation");
+        store.record_task_occurrence(run("run_1"), Some(200)).expect("occurrence");
+
+        let first =
+            store.claim_task_run("run_1", "worker-a", 100, 30).expect("claim").expect("owned");
+        assert!(store.claim_task_run("run_1", "worker-b", 120, 30).expect("live lease").is_none());
+        let second = store
+            .claim_task_run("run_1", "worker-b", 131, 30)
+            .expect("expired lease")
+            .expect("reclaimed");
+        assert!(second.fence > first.fence);
+        assert!(
+            !store.finish_task_run(&first, RunState::Succeeded, 132, None).expect("stale finish")
+        );
+        assert!(
+            store.finish_task_run(&second, RunState::Succeeded, 133, None).expect("current finish")
+        );
+        assert_eq!(
+            store.task_run("run_1").expect("run").expect("exists").state,
+            RunState::Succeeded
         );
     }
 }

@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::log::{Delivery, EventPage, InboxItem, Storage};
 use crate::model::{Session, TokenUsage};
 use crate::permission::{Permissions, SessionPermissions};
-use crate::tool::ToolRegistry;
+use crate::tool::{InProcessToolExecutor, ToolExecutor, ToolRegistry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -218,6 +218,8 @@ pub struct SessionManager {
     pub bus: Bus,
     pub providers: Arc<crate::provider::registry::Registry>,
     pub tools: Arc<ToolRegistry>,
+    /// Executes calls only after the session runner has admitted them.
+    tool_executor: Arc<dyn ToolExecutor>,
     pub permissions: Arc<Permissions>,
     /// Where the user can be asked something. Built from the bus rather than
     /// passed in, because it is the bus that carries questions to whichever
@@ -373,6 +375,7 @@ impl SessionManager {
             bus,
             providers,
             tools,
+            tool_executor: Arc::new(InProcessToolExecutor),
             permissions,
             interaction,
             shell,
@@ -383,6 +386,17 @@ impl SessionManager {
             idle: Arc::new(std::sync::Mutex::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Replaces the compatibility in-process executor for this manager.
+    ///
+    /// The executor does not bypass session admission or durable result
+    /// recording. Installing an executor does not itself guarantee sandboxing;
+    /// the host must only select an implementation whose controls it verifies.
+    #[must_use]
+    pub fn with_tool_executor(mut self, executor: Arc<dyn ToolExecutor>) -> Self {
+        self.tool_executor = executor;
+        self
     }
 
     /// Creates a session row and starts its actor.
@@ -955,6 +969,7 @@ impl SessionManager {
                 bus: self.bus.clone(),
                 providers: Arc::clone(&self.providers),
                 tools: Arc::clone(&self.tools),
+                tool_executor: Arc::clone(&self.tool_executor),
                 permissions: Arc::clone(&self.permissions),
                 interaction: Arc::clone(&self.interaction),
                 shell: Arc::clone(&self.shell),
@@ -1091,6 +1106,7 @@ pub struct SessionServices {
     pub bus: Bus,
     pub providers: Arc<crate::provider::registry::Registry>,
     pub tools: Arc<ToolRegistry>,
+    pub tool_executor: Arc<dyn ToolExecutor>,
     pub permissions: Arc<Permissions>,
     /// Where the user can be asked something.
     ///

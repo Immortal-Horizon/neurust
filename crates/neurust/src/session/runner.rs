@@ -1010,7 +1010,8 @@ async fn run_tool(
     collector.tool_started(&call, ordinal);
 
     let started = Instant::now();
-    let result = tool.execute(&context, call.input.clone()).await;
+    let result =
+        runtime.tool_executor.execute(Arc::clone(&tool), &context, call.input.clone()).await;
     let elapsed = started.elapsed().as_millis() as u64;
 
     match result {

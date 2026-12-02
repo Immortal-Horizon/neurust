@@ -16,6 +16,9 @@ use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod executor;
+pub use executor::{InProcessToolExecutor, ToolExecutor};
+
 /// Everything a tool needs to run, resolved once per call.
 #[derive(Clone)]
 pub struct ToolContext {

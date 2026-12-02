@@ -91,6 +91,9 @@ pub struct CreateOptions {
     /// The session this one is a fork of. Distinct from `parent_id`: a fork is
     /// a session the user works in, a parent is a subagent's owner.
     pub forked_from: Option<String>,
+    /// Permission mode to persist for this session. `None` uses the manager's
+    /// configured mode for backward-compatible hosts.
+    pub permission_mode: Option<crate::permission::Mode>,
 }
 
 /// What a revert did.
@@ -408,6 +411,8 @@ impl SessionManager {
             title: options.title,
             agent_id: Some(agent_id),
             model_ref: configured_model,
+            permission_mode: options.permission_mode.unwrap_or_else(|| self.permissions.mode()),
+            policy_generation: 0,
             created_at: now,
             updated_at: now,
             archived_at: None,

@@ -323,6 +323,21 @@ impl Transcript for Memory {
         self.create_session(session)
     }
 
+    fn set_session_mode(&self, id: &str, mode: crate::permission::Mode) -> Result<u64> {
+        let mut sessions = lock(&self.sessions);
+        let session = sessions
+            .iter_mut()
+            .find(|session| session.id == id)
+            .ok_or_else(|| crate::error::Error::SessionNotFound { session: id.to_string() })?;
+        let generation = session
+            .policy_generation
+            .checked_add(1)
+            .ok_or_else(|| crate::error::Error::msg("session policy generation exhausted"))?;
+        session.permission_mode = mode;
+        session.policy_generation = generation;
+        Ok(session.policy_generation)
+    }
+
     fn delete_session(&self, id: &str) -> Result<()> {
         lock(&self.sessions).retain(|session| session.id != id);
         Ok(())

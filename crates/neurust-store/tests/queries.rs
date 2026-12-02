@@ -19,6 +19,8 @@ fn session(id: &str, project: &str) -> Session {
         title: Some("Fix the build".to_string()),
         agent_id: Some("build".to_string()),
         model_ref: Some("anthropic/claude-sonnet-4-6".to_string()),
+        permission_mode: neurust::permission::Mode::DenyAll,
+        policy_generation: 0,
         created_at: now(),
         updated_at: now(),
         archived_at: None,
@@ -91,6 +93,23 @@ fn sessions_round_trip_and_list_newest_first() {
     let list = store.sessions(&project, 10).unwrap();
     assert_eq!(list.len(), 2);
     assert_eq!(list[0].id, "ses_2");
+}
+
+#[test]
+fn a_session_mode_change_is_durable_and_advances_its_generation() {
+    let store = store();
+    let project = store.ensure_project("/mode-test").unwrap();
+    let mut session = session("ses_mode", &project);
+    session.permission_mode = neurust::permission::Mode::Prompt;
+    store.create_session(&session).unwrap();
+
+    let generation =
+        store.set_session_mode("ses_mode", neurust::permission::Mode::AutoAccept).unwrap();
+    let stored = store.session("ses_mode").unwrap().unwrap();
+
+    assert_eq!(generation, 1);
+    assert_eq!(stored.permission_mode, neurust::permission::Mode::AutoAccept);
+    assert_eq!(stored.policy_generation, generation);
 }
 
 #[test]

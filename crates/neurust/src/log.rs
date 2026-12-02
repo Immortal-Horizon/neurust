@@ -634,6 +634,12 @@ pub trait Transcript: Send + Sync {
     /// Returns an error if the session could not be written.
     fn update_session(&self, session: &Session) -> Result<()>;
 
+    /// Changes the durable permission mode for future turns.
+    ///
+    /// The generation is advanced with the mode so admitted turns can retain
+    /// the exact policy generation they were authorized under.
+    fn set_session_mode(&self, id: &str, mode: crate::permission::Mode) -> Result<u64>;
+
     /// Deletes a session.
     ///
     /// # Errors

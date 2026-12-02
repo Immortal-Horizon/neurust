@@ -84,6 +84,12 @@ pub struct Session {
     /// `provider/model` reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_ref: Option<String>,
+    /// Durable permission mode used for future turns in this session.
+    #[serde(default)]
+    pub permission_mode: crate::permission::Mode,
+    /// Incremented when the session's durable permission mode changes.
+    #[serde(default)]
+    pub policy_generation: u64,
     /// When the session was created.
     pub created_at: i64,
     /// When the session was last touched.

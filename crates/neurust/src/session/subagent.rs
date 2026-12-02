@@ -170,6 +170,8 @@ impl SubagentHost {
                 .clone()
                 .or_else(|| parent.model_ref.clone())
                 .or_else(|| self.services.config.model.clone()),
+            permission_mode: parent.permission_mode,
+            policy_generation: parent.policy_generation,
             created_at: now,
             updated_at: now,
             archived_at: None,

@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::id;
 use crate::log::State;
 use crate::model::SavedPermission;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -88,7 +88,8 @@ pub struct Pending {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// Ask the user for every `ask` decision.
     ///
@@ -102,12 +103,39 @@ pub enum Mode {
     ///
     /// The mode of a headless run with nobody there to answer. Denying is the
     /// only answer that cannot leave a turn hanging for ever.
+    #[default]
     DenyAll,
     /// Skip permission handling entirely (used by `--yolo`).
     ///
     /// The tool runs whatever it asks for. A host that offers this is saying
     /// the workspace is disposable.
     Bypass,
+}
+
+impl Mode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::AutoAccept => "auto_accept",
+            Self::DenyAll => "deny_all",
+            Self::Bypass => "bypass",
+        }
+    }
+}
+
+impl std::str::FromStr for Mode {
+    type Err = ();
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "prompt" => Ok(Self::Prompt),
+            "auto_accept" => Ok(Self::AutoAccept),
+            "deny_all" => Ok(Self::DenyAll),
+            "bypass" => Ok(Self::Bypass),
+            _ => Err(()),
+        }
+    }
 }
 
 #[allow(dead_code)]

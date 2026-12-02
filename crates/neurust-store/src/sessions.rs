@@ -4,7 +4,7 @@ use crate::model::{Project, Session, TokenUsage};
 use crate::store::{Result, Store, now_ms};
 use rusqlite::OptionalExtension;
 
-const SESSION_COLUMNS: &str = "id, parent_id, project_id, title, agent_id, model_ref, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost";
+const SESSION_COLUMNS: &str = "id, parent_id, project_id, title, agent_id, model_ref, permission_mode, policy_generation, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost";
 
 pub fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
@@ -15,6 +15,11 @@ pub fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         title: row.get("title")?,
         agent_id: row.get("agent_id")?,
         model_ref: row.get("model_ref")?,
+        permission_mode: row
+            .get::<_, String>("permission_mode")?
+            .parse()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        policy_generation: row.get("policy_generation")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
         archived_at: row.get("archived_at")?,
@@ -104,8 +109,8 @@ impl Store {
         let session = session.clone();
         self.exec(move |connection| {
             connection.execute(
-                "INSERT INTO session (id, parent_id, forked_from, project_id, title, agent_id, model_ref, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                "INSERT INTO session (id, parent_id, forked_from, project_id, title, agent_id, model_ref, permission_mode, policy_generation, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 rusqlite::params![
                     session.id,
                     session.parent_id,
@@ -114,6 +119,8 @@ impl Store {
                     session.title,
                     session.agent_id,
                     session.model_ref,
+                    session.permission_mode.as_str(),
+                    session.policy_generation,
                     session.created_at,
                     session.updated_at,
                     session.archived_at,
@@ -158,6 +165,25 @@ impl Store {
                 ],
             )?;
             Ok(())
+        })
+    }
+
+    /// Changes the permission mode and increments its durable generation.
+    pub fn set_session_mode(&self, id: &str, mode: neurust::permission::Mode) -> Result<u64> {
+        let id = id.to_string();
+        self.exec(move |connection| {
+            let updated = connection.execute(
+                "UPDATE session SET permission_mode = ?2, policy_generation = policy_generation + 1, updated_at = ?3 WHERE id = ?1 AND policy_generation < 9223372036854775807",
+                rusqlite::params![id, mode.as_str(), now_ms()],
+            )?;
+            if updated == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            connection.query_row(
+                "SELECT policy_generation FROM session WHERE id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
         })
     }
 

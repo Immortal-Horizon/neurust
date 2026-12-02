@@ -286,6 +286,8 @@ mod tests {
                 title: None,
                 agent_id: None,
                 model_ref: None,
+                permission_mode: crate::permission::Mode::DenyAll,
+                policy_generation: 0,
                 created_at: 0,
                 updated_at: 0,
                 archived_at: None,

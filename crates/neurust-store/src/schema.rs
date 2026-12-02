@@ -25,7 +25,14 @@ ALTER TABLE session ADD COLUMN forked_from TEXT;
 CREATE INDEX IF NOT EXISTS session_forked_from ON session(forked_from);
 "##;
 
-pub const VERSION: u32 = 7;
+/// Makes permission mode a durable session property. Existing sessions default
+/// to deny so a migration cannot silently widen their authority.
+const MIGRATIONS_V8: &str = r##"
+ALTER TABLE session ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'deny_all';
+ALTER TABLE session ADD COLUMN policy_generation INTEGER NOT NULL DEFAULT 0;
+"##;
+
+pub const VERSION: u32 = 8;
 
 /// The initial schema. Frozen at version 1: never edit this again.
 const BASE: &str = r#"
@@ -232,6 +239,7 @@ const STEPS: &[&str] = &[
     MIGRATIONS_V5,
     MIGRATIONS_V6,
     MIGRATIONS_V7,
+    MIGRATIONS_V8,
 ];
 
 /// Applies every migration that has not run yet, in order, each in its own

@@ -182,6 +182,10 @@ impl Transcript for Store {
         self.update_session(session).map_err(engine_error)
     }
 
+    fn set_session_mode(&self, id: &str, mode: neurust::permission::Mode) -> neurust::Result<u64> {
+        self.set_session_mode(id, mode).map_err(engine_error)
+    }
+
     fn delete_session(&self, id: &str) -> neurust::Result<()> {
         self.delete_session(id).map_err(engine_error)
     }

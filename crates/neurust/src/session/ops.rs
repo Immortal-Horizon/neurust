@@ -73,6 +73,8 @@ impl SessionManager {
             title: source.title.as_ref().map(|title| format!("{title} (fork)")),
             agent_id: source.agent_id.clone(),
             model_ref: source.model_ref.clone(),
+            permission_mode: source.permission_mode,
+            policy_generation: source.policy_generation,
             created_at: now,
             updated_at: now,
             archived_at: None,

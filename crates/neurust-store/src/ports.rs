@@ -246,6 +246,18 @@ impl Inbox for Store {
         self.admit_inbox(id, session_id, kind, payload, meta, delivery, at).map_err(engine_error)
     }
 
+    fn admit_prompt(
+        &self,
+        id: &str,
+        session_id: &str,
+        payload: &str,
+        meta: Option<&str>,
+        delivery: Delivery,
+        at: i64,
+    ) -> neurust::Result<bool> {
+        self.admit_prompt_inbox(id, session_id, payload, meta, delivery, at).map_err(engine_error)
+    }
+
     fn items(&self, session_id: &str) -> neurust::Result<Vec<InboxItem>> {
         self.inbox_items(session_id).map_err(engine_error)
     }

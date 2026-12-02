@@ -250,8 +250,6 @@ pub struct SessionManager {
 pub struct SessionManagerRef {
     /// The durable prompt queue.
     pub inbox: Arc<dyn crate::log::Inbox>,
-    /// Reads the session policy used to stamp a prompt at admission.
-    pub transcript: Arc<dyn crate::log::Transcript>,
     pub bus: Bus,
 }
 
@@ -271,13 +269,11 @@ impl SessionManagerRef {
     ) -> Result<Option<String>> {
         let id = input.id.clone().unwrap_or_else(crate::id::inbox);
         let mut record = input.clone();
-        stamp_prompt_policy(self.transcript.as_ref(), session_id, &mut record)?;
         record.id = Some(id.clone());
         let payload = serde_json::to_string(&record)?;
-        let inserted = self.inbox.admit(
+        let inserted = self.inbox.admit_prompt(
             &id,
             session_id,
-            "prompt",
             &payload,
             None,
             delivery,
@@ -294,19 +290,6 @@ impl SessionManagerRef {
             Ok(None)
         }
     }
-}
-
-fn stamp_prompt_policy(
-    transcript: &dyn crate::log::Transcript,
-    session_id: &str,
-    input: &mut PromptInput,
-) -> Result<()> {
-    let session = transcript
-        .session(session_id)?
-        .ok_or_else(|| Error::msg(format!("session {session_id} was not found")))?;
-    input.permission_mode = Some(session.permission_mode);
-    input.policy_generation = Some(session.policy_generation);
-    Ok(())
 }
 impl SessionManager {
     /// Builds a manager over a host's wiring.
@@ -525,13 +508,11 @@ impl SessionManager {
     ) -> Result<Option<String>> {
         let id = input.id.clone().unwrap_or_else(crate::id::inbox);
         let mut record = input.clone();
-        stamp_prompt_policy(self.storage.transcript().as_ref(), session_id, &mut record)?;
         record.id = Some(id.clone());
         let payload = serde_json::to_string(&record)?;
-        let inserted = self.storage.inbox().admit(
+        let inserted = self.storage.inbox().admit_prompt(
             &id,
             session_id,
-            "prompt",
             &payload,
             None,
             delivery,
@@ -917,11 +898,8 @@ impl SessionManager {
         // A finished background command may outlive its turn, so the notice goes
         // to the inbox, which survives both the turn and the process. It is
         // admitted but not resumed, so no turn runs with nobody watching.
-        let manager = SessionManagerRef {
-            inbox: Arc::clone(self.storage.inbox()),
-            transcript: Arc::clone(self.storage.transcript()),
-            bus: self.bus.clone(),
-        };
+        let manager =
+            SessionManagerRef { inbox: Arc::clone(self.storage.inbox()), bus: self.bus.clone() };
         self.shell.set_notifier(move |session_id, notice| {
             let input = PromptInput::queued(notice);
             // A failed admit loses the notice, not the result: the outcome stays

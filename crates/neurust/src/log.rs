@@ -765,6 +765,21 @@ pub trait Inbox: Send + Sync {
         at: i64,
     ) -> Result<bool>;
 
+    /// Admits a prompt while atomically capturing the session's current policy.
+    /// Implementations must serialize this with `Transcript::set_session_mode`.
+    /// The payload is a serialized [`crate::session::PromptInput`]; implementations
+    /// add `permission_mode` and `policy_generation` before storing it.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_prompt(
+        &self,
+        id: &str,
+        session_id: &str,
+        payload: &str,
+        meta: Option<&str>,
+        delivery: Delivery,
+        at: i64,
+    ) -> Result<bool>;
+
     /// The queue for a session.
     ///
     /// # Errors

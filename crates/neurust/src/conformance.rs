@@ -209,7 +209,37 @@ pub fn transcript(read_model: &dyn Transcript) {
 }
 
 /// What every `Inbox` has to do.
-pub fn inbox(inbox: &dyn Inbox) {
+pub fn inbox(inbox: &dyn Inbox, transcript: &dyn Transcript) {
+    let project = transcript.ensure_project("/w/conformance-inbox").expect("a project");
+    let mut policy_session = session("ses_inbox_policy", &project);
+    policy_session.permission_mode = crate::permission::Mode::Prompt;
+    policy_session.policy_generation = 7;
+    transcript.create_session(&policy_session).expect("a policy session");
+    let admitted_payload = r#"{"text":"snapshot"}"#;
+    assert!(
+        inbox
+            .admit_prompt(
+                "inb_policy",
+                "ses_inbox_policy",
+                admitted_payload,
+                None,
+                Delivery::Queue,
+                0
+            )
+            .expect("a prompt is admitted")
+    );
+    let stored_payload: serde_json::Value = serde_json::from_str(
+        &inbox
+            .item("inb_policy", "ses_inbox_policy")
+            .expect("an item")
+            .expect("the item exists")
+            .payload,
+    )
+    .expect("a serialized prompt");
+    assert_eq!(stored_payload["permission_mode"], "prompt");
+    assert_eq!(stored_payload["policy_generation"], 7);
+    transcript.delete_session("ses_inbox_policy").expect("the policy session is removed");
+
     // An item is admitted once. The same id twice is one item: a retried
     // admission must not run the prompt twice.
     assert!(
@@ -319,7 +349,7 @@ pub fn state(state: &dyn State) {
 pub fn all(log: &dyn EventLog, read_model: &dyn Transcript, queue: &dyn Inbox, stored: &dyn State) {
     event_log(log, read_model);
     transcript(read_model);
-    inbox(queue);
+    inbox(queue, read_model);
     state(stored);
 }
 

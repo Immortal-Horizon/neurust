@@ -446,6 +446,48 @@ impl Inbox for Memory {
         Ok(true)
     }
 
+    fn admit_prompt(
+        &self,
+        id: &str,
+        session_id: &str,
+        payload: &str,
+        _meta: Option<&str>,
+        delivery: Delivery,
+        at: i64,
+    ) -> Result<bool> {
+        let sessions = lock(&self.sessions);
+        let session = sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .ok_or_else(|| crate::error::Error::SessionNotFound { session: session_id.into() })?;
+        let mut items = lock(&self.inbox);
+        if items.iter().any(|(_, item)| item.id == id) {
+            return Ok(false);
+        }
+        let mut payload: serde_json::Value = serde_json::from_str(payload)?;
+        let object = payload
+            .as_object_mut()
+            .ok_or_else(|| crate::error::Error::msg("prompt payload must be a JSON object"))?;
+        object.insert(
+            "permission_mode".into(),
+            serde_json::Value::String(session.permission_mode.as_str().to_string()),
+        );
+        object.insert("policy_generation".into(), serde_json::json!(session.policy_generation));
+        items.push((
+            session_id.to_string(),
+            InboxItem {
+                id: id.to_string(),
+                kind: "prompt".to_string(),
+                payload: serde_json::to_string(&payload)?,
+                delivery,
+                enqueued_at: at,
+                delivered_at: None,
+                cancelled_at: None,
+            },
+        ));
+        Ok(true)
+    }
+
     fn items(&self, session_id: &str) -> Result<Vec<InboxItem>> {
         Ok(lock(&self.inbox)
             .iter()

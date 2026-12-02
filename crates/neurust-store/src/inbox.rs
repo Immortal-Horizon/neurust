@@ -37,6 +37,51 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxItem> {
 }
 
 impl Store {
+    /// Admits a prompt with the session's current permission snapshot in one
+    /// database transaction, serialized with session mode changes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_prompt_inbox(
+        &self,
+        id: &str,
+        session_id: &str,
+        payload: &str,
+        meta: Option<&str>,
+        delivery: Delivery,
+        enqueued_at: i64,
+    ) -> Result<bool> {
+        let id = id.to_string();
+        let session_id = session_id.to_string();
+        let mut payload: serde_json::Value = serde_json::from_str(payload)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let meta = meta.unwrap_or("{}").to_string();
+        let delivery = delivery.as_str().to_string();
+        self.transaction(move |connection| {
+            let exists = connection
+                .query_row("SELECT 1 FROM session_inbox WHERE id = ?1", [&id], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if exists {
+                return Ok(false);
+            }
+            let (mode, generation): (String, u64) = connection.query_row(
+                "SELECT permission_mode, policy_generation FROM session WHERE id = ?1",
+                [&session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let object = payload.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
+            object.insert("permission_mode".into(), serde_json::Value::String(mode));
+            object.insert("policy_generation".into(), serde_json::json!(generation));
+            let payload = serde_json::to_string(&payload)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            connection.execute(
+                "INSERT INTO session_inbox (id, session_id, type, payload, metadata, delivery, enqueued_at)
+                 VALUES (?1, ?2, 'prompt', ?3, ?4, ?5, ?6)",
+                rusqlite::params![id, session_id, payload, meta, delivery, enqueued_at],
+            )?;
+            Ok(true)
+        })
+    }
+
     /// Admits an item. Idempotent: re-submitting an id that already exists is a
     /// no-op that returns `false`, so a retried submission cannot turn one prompt
     /// into two.

@@ -13,6 +13,10 @@ impl Tool for GlobTool {
         "glob"
     }
 
+    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
+        neurust::tool::NetworkAccess::None
+    }
+
     fn description(&self) -> &'static str {
         "Find files and directories matching a glob pattern, respecting .gitignore."
     }

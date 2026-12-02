@@ -87,6 +87,10 @@ impl Tool for PatchTool {
         "patch"
     }
 
+    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
+        neurust::tool::NetworkAccess::None
+    }
+
     fn description(&self) -> &'static str {
         "Apply a patch adding, updating, moving and deleting files in one call. \
          Prefer this over `write` for any change that is not a whole new file: \

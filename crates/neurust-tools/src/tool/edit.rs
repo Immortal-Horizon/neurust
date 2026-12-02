@@ -23,6 +23,10 @@ impl Tool for EditTool {
         "edit"
     }
 
+    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
+        neurust::tool::NetworkAccess::None
+    }
+
     fn description(&self) -> &'static str {
         "Replace an exact string in a file. The old string must appear exactly once unless replaceAll is set."
     }

@@ -53,6 +53,10 @@ impl Tool for SkillTool {
         "skill"
     }
 
+    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
+        neurust::tool::NetworkAccess::None
+    }
+
     fn description(&self) -> &'static str {
         "Load a skill's full instructions. Skills are listed in the system prompt with \
          what they are for; call this when one matches the task, and call only that one. \

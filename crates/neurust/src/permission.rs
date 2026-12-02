@@ -78,10 +78,22 @@ pub struct ToolResourceGrant {
     pub resources: Vec<String>,
 }
 
-/// Exact tool-name and resource restrictions for unattended execution.
+/// A host and TCP port granted to one exact tool by an unattended policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EgressGrant {
+    /// The tool name this destination grant applies to.
+    pub tool: String,
+    /// A DNS host name or IP address, without a scheme or path.
+    pub host: String,
+    /// TCP ports the tool may contact at `host`.
+    pub ports: Vec<u16>,
+}
+
+/// Exact tool, resource, and network restrictions for unattended execution.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolAccessPolicy {
     pub tools: Vec<ToolResourceGrant>,
+    pub egress: Vec<EgressGrant>,
 }
 
 /// How a permission request is answered.
@@ -436,6 +448,40 @@ impl SessionPermissions {
         }
     }
 
+    /// Checks every declared network destination against a task's egress grants.
+    pub fn check_egress(&self, tool_name: &str, access: &crate::tool::NetworkAccess) -> Result<()> {
+        let Some(policy) = &self.tool_access else { return Ok(()) };
+        let destinations = match access {
+            crate::tool::NetworkAccess::None => return Ok(()),
+            crate::tool::NetworkAccess::Destinations(destinations) => destinations,
+            crate::tool::NetworkAccess::Unrestricted => {
+                return Err(Error::PermissionDenied {
+                    action: format!("network:{tool_name}"),
+                    resources: vec!["unclassified network access".to_string()],
+                });
+            }
+        };
+        let denied: Vec<String> = destinations
+            .iter()
+            .filter(|destination| {
+                !policy.egress.iter().any(|grant| {
+                    grant.tool == tool_name
+                        && grant.host.eq_ignore_ascii_case(&destination.host)
+                        && grant.ports.contains(&destination.port)
+                })
+            })
+            .map(|destination| format!("{}:{}", destination.host, destination.port))
+            .collect();
+        if denied.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::PermissionDenied {
+                action: format!("network:{tool_name}"),
+                resources: denied,
+            })
+        }
+    }
+
     /// The effect of the ruleset for one action/resource pair.
     #[must_use]
     pub fn effect(&self, action: &str, resource: &str) -> Effect {
@@ -622,9 +668,24 @@ mod tests {
             Bus::new(16),
             memory,
             Some(ToolAccessPolicy {
-                tools: vec![ToolResourceGrant {
-                    name: "read".to_string(),
-                    resources: vec!["src/**".to_string()],
+                tools: vec![
+                    ToolResourceGrant {
+                        name: "read".to_string(),
+                        resources: vec!["src/**".to_string()],
+                    },
+                    ToolResourceGrant {
+                        name: "question".to_string(),
+                        resources: vec!["decision/**".to_string()],
+                    },
+                    ToolResourceGrant {
+                        name: "interaction".to_string(),
+                        resources: vec!["*".to_string()],
+                    },
+                ],
+                egress: vec![EgressGrant {
+                    tool: "webfetch".to_string(),
+                    host: "docs.example.com".to_string(),
+                    ports: vec![443],
                 }],
             }),
         ));
@@ -642,7 +703,52 @@ mod tests {
 
         assert!(session.check_tool_access("read", &["src/main.rs".to_string()]).is_ok());
         assert!(session.check_tool_access("write", &["src/main.rs".to_string()]).is_err());
+        assert!(session.check_tool_access("question", &[]).is_err());
+        assert!(session.check_tool_access("interaction", &[]).is_ok());
         assert!(session.check_tool_access("read", &["secrets.env".to_string()]).is_err());
+        assert!(session.check_egress("read", &crate::tool::NetworkAccess::None).is_ok());
+        assert!(
+            session
+                .check_egress(
+                    "webfetch",
+                    &crate::tool::NetworkAccess::Destinations(vec![
+                        crate::tool::NetworkDestination {
+                            host: "docs.example.com".to_string(),
+                            port: 443,
+                        }
+                    ]),
+                )
+                .is_ok()
+        );
+        assert!(
+            session
+                .check_egress(
+                    "browser",
+                    &crate::tool::NetworkAccess::Destinations(vec![
+                        crate::tool::NetworkDestination {
+                            host: "docs.example.com".to_string(),
+                            port: 443,
+                        }
+                    ]),
+                )
+                .is_err()
+        );
+        assert!(
+            session
+                .check_egress(
+                    "webfetch",
+                    &crate::tool::NetworkAccess::Destinations(vec![
+                        crate::tool::NetworkDestination {
+                            host: "docs.example.com".to_string(),
+                            port: 80,
+                        }
+                    ]),
+                )
+                .is_err()
+        );
+        assert!(
+            session.check_egress("webfetch", &crate::tool::NetworkAccess::Unrestricted).is_err()
+        );
     }
 
     fn rules(entries: &[(&str, &str, Effect)]) -> Vec<PermissionRule> {

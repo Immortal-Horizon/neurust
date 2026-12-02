@@ -76,6 +76,27 @@ pub struct Attachment {
     pub name: Option<String>,
 }
 
+/// An outbound TCP destination a tool intends to contact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkDestination {
+    /// DNS host name or IP address, without a scheme or path.
+    pub host: String,
+    /// TCP destination port.
+    pub port: u16,
+}
+
+/// Network behavior declared by one tool call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum NetworkAccess {
+    /// The call does not open network connections.
+    #[default]
+    None,
+    /// The call connects only to these declared destinations.
+    Destinations(Vec<NetworkDestination>),
+    /// The call's network destinations cannot be bounded by the tool layer.
+    Unrestricted,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttachmentKind {
     Image,
@@ -210,6 +231,13 @@ pub trait Tool: Send + Sync + std::any::Any {
     fn permission_resources(&self, ctx: &ToolContext, input: &Value) -> Vec<String> {
         let _ = (ctx, input);
         vec![]
+    }
+
+    /// Declares where this call can connect. The conservative default denies
+    /// the tool under an unattended egress policy until the implementation
+    /// explicitly describes its network behavior.
+    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> NetworkAccess {
+        NetworkAccess::Unrestricted
     }
 
     /// The filesystem path this call acts on, if it takes one.

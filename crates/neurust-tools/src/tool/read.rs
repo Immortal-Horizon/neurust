@@ -18,6 +18,10 @@ impl Tool for ReadTool {
         "read"
     }
 
+    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
+        neurust::tool::NetworkAccess::None
+    }
+
     fn description(&self) -> &'static str {
         "Read a file from the workspace. Text files are returned with line numbers; images and PDFs are returned as attachments; directories are listed."
     }

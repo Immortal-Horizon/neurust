@@ -16,6 +16,10 @@ impl Tool for GrepTool {
         "grep"
     }
 
+    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
+        neurust::tool::NetworkAccess::None
+    }
+
     fn description(&self) -> &'static str {
         "Search file contents with a regular expression. Ignores binary files and .gitignore entries."
     }

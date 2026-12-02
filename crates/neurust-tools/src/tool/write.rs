@@ -33,6 +33,10 @@ impl Tool for WriteTool {
         "write"
     }
 
+    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
+        neurust::tool::NetworkAccess::None
+    }
+
     fn description(&self) -> &'static str {
         "Create a new file or overwrite an existing one. Parent directories are created automatically."
     }

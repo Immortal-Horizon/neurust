@@ -38,6 +38,10 @@ impl Tool for QuestionTool {
         "question"
     }
 
+    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
+        neurust::tool::NetworkAccess::None
+    }
+
     fn description(&self) -> &'static str {
         "Ask the user something you cannot work out yourself, then continue on \
          their answer. Use it when a decision would change what you do and you \

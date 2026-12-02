@@ -911,22 +911,38 @@ async fn run_tool(
         identity: Arc::clone(&runtime.identity),
     };
 
-    // Gated only when the tool says so. `question` opts out: asking the user
-    // something is not a privileged act, and a permission prompt in front of
-    // every question is a prompt people stop reading.
+    // The unattended policy is independent of interactive permission prompts:
+    // every tool, including user-facing tools that opt out of permission
+    // prompts, must be present in the task allowlist.
+    let resources = tool.permission_resources(&context, &call.input);
+    if let Err(err) = permissions.check_tool_access(tool.name(), &resources) {
+        collector.finish_tool(
+            &call,
+            ordinal,
+            ToolStatus::Error,
+            None,
+            Some(err.to_string()),
+            Some(json!({"denied": true, "toolAllowlist": true})),
+        );
+        return Ok(());
+    }
+    if let Err(err) =
+        permissions.check_egress(tool.name(), &tool.network_access(&context, &call.input))
+    {
+        collector.finish_tool(
+            &call,
+            ordinal,
+            ToolStatus::Error,
+            None,
+            Some(err.to_string()),
+            Some(json!({"denied": true, "egressAllowlist": true})),
+        );
+        return Ok(());
+    }
+
+    // `question` opts out: a permission prompt in front of every question is a
+    // prompt people stop reading. The task allowlist above still applies.
     if tool.requires_permission() {
-        let resources = tool.permission_resources(&context, &call.input);
-        if let Err(err) = permissions.check_tool_access(tool.name(), &resources) {
-            collector.finish_tool(
-                &call,
-                ordinal,
-                ToolStatus::Error,
-                None,
-                Some(err.to_string()),
-                Some(json!({"denied": true, "toolAllowlist": true})),
-            );
-            return Ok(());
-        }
         if let Err(err) =
             permissions.check(tool.permission_action(), &resources, &collector.session_id).await
         {

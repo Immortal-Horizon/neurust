@@ -65,7 +65,7 @@ mod tests {
     use crate::tool::{NetworkAccess, ToolContext};
     use serde_json::{Value, json};
 
-    struct WorkerToolFixture(bool);
+    struct WorkerToolFixture(bool, Arc<std::sync::atomic::AtomicBool>);
 
     impl crate::tool::Tool for WorkerToolFixture {
         fn name(&self) -> &'static str {
@@ -96,19 +96,45 @@ mod tests {
             _ctx: &'a ToolContext,
             _input: Value,
         ) -> BoxFuture<'a, Result<ToolOutput>> {
-            Box::pin(async { Ok(ToolOutput::default()) })
+            Box::pin(async move {
+                self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(ToolOutput::default())
+            })
         }
     }
 
-    #[test]
-    fn worker_contract_cannot_fall_back_to_in_process_execution() {
-        let tool = WorkerToolFixture(true);
-        let error = reject_unisolated_worker(&tool).unwrap_err();
-        assert!(error.to_string().contains("requires an isolated worker"));
+    fn context() -> ToolContext {
+        ToolContext {
+            identity: Arc::new(crate::identity::Identity::anonymous()),
+            subagent: None,
+            interaction: None,
+            interrupt: None,
+            shell: None,
+            session_id: "ses_test".into(),
+            message_id: "msg_test".into(),
+            call_id: "call_test".into(),
+            agent: crate::agent::Agent::fallback(),
+            cwd: std::env::temp_dir(),
+            workspace_root: std::env::temp_dir(),
+            bus: crate::bus::Bus::new(8),
+            permissions: None,
+        }
     }
 
-    #[test]
-    fn tools_without_worker_contract_remain_compatible() {
-        reject_unisolated_worker(&WorkerToolFixture(false)).unwrap();
+    #[tokio::test]
+    async fn worker_contract_cannot_fall_back_to_in_process_execution() {
+        let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tool = Arc::new(WorkerToolFixture(true, Arc::clone(&executed)));
+        let error = InProcessToolExecutor.execute(tool, &context(), Value::Null).await.unwrap_err();
+        assert!(error.to_string().contains("requires an isolated worker"));
+        assert!(!executed.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn tools_without_worker_contract_remain_compatible() {
+        let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tool = Arc::new(WorkerToolFixture(false, Arc::clone(&executed)));
+        InProcessToolExecutor.execute(tool, &context(), Value::Null).await.unwrap();
+        assert!(executed.load(std::sync::atomic::Ordering::Relaxed));
     }
 }

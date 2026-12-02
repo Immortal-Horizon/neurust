@@ -223,4 +223,26 @@ mod tests {
         assert_eq!(store.task_run("run_1").expect("run").expect("exists"), run("run_1"));
         assert_eq!(store.active_task_generation().expect("config").1[0].next_fire_utc, Some(200));
     }
+
+    #[test]
+    fn generation_and_occurrence_survive_store_reopen() {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let path = directory.path().join("scheduler.sqlite3");
+        {
+            let store = Store::open(&path).expect("a file-backed store");
+            store.activate_task_generation(1, vec![definition("daily")], 10).expect("activation");
+            store.record_task_occurrence(run("run_1"), Some(200)).expect("occurrence");
+        }
+
+        let reopened = Store::open(&path).expect("reopened store");
+        assert_eq!(reopened.active_task_generation().expect("active config").0, 1);
+        assert_eq!(
+            reopened.task_run("run_1").expect("run query").expect("durable run"),
+            run("run_1")
+        );
+        assert_eq!(
+            reopened.active_task_generation().expect("config").1[0].next_fire_utc,
+            Some(200)
+        );
+    }
 }

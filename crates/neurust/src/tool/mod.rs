@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 mod executor;
 pub use executor::{InProcessToolExecutor, ToolExecutor};
+pub mod worker;
 
 /// Everything a tool needs to run, resolved once per call.
 #[derive(Clone)]
@@ -61,7 +62,8 @@ pub struct ToolContext {
     pub identity: Arc<crate::identity::Identity>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolOutput {
     /// Text handed to the model.
     pub text: String,
@@ -71,7 +73,8 @@ pub struct ToolOutput {
     pub metadata: Value,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Attachment {
     pub kind: AttachmentKind,
     pub uri: String,
@@ -80,7 +83,8 @@ pub struct Attachment {
 }
 
 /// An outbound TCP destination a tool intends to contact.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkDestination {
     /// DNS host name or IP address, without a scheme or path.
     pub host: String,
@@ -100,7 +104,8 @@ pub enum NetworkAccess {
     Unrestricted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AttachmentKind {
     Image,
     File,

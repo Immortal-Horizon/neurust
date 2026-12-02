@@ -90,6 +90,9 @@ pub enum AttachmentKind {
 
 #[derive(Clone, Debug, Default)]
 pub struct CreateOptions {
+    /// Optional caller-selected id for hosts that need idempotent session
+    /// creation across recovery. The id must be unique in the backing store.
+    pub id: Option<String>,
     pub title: Option<String>,
     pub agent: Option<String>,
     pub model: Option<String>,
@@ -424,7 +427,7 @@ impl SessionManager {
 
         let now = crate::time::now_ms_i64();
         let session = Session {
-            id: crate::id::session(),
+            id: options.id.unwrap_or_else(crate::id::session),
             parent_id: options.parent_id,
             forked_from: options.forked_from,
             project_id,
@@ -1481,7 +1484,11 @@ mod tests {
             std::sync::Arc::new(crate::identity::Identity::anonymous()),
         );
 
-        let session = manager.create(CreateOptions::default()).await.unwrap();
+        let session = manager
+            .create(CreateOptions { id: Some("ses_recovered_run".into()), ..Default::default() })
+            .await
+            .unwrap();
+        assert_eq!(session.id, "ses_recovered_run");
         // The turn cannot finish, since there is no model, but the prompt is
         // admitted to the queue.
         let _ = manager.prompt(&session.id, PromptInput::new("hi")).await;

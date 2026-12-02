@@ -193,7 +193,9 @@ impl SubagentHost {
         // The prompt goes through the durable inbox like any other, so a child
         // that dies mid-turn is recoverable on exactly the same terms as a
         // top-level one.
-        let input = crate::session::PromptInput::new(prompt);
+        let mut input = crate::session::PromptInput::new(prompt);
+        input.permission_mode = Some(child.permission_mode);
+        input.policy_generation = Some(child.policy_generation);
         let inbox_id = crate::id::inbox();
         let admitted = self.services.storage.inbox().admit(
             &inbox_id,

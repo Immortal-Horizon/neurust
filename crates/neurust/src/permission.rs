@@ -73,9 +73,8 @@ pub struct Pending {
 
 /// How a permission request is answered.
 ///
-/// The mode is the answer to "who is watching", not a setting on a tool: it is
-/// the front end's property, and one front end runs under one mode for the
-/// whole process.
+/// The mode is the answer to "who is watching" for a session. Hosts may choose
+/// a default when creating sessions, then persist a separate mode per session.
 ///
 /// # Examples
 ///

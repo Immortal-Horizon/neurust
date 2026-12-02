@@ -53,6 +53,12 @@ pub struct PromptInput {
     /// next step boundary; `queue` waits for the turn to end.
     #[serde(default)]
     pub delivery: Delivery,
+    /// Durable permission mode captured when this prompt was admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<crate::permission::Mode>,
+    /// Policy generation captured with `permission_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_generation: Option<u64>,
 }
 
 impl PromptInput {
@@ -244,6 +250,8 @@ pub struct SessionManager {
 pub struct SessionManagerRef {
     /// The durable prompt queue.
     pub inbox: Arc<dyn crate::log::Inbox>,
+    /// Reads the session policy used to stamp a prompt at admission.
+    pub transcript: Arc<dyn crate::log::Transcript>,
     pub bus: Bus,
 }
 
@@ -263,6 +271,7 @@ impl SessionManagerRef {
     ) -> Result<Option<String>> {
         let id = input.id.clone().unwrap_or_else(crate::id::inbox);
         let mut record = input.clone();
+        stamp_prompt_policy(self.transcript.as_ref(), session_id, &mut record)?;
         record.id = Some(id.clone());
         let payload = serde_json::to_string(&record)?;
         let inserted = self.inbox.admit(
@@ -285,6 +294,19 @@ impl SessionManagerRef {
             Ok(None)
         }
     }
+}
+
+fn stamp_prompt_policy(
+    transcript: &dyn crate::log::Transcript,
+    session_id: &str,
+    input: &mut PromptInput,
+) -> Result<()> {
+    let session = transcript
+        .session(session_id)?
+        .ok_or_else(|| Error::msg(format!("session {session_id} was not found")))?;
+    input.permission_mode = Some(session.permission_mode);
+    input.policy_generation = Some(session.policy_generation);
+    Ok(())
 }
 impl SessionManager {
     /// Builds a manager over a host's wiring.
@@ -503,6 +525,7 @@ impl SessionManager {
     ) -> Result<Option<String>> {
         let id = input.id.clone().unwrap_or_else(crate::id::inbox);
         let mut record = input.clone();
+        stamp_prompt_policy(self.storage.transcript().as_ref(), session_id, &mut record)?;
         record.id = Some(id.clone());
         let payload = serde_json::to_string(&record)?;
         let inserted = self.storage.inbox().admit(
@@ -894,8 +917,11 @@ impl SessionManager {
         // A finished background command may outlive its turn, so the notice goes
         // to the inbox, which survives both the turn and the process. It is
         // admitted but not resumed, so no turn runs with nobody watching.
-        let manager =
-            SessionManagerRef { inbox: Arc::clone(self.storage.inbox()), bus: self.bus.clone() };
+        let manager = SessionManagerRef {
+            inbox: Arc::clone(self.storage.inbox()),
+            transcript: Arc::clone(self.storage.transcript()),
+            bus: self.bus.clone(),
+        };
         self.shell.set_notifier(move |session_id, notice| {
             let input = PromptInput::queued(notice);
             // A failed admit loses the notice, not the result: the outcome stays
@@ -1257,10 +1283,21 @@ impl SessionActor<'_> {
     ///
     /// `steers_only` skips queued items, which is what keeps an item that asked
     /// to wait until the turn would otherwise end.
-    fn deliver_next(&mut self, steers_only: bool) -> Result<Option<InboxItem>> {
+    fn deliver_next(
+        &mut self,
+        steers_only: bool,
+        expected_policy: Option<(crate::permission::Mode, u64)>,
+    ) -> Result<Option<InboxItem>> {
         let Some(item) = self.runtime.storage.inbox().next(&self.session.id, steers_only)? else {
             return Ok(None);
         };
+        if item.kind == "prompt" {
+            let actual =
+                prompt_policy(&item, self.session.permission_mode, self.session.policy_generation)?;
+            if expected_policy.is_some_and(|expected| actual != expected) {
+                return Ok(None);
+            }
+        }
         // Claiming the row is what makes the delivery real; if it was taken in
         // between the read and the write, another writer got there first and
         // running the prompt now would run it twice.
@@ -1330,8 +1367,13 @@ impl SessionActor<'_> {
                         continue;
                     }
                     let mut turn = self;
-                    let token = Arc::clone(&interrupted);
-                    SessionRuntime::run_prompt(&mut turn, token).await;
+                    loop {
+                        let token = Arc::clone(&interrupted);
+                        let deferred = SessionRuntime::run_prompt(&mut turn, token).await;
+                        if !deferred {
+                            break;
+                        }
+                    }
                     self = turn;
                 }
                 Command::Interrupt => {
@@ -1349,6 +1391,20 @@ impl SessionActor<'_> {
         // Whatever happens, nothing is running under this actor any more.
         self.runtime.idle.set_running(false);
     }
+}
+
+pub(super) fn prompt_policy(
+    item: &InboxItem,
+    fallback_mode: crate::permission::Mode,
+    fallback_generation: u64,
+) -> Result<(crate::permission::Mode, u64)> {
+    let input: PromptInput = serde_json::from_str(&item.payload).map_err(|err| {
+        Error::msg(format!("inbox item {} has an unreadable payload: {err}", item.id))
+    })?;
+    Ok((
+        input.permission_mode.unwrap_or(fallback_mode),
+        input.policy_generation.unwrap_or(fallback_generation),
+    ))
 }
 
 pub(crate) fn session_permissions(
@@ -1418,6 +1474,55 @@ mod tests {
         let _ = manager.prompt(&session.id, PromptInput::new("hi")).await;
         let queued = storage.inbox().items(&session.id).unwrap();
         assert_eq!(queued.len(), 1, "the prompt was admitted to the queue");
+        let admitted: PromptInput = serde_json::from_str(&queued[0].payload).unwrap();
+        assert_eq!(admitted.permission_mode, Some(crate::permission::Mode::DenyAll));
+        assert_eq!(admitted.policy_generation, Some(0));
         assert!(!bus.is_durable(), "the bus still says it is not durable");
+    }
+
+    #[test]
+    fn prompts_keep_their_admission_policy_snapshot() {
+        let item = |mode, generation| InboxItem {
+            id: "inb_test".into(),
+            kind: "prompt".into(),
+            payload: serde_json::to_string(&PromptInput {
+                text: "hello".into(),
+                permission_mode: mode,
+                policy_generation: generation,
+                ..Default::default()
+            })
+            .unwrap(),
+            delivery: Delivery::Steer,
+            enqueued_at: 0,
+            delivered_at: None,
+            cancelled_at: None,
+        };
+        assert_eq!(
+            prompt_policy(
+                &item(Some(crate::permission::Mode::Prompt), Some(2)),
+                crate::permission::Mode::DenyAll,
+                0
+            )
+            .unwrap(),
+            (crate::permission::Mode::Prompt, 2)
+        );
+        assert_ne!(
+            prompt_policy(
+                &item(Some(crate::permission::Mode::Prompt), Some(2)),
+                crate::permission::Mode::DenyAll,
+                0
+            )
+            .unwrap(),
+            prompt_policy(
+                &item(Some(crate::permission::Mode::AutoAccept), Some(3)),
+                crate::permission::Mode::DenyAll,
+                0
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            prompt_policy(&item(None, None), crate::permission::Mode::DenyAll, 7).unwrap(),
+            (crate::permission::Mode::DenyAll, 7)
+        );
     }
 }

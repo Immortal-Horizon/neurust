@@ -1,7 +1,9 @@
 //! One turn: admit a prompt, then step until the model stops calling tools.
 
 use super::stream::StreamCollector;
-use super::{PromptInput, SessionActor, SessionRuntime, history, session_permissions};
+use super::{
+    PromptInput, SessionActor, SessionRuntime, history, prompt_policy, session_permissions,
+};
 use crate::agent::Agent;
 use crate::bus::kind;
 use crate::catalog::ModelRef;
@@ -46,7 +48,7 @@ impl SessionRuntime {
     /// steer may cut in, at the step boundary; a queued item is delivered when
     /// the model says it is finished, one per step, so a backlog drains a turn at
     /// a time.
-    pub async fn run_prompt(actor: &mut SessionActor<'_>, token: Arc<AtomicBool>) {
+    pub async fn run_prompt(actor: &mut SessionActor<'_>, token: Arc<AtomicBool>) -> bool {
         actor.running = true;
         actor.interrupted = Arc::clone(&token);
         token.store(false, Ordering::SeqCst);
@@ -62,6 +64,8 @@ impl SessionRuntime {
         let mut failure: Option<String> = None;
         let mut interrupted = false;
         let mut stepped = false;
+        let mut deferred_policy_group = false;
+        let mut turn_policy = None;
         loop {
             if actor.stop_requested() {
                 interrupted = true;
@@ -70,8 +74,29 @@ impl SessionRuntime {
 
             let mut batch: Vec<InboxItem> = Vec::new();
             let mut drain_error = None;
-            while let Some(item) = match actor.deliver_next(stepped) {
-                Ok(Some(item)) => Some(item),
+            while let Some(item) = match actor.deliver_next(stepped, turn_policy) {
+                Ok(Some(item)) => {
+                    if item.kind == "prompt" && turn_policy.is_none() {
+                        match prompt_policy(
+                            &item,
+                            actor.session.permission_mode,
+                            actor.session.policy_generation,
+                        ) {
+                            Ok(policy) => {
+                                turn_policy = Some(policy);
+                                actor.session.permission_mode = policy.0;
+                                actor.session.policy_generation = policy.1;
+                                Some(item)
+                            }
+                            Err(err) => {
+                                drain_error = Some(err.to_string());
+                                None
+                            }
+                        }
+                    } else {
+                        Some(item)
+                    }
+                }
                 Ok(None) => None,
                 Err(err) => {
                     drain_error = Some(err.to_string());
@@ -116,14 +141,17 @@ impl SessionRuntime {
                 Ok(Outcome::Done) => {
                     // The model has finished. Anything still waiting asked to
                     // wait, so this is where it gets the turn it was promised.
-                    match actor.deliver_next(false) {
+                    match actor.deliver_next(false, turn_policy) {
                         Ok(Some(item)) => {
                             if let Err(err) = actor.apply_inbox_item(&item).await {
                                 failure = Some(err.to_string());
                                 break;
                             }
                         }
-                        Ok(None) => break,
+                        Ok(None) => {
+                            deferred_policy_group = actor.has_pending_work();
+                            break;
+                        }
                         Err(err) => {
                             failure = Some(err.to_string());
                             break;
@@ -190,6 +218,7 @@ impl SessionRuntime {
             }),
         );
         actor.runtime.idle.set_running(false);
+        deferred_policy_group
     }
 }
 

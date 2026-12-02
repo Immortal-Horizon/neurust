@@ -71,6 +71,19 @@ pub struct Pending {
     pub reply: oneshot::Sender<Reply>,
 }
 
+/// One tool name and the resources that an unattended policy permits it to use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolResourceGrant {
+    pub name: String,
+    pub resources: Vec<String>,
+}
+
+/// Exact tool-name and resource restrictions for unattended execution.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolAccessPolicy {
+    pub tools: Vec<ToolResourceGrant>,
+}
+
 /// How a permission request is answered.
 ///
 /// The mode is the answer to "who is watching" for a session. Hosts may choose
@@ -162,6 +175,7 @@ pub struct Permissions {
     /// appends and swaps, and readers only look.
     approved: std::sync::RwLock<Arc<[PermissionRule]>>,
     pending: tokio::sync::Mutex<HashMap<String, Pending>>,
+    tool_access: Option<Arc<ToolAccessPolicy>>,
 }
 
 /// Every configuration that applies to a session, resolved up front.
@@ -183,6 +197,20 @@ impl Permissions {
         mode: Mode,
         bus: Bus,
         state: Arc<dyn State>,
+    ) -> Self {
+        Self::new_with_tool_access(config, project_id, workspace_root, mode, bus, state, None)
+    }
+
+    /// Constructs permissions with an additional exact tool-name allowlist.
+    #[must_use]
+    pub fn new_with_tool_access(
+        config: &Config,
+        project_id: &str,
+        workspace_root: &str,
+        mode: Mode,
+        bus: Bus,
+        state: Arc<dyn State>,
+        tool_access: Option<ToolAccessPolicy>,
     ) -> Self {
         let mut rules = vec![PermissionRule {
             action: "*".to_string(),
@@ -212,6 +240,7 @@ impl Permissions {
             saved,
             approved: std::sync::RwLock::new(Arc::from(Vec::new())),
             pending: tokio::sync::Mutex::new(HashMap::new()),
+            tool_access: tool_access.map(Arc::new),
         }
     }
 
@@ -231,7 +260,13 @@ impl Permissions {
     ) -> SessionPermissions {
         let mut rules = this.rules.clone();
         rules.extend(policy.rules.iter().cloned());
-        SessionPermissions { inner: Arc::clone(this), policy, rules, mode }
+        SessionPermissions {
+            inner: Arc::clone(this),
+            policy,
+            rules,
+            mode,
+            tool_access: this.tool_access.clone(),
+        }
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
@@ -367,9 +402,40 @@ pub struct SessionPermissions {
     policy: SessionPolicy,
     rules: Vec<PermissionRule>,
     mode: Mode,
+    tool_access: Option<Arc<ToolAccessPolicy>>,
 }
 
 impl SessionPermissions {
+    /// Checks a tool grant by the exact registered tool name.
+    ///
+    /// This gate is independent from permission mode: even `Bypass` cannot
+    /// grant a tool or resource omitted by an unattended task policy.
+    pub fn check_tool_access(&self, tool_name: &str, resources: &[String]) -> Result<()> {
+        let Some(policy) = &self.tool_access else { return Ok(()) };
+        let requested =
+            if resources.is_empty() { vec!["*".to_string()] } else { resources.to_vec() };
+        let Some(grant) = policy.tools.iter().find(|grant| grant.name == tool_name) else {
+            return Err(Error::PermissionDenied {
+                action: format!("tool:{tool_name}"),
+                resources: requested,
+            });
+        };
+        let denied: Vec<_> = requested
+            .into_iter()
+            .filter(|resource| {
+                !grant
+                    .resources
+                    .iter()
+                    .any(|pattern| crate::util::wildcard_match(resource, pattern))
+            })
+            .collect();
+        if denied.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::PermissionDenied { action: format!("tool:{tool_name}"), resources: denied })
+        }
+    }
+
     /// The effect of the ruleset for one action/resource pair.
     #[must_use]
     pub fn effect(&self, action: &str, resource: &str) -> Effect {
@@ -543,6 +609,40 @@ mod tests {
     /// An in-memory memory, so the permission tests need no database on disk.
     fn memory() -> Arc<Memory> {
         Arc::new(Memory::new())
+    }
+
+    #[test]
+    fn scheduled_tool_access_is_exact_and_resource_scoped_even_in_bypass_mode() {
+        let memory = memory();
+        let permissions = Arc::new(Permissions::new_with_tool_access(
+            &Config::default(),
+            "project",
+            "/workspace",
+            Mode::Bypass,
+            Bus::new(16),
+            memory,
+            Some(ToolAccessPolicy {
+                tools: vec![ToolResourceGrant {
+                    name: "read".to_string(),
+                    resources: vec!["src/**".to_string()],
+                }],
+            }),
+        ));
+        let session = Permissions::scoped_with_mode(
+            &permissions,
+            SessionPolicy {
+                agent_id: "task".to_string(),
+                agent_mode: AgentMode::Primary,
+                rules: Vec::new(),
+                project_id: "project".to_string(),
+                workspace_root: "/workspace".to_string(),
+            },
+            Mode::Bypass,
+        );
+
+        assert!(session.check_tool_access("read", &["src/main.rs".to_string()]).is_ok());
+        assert!(session.check_tool_access("write", &["src/main.rs".to_string()]).is_err());
+        assert!(session.check_tool_access("read", &["secrets.env".to_string()]).is_err());
     }
 
     fn rules(entries: &[(&str, &str, Effect)]) -> Vec<PermissionRule> {

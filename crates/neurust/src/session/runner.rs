@@ -916,6 +916,17 @@ async fn run_tool(
     // every question is a prompt people stop reading.
     if tool.requires_permission() {
         let resources = tool.permission_resources(&context, &call.input);
+        if let Err(err) = permissions.check_tool_access(tool.name(), &resources) {
+            collector.finish_tool(
+                &call,
+                ordinal,
+                ToolStatus::Error,
+                None,
+                Some(err.to_string()),
+                Some(json!({"denied": true, "toolAllowlist": true})),
+            );
+            return Ok(());
+        }
         if let Err(err) =
             permissions.check(tool.permission_action(), &resources, &collector.session_id).await
         {

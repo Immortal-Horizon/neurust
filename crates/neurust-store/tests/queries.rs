@@ -110,6 +110,10 @@ fn a_session_mode_change_is_durable_and_advances_its_generation() {
     assert_eq!(generation, 1);
     assert_eq!(stored.permission_mode, neurust::permission::Mode::AutoAccept);
     assert_eq!(stored.policy_generation, generation);
+
+    let unchanged =
+        store.set_session_mode("ses_mode", neurust::permission::Mode::AutoAccept).unwrap();
+    assert_eq!(unchanged, generation, "reselecting the current mode is not a policy change");
 }
 
 #[test]

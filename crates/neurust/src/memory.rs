@@ -329,6 +329,9 @@ impl Transcript for Memory {
             .iter_mut()
             .find(|session| session.id == id)
             .ok_or_else(|| crate::error::Error::SessionNotFound { session: id.to_string() })?;
+        if session.permission_mode == mode {
+            return Ok(session.policy_generation);
+        }
         let generation = session
             .policy_generation
             .checked_add(1)

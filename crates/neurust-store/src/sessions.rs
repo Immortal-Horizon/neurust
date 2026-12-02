@@ -172,6 +172,18 @@ impl Store {
     pub fn set_session_mode(&self, id: &str, mode: neurust::permission::Mode) -> Result<u64> {
         let id = id.to_string();
         self.exec(move |connection| {
+            let current: String = connection.query_row(
+                "SELECT permission_mode FROM session WHERE id = ?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            if current == mode.as_str() {
+                return connection.query_row(
+                    "SELECT policy_generation FROM session WHERE id = ?1",
+                    [&id],
+                    |row| row.get(0),
+                );
+            }
             let updated = connection.execute(
                 "UPDATE session SET permission_mode = ?2, policy_generation = policy_generation + 1, updated_at = ?3 WHERE id = ?1 AND policy_generation < 9223372036854775807",
                 rusqlite::params![id, mode.as_str(), now_ms()],

@@ -15,8 +15,8 @@ pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_REQUEST_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 256;
-const MAX_TOOL_NAME_BYTES: usize = 128;
 const MAX_ERROR_BYTES: usize = 16 * 1024;
+const MAX_USER_AGENT_BYTES: usize = 512;
 
 /// Rights that the launcher established for this one worker call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -42,6 +42,15 @@ pub struct CapabilityManifest {
     pub output_bytes: u32,
 }
 
+/// Tools the worker protocol currently permits. Add a variant only when that
+/// tool has a worker entry point and a tested capability contract.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "name", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkerTool {
+    #[serde(rename = "webfetch")]
+    WebFetch { default_timeout_ms: u64, user_agent: String },
+}
+
 /// One allowlisted tool invocation sent over a private worker channel.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -51,7 +60,7 @@ pub struct WorkerRequest {
     pub fence_generation: u64,
     pub call_id: String,
     /// The worker selects only from its compiled registry by this exact name.
-    pub tool_name: String,
+    pub tool: WorkerTool,
     pub input: Value,
     pub policy_generation: u64,
     pub capabilities: CapabilityManifest,
@@ -216,8 +225,19 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
     }
     validate_identifier("execution id", &request.execution_id)?;
     validate_identifier("call id", &request.call_id)?;
-    if request.tool_name.is_empty() || request.tool_name.len() > MAX_TOOL_NAME_BYTES {
-        return Err("worker tool name is empty or too long".to_owned());
+    match &request.tool {
+        WorkerTool::WebFetch { default_timeout_ms, user_agent } => {
+            if !(1_000..=120_000).contains(default_timeout_ms) {
+                return Err("webfetch worker timeout must be between 1000 and 120000 ms".to_owned());
+            }
+            if user_agent.is_empty()
+                || user_agent.len() > MAX_USER_AGENT_BYTES
+                || user_agent.chars().any(char::is_control)
+            {
+                return Err("webfetch worker user agent is empty, too long, or contains controls"
+                    .to_owned());
+            }
+        }
     }
     if request.capabilities.timeout_ms == 0
         || request.capabilities.memory_bytes == 0
@@ -291,7 +311,10 @@ mod tests {
             execution_id: "exec_01".into(),
             fence_generation: 7,
             call_id: "call_01".into(),
-            tool_name: "webfetch".into(),
+            tool: WorkerTool::WebFetch {
+                default_timeout_ms: 30_000,
+                user_agent: "picogent-test/1".into(),
+            },
             input: serde_json::json!({"url": "https://docs.example.test/"}),
             policy_generation: 3,
             capabilities: CapabilityManifest {
@@ -354,6 +377,22 @@ mod tests {
         let mut frame = encode_request(&request()).expect("valid request encodes");
         frame[3] = frame[3].wrapping_add(1);
         assert!(decode_request(&frame).is_err());
+    }
+
+    #[test]
+    fn tool_settings_are_typed_and_reject_secret_fields() {
+        let source = r#"{"name":"webfetch","default_timeout_ms":30000,"user_agent":"agent","api_key":"secret"}"#;
+        assert!(
+            serde_json::from_str::<WorkerTool>(source)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field")
+        );
+
+        let source = r#"{"name":"webfetch","default_timeout_ms":0,"user_agent":"agent"}"#;
+        let mut invalid = request();
+        invalid.tool = serde_json::from_str(source).expect("typed worker tool parses");
+        assert!(encode_request(&invalid).unwrap_err().contains("timeout"));
     }
 
     #[test]

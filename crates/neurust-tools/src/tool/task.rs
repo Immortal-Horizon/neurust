@@ -171,6 +171,7 @@ mod tests {
                 &neurust::identity::Identity::anonymous(),
             )),
             tools: Arc::new(neurust::tool::ToolRegistry::new(Vec::new())),
+            tool_executor: Arc::new(neurust::tool::InProcessToolExecutor),
             permissions: Arc::new(neurust::permission::Permissions::new(
                 &config,
                 "prj",

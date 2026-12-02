@@ -208,6 +208,11 @@ pub enum AttachmentKind {
 pub trait Tool: Send + Sync + std::any::Any {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
+    /// A closed, nonsecret worker description when this tool has a worker
+    /// entry point. `None` keeps the tool in the compatibility executor.
+    fn worker_spec(&self) -> Option<worker::WorkerTool> {
+        None
+    }
     /// JSON Schema for the tool's input.
     fn schema(&self) -> Value;
     /// Permission action this tool is gated by; defaults to the tool name.

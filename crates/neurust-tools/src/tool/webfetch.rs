@@ -7,6 +7,7 @@
 use super::{Tool, ToolContext, ToolOutput, object_schema};
 use futures_util::future::BoxFuture;
 use neurust::error::{Error, Result};
+use neurust::tool::worker::WorkerTool;
 use serde_json::{Value, json};
 
 pub mod html;
@@ -161,6 +162,13 @@ impl WebFetchTool {
 impl Tool for WebFetchTool {
     fn name(&self) -> &'static str {
         "webfetch"
+    }
+
+    fn worker_spec(&self) -> Option<WorkerTool> {
+        Some(WorkerTool::WebFetch {
+            default_timeout_ms: self.default_timeout_ms(),
+            user_agent: self.user_agent.clone(),
+        })
     }
 
     fn description(&self) -> &'static str {
@@ -339,6 +347,19 @@ mod tests {
         assert_ne!(markdown, text);
         assert_ne!(markdown, raw);
         assert_eq!(raw, html);
+    }
+
+    #[test]
+    fn worker_spec_contains_only_bounded_nonsecret_settings() {
+        let tool = WebFetchTool::new(0, "picogent-test/1");
+
+        assert_eq!(
+            tool.worker_spec(),
+            Some(WorkerTool::WebFetch {
+                default_timeout_ms: DEFAULT_TIMEOUT_MS,
+                user_agent: "picogent-test/1".into(),
+            })
+        );
     }
 
     #[test]

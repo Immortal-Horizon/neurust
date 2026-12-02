@@ -225,6 +225,93 @@ impl Store {
         })
     }
 
+    /// Returns queued occurrences and running occurrences whose lease expired,
+    /// oldest first. The result is bounded so scheduler recovery cannot load an
+    /// unbounded backlog into memory.
+    pub fn claimable_task_runs(
+        &self,
+        now: i64,
+        lease_seconds: i64,
+        limit: usize,
+    ) -> Result<Vec<Run>> {
+        if lease_seconds <= 0 || limit == 0 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "a positive lease and result limit are required".to_owned(),
+            )
+            .into());
+        }
+        let expired_before = now.saturating_sub(lease_seconds);
+        let limit = i64::try_from(limit).map_err(|_| Error::Value { column: "limit" })?;
+        self.exec(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT id, task_id, generation, occurrence_utc, state, created_at,
+                        session_id, effective_policy_json, error
+                 FROM scheduled_task_run
+                 WHERE state = 'queued' OR (state = 'running' AND claimed_at <= ?1)
+                 ORDER BY created_at ASC, id ASC LIMIT ?2",
+            )?;
+            let rows = statement.query_map(params![expired_before, limit], |row| {
+                let generation: i64 = row.get(2)?;
+                Ok(Run {
+                    id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    generation: u64::try_from(generation)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    occurrence_utc: row.get(3)?,
+                    state: RunState::from_str(&row.get::<_, String>(4)?)?,
+                    created_at: row.get(5)?,
+                    session_id: row.get(6)?,
+                    effective_policy_json: row.get(7)?,
+                    error: row.get(8)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+    }
+
+    /// Whether a task already has queued or running work, used by its overlap
+    /// policy before another occurrence is admitted.
+    pub fn task_has_active_run(&self, task_id: &str) -> Result<bool> {
+        let task_id = task_id.to_owned();
+        self.exec(move |connection| {
+            connection
+                .query_row(
+                    "SELECT 1 FROM scheduled_task_run
+                     WHERE task_id = ?1 AND state IN ('queued', 'running') LIMIT 1",
+                    [task_id],
+                    |_| Ok(()),
+                )
+                .map(|()| true)
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(false),
+                    other => Err(other),
+                })
+        })
+    }
+
+    /// Associates the session and its effective policy with a run only while
+    /// the caller still owns the current fencing token.
+    pub fn set_task_run_session(
+        &self,
+        claim: &Claim,
+        session_id: &str,
+        effective_policy_json: &str,
+    ) -> Result<bool> {
+        let fence = i64::try_from(claim.fence).map_err(|_| Error::Value { column: "fence" })?;
+        let id = claim.run.id.clone();
+        let owner = claim.owner.clone();
+        let session_id = session_id.to_owned();
+        let effective_policy_json = effective_policy_json.to_owned();
+        self.exec(move |connection| {
+            Ok(connection.execute(
+                "UPDATE scheduled_task_run
+                 SET session_id = ?4, effective_policy_json = ?5
+                 WHERE id = ?1 AND state = 'running' AND claim_owner = ?2 AND fence = ?3",
+                params![id, owner, fence, session_id, effective_policy_json],
+            )? == 1)
+        })
+    }
+
     /// Claims a queued run or reclaims a running run whose lease expired.
     /// The monotonically increasing fence prevents an expired worker from
     /// completing work after another worker has reclaimed it.
@@ -406,5 +493,50 @@ mod tests {
             store.task_run("run_1").expect("run").expect("exists").state,
             RunState::Succeeded
         );
+    }
+
+    #[test]
+    fn recovery_lists_only_queued_or_expired_runs_and_session_link_is_fenced() {
+        let store = Store::memory().expect("a store");
+        store.activate_task_generation(1, vec![definition("daily")], 10).expect("activation");
+        store.record_task_occurrence(run("run_1"), Some(200)).expect("occurrence");
+
+        assert!(store.task_has_active_run("daily").expect("overlap query"));
+        assert_eq!(
+            store.claimable_task_runs(100, 30, 16).expect("queued work"),
+            vec![run("run_1")]
+        );
+        let first =
+            store.claim_task_run("run_1", "worker-a", 100, 30).expect("claim").expect("owned");
+        assert!(store.claimable_task_runs(120, 30, 16).expect("live lease").is_empty());
+
+        let second = store
+            .claim_task_run("run_1", "worker-b", 131, 30)
+            .expect("expired lease")
+            .expect("reclaimed");
+        assert!(
+            !store
+                .set_task_run_session(&first, "ses_stale", r#"{"default":"deny"}"#)
+                .expect("stale link")
+        );
+        assert!(
+            store
+                .set_task_run_session(&second, "ses_current", r#"{"default":"deny"}"#)
+                .expect("current link")
+        );
+        assert_eq!(
+            store.task_run("run_1").expect("run").expect("exists").session_id.as_deref(),
+            Some("ses_current")
+        );
+
+        assert!(store.finish_task_run(&second, RunState::Succeeded, 132, None).expect("finish"));
+        assert!(!store.task_has_active_run("daily").expect("overlap query"));
+    }
+
+    #[test]
+    fn claimable_run_query_requires_bounded_positive_parameters() {
+        let store = Store::memory().expect("a store");
+        assert!(store.claimable_task_runs(100, 0, 16).is_err());
+        assert!(store.claimable_task_runs(100, 30, 0).is_err());
     }
 }

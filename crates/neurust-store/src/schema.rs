@@ -32,7 +32,51 @@ ALTER TABLE session ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'deny_all';
 ALTER TABLE session ADD COLUMN policy_generation INTEGER NOT NULL DEFAULT 0;
 "##;
 
-pub const VERSION: u32 = 8;
+/// Durable scheduler definitions and occurrence runs, shared with the session store.
+const MIGRATIONS_V9: &str = r##"
+CREATE TABLE scheduler_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    generation INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+INSERT INTO scheduler_config (id, generation, updated_at) VALUES (1, 0, 0);
+
+CREATE TABLE scheduled_task (
+    task_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    enabled INTEGER NOT NULL,
+    config_json TEXT NOT NULL,
+    next_fire_utc INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (task_id, generation)
+);
+CREATE INDEX scheduled_task_generation_enabled
+    ON scheduled_task(generation, enabled, next_fire_utc);
+
+CREATE TABLE scheduled_task_run (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    occurrence_utc INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    claimed_at INTEGER,
+    claim_owner TEXT,
+    fence INTEGER NOT NULL DEFAULT 0,
+    started_at INTEGER,
+    finished_at INTEGER,
+    session_id TEXT,
+    effective_policy_json TEXT,
+    error TEXT,
+    UNIQUE(task_id, generation, occurrence_utc)
+);
+CREATE INDEX scheduled_task_run_state_created
+    ON scheduled_task_run(state, created_at);
+CREATE INDEX scheduled_task_run_task_occurrence
+    ON scheduled_task_run(task_id, occurrence_utc DESC);
+"##;
+
+pub const VERSION: u32 = 9;
 
 /// The initial schema. Frozen at version 1: never edit this again.
 const BASE: &str = r#"
@@ -240,6 +284,7 @@ const STEPS: &[&str] = &[
     MIGRATIONS_V6,
     MIGRATIONS_V7,
     MIGRATIONS_V8,
+    MIGRATIONS_V9,
 ];
 
 /// Applies every migration that has not run yet, in order, each in its own
@@ -308,6 +353,9 @@ mod tests {
             "session_context",
             "provider_config",
             "kv",
+            "scheduler_config",
+            "scheduled_task",
+            "scheduled_task_run",
         ] {
             let exists: i64 = connection
                 .query_row(

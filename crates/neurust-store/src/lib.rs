@@ -45,6 +45,7 @@ pub mod model;
 pub mod permissions;
 pub mod ports;
 pub mod project;
+pub mod scheduled_tasks;
 pub mod schema;
 pub mod sessions;
 pub mod store;

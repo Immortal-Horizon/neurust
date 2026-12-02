@@ -356,6 +356,7 @@ impl SessionActor<'_> {
             &agent,
             &self.session.project_id,
             &self.runtime.workspace_root.to_string_lossy(),
+            self.session.permission_mode,
         );
 
         let force_no_tools = step >= limit;

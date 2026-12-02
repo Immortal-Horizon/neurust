@@ -220,9 +220,19 @@ impl Permissions {
     /// the scoped view can be cloned into spawned tasks.
     #[must_use]
     pub fn scoped(this: &Arc<Permissions>, policy: SessionPolicy) -> SessionPermissions {
+        Self::scoped_with_mode(this, policy, this.mode)
+    }
+
+    /// Builds a session-scoped view with a durable mode selected by its host.
+    #[must_use]
+    pub fn scoped_with_mode(
+        this: &Arc<Permissions>,
+        policy: SessionPolicy,
+        mode: Mode,
+    ) -> SessionPermissions {
         let mut rules = this.rules.clone();
         rules.extend(policy.rules.iter().cloned());
-        SessionPermissions { inner: Arc::clone(this), policy, rules }
+        SessionPermissions { inner: Arc::clone(this), policy, rules, mode }
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
@@ -282,11 +292,11 @@ impl Permissions {
 }
 
 impl Permissions {
-    async fn ask(&self, request: Request) -> Result<Reply> {
-        if self.mode == Mode::AutoAccept {
+    async fn ask(&self, request: Request, mode: Mode) -> Result<Reply> {
+        if mode == Mode::AutoAccept {
             return Ok(REPLY_ONCE.to_string());
         }
-        if self.mode == Mode::DenyAll {
+        if mode == Mode::DenyAll {
             return Ok(REPLY_REJECT.to_string());
         }
         let (tx, rx) = oneshot::channel();
@@ -357,6 +367,7 @@ pub struct SessionPermissions {
     inner: Arc<Permissions>,
     policy: SessionPolicy,
     rules: Vec<PermissionRule>,
+    mode: Mode,
 }
 
 impl SessionPermissions {
@@ -399,7 +410,7 @@ impl SessionPermissions {
 
     #[must_use]
     pub fn mode(&self) -> Mode {
-        self.inner.mode
+        self.mode
     }
 
     /// Gate one action. Returns an error when denied, waits when asked.
@@ -409,7 +420,7 @@ impl SessionPermissions {
     /// Returns [`crate::error::Error::PermissionDenied`] if a rule denies
     /// the action.
     pub async fn check(&self, action: &str, resources: &[String], session_id: &str) -> Result<()> {
-        if self.inner.mode == Mode::Bypass {
+        if self.mode == Mode::Bypass {
             return Ok(());
         }
         let resources: Vec<String> =
@@ -427,7 +438,7 @@ impl SessionPermissions {
         }
 
         let save: Vec<String> =
-            if self.inner.mode == Mode::DenyAll { Vec::new() } else { resources.clone() };
+            if self.mode == Mode::DenyAll { Vec::new() } else { resources.clone() };
         let request = Request {
             id: id::permission(),
             session_id: session_id.to_string(),
@@ -444,7 +455,7 @@ impl SessionPermissions {
         // already empty and `persist_always` was unreachable. Choosing "always"
         // silently behaved exactly like "once".
         let decided = request.clone();
-        match self.inner.ask(request).await? {
+        match self.inner.ask(request, self.mode).await? {
             reply if reply == REPLY_ALWAYS => {
                 if let Err(err) = self.inner.persist_always(&decided).await {
                     // The user was told this decision was permanent. A failed
@@ -666,6 +677,32 @@ mod tests {
             },
         );
         scoped.effect(action, resource)
+    }
+
+    #[test]
+    fn a_session_uses_its_persisted_mode_instead_of_the_host_default() {
+        let config = Config::default();
+        let permissions = Arc::new(Permissions::new(
+            &config,
+            "prj_t",
+            "/w",
+            Mode::DenyAll,
+            Bus::new(8),
+            memory(),
+        ));
+        let policy = SessionPolicy {
+            agent_id: "build".into(),
+            agent_mode: AgentMode::Primary,
+            rules: Vec::new(),
+            project_id: "prj_t".into(),
+            workspace_root: "/w".into(),
+        };
+        let interactive = Permissions::scoped_with_mode(&permissions, policy.clone(), Mode::Prompt);
+        let automatic = Permissions::scoped_with_mode(&permissions, policy, Mode::AutoAccept);
+
+        assert_eq!(interactive.mode(), Mode::Prompt);
+        assert_eq!(automatic.mode(), Mode::AutoAccept);
+        assert_eq!(permissions.mode(), Mode::DenyAll);
     }
 
     #[test]

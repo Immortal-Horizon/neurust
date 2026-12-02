@@ -149,6 +149,7 @@ pub enum Command {
     Interrupt,
     SwitchAgent(String),
     SwitchModel(String),
+    SetMode(crate::permission::Mode, u64),
     Shutdown,
 }
 
@@ -680,6 +681,25 @@ impl SessionManager {
             .send(Command::SwitchModel(model.to_string()))
             .map_err(|_| Error::msg("session is no longer running"))?;
         Ok(())
+    }
+
+    /// Changes the durable permission mode used by future turns.
+    ///
+    /// The mode is persisted before the actor command is queued. A turn already
+    /// running keeps the mode snapshot in its `SessionActor` until that turn ends.
+    pub async fn set_mode(&self, session_id: &str, mode: crate::permission::Mode) -> Result<u64> {
+        let generation = self.storage.transcript().set_session_mode(session_id, mode)?;
+        let handle = self.actor(session_id).await?;
+        handle
+            .tx
+            .send(Command::SetMode(mode, generation))
+            .map_err(|_| Error::msg("session is no longer running"))?;
+        self.bus.publish(
+            kind::SESSION_UPDATED,
+            Some(session_id),
+            json!({"permission_mode": mode, "policy_generation": generation}),
+        );
+        Ok(generation)
     }
 
     /// Reads the durable event log for a session.
@@ -1319,6 +1339,10 @@ impl SessionActor<'_> {
                 }
                 Command::SwitchAgent(agent_id) => self.switch_agent(&agent_id).await,
                 Command::SwitchModel(model) => self.switch_model(&model).await,
+                Command::SetMode(mode, generation) => {
+                    self.session.permission_mode = mode;
+                    self.session.policy_generation = generation;
+                }
                 Command::Shutdown => break,
             }
         }
@@ -1333,10 +1357,12 @@ pub(crate) fn session_permissions(
     agent: &Agent,
     project_id: &str,
     workspace_root: &str,
+    mode: crate::permission::Mode,
 ) -> SessionPermissions {
-    Permissions::scoped(
+    Permissions::scoped_with_mode(
         permissions,
         crate::permission::policy_for(config, agent, project_id, workspace_root),
+        mode,
     )
 }
 

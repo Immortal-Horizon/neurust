@@ -45,6 +45,8 @@ pub mod search;
 pub mod tool;
 pub mod toolbox;
 pub mod util;
+#[cfg(unix)]
+pub mod worker_runtime;
 
 pub use toolbox::{
     builtin, builtin_with_consent, builtin_with_search, from_config, from_config_with_consent,

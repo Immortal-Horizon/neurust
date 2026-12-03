@@ -48,6 +48,15 @@ const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 
+fn worker_output_prefix(rendered: &str) -> (String, bool) {
+    let limit = MAX_TEXT_BYTES - 16 * 1024;
+    let mut end = rendered.len().min(limit);
+    while !rendered.is_char_boundary(end) {
+        end -= 1;
+    }
+    (rendered[..end].to_string(), end < rendered.len())
+}
+
 /// Content types that cannot be read as text no matter what they claim.
 ///
 /// The list is short on purpose. Rejecting `application/octet-stream` outright
@@ -131,13 +140,25 @@ pub struct WebFetchTool {
     timeout_ms: u64,
     /// The host's user agent, put on every request.
     user_agent: String,
+    /// Present only in the isolated worker runtime. A configured proxy is
+    /// mandatory for that client and system proxy environment variables are
+    /// ignored.
+    proxy: Option<String>,
 }
 
 impl WebFetchTool {
     /// The default wait when the model passes no `timeout`.
     #[must_use]
     pub fn new(timeout_ms: u64, user_agent: impl Into<String>) -> Self {
-        WebFetchTool { timeout_ms, user_agent: user_agent.into() }
+        WebFetchTool { timeout_ms, user_agent: user_agent.into(), proxy: None }
+    }
+
+    /// Build a worker-only fetcher whose requests must pass through a SOCKS
+    /// proxy. This is not exposed through user configuration.
+    #[must_use]
+    pub fn with_worker_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.proxy = Some(proxy.into());
+        self
     }
 
     /// The wait this tool was built with.
@@ -221,7 +242,17 @@ impl Tool for WebFetchTool {
                 None => self.default_timeout_ms(),
             };
 
-            let client = reqwest::Client::new();
+            let client = match &self.proxy {
+                Some(proxy) => reqwest::Client::builder()
+                    .no_proxy()
+                    .proxy(
+                        reqwest::Proxy::all(proxy)
+                            .map_err(|error| Error::tool("webfetch", error.to_string()))?,
+                    )
+                    .build()
+                    .map_err(|error| Error::tool("webfetch", error.to_string()))?,
+                None => reqwest::Client::new(),
+            };
             let response = send(&client, &url, &format, timeout_ms, &self.user_agent)
                 .await
                 .map_err(|err| Error::tool("webfetch", format!("{url}: {err}")))?;
@@ -251,21 +282,38 @@ impl Tool for WebFetchTool {
 
             let body = String::from_utf8_lossy(&bytes).to_string();
             let (rendered, title) = render_document(&body, &format, Some(&base));
-            // Spilled rather than dropped: a page too big to send is the case
-            // where the model most wants the rest, and it is exactly the case
-            // where the bound would otherwise throw the whole thing away.
-            let spilled = neurust::spill::bounded(
-                &neurust::spill::root(&ctx.identity),
-                &rendered,
-                MAX_TEXT_BYTES,
-                &ctx.session_id,
-                &ctx.call_id,
-            );
-            let mut text = match &title {
-                Some(title) => format!("# {title}\n\n{}", spilled.text),
-                None => spilled.text.clone(),
+            // A sandbox worker cannot publish a host spill path: its private
+            // scratch tree disappears with the process. Keep the interactive
+            // spill behavior, but return an honest bounded prefix to the host.
+            let worker_mode = self.proxy.is_some();
+            let (body_text, spilled_path, spilled_metadata, spill_note) = if worker_mode {
+                let (prefix, truncated) = worker_output_prefix(&rendered);
+                (
+                    prefix,
+                    truncated,
+                    None,
+                    truncated.then(|| {
+                        format!(
+                            "\n\n[Worker output truncated at {} bytes.]",
+                            MAX_TEXT_BYTES - 16 * 1024
+                        )
+                    }),
+                )
+            } else {
+                let spilled = neurust::spill::bounded(
+                    &neurust::spill::root(&ctx.identity),
+                    &rendered,
+                    MAX_TEXT_BYTES,
+                    &ctx.session_id,
+                    &ctx.call_id,
+                );
+                (spilled.text.clone(), spilled.path.is_some(), spilled.metadata(), spilled.note())
             };
-            if let Some(note) = spilled.note() {
+            let mut text = match &title {
+                Some(title) => format!("# {title}\n\n{body_text}"),
+                None => body_text,
+            };
+            if let Some(note) = spill_note {
                 text.push_str(&note);
             }
             let mut metadata = json!({
@@ -275,11 +323,11 @@ impl Tool for WebFetchTool {
                 "format": format,
                 "bytes": bytes.len(),
                 "overLimit": over_limit,
-                "truncated": spilled.path.is_some(),
+                "truncated": spilled_path,
                 "title": title,
             });
             if let (Value::Object(map), Some(spilled)) =
-                (&mut metadata, spilled.metadata().and_then(|value| value.as_object().cloned()))
+                (&mut metadata, spilled_metadata.and_then(|value| value.as_object().cloned()))
             {
                 for (key, value) in spilled {
                     map.insert(key, value);
@@ -386,6 +434,15 @@ mod tests {
                 user_agent: "picogent-test/1".into(),
             })
         );
+    }
+
+    #[test]
+    fn worker_output_prefix_is_bounded_and_keeps_utf8_whole() {
+        let (prefix, truncated) = worker_output_prefix(&"🦀".repeat(MAX_TEXT_BYTES));
+        assert!(truncated);
+        assert!(prefix.len() <= MAX_TEXT_BYTES - 16 * 1024);
+        assert!(prefix.is_char_boundary(prefix.len()));
+        assert_eq!(worker_output_prefix("short"), ("short".into(), false));
     }
 
     #[test]

@@ -1,0 +1,219 @@
+//! Restricted entry point for tools that run in Picogent's OS sandbox.
+//!
+//! This runtime deliberately builds a tiny context and a closed tool registry.
+//! It has no provider, store, permission manager, shell, workspace, or daemon
+//! client. Network access exists only through the per-execution SOCKS bridge.
+
+use crate::tool::{Tool, browser::BrowserTool, webfetch::WebFetchTool};
+use neurust::tool::ToolContext;
+use neurust::tool::worker::{
+    PROTOCOL_VERSION, WorkerFailureKind, WorkerOutcome, WorkerRequest, WorkerResponse,
+    WorkspaceAccess, read_request, write_response,
+};
+use std::sync::Arc;
+use tokio::net::{TcpListener, UnixStream};
+
+const BROKER_SOCKET: &str = "/run/picogent/broker.sock";
+
+/// Read one bounded worker request from stdin, run one compiled tool, and
+/// write its matching bounded response to stdout.
+pub async fn run_stdio() -> Result<(), String> {
+    use tokio::io::{stdin, stdout};
+
+    let mut input = stdin();
+    let request = read_request(&mut input).await?;
+    let response = run_request(request.clone()).await;
+    let mut output = stdout();
+    write_response(&mut output, &request, &response).await
+}
+
+/// Execute one allowlisted worker request. Exported for protocol tests and
+/// alternate host launchers; it never accepts a host `ToolContext`.
+pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
+    let response = |outcome| WorkerResponse {
+        protocol: PROTOCOL_VERSION,
+        execution_id: request.execution_id.clone(),
+        fence_generation: request.fence_generation,
+        call_id: request.call_id.clone(),
+        outcome,
+    };
+
+    if request.capabilities.workspace != WorkspaceAccess::None {
+        return response(WorkerOutcome::Failed {
+            kind: WorkerFailureKind::Setup,
+            message: "this worker runtime does not accept workspace access".into(),
+        });
+    }
+
+    let context = match worker_context(&request) {
+        Ok(context) => context,
+        Err(error) => {
+            return response(WorkerOutcome::Failed {
+                kind: WorkerFailureKind::Setup,
+                message: error,
+            });
+        }
+    };
+
+    let proxy = match start_egress_proxy(&request).await {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            return response(WorkerOutcome::Failed {
+                kind: WorkerFailureKind::Setup,
+                message: error,
+            });
+        }
+    };
+
+    let tool: Arc<dyn Tool> = match &request.tool {
+        neurust::tool::worker::WorkerTool::WebFetch { default_timeout_ms, user_agent } => Arc::new(
+            WebFetchTool::new(*default_timeout_ms, user_agent.clone())
+                .with_worker_proxy(proxy.proxy_url.clone()),
+        ),
+        neurust::tool::worker::WorkerTool::Browser { default_timeout_ms } => Arc::new(
+            BrowserTool::new(*default_timeout_ms).with_worker_proxy(proxy.proxy_url.replacen(
+                "socks5h://",
+                "socks5://",
+                1,
+            )),
+        ),
+    };
+    let result = tool.execute(&context, request.input.clone()).await;
+
+    proxy.abort();
+
+    match result {
+        Ok(output) => response(WorkerOutcome::Completed { output }),
+        Err(error) => response(WorkerOutcome::Failed {
+            kind: WorkerFailureKind::Tool,
+            message: bounded_error(error.to_string()),
+        }),
+    }
+}
+
+struct EgressProxy {
+    proxy_url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl EgressProxy {
+    fn abort(self) {
+        self.task.abort();
+    }
+}
+
+async fn start_egress_proxy(request: &WorkerRequest) -> Result<EgressProxy, String> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|error| format!("cannot start private egress listener: {error}"))?;
+    let address = listener
+        .local_addr()
+        .map_err(|error| format!("cannot inspect private egress listener: {error}"))?;
+    let execution_id = request.execution_id.clone();
+    let fence_generation = request.fence_generation;
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else { break };
+            let execution_id = execution_id.clone();
+            tokio::spawn(async move {
+                let Ok(broker) = UnixStream::connect(BROKER_SOCKET).await else { return };
+                let _ = neurust::tool::worker::serve_socks5_connection(
+                    client,
+                    broker,
+                    &execution_id,
+                    fence_generation,
+                )
+                .await;
+            });
+        }
+    });
+    Ok(EgressProxy { proxy_url: format!("socks5h://{address}"), task })
+}
+
+fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
+    let root = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join("picogent-worker");
+    std::fs::create_dir_all(&root)
+        .map_err(|error| format!("cannot create private worker scratch directory: {error}"))?;
+    let identity = neurust::identity::Identity::under(
+        "picogent-worker",
+        env!("CARGO_PKG_VERSION"),
+        &root,
+        &root,
+    );
+    Ok(ToolContext {
+        session_id: request.execution_id.clone(),
+        message_id: request.call_id.clone(),
+        call_id: request.call_id.clone(),
+        agent: neurust::agent::Agent::fallback(),
+        cwd: root.clone(),
+        workspace_root: root,
+        bus: neurust::bus::Bus::new(16),
+        permissions: None,
+        subagent: None,
+        interaction: None,
+        interrupt: None,
+        shell: None,
+        identity: Arc::new(identity),
+    })
+}
+
+fn bounded_error(mut message: String) -> String {
+    const LIMIT: usize = 12 * 1024;
+    if message.len() > LIMIT {
+        let mut end = LIMIT;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neurust::tool::NetworkDestination;
+    use neurust::tool::worker::{CapabilityManifest, WorkerTool};
+
+    fn request(workspace: WorkspaceAccess) -> WorkerRequest {
+        WorkerRequest {
+            protocol: PROTOCOL_VERSION,
+            execution_id: "exec_test".into(),
+            fence_generation: 4,
+            call_id: "call_test".into(),
+            tool: WorkerTool::WebFetch {
+                default_timeout_ms: 30_000,
+                user_agent: "picogent-test/1".into(),
+            },
+            input: serde_json::json!({"url": "https://example.test/"}),
+            policy_generation: 2,
+            capabilities: CapabilityManifest {
+                workspace,
+                egress: vec![NetworkDestination { host: "example.test".into(), port: 443 }],
+                timeout_ms: 30_000,
+                memory_bytes: 256 * 1024 * 1024,
+                process_count: 1,
+                output_bytes: 256 * 1024,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_runtime_rejects_workspace_capabilities_before_setup() {
+        let response = run_request(request(WorkspaceAccess::ReadWrite)).await;
+        assert!(matches!(
+            response.outcome,
+            WorkerOutcome::Failed { kind: WorkerFailureKind::Setup, .. }
+        ));
+    }
+
+    #[test]
+    fn worker_errors_are_bounded_on_utf8_boundaries() {
+        let message = bounded_error("🦀".repeat(4_000));
+        assert!(message.len() <= 12 * 1024);
+        assert!(message.is_char_boundary(message.len()));
+    }
+}

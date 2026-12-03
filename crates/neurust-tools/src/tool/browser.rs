@@ -61,6 +61,26 @@ const MAX_DOM_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 
+fn worker_output_prefix(rendered: &str) -> (String, bool) {
+    let limit = MAX_TEXT_BYTES - 16 * 1024;
+    let mut end = rendered.len().min(limit);
+    while !rendered.is_char_boundary(end) {
+        end -= 1;
+    }
+    (rendered[..end].to_string(), end < rendered.len())
+}
+
+fn worker_args(profile: &str, url: &str, proxy: &str) -> Vec<String> {
+    let mut args = build_args(profile, url);
+    let target = args.pop().expect("browser args end with the URL");
+    args.push(format!("--proxy-server={proxy}"));
+    // Chromium otherwise performs speculative/local DNS lookups even though
+    // URL loads use SOCKS5. The broker resolves hostnames on the daemon.
+    args.push("--host-resolver-rules=MAP * ~NOTFOUND".into());
+    args.push(target);
+    args
+}
+
 /// Chromium-family binaries, in preference order.
 ///
 /// Covers the browsers that are actually installed on the machines people run
@@ -175,19 +195,29 @@ pub fn build_args(profile: &str, url: &str) -> Vec<String> {
     ]
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BrowserTool {
     /// Default wall-clock wait when the model passes no `timeout`.
     ///
     /// Zero means "the constant", so `BrowserTool::default()` and a registry
     /// built without config behave identically.
     timeout_ms: u64,
+    /// Set only by the sandbox worker runtime so Chromium cannot open direct
+    /// network sockets from the isolated namespace.
+    proxy: Option<String>,
 }
 
 impl BrowserTool {
     #[must_use]
     pub fn new(timeout_ms: u64) -> Self {
-        BrowserTool { timeout_ms }
+        BrowserTool { timeout_ms, proxy: None }
+    }
+
+    /// Require Chromium to use the worker's daemon-backed SOCKS listener.
+    #[must_use]
+    pub fn with_worker_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.proxy = Some(proxy.into());
+        self
     }
 
     /// The wait this tool was built with.
@@ -299,7 +329,10 @@ impl Tool for BrowserTool {
                 profile_name(&url)
             ));
             let _ = std::fs::remove_dir_all(&profile);
-            let args = build_args(&profile.to_string_lossy(), &url);
+            let args = match &self.proxy {
+                Some(proxy) => worker_args(&profile.to_string_lossy(), &url, proxy),
+                None => build_args(&profile.to_string_lossy(), &url),
+            };
 
             let started = std::time::Instant::now();
             #[cfg(test)]
@@ -405,18 +438,35 @@ impl Tool for BrowserTool {
                 ));
             }
 
-            let spilled = neurust::spill::bounded(
-                &neurust::spill::root(&ctx.identity),
-                &rendered,
-                MAX_TEXT_BYTES,
-                &ctx.session_id,
-                &ctx.call_id,
-            );
-            let mut text = match &title {
-                Some(title) => format!("# {title}\n\n{}", spilled.text),
-                None => spilled.text.clone(),
+            let worker_mode = self.proxy.is_some();
+            let (body_text, truncated, spill_metadata, spill_note) = if worker_mode {
+                let (prefix, truncated) = worker_output_prefix(&rendered);
+                (
+                    prefix,
+                    truncated,
+                    None,
+                    truncated.then(|| {
+                        format!(
+                            "\n\n[Worker output truncated at {} bytes.]",
+                            MAX_TEXT_BYTES - 16 * 1024
+                        )
+                    }),
+                )
+            } else {
+                let spilled = neurust::spill::bounded(
+                    &neurust::spill::root(&ctx.identity),
+                    &rendered,
+                    MAX_TEXT_BYTES,
+                    &ctx.session_id,
+                    &ctx.call_id,
+                );
+                (spilled.text.clone(), spilled.path.is_some(), spilled.metadata(), spilled.note())
             };
-            if let Some(note) = spilled.note() {
+            let mut text = match &title {
+                Some(title) => format!("# {title}\n\n{body_text}"),
+                None => body_text,
+            };
+            if let Some(note) = spill_note {
                 text.push_str(&note);
             }
             let mut metadata = json!({
@@ -426,10 +476,10 @@ impl Tool for BrowserTool {
                 "title": title,
                 "domBytes": out.len(),
                 "durationMs": elapsed,
-                "truncated": spilled.path.is_some(),
+                "truncated": truncated,
             });
             if let (Value::Object(map), Some(spilled)) =
-                (&mut metadata, spilled.metadata().and_then(|value| value.as_object().cloned()))
+                (&mut metadata, spill_metadata.and_then(|value| value.as_object().cloned()))
             {
                 for (key, value) in spilled {
                     map.insert(key, value);
@@ -478,6 +528,14 @@ mod tests {
     }
 
     #[test]
+    fn worker_browser_uses_only_the_socks_proxy_and_disables_local_dns() {
+        let args = worker_args("/tmp/profile", "https://example.test/", "socks5://127.0.0.1:9000");
+        assert!(args.iter().any(|arg| arg == "--proxy-server=socks5://127.0.0.1:9000"));
+        assert!(args.iter().any(|arg| arg == "--host-resolver-rules=MAP * ~NOTFOUND"));
+        assert_eq!(args.last().map(String::as_str), Some("https://example.test/"));
+    }
+
+    #[test]
     fn browser_policy_declares_the_initial_destination() {
         assert_eq!(
             declared_destination(&json!({ "url": "https://Docs.Example.com/render" })),
@@ -499,7 +557,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tool = std::sync::Arc::new(BrowserTool::default());
         let error = neurust::tool::InProcessToolExecutor
-            .execute(tool, &context(dir.path()), json!({"url": "https://example.com/"}))
+            .execute(
+                tool,
+                &context(dir.path()),
+                json!({"url": "https://example.com/"}),
+                neurust::tool::ToolExecutionCapabilities::default(),
+            )
             .await
             .expect_err("browser calls require the sandbox worker executor");
 

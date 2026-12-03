@@ -211,6 +211,16 @@ impl IdleSignal {
     }
 }
 
+async fn await_idle_signal(
+    session_id: &str,
+    signal: Arc<IdleSignal>,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    tokio::time::timeout(timeout, signal.wait_idle())
+        .await
+        .map_err(|_| Error::msg(format!("session {session_id} did not become idle in time")))
+}
+
 pub struct SessionManager {
     pub config: Arc<Config>,
     /// Where the engine persists what it knows.
@@ -817,12 +827,25 @@ impl SessionManager {
     /// Returns [`crate::error::Error::Message`] if the session did not
     /// go idle before the backstop timeout.
     pub async fn await_idle(&self, session_id: &str) -> Result<()> {
+        self.await_idle_timeout(session_id, IDLE_TIMEOUT).await
+    }
+
+    /// Resolves once the session has no turn in flight, subject to a caller
+    /// supplied timeout suitable for scheduled-run limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] if the session did not become
+    /// idle before `timeout` elapsed.
+    pub async fn await_idle_timeout(
+        &self,
+        session_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
         let Some(signal) = self.idle_signal(session_id) else {
             return Ok(());
         };
-        tokio::time::timeout(IDLE_TIMEOUT, signal.wait_idle())
-            .await
-            .map_err(|_| Error::msg(format!("session {session_id} did not become idle")))
+        await_idle_signal(session_id, signal, timeout).await
     }
 
     /// Picks up sessions whose execution was cut off by a shutdown or crash.
@@ -1444,6 +1467,21 @@ use serde_json::json;
 mod tests {
     use super::*;
     use crate::memory::Memory;
+
+    #[tokio::test]
+    async fn idle_wait_honors_the_callers_timeout() {
+        let signal = Arc::new(IdleSignal::default());
+        signal.set_running(true);
+        let error = await_idle_signal("ses_scheduled", signal.clone(), std::time::Duration::ZERO)
+            .await
+            .expect_err("a running session exceeds a zero timeout");
+        assert!(error.to_string().contains("did not become idle in time"));
+
+        signal.set_running(false);
+        await_idle_signal("ses_scheduled", signal, std::time::Duration::from_secs(1))
+            .await
+            .expect("an idle session resolves immediately");
+    }
 
     /// A bus with no log still runs the turn.
     ///

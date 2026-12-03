@@ -29,8 +29,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -160,6 +161,50 @@ pub trait ShellJobStore: Send + Sync {
 
     /// Removes a job record whose output spool has expired.
     fn remove(&self, id: &str) -> crate::Result<()>;
+}
+
+/// A daemon-owned process used for a background shell job.
+///
+/// Executors can provide a sandbox launcher that owns more than the direct
+/// child (for example, a cgroup and its broker task). The shell registry still
+/// owns output spooling, durable job state, and shutdown behavior.
+pub trait BackgroundProcess: Send + 'static {
+    fn take_stdout(&mut self) -> Option<Box<dyn AsyncRead + Send + Unpin>>;
+    fn take_stderr(&mut self) -> Option<Box<dyn AsyncRead + Send + Unpin>>;
+    fn wait(&mut self) -> BoxFuture<'_, Result<Option<i32>, String>>;
+    fn terminate(&mut self) -> BoxFuture<'_, Result<(), String>>;
+}
+
+struct TokioBackgroundProcess {
+    child: Child,
+}
+
+impl BackgroundProcess for TokioBackgroundProcess {
+    fn take_stdout(&mut self) -> Option<Box<dyn AsyncRead + Send + Unpin>> {
+        self.child.stdout.take().map(|pipe| Box::new(pipe) as _)
+    }
+
+    fn take_stderr(&mut self) -> Option<Box<dyn AsyncRead + Send + Unpin>> {
+        self.child.stderr.take().map(|pipe| Box::new(pipe) as _)
+    }
+
+    fn wait(&mut self) -> BoxFuture<'_, Result<Option<i32>, String>> {
+        Box::pin(async move {
+            self.child
+                .wait()
+                .await
+                .map(|status| status.code())
+                .map_err(|error| format!("failed to wait for background command: {error}"))
+        })
+    }
+
+    fn terminate(&mut self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.child
+                .start_kill()
+                .map_err(|error| format!("failed to stop background command: {error}"))
+        })
+    }
 }
 
 /// A durable job and the daemon process that owns its live handle.
@@ -369,6 +414,31 @@ impl Shell {
     /// spawned, and [`crate::error::Error::Tool`] if it was refused.
     pub async fn start(&self, start: Start) -> Result<Job, String> {
         self.recover().await.map_err(|error| error.to_string())?;
+        let mut command = Command::new(&start.shell_program);
+        command
+            .args(&start.shell_args)
+            .current_dir(&start.workdir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child: Child =
+            command.spawn().map_err(|err| format!("failed to start `{}`: {err}", start.command))?;
+        self.start_with_process(start, Box::new(TokioBackgroundProcess { child })).await
+    }
+
+    /// Records and supervises an already-started daemon-owned process.
+    ///
+    /// The executor must start the process behind all required sandbox gates
+    /// before passing it here. This method persists the job before returning it
+    /// to the caller and keeps the process handle until it reaches a terminal
+    /// state.
+    pub async fn start_with_process(
+        &self,
+        start: Start,
+        mut process: Box<dyn BackgroundProcess>,
+    ) -> Result<Job, String> {
+        self.recover().await.map_err(|error| error.to_string())?;
         let id = crate::id::shell();
         self.sweep_stale_files().await;
         let dir = self.spool_dir(&start.session_id);
@@ -385,25 +455,11 @@ impl Shell {
         // actually been written, not what was there when the job started.
         let written = Arc::new(AtomicU64::new(0));
 
-        let mut command = Command::new(&start.shell_program);
-        command
-            .args(&start.shell_args)
-            .current_dir(&start.workdir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // If the task is aborted the `Child` handle is dropped, which stops
-            // the command. It covers the direct child only: a command that
-            // detaches something of its own leaves it behind.
-            .kill_on_drop(true);
-        let mut child: Child =
-            command.spawn().map_err(|err| format!("failed to start `{}`: {err}", start.command))?;
-
         let mut pipes: Vec<Box<dyn tokio::io::AsyncRead + Send + Unpin>> = Vec::new();
-        if let Some(pipe) = child.stdout.take() {
+        if let Some(pipe) = process.take_stdout() {
             pipes.push(Box::new(pipe));
         }
-        if let Some(pipe) = child.stderr.take() {
+        if let Some(pipe) = process.take_stderr() {
             pipes.push(Box::new(pipe));
         }
         let mut pumps = Vec::with_capacity(pipes.len());
@@ -427,8 +483,8 @@ impl Shell {
             { self.inner.job_store.lock().unwrap_or_else(|err| err.into_inner()).clone() };
         if let Some(store) = job_store {
             if let Err(error) = store.save(&job, &self.inner.owner_epoch) {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
+                let _ = process.terminate().await;
+                let _ = process.wait().await;
                 for pump in pumps {
                     let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
                 }
@@ -455,18 +511,18 @@ impl Shell {
             // reports which ended the wait, since testing the stop handle later
             // would race `finish`.
             let (stopped, status) = tokio::select! {
-                status = child.wait() => (false, status.ok()),
+                status = process.wait() => (false, status.ok().flatten()),
                 _ = stop.notified() => {
-                    let _ = child.start_kill();
-                    (true, None)
+                    let _ = process.terminate().await;
+                    (true, process.wait().await.ok().flatten())
                 }
                 _ = sleep_until(wait), if wait.is_some() => {
                     // The wait is over but the work may not be. Killing it is the
                     // only honest reading of "timed out"; leaving it running
                     // would make the reported exit code a lie.
-                    let _ = child.start_kill();
+                    let _ = process.terminate().await;
                     tokio::time::sleep(KILL_GRACE).await;
-                    (true, child.wait().await.ok())
+                    (true, process.wait().await.ok().flatten())
                 }
             };
 
@@ -474,11 +530,8 @@ impl Shell {
                 let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
             }
 
-            let outcome = if stopped {
-                Outcome::Killed
-            } else {
-                Outcome::Exited(status.and_then(|status| status.code()).unwrap_or(-1))
-            };
+            let outcome =
+                if stopped { Outcome::Killed } else { Outcome::Exited(status.unwrap_or(-1)) };
             shell.finish(&id, outcome, written.load(Ordering::SeqCst)).await;
         });
 

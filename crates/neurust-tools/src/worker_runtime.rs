@@ -262,7 +262,7 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
         }
     };
     Ok(ToolContext {
-        session_id: request.execution_id.clone(),
+        session_id: request.session_id.clone(),
         message_id: request.call_id.clone(),
         call_id: request.call_id.clone(),
         agent: neurust::agent::Agent::fallback(),
@@ -301,6 +301,7 @@ mod tests {
             protocol: PROTOCOL_VERSION,
             execution_id: "exec_test".into(),
             fence_generation: 4,
+            session_id: "ses_test".into(),
             call_id: "call_test".into(),
             tool: WorkerTool::WebFetch {
                 default_timeout_ms: 30_000,

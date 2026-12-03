@@ -90,6 +90,7 @@ impl ToolExecutionCapabilities {
         input: Value,
         execution_id: String,
         fence_generation: u64,
+        session_id: String,
         policy_generation: u64,
         call_id: String,
     ) -> std::result::Result<super::worker::WorkerRequest, String> {
@@ -123,6 +124,7 @@ impl ToolExecutionCapabilities {
             protocol: PROTOCOL_VERSION,
             execution_id,
             fence_generation,
+            session_id,
             call_id,
             tool: spec,
             input,
@@ -377,6 +379,7 @@ mod tests {
                 json!({"url": "https://docs.example.test/", "timeout": 90_000}),
                 "exec_01".into(),
                 8,
+                "ses_01".into(),
                 3,
                 "call_01".into(),
             )
@@ -384,6 +387,7 @@ mod tests {
 
         assert_eq!(request.execution_id, "exec_01");
         assert_eq!(request.fence_generation, 8);
+        assert_eq!(request.session_id, "ses_01");
         assert_eq!(request.call_id, "call_01");
         assert_eq!(request.policy_generation, 3);
         assert_eq!(request.capabilities.workspace, super::super::worker::WorkspaceAccess::None);

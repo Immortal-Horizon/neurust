@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_REQUEST_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 256;
@@ -186,6 +186,9 @@ pub struct WorkerRequest {
     pub protocol: u16,
     pub execution_id: String,
     pub fence_generation: u64,
+    /// Opaque session scope assigned by the host. This is execution metadata,
+    /// never a value selected by model tool input.
+    pub session_id: String,
     pub call_id: String,
     /// The worker selects only from its compiled registry by this exact name.
     pub tool: WorkerTool,
@@ -682,6 +685,7 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
         return Err(format!("unsupported worker protocol version {}", request.protocol));
     }
     validate_identifier("execution id", &request.execution_id)?;
+    validate_identifier("session id", &request.session_id)?;
     validate_identifier("call id", &request.call_id)?;
     if request.capabilities.workspace != request.tool.workspace_access() {
         return Err("worker workspace rights do not match the compiled tool".to_owned());
@@ -814,6 +818,7 @@ mod tests {
             protocol: PROTOCOL_VERSION,
             execution_id: "exec_01".into(),
             fence_generation: 7,
+            session_id: "ses_01".into(),
             call_id: "call_01".into(),
             tool: WorkerTool::WebFetch {
                 default_timeout_ms: 30_000,

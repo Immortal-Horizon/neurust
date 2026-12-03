@@ -23,6 +23,7 @@ use crate::log::{
     Projection, ProjectionSink, State, Transcript, UndoableRevert,
 };
 use crate::model::{Message, MessageWithParts, Part, Project, SavedPermission, Session};
+use crate::shell::{Job, ShellJobStore, StoredJob};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -62,12 +63,32 @@ pub struct Memory {
     sequences: Mutex<HashMap<String, i64>>,
     /// The sessions that started a turn and did not finish it.
     claims: Mutex<Vec<ExecutionClaim>>,
+    shell_jobs: Mutex<HashMap<String, StoredJob>>,
     /// The instruction blobs already sent: session, key, hash, blob id.
     ///
     /// Content-addressed, so an unchanged file reuses its row. Without that
     /// every instruction file looks new on every turn, and the epoch never
     /// settles.
     blobs: Mutex<Vec<(String, String, String, String)>>,
+}
+
+impl ShellJobStore for Memory {
+    fn load(&self) -> Result<Vec<StoredJob>> {
+        Ok(lock(&self.shell_jobs).values().cloned().collect())
+    }
+
+    fn save(&self, job: &Job, owner_epoch: &str) -> Result<()> {
+        lock(&self.shell_jobs).insert(
+            job.id.clone(),
+            StoredJob { job: job.clone(), owner_epoch: owner_epoch.to_owned() },
+        );
+        Ok(())
+    }
+
+    fn remove(&self, id: &str) -> Result<()> {
+        lock(&self.shell_jobs).remove(id);
+        Ok(())
+    }
 }
 
 /// A lock that recovers from a poisoned mutex.
@@ -690,10 +711,13 @@ impl State for Memory {
 /// One handle, four ports, nothing durable.
 #[must_use]
 pub fn storage(memory: &std::sync::Arc<Memory>) -> Arc<crate::log::Storage> {
-    Arc::new(crate::log::Storage::new(
-        Arc::clone(memory) as Arc<dyn EventLog>,
-        Arc::clone(memory) as Arc<dyn Transcript>,
-        Arc::clone(memory) as Arc<dyn Inbox>,
-        Arc::clone(memory) as Arc<dyn State>,
-    ))
+    Arc::new(
+        crate::log::Storage::new(
+            Arc::clone(memory) as Arc<dyn EventLog>,
+            Arc::clone(memory) as Arc<dyn Transcript>,
+            Arc::clone(memory) as Arc<dyn Inbox>,
+            Arc::clone(memory) as Arc<dyn State>,
+        )
+        .with_shell_jobs(Arc::clone(memory) as Arc<dyn ShellJobStore>),
+    )
 }

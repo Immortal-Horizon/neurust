@@ -389,10 +389,12 @@ impl SessionManager {
         identity: Arc<crate::identity::Identity>,
     ) -> Self {
         let interaction = Arc::new(crate::interaction::Interaction::new(bus.clone()));
-        let shell = Arc::new(crate::shell::Shell::new(
-            bus.clone(),
-            identity.paths().state_dir.join("shell"),
-        ));
+        let shell = crate::shell::Shell::new(bus.clone(), identity.paths().state_dir.join("shell"));
+        let shell = match storage.shell_jobs() {
+            Some(store) => shell.with_job_store(Arc::clone(store)),
+            None => shell,
+        };
+        let shell = Arc::new(shell);
         SessionManager {
             configuration: Arc::new(std::sync::RwLock::new(Arc::new(SessionConfiguration {
                 config: Arc::clone(&config),
@@ -847,10 +849,8 @@ impl SessionManager {
         // kill_on_drop only fires if a task is dropped; this asks properly, so
         // each command winds up and reports an exit code rather than being cut
         // off. Either way it reaches the direct child and nothing further.
-        for job in self.shell.list(None).await {
-            if job.running() {
-                let _ = self.shell.kill(&job.id).await;
-            }
+        if let Err(error) = self.shell.shutdown().await {
+            tracing::error!(%error, "could not stop and persist background shell jobs");
         }
         let handles: Vec<SessionHandle> =
             self.live.lock().unwrap_or_else(|err| err.into_inner()).values().cloned().collect();
@@ -946,6 +946,7 @@ impl SessionManager {
     }
 
     async fn recover_for_project(&self, project_id: Option<&str>) -> Result<Vec<Recovery>> {
+        self.shell.recover().await?;
         let mut out = Vec::new();
         for claim in self.storage.log().execution_claims()? {
             // A deleted session takes its claim with it; nothing to reopen.

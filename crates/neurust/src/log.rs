@@ -259,6 +259,7 @@ pub struct Storage {
     transcript: Arc<dyn Transcript>,
     inbox: Arc<dyn Inbox>,
     state: Arc<dyn State>,
+    shell_jobs: Option<Arc<dyn crate::shell::ShellJobStore>>,
 }
 
 impl Storage {
@@ -270,7 +271,14 @@ impl Storage {
         inbox: Arc<dyn Inbox>,
         state: Arc<dyn State>,
     ) -> Self {
-        Storage { log, transcript, inbox, state }
+        Storage { log, transcript, inbox, state, shell_jobs: None }
+    }
+
+    /// Adds durable background-job records supplied by the host.
+    #[must_use]
+    pub fn with_shell_jobs(mut self, shell_jobs: Arc<dyn crate::shell::ShellJobStore>) -> Self {
+        self.shell_jobs = Some(shell_jobs);
+        self
     }
 
     /// The durable record.
@@ -295,6 +303,12 @@ impl Storage {
     #[must_use]
     pub fn state(&self) -> &Arc<dyn State> {
         &self.state
+    }
+
+    /// Durable background shell jobs, when the host supports them.
+    #[must_use]
+    pub fn shell_jobs(&self) -> Option<&Arc<dyn crate::shell::ShellJobStore>> {
+        self.shell_jobs.as_ref()
     }
 }
 

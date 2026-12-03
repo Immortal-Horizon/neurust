@@ -79,6 +79,8 @@ pub enum Outcome {
     Exited(i32),
     /// Stopped on request, by an interrupt or by the user.
     Killed,
+    /// The daemon ended without recording a clean stop for this job.
+    Interrupted,
 }
 
 impl Outcome {
@@ -130,6 +132,9 @@ impl Job {
                 format!("`{}` failed with exit code {code} after {took}ms", self.command)
             }
             Outcome::Killed => format!("`{}` was stopped after {took}ms", self.command),
+            Outcome::Interrupted => {
+                format!("`{}` was interrupted when the daemon stopped after {took}ms", self.command)
+            }
         }
     }
 }
@@ -143,6 +148,25 @@ pub struct Chunk {
     /// Bytes still waiting behind this chunk.
     pub remaining: u64,
     pub outcome: Outcome,
+}
+
+/// Durable records for background shell jobs.
+pub trait ShellJobStore: Send + Sync {
+    /// Loads records retained from earlier daemon runs.
+    fn load(&self) -> crate::Result<Vec<StoredJob>>;
+
+    /// Inserts or replaces one job record.
+    fn save(&self, job: &Job, owner_epoch: &str) -> crate::Result<()>;
+
+    /// Removes a job record whose output spool has expired.
+    fn remove(&self, id: &str) -> crate::Result<()>;
+}
+
+/// A durable job and the daemon process that owns its live handle.
+#[derive(Clone, Debug)]
+pub struct StoredJob {
+    pub job: Job,
+    pub owner_epoch: String,
 }
 
 impl Chunk {
@@ -197,12 +221,19 @@ pub struct Shell {
 
 type Notifier = Arc<dyn Fn(String, String) + Send + Sync>;
 
+static OWNER_EPOCH: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{}-{}", std::process::id(), crate::id::ascending()));
+
 struct Inner {
     bus: Bus,
     /// Where spool files go, per session, so one session's builds cannot read
     /// another's output.
     root: PathBuf,
     jobs: Mutex<HashMap<String, Entry>>,
+    job_store: std::sync::Mutex<Option<Arc<dyn ShellJobStore>>>,
+    owner_epoch: String,
+    recovered: tokio::sync::OnceCell<std::result::Result<(), String>>,
+    finished: tokio::sync::Notify,
     /// How a finished job reports back. `None` where there is no session to tell.
     notify: std::sync::Mutex<Option<Notifier>>,
     /// When spool files were last swept, so the walk happens on a cadence rather
@@ -237,11 +268,86 @@ impl Shell {
                 bus,
                 root,
                 jobs: Mutex::new(HashMap::new()),
+                job_store: std::sync::Mutex::new(None),
+                owner_epoch: OWNER_EPOCH.clone(),
+                recovered: tokio::sync::OnceCell::new(),
+                finished: tokio::sync::Notify::new(),
                 notify: std::sync::Mutex::new(None),
                 swept: AtomicU64::new(0),
                 started: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Enables durable metadata backed by the host's job store.
+    #[must_use]
+    pub fn with_job_store(self, store: Arc<dyn ShellJobStore>) -> Self {
+        *self.inner.job_store.lock().unwrap_or_else(|err| err.into_inner()) = Some(store);
+        self
+    }
+
+    /// Restores retained jobs and closes any record left running by a crashed
+    /// daemon. Commands are never replayed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if job records cannot be read or reconciled.
+    pub async fn recover(&self) -> crate::Result<()> {
+        self.inner
+            .recovered
+            .get_or_init(|| async {
+                let store =
+                    self.inner.job_store.lock().unwrap_or_else(|err| err.into_inner()).clone();
+                let Some(store) = store else { return Ok(()) };
+                let mut jobs = store.load().map_err(|error| error.to_string())?;
+                let mut highest = 0_u64;
+                for stored in jobs.drain(..) {
+                    let mut job = stored.job;
+                    highest = highest.max(job.sequence.saturating_add(1));
+                    let mut recovered = false;
+                    if job.running() {
+                        if stored.owner_epoch == self.inner.owner_epoch {
+                            continue;
+                        }
+                        job.outcome = Outcome::Interrupted;
+                        job.elapsed_ms = Some(crate::time::now_ms().saturating_sub(job.started_at));
+                        job.bytes = tokio::fs::metadata(&job.path)
+                            .await
+                            .map(|metadata| metadata.len())
+                            .unwrap_or(job.bytes);
+                        recovered = true;
+                    }
+                    let expired = tokio::fs::metadata(&job.path)
+                        .await
+                        .ok()
+                        .and_then(|metadata| metadata.modified().ok())
+                        .and_then(|modified| {
+                            std::time::SystemTime::now().duration_since(modified).ok()
+                        })
+                        .is_some_and(|age| age >= RETENTION);
+                    if expired {
+                        let _ = tokio::fs::remove_file(&job.path).await;
+                        store.remove(&job.id).map_err(|error| error.to_string())?;
+                        continue;
+                    }
+                    if recovered {
+                        store
+                            .save(&job, &self.inner.owner_epoch)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    self.inner
+                        .jobs
+                        .lock()
+                        .await
+                        .insert(job.id.clone(), Entry { job, handle: std::sync::Mutex::new(None) });
+                }
+                self.inner.started.store(highest, Ordering::Relaxed);
+                self.sweep().await;
+                Ok(())
+            })
+            .await
+            .clone()
+            .map_err(crate::Error::Storage)
     }
 
     /// Sets how a finished job reports back to its session.
@@ -262,6 +368,7 @@ impl Shell {
     /// Returns [`crate::error::Error::Io`] if the command could not be
     /// spawned, and [`crate::error::Error::Tool`] if it was refused.
     pub async fn start(&self, start: Start) -> Result<Job, String> {
+        self.recover().await.map_err(|error| error.to_string())?;
         let id = crate::id::shell();
         self.sweep_stale_files().await;
         let dir = self.spool_dir(&start.session_id);
@@ -316,6 +423,20 @@ impl Shell {
             outcome: Outcome::Running,
             bytes: 0,
         };
+        let job_store =
+            { self.inner.job_store.lock().unwrap_or_else(|err| err.into_inner()).clone() };
+        if let Some(store) = job_store {
+            if let Err(error) = store.save(&job, &self.inner.owner_epoch) {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                for pump in pumps {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+                }
+                drop(sink);
+                let _ = tokio::fs::remove_file(&job.path).await;
+                return Err(format!("could not persist background job: {error}"));
+            }
+        }
         let stop = Arc::new(tokio::sync::Notify::new());
         self.inner.jobs.lock().await.insert(
             id.clone(),
@@ -382,6 +503,13 @@ impl Shell {
             id.to_string(),
             Entry { job: finished.clone(), handle: std::sync::Mutex::new(None) },
         );
+        if let Some(store) =
+            self.inner.job_store.lock().unwrap_or_else(|err| err.into_inner()).clone()
+            && let Err(error) = store.save(&finished, &self.inner.owner_epoch)
+        {
+            tracing::error!(%error, job_id = %finished.id, "could not persist finished shell job");
+        }
+        self.inner.finished.notify_one();
         self.inner.bus.publish(kind::SHELL_FINISHED, Some(&finished.session_id), &finished);
 
         let notice = self.notice(&finished).await;
@@ -412,6 +540,10 @@ impl Shell {
 
     /// Every job, newest first.
     pub async fn list(&self, session: Option<&str>) -> Vec<Job> {
+        if let Err(error) = self.recover().await {
+            tracing::error!(%error, "could not recover background shell jobs");
+            return Vec::new();
+        }
         let jobs = self.inner.jobs.lock().await;
         let mut out: Vec<Job> = jobs
             .values()
@@ -423,6 +555,10 @@ impl Shell {
     }
 
     pub async fn get(&self, id: &str) -> Option<Job> {
+        if let Err(error) = self.recover().await {
+            tracing::error!(%error, "could not recover background shell jobs");
+            return None;
+        }
         self.inner.jobs.lock().await.get(id).map(|entry| entry.job.clone())
     }
 
@@ -434,6 +570,7 @@ impl Shell {
     /// read, and [`crate::error::Error::Tool`] if the job id is not one this instance
     /// started.
     pub async fn output(&self, id: &str, cursor: u64, limit: usize) -> Result<Chunk, String> {
+        self.recover().await.map_err(|error| error.to_string())?;
         let job = self.get(id).await.ok_or_else(|| {
             // A well-formed id that is gone and a typo'd one that never existed
             // are different mistakes, and telling the model the same thing for
@@ -497,6 +634,10 @@ impl Shell {
     /// Stops a running job.
     #[must_use]
     pub async fn kill(&self, id: &str) -> bool {
+        if let Err(error) = self.recover().await {
+            tracing::error!(%error, "could not recover background shell jobs");
+            return false;
+        }
         let handle = {
             let jobs = self.inner.jobs.lock().await;
             let Some(entry) = jobs.get(id) else { return false };
@@ -538,6 +679,30 @@ impl Shell {
         stopped
     }
 
+    /// Stops all active jobs and waits for each terminal record to be saved.
+    pub async fn shutdown(&self) -> crate::Result<()> {
+        self.recover().await?;
+        let ids: Vec<String> = self
+            .inner
+            .jobs
+            .lock()
+            .await
+            .values()
+            .filter(|entry| entry.job.running())
+            .map(|entry| entry.job.id.clone())
+            .collect();
+        for id in ids {
+            let _ = self.kill(&id).await;
+        }
+        loop {
+            let finished = self.inner.finished.notified();
+            if self.inner.jobs.lock().await.values().all(|entry| !entry.job.running()) {
+                return Ok(());
+            }
+            finished.await;
+        }
+    }
+
     /// Drops finished jobs past `EXITED_LIMIT` and deletes their spool files.
     async fn sweep(&self) {
         let stale: Vec<Job> = {
@@ -554,6 +719,12 @@ impl Shell {
         for job in stale {
             let _ = tokio::fs::remove_file(&job.path).await;
             self.inner.jobs.lock().await.remove(&job.id);
+            if let Some(store) =
+                self.inner.job_store.lock().unwrap_or_else(|err| err.into_inner()).clone()
+                && let Err(error) = store.remove(&job.id)
+            {
+                tracing::warn!(%error, job_id = %job.id, "could not remove expired shell job record");
+            }
         }
     }
 
@@ -854,6 +1025,95 @@ mod tests {
         let finished = settle(&shell, &job.id).await;
         assert_eq!(finished.outcome, Outcome::Killed, "{}", finished.describe());
         assert!(finished.describe().contains("was stopped"), "{}", finished.describe());
+    }
+
+    #[tokio::test]
+    async fn clean_shutdown_preserves_job_status_and_output_for_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let memory = Arc::new(crate::memory::Memory::new());
+        let store: Arc<dyn ShellJobStore> = memory;
+        let root = dir.path().join("shell");
+        let shell = Shell::new(Bus::new(64), root.clone()).with_job_store(Arc::clone(&store));
+        let job = start(&shell, &chain(&["echo retained", &nap("30")]), None).await;
+
+        for _ in 0..100 {
+            if shell.output(&job.id, 0, 4096).await.expect("output").text.contains("retained") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shell.shutdown().await.expect("shutdown should persist terminal state");
+
+        let recovered = Shell::new(Bus::new(64), root).with_job_store(store);
+        recovered.recover().await.expect("job records should recover");
+        let restored = recovered.get(&job.id).await.expect("job should remain available");
+        assert_eq!(restored.outcome, Outcome::Killed);
+        let output = recovered.output(&job.id, 0, 4096).await.expect("persisted spool");
+        assert!(output.text.contains("retained"), "{:?}", output.text);
+    }
+
+    #[tokio::test]
+    async fn recovery_marks_unfinished_records_interrupted_without_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let memory = Arc::new(crate::memory::Memory::new());
+        let store: Arc<dyn ShellJobStore> = memory;
+        let root = dir.path().join("shell");
+        let path = root.join("ses_1").join("sh_old.out");
+        tokio::fs::create_dir_all(path.parent().expect("parent")).await.expect("spool dir");
+        tokio::fs::write(&path, b"partial output").await.expect("spool");
+        store
+            .save(
+                &Job {
+                    id: "sh_old".into(),
+                    session_id: "ses_1".into(),
+                    command: "long command".into(),
+                    workdir: dir.path().to_path_buf(),
+                    path,
+                    started_at: crate::time::now_ms(),
+                    sequence: 7,
+                    elapsed_ms: None,
+                    outcome: Outcome::Running,
+                    bytes: 0,
+                },
+                "previous-daemon",
+            )
+            .expect("seed record");
+
+        let recovered = Shell::new(Bus::new(64), root).with_job_store(store);
+        recovered.recover().await.expect("recovery");
+        let job = recovered.get("sh_old").await.expect("recovered record");
+        assert_eq!(job.outcome, Outcome::Interrupted);
+        assert_eq!(job.bytes, b"partial output".len() as u64);
+        let output = recovered.output("sh_old", 0, 4096).await.expect("partial output");
+        assert!(output.text.contains("partial output"));
+    }
+
+    #[tokio::test]
+    async fn a_second_workspace_manager_does_not_interrupt_a_live_daemon_job() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let memory = Arc::new(crate::memory::Memory::new());
+        let store: Arc<dyn ShellJobStore> = memory;
+        let root = dir.path().join("shell");
+        let job = Job {
+            id: "sh_live".into(),
+            session_id: "ses_live".into(),
+            command: "long command".into(),
+            workdir: dir.path().to_path_buf(),
+            path: root.join("ses_live").join("sh_live.out"),
+            started_at: crate::time::now_ms(),
+            sequence: 1,
+            elapsed_ms: None,
+            outcome: Outcome::Running,
+            bytes: 0,
+        };
+        store.save(&job, OWNER_EPOCH.as_str()).expect("save live record");
+
+        let other_workspace = Shell::new(Bus::new(64), root).with_job_store(Arc::clone(&store));
+        other_workspace.recover().await.expect("restore same daemon generation");
+        assert!(other_workspace.get(&job.id).await.is_none());
+        let persisted = store.load().expect("load live record");
+        assert_eq!(persisted[0].job.outcome, Outcome::Running);
+        assert_eq!(persisted[0].owner_epoch, OWNER_EPOCH.as_str());
     }
 
     /// Interrupting a turn has to reach the processes that turn started.

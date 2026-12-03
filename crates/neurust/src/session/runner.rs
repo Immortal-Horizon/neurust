@@ -522,7 +522,14 @@ impl SessionActor<'_> {
         let tool_calls = collector.tool_calls();
         let interrupted = self.stop_requested();
         if !interrupted && !tool_calls.is_empty() {
-            self.execute_tools(&tool_calls, &permissions, &agent, &collector).await;
+            self.execute_tools(
+                &tool_calls,
+                &permissions,
+                &agent,
+                &collector,
+                self.session.policy_generation,
+            )
+            .await;
         }
 
         let tokens = TokenUsage {
@@ -736,6 +743,7 @@ impl SessionActor<'_> {
         permissions: &SessionPermissions,
         agent: &Agent,
         collector: &StreamCollector,
+        policy_generation: u64,
     ) {
         let mut futures = Vec::new();
         let nesting = Nesting {
@@ -758,6 +766,7 @@ impl SessionActor<'_> {
                 collector,
                 nesting.clone(),
                 Arc::clone(&self.interrupted),
+                policy_generation,
             ));
         }
         for result in futures_util::future::join_all(futures).await {
@@ -844,6 +853,7 @@ async fn run_tool(
     collector: StreamCollector,
     nesting: Nesting,
     interrupt: Arc<AtomicBool>,
+    policy_generation: u64,
 ) -> Result<()> {
     let ToolCallSite { tool, call, ordinal } = site;
     let Nesting { depth, ancestors } = nesting;
@@ -939,8 +949,11 @@ async fn run_tool(
         );
         return Ok(());
     }
-    let execution_capabilities =
-        ToolExecutionCapabilities { network_access, task_policy: permissions.tool_access_policy() };
+    let execution_capabilities = ToolExecutionCapabilities {
+        network_access,
+        task_policy: permissions.tool_access_policy(),
+        policy_generation,
+    };
 
     // `question` opts out: a permission prompt in front of every question is a
     // prompt people stop reading. The task allowlist above still applies.

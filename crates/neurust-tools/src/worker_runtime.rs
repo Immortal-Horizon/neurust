@@ -45,6 +45,11 @@ pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    if let Err(error) = bring_loopback_up() {
+        return response(WorkerOutcome::Failed { kind: WorkerFailureKind::Setup, message: error });
+    }
+
     let context = match worker_context(&request) {
         Ok(context) => context,
         Err(error) => {
@@ -89,6 +94,40 @@ pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
             message: bounded_error(error.to_string()),
         }),
     }
+}
+
+/// Bubblewrap creates an isolated network namespace with `lo` down. Bring up
+/// only that namespace's loopback interface so tools can reach the local SOCKS
+/// bridge; the namespace still has no external interfaces or routes.
+#[cfg(target_os = "linux")]
+fn bring_loopback_up() -> Result<(), String> {
+    use std::ffi::CStr;
+
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err("cannot open a socket to configure sandbox loopback".into());
+    }
+    let result = (|| {
+        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+        let interface = CStr::from_bytes_with_nul(b"lo\0").expect("static interface name");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                interface.as_ptr(),
+                request.ifr_name.as_mut_ptr(),
+                interface.to_bytes_with_nul().len(),
+            );
+        }
+        if unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut request) } < 0 {
+            return Err("cannot inspect sandbox loopback interface".into());
+        }
+        request.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        if unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS, &request) } < 0 {
+            return Err("cannot enable sandbox loopback interface".into());
+        }
+        Ok(())
+    })();
+    unsafe { libc::close(fd) };
+    result
 }
 
 struct EgressProxy {

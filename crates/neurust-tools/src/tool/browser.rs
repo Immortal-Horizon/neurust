@@ -74,6 +74,7 @@ fn worker_args(profile: &str, url: &str, proxy: &str) -> Vec<String> {
     let mut args = build_args(profile, url);
     let target = args.pop().expect("browser args end with the URL");
     args.push(format!("--proxy-server={proxy}"));
+    args.push("--disable-dev-shm-usage".into());
     // Chromium otherwise performs speculative/local DNS lookups even though
     // URL loads use SOCKS5. The broker resolves hostnames on the daemon.
     args.push("--host-resolver-rules=MAP * ~NOTFOUND".into());

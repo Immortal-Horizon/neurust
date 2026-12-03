@@ -21,6 +21,8 @@ use std::sync::Arc;
 pub struct ToolExecutionCapabilities {
     pub network_access: NetworkAccess,
     pub task_policy: Option<Arc<ToolAccessPolicy>>,
+    /// Durable session policy version captured when this turn was admitted.
+    pub policy_generation: u64,
 }
 
 impl ToolExecutionCapabilities {
@@ -262,6 +264,7 @@ mod tests {
                 port: 443,
             }]),
             task_policy: None,
+            policy_generation: 0,
         };
         let policy = capabilities.egress_policy("webfetch");
         assert_eq!(policy.egress.len(), 1);
@@ -283,6 +286,7 @@ mod tests {
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::None,
             task_policy: Some(Arc::clone(&policy)),
+            policy_generation: 0,
         };
         assert_eq!(capabilities.egress_policy("browser"), *policy);
     }
@@ -301,6 +305,7 @@ mod tests {
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::None,
             task_policy: Some(policy),
+            policy_generation: 0,
         };
         let worker = crate::tool::worker::WorkerTool::Browser { default_timeout_ms: 45_000 };
 
@@ -331,6 +336,7 @@ mod tests {
                 port: 443,
             }]),
             task_policy: None,
+            policy_generation: 3,
         };
 
         let request = capabilities

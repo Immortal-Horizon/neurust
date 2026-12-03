@@ -16,8 +16,9 @@ anyhow.workspace = true
 futures-util.workspace = true
 globset = "0.4"
 ignore.workspace = true
+libc = "0.2"
 regex.workspace = true
-reqwest.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip", "http2", "socks"] }
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true

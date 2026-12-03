@@ -151,6 +151,29 @@ impl Store {
         })
     }
 
+    /// Returns an immutable task configuration generation for recovering runs
+    /// that were admitted before a later config reload.
+    pub fn task_generation(&self, generation: u64) -> Result<Vec<Definition>> {
+        let generation =
+            i64::try_from(generation).map_err(|_| Error::Value { column: "generation" })?;
+        self.exec(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT task_id, enabled, config_json, next_fire_utc
+                 FROM scheduled_task WHERE generation = ?1 ORDER BY task_id",
+            )?;
+            statement
+                .query_map([generation], |row| {
+                    Ok(Definition {
+                        id: row.get(0)?,
+                        enabled: row.get::<_, i64>(1)? != 0,
+                        config_json: row.get(2)?,
+                        next_fire_utc: row.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+    }
+
     /// Inserts an occurrence once and advances that definition's schedule cursor
     /// in the same transaction.
     pub fn record_task_occurrence(&self, run: Run, next_fire_utc: Option<i64>) -> Result<bool> {
@@ -435,6 +458,25 @@ mod tests {
         assert_eq!(definitions, vec![definition("daily")]);
         assert!(store.activate_task_generation(1, vec![definition("stale")], 11).is_err());
         assert_eq!(store.active_task_generation().expect("active config").1, definitions);
+    }
+
+    #[test]
+    fn older_generation_remains_readable_after_reload() {
+        let store = Store::memory().expect("a store");
+        let original = definition("daily");
+        store.activate_task_generation(1, vec![original.clone()], 10).expect("first generation");
+        let mut replacement = definition("daily");
+        replacement.enabled = false;
+        replacement.config_json = r#"{"id":"daily","enabled":false}"#.to_owned();
+        replacement.next_fire_utc = None;
+        store
+            .activate_task_generation(2, vec![replacement.clone()], 20)
+            .expect("second generation");
+
+        assert_eq!(store.task_generation(1).expect("old generation"), vec![original]);
+        assert_eq!(store.task_generation(2).expect("new generation"), vec![replacement]);
+        assert!(store.task_generation(3).expect("missing generation").is_empty());
+        assert!(store.task_generation(u64::MAX).is_err());
     }
 
     #[test]

@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 pub const MAX_REQUEST_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 256;
@@ -134,6 +134,9 @@ pub enum WorkerTool {
     Patch {
         formatter: crate::config::FormatterConfig,
     },
+    Shell {
+        config: crate::config::ShellConfig,
+    },
     #[serde(rename = "webfetch")]
     WebFetch {
         default_timeout_ms: u64,
@@ -179,6 +182,11 @@ impl WorkerTool {
                 process_count: 16,
                 output_bytes: 2 * 1024 * 1024,
             },
+            Self::Shell { .. } => DefaultResourceLimits {
+                memory_bytes: 4 * 1024 * 1024 * 1024,
+                process_count: 128,
+                output_bytes: 1024 * 1024,
+            },
             Self::WebFetch { .. } => DefaultResourceLimits {
                 memory_bytes: 256 * 1024 * 1024,
                 process_count: 1,
@@ -197,7 +205,7 @@ impl WorkerTool {
     pub fn workspace_access(&self) -> WorkspaceAccess {
         match self {
             Self::Read | Self::Glob | Self::Grep => WorkspaceAccess::ReadOnly,
-            Self::Write { .. } | Self::Edit { .. } | Self::Patch { .. } => {
+            Self::Write { .. } | Self::Edit { .. } | Self::Patch { .. } | Self::Shell { .. } => {
                 WorkspaceAccess::ReadWrite
             }
             Self::WebFetch { .. } | Self::Browser { .. } => WorkspaceAccess::None,
@@ -212,6 +220,9 @@ pub fn hardlinked_write_targets(
     context: &super::ToolContext,
     input: &Value,
 ) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+    if tool.may_write_workspace() {
+        return hardlinked_workspace_files(&context.workspace_root);
+    }
     let mut hardlinked = Vec::new();
     for path in tool.workspace_write_paths(context, input) {
         let metadata = match std::fs::metadata(&path) {
@@ -228,6 +239,62 @@ pub fn hardlinked_write_targets(
             hardlinked.push(path);
         }
     }
+    hardlinked.sort();
+    Ok(hardlinked)
+}
+
+fn hardlinked_workspace_files(
+    workspace: &std::path::Path,
+) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+    const MAX_ENTRIES: usize = 250_000;
+    const MAX_DEPTH: usize = 128;
+    let root = workspace
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve workspace for hard-link scan: {error}"))?;
+    let mut stack = vec![(root.clone(), 0usize)];
+    let mut visited = 0usize;
+    let mut hardlinked = Vec::new();
+    while let Some((directory, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return Err(format!("workspace hard-link scan exceeds {MAX_DEPTH} directory levels"));
+        }
+        let entries = std::fs::read_dir(&directory).map_err(|error| {
+            format!("cannot inspect workspace directory {}: {error}", directory.display())
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!("cannot inspect workspace entry in {}: {error}", directory.display())
+            })?;
+            visited = visited.saturating_add(1);
+            if visited > MAX_ENTRIES {
+                return Err(format!("workspace hard-link scan exceeds {MAX_ENTRIES} entries"));
+            }
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+                format!("cannot inspect workspace entry {}: {error}", path.display())
+            })?;
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                stack.push((path, depth + 1));
+                continue;
+            }
+            if metadata.is_file() {
+                match filesystem_link_count(&metadata) {
+                    Some(count) if count > 1 => hardlinked.push(path),
+                    Some(_) => {}
+                    None => {
+                        return Err(format!(
+                            "cannot verify hard-link count for workspace file {}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    hardlinked.sort();
     Ok(hardlinked)
 }
 
@@ -949,6 +1016,20 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
     match &request.tool {
         WorkerTool::Read | WorkerTool::Glob | WorkerTool::Grep => {}
         WorkerTool::Write { .. } | WorkerTool::Edit { .. } | WorkerTool::Patch { .. } => {}
+        WorkerTool::Shell { config } => {
+            if !(1_000..=600_000).contains(&config.timeout_ms)
+                || config.path.as_ref().is_some_and(|path| {
+                    path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control)
+                })
+                || config.args.len() > 128
+                || config
+                    .args
+                    .iter()
+                    .any(|arg| arg.len() > 4096 || arg.chars().any(char::is_control))
+            {
+                return Err("shell worker config is outside supported bounds".to_owned());
+            }
+        }
         WorkerTool::WebFetch { default_timeout_ms, user_agent } => {
             if !(1_000..=120_000).contains(default_timeout_ms) {
                 return Err("webfetch worker timeout must be between 1000 and 120000 ms".to_owned());
@@ -1232,6 +1313,22 @@ mod tests {
         frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
         frame.extend_from_slice(&body);
         assert!(decode_request(&frame).unwrap_err().contains("unknown field"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_scan_finds_hard_links_without_following_symlinks() {
+        let root = tempfile::tempdir().expect("workspace exists");
+        let outside = tempfile::tempdir().expect("outside directory exists");
+        let target = root.path().join("target.txt");
+        let alias = outside.path().join("outside.txt");
+        std::fs::write(&target, "shared").expect("target written");
+        std::fs::hard_link(&target, &alias).expect("hard link created");
+        std::os::unix::fs::symlink(outside.path(), root.path().join("outside-link"))
+            .expect("external symlink created");
+
+        let found = hardlinked_workspace_files(root.path()).expect("workspace scan succeeds");
+        assert_eq!(found, vec![target]);
     }
 
     #[test]

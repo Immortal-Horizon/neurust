@@ -1,8 +1,9 @@
 //! `shell`: run a command in the workspace.
 
-use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
+use super::{Tool, ToolContext, ToolOutput, object_schema, path_resource, resolve_path};
 use futures_util::future::BoxFuture;
 use neurust::error::{Error, Result};
+use neurust::permission::CommandInvocation;
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::process::Stdio;
@@ -22,18 +23,26 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 #[derive(Default)]
 pub struct ShellTool {
     config: neurust::config::ShellConfig,
+    worker_proxy: Option<String>,
 }
 
 impl ShellTool {
     #[must_use]
     pub fn new(config: neurust::config::ShellConfig) -> Self {
-        ShellTool { config }
+        ShellTool { config, worker_proxy: None }
     }
 
     /// The configuration this tool was built with, for a registry test.
     #[must_use]
     pub fn config(&self) -> &neurust::config::ShellConfig {
         &self.config
+    }
+
+    /// Route subprocess network access through the daemon's scoped broker.
+    #[must_use]
+    pub fn with_worker_proxy(mut self, proxy_url: String) -> Self {
+        self.worker_proxy = Some(proxy_url);
+        self
     }
 }
 
@@ -56,6 +65,20 @@ impl Tool for ShellTool {
          result."
     }
 
+    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
+        Some(neurust::tool::worker::WorkerTool::Shell { config: self.config.clone() })
+    }
+
+    fn runs_in_daemon_for_input(&self, input: &Value) -> bool {
+        input.get("id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty())
+            && input.get("command").and_then(Value::as_str).is_none()
+            && input.get("executable").is_none()
+    }
+
+    fn may_write_workspace(&self) -> bool {
+        true
+    }
+
     fn guidance(&self) -> &'static str {
         "Run a shell command. Set `background: true` for anything that takes \
          more than a minute - a build, a test suite, a dev server - and carry \
@@ -67,10 +90,13 @@ impl Tool for ShellTool {
         object_schema(
             json!({
                 "command": {"type": "string", "description": "The command line to run. Omit to read a background job instead."},
+                "executable": {"type": "string", "description": "An absolute executable path for a structured argv call. Use with `args` and `cwd`; do not combine with `command`."},
+                "args": {"type": "array", "items": {"type": "string"}, "description": "Arguments passed directly to `executable`, one string per argv element."},
                 "id": {"type": "string", "description": "A background job's id, to read its output. Requires `command` to be absent."},
                 "cursor": {"type": "integer", "description": "Byte offset to read from. Use the cursor a previous read returned."},
                 "limit": {"type": "integer", "description": "Bytes to read for a background job.", "minimum": 1, "maximum": 1048576, "default": 65536},
                 "workdir": {"type": "string", "description": "Directory to run in. Defaults to the working directory."},
+                "cwd": {"type": "string", "description": "Working directory for a structured executable call. Defaults to the working directory."},
                 "timeout": {"type": "integer", "description": "How long to WAIT, in milliseconds. For a background job this does not limit the work, only how long you wait before being told it is still going. Omit for background work.", "minimum": 1, "maximum": 600000, "default": 120000},
                 "background": {"type": "boolean", "description": "Run without waiting for completion.", "default": false}
             }),
@@ -82,6 +108,9 @@ impl Tool for ShellTool {
         // Reading a job's output is not a privilege: the command that produced
         // it already had to be allowed, and re-prompting to look at the result
         // would be a second ask for the same permission.
+        if let Some(invocation) = parse_command_invocation(input) {
+            return vec![structured_command_resource(&invocation)];
+        }
         if input.get("command").and_then(Value::as_str).is_none() {
             return Vec::new();
         }
@@ -92,13 +121,28 @@ impl Tool for ShellTool {
             .unwrap_or_default()
     }
 
+    fn task_resources(&self, ctx: &ToolContext, input: &Value) -> Vec<String> {
+        if input.get("command").and_then(Value::as_str).is_none()
+            && input.get("executable").and_then(Value::as_str).is_none()
+        {
+            return Vec::new();
+        }
+        let cwd = requested_cwd(ctx, input);
+        vec![path_resource(ctx, &cwd.to_string_lossy())]
+    }
+
+    fn command_invocation(&self, _ctx: &ToolContext, input: &Value) -> Option<CommandInvocation> {
+        parse_command_invocation(input)
+    }
+
     /// A `workdir` outside the workspace is a boundary crossing, even though the
     /// command itself may be perfectly ordinary.
     fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<std::path::PathBuf> {
-        Some(match input.get("workdir").and_then(Value::as_str) {
-            Some(dir) => resolve_path(&ctx.cwd, ctx.identity.paths().home(), dir),
-            None => super::normalize(&ctx.cwd),
-        })
+        Some(requested_cwd(ctx, input))
+    }
+
+    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
+        neurust::tool::NetworkAccess::Unrestricted
     }
 
     fn execute<'a>(
@@ -111,14 +155,38 @@ impl Tool for ShellTool {
             // A model that has to pick between `shell` and `shell_output` has to
             // guess which one owns the thing it just started, and getting that
             // wrong costs a round trip.
-            let Some(command) = input.get("command").and_then(Value::as_str).map(str::trim) else {
+            let structured = parse_command_invocation(&input);
+            let command_text = input.get("command").and_then(Value::as_str).map(str::trim);
+            if input.get("executable").is_some() && structured.is_none() {
+                return Err(Error::tool(
+                    "shell",
+                    "structured calls require an absolute executable and an array of string arguments",
+                ));
+            }
+            if structured.is_some() && command_text.is_some() {
+                return Err(Error::tool(
+                    "shell",
+                    "use either `command` or `executable` and `args`",
+                ));
+            }
+            let Some(command) =
+                command_text.or_else(|| structured.as_ref().map(|call| call.executable.as_str()))
+            else {
                 return read_background(ctx, &input).await;
             };
             let command = command.to_string();
-            let workdir = match input.get("workdir").and_then(Value::as_str) {
-                Some(dir) => resolve_path(&ctx.cwd, ctx.identity.paths().home(), dir),
-                None => ctx.cwd.clone(),
-            };
+            if structured.is_some()
+                && input.get("background").and_then(Value::as_bool).unwrap_or(false)
+            {
+                return Err(Error::tool(
+                    "shell",
+                    "structured background jobs require the daemon-supervised job launcher",
+                ));
+            }
+            if structured.is_some() && input.get("workdir").is_some() {
+                return Err(Error::tool("shell", "structured calls use `cwd`, not `workdir`"));
+            }
+            let workdir = requested_cwd(ctx, &input);
             let timeout = input
                 .get("timeout")
                 .and_then(Value::as_u64)
@@ -130,10 +198,28 @@ impl Tool for ShellTool {
                     .await;
             }
 
-            let program = shell_program(&self.config);
-            let args = shell_args(&self.config, &command);
-            let mut child = Command::new(program)
-                .args(&args)
+            let mut process = match &structured {
+                Some(invocation) => {
+                    let mut process = Command::new(&invocation.executable);
+                    process.args(&invocation.args);
+                    process
+                }
+                None => {
+                    let mut process = Command::new(shell_program(&self.config));
+                    process.args(shell_args(&self.config, &command));
+                    process
+                }
+            };
+            if let Some(proxy) = &self.worker_proxy {
+                process
+                    .env("ALL_PROXY", proxy)
+                    .env("all_proxy", proxy)
+                    .env("HTTP_PROXY", proxy)
+                    .env("http_proxy", proxy)
+                    .env("HTTPS_PROXY", proxy)
+                    .env("https_proxy", proxy);
+            }
+            let mut child = process
                 .current_dir(&workdir)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -218,6 +304,33 @@ impl Tool for ShellTool {
                 }),
             })
         })
+    }
+}
+
+fn parse_command_invocation(input: &Value) -> Option<CommandInvocation> {
+    let executable = input.get("executable")?.as_str()?.trim();
+    let args = input.get("args")?.as_array()?;
+    if executable.is_empty() || !std::path::Path::new(executable).is_absolute() {
+        return None;
+    }
+    Some(CommandInvocation {
+        executable: executable.to_owned(),
+        args: args.iter().map(|arg| arg.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?,
+    })
+}
+
+fn structured_command_resource(invocation: &CommandInvocation) -> String {
+    let mut values = Vec::with_capacity(invocation.args.len() + 1);
+    values.push(invocation.executable.clone());
+    values.extend(invocation.args.iter().cloned());
+    serde_json::to_string(&values).expect("string argv always serializes")
+}
+
+fn requested_cwd(ctx: &ToolContext, input: &Value) -> std::path::PathBuf {
+    let value = input.get("cwd").or_else(|| input.get("workdir")).and_then(Value::as_str);
+    match value {
+        Some(dir) => resolve_path(&ctx.cwd, ctx.identity.paths().home(), dir),
+        None => super::normalize(&ctx.cwd),
     }
 }
 
@@ -468,6 +581,30 @@ mod tests {
         assert_eq!(shell_permission_resource("cargo test --all"), "cargo test --all");
         assert_eq!(shell_permission_resource("ls"), "ls");
         assert_eq!(shell_permission_resource("  git   diff  "), "git   diff");
+    }
+
+    #[test]
+    fn background_output_reads_stay_in_the_daemon() {
+        let tool = ShellTool::default();
+        assert!(tool.runs_in_daemon_for_input(&json!({"id": "job_1"})));
+        assert!(!tool.runs_in_daemon_for_input(&json!({"command": "echo hi"})));
+        assert!(!tool.runs_in_daemon_for_input(&json!({"id": "job_1", "command": "echo hi"})));
+    }
+
+    #[test]
+    fn structured_calls_require_an_absolute_executable() {
+        let valid = json!({"executable": "/usr/bin/git", "args": ["status"]});
+        assert_eq!(
+            parse_command_invocation(&valid),
+            Some(CommandInvocation {
+                executable: "/usr/bin/git".into(),
+                args: vec!["status".into()],
+            })
+        );
+        assert!(parse_command_invocation(&json!({"executable": "git", "args": []})).is_none());
+        assert!(
+            parse_command_invocation(&json!({"executable": "/usr/bin/git", "args": [1]})).is_none()
+        );
     }
 
     /// A deny rule written the obvious way has to match the command it names.

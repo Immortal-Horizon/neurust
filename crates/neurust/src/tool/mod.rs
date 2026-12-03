@@ -220,6 +220,13 @@ pub trait Tool: Send + Sync + std::any::Any {
     fn runs_in_daemon(&self) -> bool {
         false
     }
+    /// Whether this particular input is daemon-owned even when the tool also
+    /// declares worker calls. Shell output reads, for example, only query the
+    /// daemon's job registry and do not start a process.
+    fn runs_in_daemon_for_input(&self, input: &Value) -> bool {
+        let _ = input;
+        self.runs_in_daemon()
+    }
     /// JSON Schema for the tool's input.
     fn schema(&self) -> Value;
     /// Permission action this tool is gated by; defaults to the tool name.
@@ -312,6 +319,11 @@ pub trait Tool: Send + Sync + std::any::Any {
     /// worker-side revalidation; ordinary read tools leave this empty.
     fn workspace_write_paths(&self, _ctx: &ToolContext, _input: &Value) -> Vec<PathBuf> {
         Vec::new()
+    }
+    /// Whether this tool can write an input-dependent path anywhere in the
+    /// workspace. Such tools need a bounded workspace scan for hard links.
+    fn may_write_workspace(&self) -> bool {
+        false
     }
 
     /// Extra permission checks this call needs, beyond its own action.

@@ -6,7 +6,7 @@
 
 use crate::tool::{
     Tool, browser::BrowserTool, edit::EditTool, glob::GlobTool, grep::GrepTool, patch::PatchTool,
-    read::ReadTool, webfetch::WebFetchTool, write::WriteTool,
+    read::ReadTool, shell::ShellTool, webfetch::WebFetchTool, write::WriteTool,
 };
 use neurust::tool::ToolContext;
 use neurust::tool::worker::{
@@ -151,6 +151,7 @@ async fn run_request_with_proxy(
         &request.tool,
         neurust::tool::worker::WorkerTool::WebFetch { .. }
             | neurust::tool::worker::WorkerTool::Browser { .. }
+            | neurust::tool::worker::WorkerTool::Shell { .. }
     );
     #[cfg(target_os = "linux")]
     if network_tool && let Err(error) = bring_loopback_up() {
@@ -202,6 +203,13 @@ async fn run_request_with_proxy(
         }
         neurust::tool::worker::WorkerTool::Patch { formatter } => {
             Arc::new(PatchTool::new(formatter.clone()))
+        }
+        neurust::tool::worker::WorkerTool::Shell { config } => {
+            let tool = ShellTool::new(config.clone());
+            Arc::new(match proxy_url {
+                Some(proxy) => tool.with_worker_proxy(proxy),
+                None => tool,
+            })
         }
         neurust::tool::worker::WorkerTool::WebFetch { default_timeout_ms, user_agent } => Arc::new(
             WebFetchTool::new(*default_timeout_ms, user_agent.clone())

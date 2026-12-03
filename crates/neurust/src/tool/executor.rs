@@ -105,6 +105,7 @@ impl ToolExecutionCapabilities {
         let default_timeout_ms = match &spec {
             super::worker::WorkerTool::WebFetch { default_timeout_ms, .. }
             | super::worker::WorkerTool::Browser { default_timeout_ms } => *default_timeout_ms,
+            super::worker::WorkerTool::Shell { config } => config.timeout_ms,
             super::worker::WorkerTool::Read
             | super::worker::WorkerTool::Glob
             | super::worker::WorkerTool::Grep
@@ -112,14 +113,33 @@ impl ToolExecutionCapabilities {
             | super::worker::WorkerTool::Edit { .. }
             | super::worker::WorkerTool::Patch { .. } => 30_000,
         };
+        let max_timeout_ms = if matches!(&spec, super::worker::WorkerTool::Shell { .. }) {
+            600_000
+        } else {
+            120_000
+        };
         let timeout_ms = input
             .get("timeout")
             .and_then(serde_json::Value::as_u64)
-            .map(|timeout| timeout.clamp(1_000, 120_000))
+            .map(|timeout| timeout.clamp(1_000, max_timeout_ms))
             .unwrap_or(default_timeout_ms);
-        let egress = match &self.network_access {
-            NetworkAccess::Destinations(destinations) => destinations.clone(),
-            NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
+        let egress = if let Some(policy) = &self.task_policy {
+            policy
+                .egress
+                .iter()
+                .filter(|grant| grant.tool == tool.name())
+                .flat_map(|grant| {
+                    grant
+                        .ports
+                        .iter()
+                        .map(|port| NetworkDestination { host: grant.host.clone(), port: *port })
+                })
+                .collect()
+        } else {
+            match &self.network_access {
+                NetworkAccess::Destinations(destinations) => destinations.clone(),
+                NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
+            }
         };
         let workspace = spec.workspace_access();
         let request = WorkerRequest {
@@ -193,14 +213,14 @@ impl ToolExecutor for InProcessToolExecutor {
         _capabilities: ToolExecutionCapabilities,
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
-            reject_unisolated_worker(tool.as_ref())?;
+            reject_unisolated_worker(tool.as_ref(), &input)?;
             tool.execute(context, input).await
         })
     }
 }
 
-fn reject_unisolated_worker(tool: &dyn super::Tool) -> Result<()> {
-    if tool.worker_spec().is_some() {
+fn reject_unisolated_worker(tool: &dyn super::Tool, input: &Value) -> Result<()> {
+    if tool.worker_spec().is_some() && !tool.runs_in_daemon_for_input(input) {
         return Err(crate::error::Error::tool(
             tool.name(),
             "requires an isolated worker, but this host has not configured one",

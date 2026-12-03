@@ -930,7 +930,8 @@ async fn run_tool(
     // every tool, including user-facing tools that opt out of permission
     // prompts, must be present in the task allowlist.
     let resources = tool.permission_resources(&context, &call.input);
-    if let Err(err) = permissions.check_tool_access(tool.name(), &resources) {
+    let task_resources = tool.task_resources(&context, &call.input);
+    if let Err(err) = permissions.check_tool_access(tool.name(), &task_resources) {
         collector.finish_tool(
             &call,
             ordinal,
@@ -940,6 +941,28 @@ async fn run_tool(
             Some(json!({"denied": true, "toolAllowlist": true})),
         );
         return Ok(());
+    }
+    let command_invocation = tool.command_invocation(&context, &call.input);
+    if permissions.requires_command_access(tool.name()) || command_invocation.is_some() {
+        let command_check = match command_invocation.as_ref() {
+            Some(invocation) => permissions.check_command_access(
+                tool.name(),
+                &invocation.executable,
+                &invocation.args,
+            ),
+            None => permissions.check_command_access(tool.name(), "", &[]),
+        };
+        if let Err(err) = command_check {
+            collector.finish_tool(
+                &call,
+                ordinal,
+                ToolStatus::Error,
+                None,
+                Some(err.to_string()),
+                Some(json!({"denied": true, "commandAllowlist": true})),
+            );
+            return Ok(());
+        }
     }
     let network_access = tool.network_access(&context, &call.input);
     if let Err(err) = permissions.check_egress(tool.name(), &network_access) {

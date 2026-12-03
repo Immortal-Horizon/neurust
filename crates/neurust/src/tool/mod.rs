@@ -253,6 +253,24 @@ pub trait Tool: Send + Sync + std::any::Any {
         vec![]
     }
 
+    /// Resources an unattended tool grant constrains. By default these are the
+    /// same resources used by interactive permission rules; tools with a
+    /// separate task boundary, such as a shell working directory, may override
+    /// this method.
+    fn task_resources(&self, ctx: &ToolContext, input: &Value) -> Vec<String> {
+        self.permission_resources(ctx, input)
+    }
+
+    /// Structured executable call, when this tool invocation launches one.
+    /// Task policies match this separately from the tool's resource patterns.
+    fn command_invocation(
+        &self,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> Option<crate::permission::CommandInvocation> {
+        None
+    }
+
     /// Declares where this call can connect. The conservative default denies
     /// the tool under an unattended egress policy until the implementation
     /// explicitly describes its network behavior.

@@ -105,6 +105,13 @@ pub struct CommandGrant {
     pub args: Vec<String>,
 }
 
+/// A structured executable invocation supplied by a tool call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandInvocation {
+    pub executable: String,
+    pub args: Vec<String>,
+}
+
 /// A host and TCP port granted to one exact tool by an unattended policy.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -589,6 +596,18 @@ impl SessionPermissions {
         }
     }
 
+    /// Whether this unattended tool grant requires a structured command match.
+    #[must_use]
+    pub fn requires_command_access(&self, tool_name: &str) -> bool {
+        self.tool_access.as_ref().is_some_and(|policy| {
+            policy
+                .tools
+                .iter()
+                .find(|grant| grant.name == tool_name)
+                .is_some_and(|grant| !grant.commands.is_empty())
+        })
+    }
+
     /// Checks every declared network destination against a task's egress grants.
     pub fn check_egress(&self, tool_name: &str, access: &crate::tool::NetworkAccess) -> Result<()> {
         let Some(policy) = &self.tool_access else { return Ok(()) };
@@ -932,6 +951,8 @@ mod tests {
         );
 
         assert!(session.check_tool_access("read", &["src/main.rs".to_string()]).is_ok());
+        assert!(session.requires_command_access("shell"));
+        assert!(!session.requires_command_access("read"));
         assert!(session.check_tool_access("write", &["src/main.rs".to_string()]).is_err());
         assert!(session.check_tool_access("question", &[]).is_err());
         assert!(session.check_tool_access("interaction", &[]).is_ok());

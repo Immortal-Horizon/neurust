@@ -224,8 +224,21 @@ async fn run_request_with_proxy(
     {
         let resolved =
             neurust::tool::resolve_path(&context.cwd, context.identity.paths().home(), path);
+        let relative = resolved
+            .canonicalize()
+            .unwrap_or_else(|_| neurust::tool::normalize(&resolved))
+            .strip_prefix(
+                context
+                    .workspace_root
+                    .canonicalize()
+                    .unwrap_or_else(|_| neurust::tool::normalize(&context.workspace_root)),
+            )
+            .ok()
+            .map(std::path::Path::to_path_buf);
         if neurust::tool::worker::is_sensitive_workspace_file(&context.workspace_root, &resolved)
-            && !request.capabilities.allow_sensitive_read
+            && !relative
+                .as_ref()
+                .is_some_and(|path| request.capabilities.sensitive_read_paths.contains(path))
         {
             return response(WorkerOutcome::Failed {
                 kind: WorkerFailureKind::Tool,
@@ -439,7 +452,7 @@ mod tests {
             policy_generation: 2,
             capabilities: CapabilityManifest {
                 workspace,
-                allow_sensitive_read: false,
+                sensitive_read_paths: Vec::new(),
                 allow_hardlink_writes: false,
                 egress: vec![NetworkDestination { host: "example.test".into(), port: 443 }],
                 timeout_ms: 30_000,

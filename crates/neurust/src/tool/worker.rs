@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const MAX_REQUEST_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 256;
@@ -33,9 +33,9 @@ pub enum WorkspaceAccess {
 #[serde(deny_unknown_fields)]
 pub struct CapabilityManifest {
     pub workspace: WorkspaceAccess,
-    /// The host admitted this call to read an exact sensitive workspace path.
-    /// This does not grant write access or apply to other paths.
-    pub allow_sensitive_read: bool,
+    /// Exact workspace-relative sensitive paths admitted by the host. Every
+    /// other matching path is hidden by the launcher before worker code runs.
+    pub sensitive_read_paths: Vec<std::path::PathBuf>,
     /// Host-approved writes through files with multiple hard links.
     pub allow_hardlink_writes: bool,
     /// Destinations already admitted for this exact tool call. The launcher
@@ -111,8 +111,10 @@ pub fn is_sensitive_workspace_file(
     path: &std::path::Path,
 ) -> bool {
     let root = workspace_root.canonicalize().unwrap_or_else(|_| super::normalize(workspace_root));
+    let lexical_sensitive =
+        super::normalize(path).strip_prefix(&root).is_ok_and(sensitive_workspace_path);
     let resolved = path.canonicalize().unwrap_or_else(|_| super::normalize(path));
-    resolved.strip_prefix(root).map(sensitive_workspace_path).unwrap_or(false)
+    lexical_sensitive || resolved.strip_prefix(root).is_ok_and(sensitive_workspace_path)
 }
 
 /// Tools the worker protocol currently permits. Add a variant only when that
@@ -928,6 +930,22 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
     if request.capabilities.workspace != request.tool.workspace_access() {
         return Err("worker workspace rights do not match the compiled tool".to_owned());
     }
+    if !request.capabilities.sensitive_read_paths.is_empty()
+        && !matches!(&request.tool, WorkerTool::Read)
+    {
+        return Err("only the read worker may receive sensitive workspace paths".to_owned());
+    }
+    if request.capabilities.sensitive_read_paths.len() > 2
+        || request.capabilities.sensitive_read_paths.iter().any(|path| {
+            path.as_os_str().is_empty()
+                || path.is_absolute()
+                || path
+                    .components()
+                    .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        })
+    {
+        return Err("sensitive workspace grants must be exact normalized relative paths".into());
+    }
     match &request.tool {
         WorkerTool::Read | WorkerTool::Glob | WorkerTool::Grep => {}
         WorkerTool::Write { .. } | WorkerTool::Edit { .. } | WorkerTool::Patch { .. } => {}
@@ -1066,7 +1084,7 @@ mod tests {
             policy_generation: 3,
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::None,
-                allow_sensitive_read: false,
+                sensitive_read_paths: Vec::new(),
                 allow_hardlink_writes: false,
                 egress: vec![NetworkDestination { host: "docs.example.test".into(), port: 443 }],
                 timeout_ms: 30_000,
@@ -1462,5 +1480,20 @@ mod tests {
         for path in [".env.example", "src/main.rs", "Cargo.lock"] {
             assert!(!sensitive_workspace_path(std::path::Path::new(path)), "{path}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_named_symlink_is_sensitive_even_when_its_target_name_is_not() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let target = workspace.path().join("settings.txt");
+        std::fs::write(&target, "value=secret").expect("target file");
+        let alias = workspace.path().join("runtime.env");
+        symlink("settings.txt", &alias).expect("secret alias");
+
+        assert!(is_sensitive_workspace_file(workspace.path(), &alias));
+        assert!(!is_sensitive_workspace_file(workspace.path(), &target));
     }
 }

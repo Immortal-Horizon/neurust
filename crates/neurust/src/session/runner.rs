@@ -956,21 +956,36 @@ async fn run_tool(
     let task_policy = permissions.tool_access_policy();
     let mut allow_hardlink_writes =
         task_policy.as_ref().is_some_and(|policy| policy.allow_hardlink_writes);
-    let mut allow_sensitive_read = false;
+    let mut sensitive_read_paths = Vec::new();
     let mut approved_external_paths = Vec::new();
 
     // A general read grant must not silently include common credential files.
     // Scheduled runs need a dedicated per-tool opt-in; interactive sessions
     // receive a separate prompt for the exact path.
     if tool.name() == "read" {
-        let workspace_root = crate::tool::normalize(&context.workspace_root);
+        let workspace_root = context
+            .workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| crate::tool::normalize(&context.workspace_root));
         let sensitive: Vec<String> = tool
             .boundary_paths(&context, &call.input)
             .into_iter()
             .filter_map(|path| {
-                crate::tool::worker::is_sensitive_workspace_file(&workspace_root, &path)
-                    .then_some(())
-                    .map(|_| crate::tool::path_resource(&context, &path.to_string_lossy()))
+                if !crate::tool::worker::is_sensitive_workspace_file(&workspace_root, &path) {
+                    return None;
+                }
+                let normalized = crate::tool::normalize(&path);
+                let admitted = normalized
+                    .strip_prefix(&workspace_root)
+                    .ok()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .map(std::path::Path::to_path_buf);
+                if let Some(candidate) = admitted
+                    && !sensitive_read_paths.contains(&candidate)
+                {
+                    sensitive_read_paths.push(candidate);
+                }
+                Some(crate::tool::path_resource(&context, &path.to_string_lossy()))
             })
             .collect();
         if !sensitive.is_empty() {
@@ -986,7 +1001,6 @@ async fn run_tool(
                     );
                     return Ok(());
                 }
-                allow_sensitive_read = true;
             } else if let Err(err) = permissions
                 .check_with_message(
                     crate::permission::ACTION_SENSITIVE_WORKSPACE_READ,
@@ -1009,7 +1023,6 @@ async fn run_tool(
                 );
                 return Ok(());
             } else {
-                allow_sensitive_read = true;
             }
         }
     }
@@ -1156,7 +1169,7 @@ async fn run_tool(
         task_policy,
         policy_generation,
         allow_hardlink_writes,
-        allow_sensitive_read,
+        sensitive_read_paths,
         approved_external_paths,
     };
 

@@ -1,54 +1,22 @@
-//! `browser`: render a page in a real browser and return what a person sees.
-//!
-//! ## The decision the roadmap asked for
-//!
-//! > Consider whether it is a distinct capability or a `webfetch` mode, decide
-//! > before writing it, and record the decision here.
-//!
-//! **It is a distinct capability, and it must execute JavaScript.** That is the
-//! whole reason it exists. `webfetch` returns the response body, which for a
-//! modern single-page app is an empty `<div id="root">` and a bundle of
-//! `<script>` tags. An agent that "reads" such a page has read nothing, and
-//! will confidently answer from a page it never saw, the exact failure this
-//! project deleted `browser` for in the first place.
-//!
-//! So a degraded mode is worse than no mode: it would look like reading a page
-//! while doing what `webfetch` already does.
-//!
-//! ## How it renders
-//!
-//! It drives a **locally installed Chromium-family browser in headless mode**,
-//! through its command line:
-//!
-//! ```text
-//! chrome --headless --disable-gpu --dump-dom --virtual-time-budget=<ms> <url>
-//! ```
-//!
-//! `--virtual-time-budget` is what makes this real: it lets the page's
-//! JavaScript run to a settled state before the DOM is captured, rather than
-//! dumping whatever was there at first paint.
-//!
-//! ## Why not embed a browser engine
-//!
-//! A crate like `chromiumoxide` or `headless_chrome` would mean downloading and
-//! managing a ~150 MB browser, on top of a large dependency, for a project whose
-//! premise is "small, fast, local". Driving the browser the user already has
-//! costs no download, no vendored engine, and no version skew, and it fails
-//! **loudly** when there is no browser, which is the honest outcome.
-//!
-//! The trade-off is recorded rather than hidden: this cannot click or type. It
-//! renders a URL. That is the capability the roadmap described ("documentation
-//! the model must read as a human would see it"), and a half-built automation
-//! protocol on top of it would be another thing that looks finished and is not.
+//! Stateful, session-scoped control of a private headless Chromium instance.
+//! The worker owns the browser profile and tab IDs. CDP access is limited to a
+//! loopback WebSocket with a fixed Origin, while page egress goes through the
+//! per-call broker. All tabs are frozen before a new call receives egress and
+//! again before the worker returns its response.
 
 use super::{Tool, ToolContext, ToolOutput, object_schema};
-use futures_util::future::BoxFuture;
+use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use neurust::error::{Error, Result};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 const DEFAULT_TIMEOUT_MS: u64 = 45_000;
 const MAX_DOM_BYTES: usize = 4 * 1024 * 1024;
@@ -60,6 +28,8 @@ const MAX_DOM_BYTES: usize = 4 * 1024 * 1024;
 /// lines are the more useful half anyway.
 const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
+const CDP_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const CDP_CONTROLLER_ORIGIN: &str = "http://picogent.invalid";
 
 fn worker_output_prefix(rendered: &str) -> (String, bool) {
     let limit = MAX_TEXT_BYTES - 16 * 1024;
@@ -70,15 +40,15 @@ fn worker_output_prefix(rendered: &str) -> (String, bool) {
     (rendered[..end].to_string(), end < rendered.len())
 }
 
-fn worker_args(profile: &str, url: &str, proxy: &str) -> Vec<String> {
-    let mut args = build_args(profile, url);
-    let target = args.pop().expect("browser args end with the URL");
+fn worker_args(profile: &str, proxy: &str) -> Vec<String> {
+    let mut args = build_args(profile);
     args.push(format!("--proxy-server={proxy}"));
-    args.push("--disable-dev-shm-usage".into());
+    // Do not let pages bypass the daemon broker for loopback destinations;
+    // this also keeps page content away from Chromium's debugging listener.
+    args.push("--proxy-bypass-list=<-loopback>".into());
     // Chromium otherwise performs speculative/local DNS lookups even though
     // URL loads use SOCKS5. The broker resolves hostnames on the daemon.
     args.push("--host-resolver-rules=MAP * ~NOTFOUND".into());
-    args.push(target);
     args
 }
 
@@ -151,36 +121,17 @@ fn lookup(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path).map(|dir| dir.join(name)).find(|candidate| candidate.is_file())
 }
 
-/// A profile directory name for a URL.
-///
-/// Hashed, not slugified. A slug of `http://127.0.0.1:8080/` keeps the `:` and
-/// the `//`, and Windows forbids both in a path component, so the "safe" name
-/// is not one, and Chrome rejects the whole invocation with an error that has
-/// nothing to do with profiles.
-fn profile_name(url: &str) -> String {
+/// A safe profile-name component derived from the host-assigned session ID.
+fn profile_name(session_id: &str) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(url.as_bytes());
+    let digest = Sha256::digest(session_id.as_bytes());
     digest[..8].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The browser arguments, as a pure function so the flags can be asserted.
-///
-/// The program is passed separately to `Command::new`; including it here made
-/// Chrome see two targets and refuse to start.
-///
-/// Three facts found by running Chrome:
-///
-/// * The URL must come last, or Chromium reads every later argument as another
-///   target ("Multiple targets are not supported in headless mode").
-/// * `--virtual-time-budget` cannot combine with `--dump-dom`; it produces the
-///   same error, and is silently ignored elsewhere, which looks like it works.
-/// * `--timeout` has the same effect.
-///
-/// `--dump-dom` waits for the load event and runs scripts, so the render is
-/// real. There is no settle delay for a page that fetches after load, which is
-/// why `scriptBudget` does not exist.
+/// The persistent Chromium process arguments, without a page URL. Browser tabs
+/// are created and navigated only through the worker's bounded CDP client.
 #[must_use]
-pub fn build_args(profile: &str, url: &str) -> Vec<String> {
+pub fn build_args(profile: &str) -> Vec<String> {
     vec![
         "--headless".into(),
         // A renderer in a terminal has no GPU, and asking for one only produces
@@ -189,14 +140,15 @@ pub fn build_args(profile: &str, url: &str) -> Vec<String> {
         // Never touch the user's real profile: this is a render, not a session.
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
+        "--no-startup-window".into(),
         format!("--user-data-dir={profile}"),
-        // The rendered DOM, after scripts have run.
-        "--dump-dom".into(),
-        url.to_string(),
+        "--remote-debugging-address=127.0.0.1".into(),
+        "--remote-debugging-port=0".into(),
+        format!("--remote-allow-origins={CDP_CONTROLLER_ORIGIN}"),
     ]
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct BrowserTool {
     /// Default wall-clock wait when the model passes no `timeout`.
     ///
@@ -206,12 +158,14 @@ pub struct BrowserTool {
     /// Set only by the sandbox worker runtime so Chromium cannot open direct
     /// network sockets from the isolated namespace.
     proxy: Option<String>,
+    /// Shared only by clones of this session's worker tool.
+    controller: std::sync::Arc<tokio::sync::Mutex<Option<BrowserController>>>,
 }
 
 impl BrowserTool {
     #[must_use]
     pub fn new(timeout_ms: u64) -> Self {
-        BrowserTool { timeout_ms, proxy: None }
+        BrowserTool { timeout_ms, ..Default::default() }
     }
 
     /// Require Chromium to use the worker's daemon-backed SOCKS listener.
@@ -219,6 +173,15 @@ impl BrowserTool {
     pub fn with_worker_proxy(mut self, proxy: impl Into<String>) -> Self {
         self.proxy = Some(proxy.into());
         self
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn freeze_tabs(&self) -> Result<()> {
+        let mut controller = self.controller.lock().await;
+        if let Some(controller) = controller.as_mut() {
+            controller.freeze_all().await?;
+        }
+        Ok(())
     }
 
     /// The wait this tool was built with.
@@ -241,6 +204,10 @@ impl BrowserTool {
 }
 
 fn declared_destination(input: &Value) -> neurust::tool::NetworkAccess {
+    let action = input.get("action").and_then(Value::as_str).unwrap_or_default();
+    if !matches!(action, "open" | "navigate") {
+        return neurust::tool::NetworkAccess::None;
+    }
     let Some(raw_url) = input.get("url").and_then(Value::as_str) else {
         return neurust::tool::NetworkAccess::Unrestricted;
     };
@@ -262,6 +229,537 @@ fn declared_destination(input: &Value) -> neurust::tool::NetworkAccess {
     }])
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowserAction {
+    Open,
+    List,
+    Read,
+    Navigate,
+    Close,
+}
+
+impl BrowserAction {
+    fn parse(input: &Value) -> Result<Self> {
+        match input.get("action").and_then(Value::as_str) {
+            Some("open") => Ok(Self::Open),
+            Some("list") => Ok(Self::List),
+            Some("read") => Ok(Self::Read),
+            Some("navigate") => Ok(Self::Navigate),
+            Some("close") => Ok(Self::Close),
+            Some(_) => {
+                Err(Error::tool("browser", "action must be open, list, read, navigate, or close"))
+            }
+            None => Err(Error::tool("browser", "missing required parameter `action`")),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::List => "list",
+            Self::Read => "read",
+            Self::Navigate => "navigate",
+            Self::Close => "close",
+        }
+    }
+}
+
+struct BrowserTab {
+    target_id: String,
+    session_id: String,
+    url: String,
+    title: String,
+}
+
+type BrowserSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct BrowserController {
+    name: String,
+    child: Child,
+    profile: PathBuf,
+    socket: BrowserSocket,
+    tabs: HashMap<String, BrowserTab>,
+    next_command_id: u64,
+    _stdout_task: tokio::task::JoinHandle<Vec<u8>>,
+    _stderr_task: tokio::task::JoinHandle<Vec<u8>>,
+}
+
+impl Drop for BrowserController {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}
+
+impl BrowserController {
+    async fn start(session_id: &str, proxy: Option<&str>) -> Result<Self> {
+        let (name, path) = find_browser()?;
+        let profile = create_profile_directory(session_id)?;
+        let args = match proxy {
+            Some(proxy) => worker_args(&profile.to_string_lossy(), proxy),
+            None => build_args(&profile.to_string_lossy()),
+        };
+        let mut child = Command::new(&path)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| Error::tool("browser", format!("could not start {name}: {err}")))?;
+        let stdout_task = child
+            .stdout
+            .take()
+            .map(|stream| tokio::spawn(drain_child_output(stream)))
+            .ok_or_else(|| Error::tool("browser", "could not capture browser output"))?;
+        let stderr_task = child
+            .stderr
+            .take()
+            .map(|stream| tokio::spawn(drain_child_output(stream)))
+            .ok_or_else(|| Error::tool("browser", "could not capture browser diagnostics"))?;
+
+        let active_port = profile.join("DevToolsActivePort");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let endpoint_path = loop {
+            if let Ok(contents) = tokio::fs::read_to_string(&active_port).await {
+                let mut lines = contents.lines();
+                let port = lines.next().and_then(|value| value.parse::<u16>().ok());
+                let endpoint = lines.next().filter(|path| path.starts_with("/devtools/browser/"));
+                if let (Some(port), Some(endpoint)) = (port.filter(|port| *port != 0), endpoint) {
+                    break format!("ws://127.0.0.1:{port}{endpoint}");
+                }
+            }
+            if let Some(status) = child.try_wait().map_err(|error| {
+                Error::tool("browser", format!("could not inspect {name}: {error}"))
+            })? {
+                let _ = stdout_task.await;
+                let stderr = stderr_task.await.unwrap_or_default();
+                let detail = String::from_utf8_lossy(&stderr);
+                let tail = detail
+                    .lines()
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>();
+                let _ = std::fs::remove_dir_all(&profile);
+                return Err(Error::tool(
+                    "browser",
+                    format!(
+                        "{name} exited before its debugging endpoint started ({:?}){}",
+                        status.code(),
+                        if tail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", tail.join(" | "))
+                        }
+                    ),
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
+                let _ = std::fs::remove_dir_all(&profile);
+                return Err(Error::tool(
+                    "browser",
+                    "timed out starting Chromium's private debugging endpoint",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        let mut request = endpoint_path.into_client_request().map_err(|error| {
+            Error::tool("browser", format!("invalid Chromium debugging endpoint: {error}"))
+        })?;
+        request.headers_mut().insert(
+            HeaderName::from_static("origin"),
+            HeaderValue::from_static(CDP_CONTROLLER_ORIGIN),
+        );
+        let mut config = WebSocketConfig::default();
+        config.max_message_size = Some(CDP_MAX_MESSAGE_BYTES);
+        config.max_frame_size = Some(CDP_MAX_MESSAGE_BYTES);
+        let (socket, _) = tokio::time::timeout_at(
+            deadline,
+            connect_async_with_config(request, Some(config), false),
+        )
+        .await
+        .map_err(|_| {
+            Error::tool("browser", "timed out connecting to Chromium's private debugging endpoint")
+        })?
+        .map_err(|error| {
+            Error::tool(
+                "browser",
+                format!("cannot connect to Chromium debugging endpoint: {error}"),
+            )
+        })?;
+
+        Ok(Self {
+            name,
+            child,
+            profile,
+            socket,
+            tabs: HashMap::new(),
+            next_command_id: 1,
+            _stdout_task: stdout_task,
+            _stderr_task: stderr_task,
+        })
+    }
+
+    async fn command(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value> {
+        let id = self.next_command_id;
+        self.next_command_id = self
+            .next_command_id
+            .checked_add(1)
+            .ok_or_else(|| Error::tool("browser", "CDP command id exhausted"))?;
+        let mut message = json!({"id": id, "method": method, "params": params});
+        if let Some(session_id) = session_id {
+            message["sessionId"] = Value::String(session_id.to_owned());
+        }
+        let encoded = serde_json::to_string(&message).map_err(|error| {
+            Error::tool("browser", format!("cannot encode CDP request: {error}"))
+        })?;
+        if encoded.len() > CDP_MAX_MESSAGE_BYTES {
+            return Err(Error::tool("browser", "CDP request exceeds its message limit"));
+        }
+        self.socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(encoded.into()))
+            .await
+            .map_err(|error| Error::tool("browser", format!("cannot send CDP request: {error}")))?;
+        loop {
+            let message = self
+                .socket
+                .next()
+                .await
+                .ok_or_else(|| Error::tool("browser", "Chromium closed its debugging connection"))?
+                .map_err(|error| Error::tool("browser", format!("CDP receive failed: {error}")))?;
+            let text = match message {
+                tokio_tungstenite::tungstenite::Message::Text(text) => text,
+                tokio_tungstenite::tungstenite::Message::Ping(payload) => {
+                    self.socket
+                        .send(tokio_tungstenite::tungstenite::Message::Pong(payload))
+                        .await
+                        .map_err(|error| {
+                            Error::tool("browser", format!("CDP pong failed: {error}"))
+                        })?;
+                    continue;
+                }
+                tokio_tungstenite::tungstenite::Message::Close(_) => {
+                    return Err(Error::tool("browser", "Chromium closed its debugging connection"));
+                }
+                _ => continue,
+            };
+            if text.len() > CDP_MAX_MESSAGE_BYTES {
+                return Err(Error::tool("browser", "CDP response exceeds its message limit"));
+            }
+            let response: Value = serde_json::from_str(text.as_str()).map_err(|error| {
+                Error::tool("browser", format!("invalid CDP response: {error}"))
+            })?;
+            if response.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if let Some(error) = response.get("error") {
+                let message =
+                    error.get("message").and_then(Value::as_str).unwrap_or("CDP command failed");
+                return Err(Error::tool("browser", message.to_owned()));
+            }
+            return Ok(response.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    async fn session_command(
+        &mut self,
+        tab_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let session_id = self
+            .tabs
+            .get(tab_id)
+            .map(|tab| tab.session_id.clone())
+            .ok_or_else(|| Error::tool("browser", format!("unknown tab id `{tab_id}`")))?;
+        self.command(method, params, Some(&session_id)).await
+    }
+
+    async fn freeze_all(&mut self) -> Result<()> {
+        let tab_ids = self.tabs.keys().cloned().collect::<Vec<_>>();
+        let mut first_error = None;
+        for tab_id in tab_ids {
+            if let Err(error) = self
+                .session_command(&tab_id, "Page.setWebLifecycleState", json!({"state": "frozen"}))
+                .await
+            {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn activate(&mut self, tab_id: &str) -> Result<()> {
+        self.session_command(tab_id, "Page.setWebLifecycleState", json!({"state": "active"}))
+            .await
+            .map(|_| ())
+    }
+
+    async fn attach_target(&mut self, target_id: String) -> Result<String> {
+        let attached = self
+            .command("Target.attachToTarget", json!({"targetId": target_id, "flatten": true}), None)
+            .await?;
+        let session_id = attached
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::tool("browser", "Chromium did not return a target session"))?
+            .to_owned();
+        self.command("Page.enable", json!({}), Some(&session_id)).await?;
+        self.command("Runtime.enable", json!({}), Some(&session_id)).await?;
+        self.command("Network.enable", json!({}), Some(&session_id)).await?;
+        self.command("Network.setBypassServiceWorker", json!({"bypass": true}), Some(&session_id))
+            .await?;
+        let tab_id = format!("tab_{}", neurust::id::ascending());
+        self.tabs.insert(
+            tab_id.clone(),
+            BrowserTab {
+                target_id,
+                session_id,
+                url: "about:blank".to_owned(),
+                title: String::new(),
+            },
+        );
+        Ok(tab_id)
+    }
+
+    async fn navigate(&mut self, tab_id: &str, url: &str, timeout: Duration) -> Result<ToolOutput> {
+        validate_page_url(url)?;
+        self.freeze_all().await?;
+        self.session_command(tab_id, "Page.stopLoading", json!({})).await?;
+        self.session_command(tab_id, "Page.navigate", json!({"url": url})).await?;
+        self.activate(tab_id).await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let state = self
+                .session_command(
+                    tab_id,
+                    "Runtime.evaluate",
+                    json!({"expression": "document.readyState", "returnByValue": true}),
+                )
+                .await?;
+            if state.pointer("/result/value").and_then(Value::as_str) == Some("complete") {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::tool("browser", format!("navigation to {url} timed out")));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.read(tab_id, "navigate").await
+    }
+
+    async fn read(&mut self, tab_id: &str, action: &str) -> Result<ToolOutput> {
+        self.activate(tab_id).await?;
+        let value = self.session_command(
+            tab_id,
+            "Runtime.evaluate",
+            json!({
+                "expression": "JSON.stringify({url: location.href, title: document.title, text: document.body ? document.body.innerText : ''})",
+                "returnByValue": true,
+                "awaitPromise": true
+            }),
+        ).await?;
+        let encoded = value
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::tool("browser", "Chromium returned no rendered page text"))?;
+        if encoded.len() > MAX_DOM_BYTES {
+            return Err(Error::tool(
+                "browser",
+                format!("rendered page exceeds {MAX_DOM_BYTES} bytes"),
+            ));
+        }
+        let page: Value = serde_json::from_str(encoded).map_err(|error| {
+            Error::tool("browser", format!("cannot decode rendered page: {error}"))
+        })?;
+        let url = page.get("url").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let title = page.get("title").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let rendered = page.get("text").and_then(Value::as_str).unwrap_or_default();
+        if rendered.trim().is_empty() {
+            return Err(Error::tool("browser", format!("{url} rendered to an empty page")));
+        }
+        let (body, truncated) = worker_output_prefix(rendered);
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.url = url.clone();
+            tab.title = title.clone();
+        }
+        let text = if title.is_empty() { body } else { format!("# {title}\n\n{body}") };
+        Ok(ToolOutput {
+            text,
+            attachments: Vec::new(),
+            metadata: json!({
+                "action": action,
+                "tabId": tab_id,
+                "url": url,
+                "browser": self.name,
+                "rendered": true,
+                "title": title,
+                "truncated": truncated
+            }),
+        })
+    }
+
+    async fn act(
+        &mut self,
+        action: BrowserAction,
+        input: &Value,
+        timeout: Duration,
+    ) -> Result<ToolOutput> {
+        self.freeze_all().await?;
+        let result = self.act_inner(action, input, timeout).await;
+        let freeze_result = self.freeze_all().await;
+        match (result, freeze_result) {
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+            (Ok(output), Ok(())) => Ok(output),
+        }
+    }
+
+    async fn act_inner(
+        &mut self,
+        action: BrowserAction,
+        input: &Value,
+        timeout: Duration,
+    ) -> Result<ToolOutput> {
+        match action {
+            BrowserAction::Open => {
+                let url = required_url(input)?;
+                self.freeze_all().await?;
+                let target = self
+                    .command("Target.createTarget", json!({"url": "about:blank"}), None)
+                    .await?;
+                let target_id = target
+                    .get("targetId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::tool("browser", "Chromium did not create a tab"))?
+                    .to_owned();
+                let tab_id = self.attach_target(target_id).await?;
+                self.navigate(&tab_id, url, timeout).await
+            }
+            BrowserAction::List => {
+                let mut tabs = self.tabs.iter().collect::<Vec<_>>();
+                tabs.sort_by(|left, right| left.0.cmp(right.0));
+                let text = if tabs.is_empty() {
+                    "No open tabs.".to_owned()
+                } else {
+                    tabs.into_iter()
+                        .map(|(id, tab)| format!("{id}\t{}\t{}", tab.title, tab.url))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                Ok(ToolOutput {
+                    text,
+                    attachments: Vec::new(),
+                    metadata: json!({"action": "list", "count": self.tabs.len()}),
+                })
+            }
+            BrowserAction::Read => {
+                let tab_id = required_tab_id(input)?;
+                self.read(tab_id, "read").await
+            }
+            BrowserAction::Navigate => {
+                let tab_id = required_tab_id(input)?;
+                let url = required_url(input)?;
+                self.navigate(tab_id, url, timeout).await
+            }
+            BrowserAction::Close => {
+                let tab_id = required_tab_id(input)?;
+                let tab = self
+                    .tabs
+                    .get(tab_id)
+                    .ok_or_else(|| Error::tool("browser", format!("unknown tab id `{tab_id}`")))?;
+                self.command("Target.closeTarget", json!({"targetId": tab.target_id}), None)
+                    .await?;
+                self.tabs.remove(tab_id);
+                Ok(ToolOutput {
+                    text: format!("Closed tab {tab_id}."),
+                    attachments: Vec::new(),
+                    metadata: json!({"action": "close", "tabId": tab_id}),
+                })
+            }
+        }
+    }
+}
+
+fn validate_page_url(raw_url: &str) -> Result<()> {
+    let url = reqwest::Url::parse(raw_url)
+        .map_err(|_| Error::tool("browser", format!("invalid URL: {raw_url}")))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(Error::tool("browser", format!("unsupported URL: {raw_url}")));
+    }
+    Ok(())
+}
+
+fn required_url(input: &Value) -> Result<&str> {
+    let url = input
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::tool("browser", "this action requires a `url`"))?;
+    validate_page_url(url)?;
+    Ok(url)
+}
+
+fn required_tab_id(input: &Value) -> Result<&str> {
+    input
+        .get("tab_id")
+        .and_then(Value::as_str)
+        .filter(|id| id.starts_with("tab_") && id.len() <= 64)
+        .ok_or_else(|| Error::tool("browser", "this action requires a valid `tab_id`"))
+}
+
+fn create_profile_directory(session_id: &str) -> Result<PathBuf> {
+    let path = std::env::temp_dir().join(format!(
+        "picogent-browser-{}-{}",
+        profile_name(session_id),
+        neurust::id::ascending(),
+    ));
+    #[allow(unused_mut)]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&path).map_err(|error| {
+        Error::tool("browser", format!("cannot create a private browser profile: {error}"))
+    })?;
+    Ok(path)
+}
+
+async fn drain_child_output<R>(mut reader: R) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut retained = Vec::with_capacity(MAX_STDERR_BYTES);
+    let mut buffer = [0_u8; 8192];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                let remaining = MAX_STDERR_BYTES.saturating_sub(retained.len());
+                retained.extend_from_slice(&buffer[..count.min(remaining)]);
+            }
+        }
+    }
+    retained
+}
+
 impl Tool for BrowserTool {
     fn name(&self) -> &'static str {
         "browser"
@@ -278,31 +776,35 @@ impl Tool for BrowserTool {
     }
 
     fn description(&self) -> &'static str {
-        "Render a URL in a headless browser and return the rendered page as text, after JavaScript runs. \
-         Use this for pages that build their content in the browser; use `webfetch` for plain documents."
+        "Control isolated browser tabs. Use open or navigate to load a URL, then read the rendered page; list and close manage tabs."
     }
 
     fn guidance(&self) -> &'static str {
-        "Render a page with JavaScript and return it as markdown. Content that only appears \
-         after scripts run needs this; `webfetch` returns the unrendered response."
+        "Open a URL, then use read with its tab_id to inspect rendered text. Tabs remain available for this session. Only open and navigate can access the network."
     }
 
     fn schema(&self) -> Value {
         object_schema(
             json!({
-                "url": {"type": "string", "description": "http(s) URL to render."},
-                "timeout": {"type": "integer", "description": "How long to wait for the render, in milliseconds. The browser is killed if it exceeds this.", "minimum": 1000, "maximum": 120000, "default": 45000}
+                "action": {"type": "string", "enum": ["open", "list", "read", "navigate", "close"]},
+                "url": {"type": "string", "description": "http(s) URL for open or navigate."},
+                "tab_id": {"type": "string", "description": "Tab identifier returned by open or list."},
+                "timeout": {"type": "integer", "description": "Navigation timeout in milliseconds.", "minimum": 1000, "maximum": 120000, "default": 45000}
             }),
-            &["url"],
+            &["action"],
         )
     }
 
     fn permission_resources(&self, _ctx: &ToolContext, input: &Value) -> Vec<String> {
-        input
-            .get("url")
-            .and_then(Value::as_str)
-            .map(|url| vec![url.to_string()])
-            .unwrap_or_default()
+        if matches!(input.get("action").and_then(Value::as_str), Some("open" | "navigate")) {
+            input
+                .get("url")
+                .and_then(Value::as_str)
+                .map(|url| vec![url.to_owned()])
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
     }
 
     fn execute<'a>(
@@ -311,188 +813,40 @@ impl Tool for BrowserTool {
         input: Value,
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
-            let url = super::required_param("browser", &input, "url")?;
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                return Err(Error::tool("browser", format!("unsupported URL: {url}")));
-            }
-            let timeout_ms = match input.get("timeout").and_then(Value::as_u64) {
-                Some(requested) => requested.clamp(1_000, 120_000),
-                None => self.default_timeout_ms(),
-            };
-
-            let (name, path) = find_browser()?;
-
-            // A private, throwaway profile directory. Without it Chrome can pick
-            // up the user's real session, and a render should never touch that.
-            let profile = std::env::temp_dir().join(format!(
-                "{}-browser-{}",
-                ctx.identity.name(),
-                profile_name(&url)
-            ));
-            let _ = std::fs::remove_dir_all(&profile);
-            let args = match &self.proxy {
-                Some(proxy) => worker_args(&profile.to_string_lossy(), &url, proxy),
-                None => build_args(&profile.to_string_lossy(), &url),
-            };
-
-            let started = std::time::Instant::now();
-            #[cfg(test)]
-            eprintln!("browser argv: {:?}", args);
-            let mut child = Command::new(&path)
-                .args(&args)
-                .stdin(std::process::Stdio::null())
-                // Both streams must be piped. Without this the DOM is written
-                // straight to the parent's console and thrown away, the render
-                // happens, and the tool reports an empty page.
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|err| Error::tool("browser", format!("could not start {name}: {err}")))?;
-
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            // Drain both pipes concurrently: Chromium writes heavily to stderr,
-            // and a sequential read deadlocks once that pipe fills. `take` caps
-            // the allocation up front rather than checking the size afterwards,
-            // and one byte over the cap keeps "too big" distinguishable.
-            let read = async {
-                let (out, err_out) = tokio::join!(
-                    async {
-                        let mut buffer = Vec::new();
-                        if let Some(stream) = stdout {
-                            let mut capped = stream.take((MAX_DOM_BYTES + 1) as u64);
-                            let _ = capped.read_to_end(&mut buffer).await;
-                        }
-                        buffer
-                    },
-                    async {
-                        let mut buffer = Vec::new();
-                        if let Some(stream) = stderr {
-                            let mut capped = stream.take((MAX_STDERR_BYTES + 1) as u64);
-                            let _ = capped.read_to_end(&mut buffer).await;
-                        }
-                        buffer
-                    }
-                );
-                (out, err_out)
-            };
-            let (out, err_out) = tokio::select! {
-                result = read => result,
-                _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
-                    let _ = child.kill().await;
-                    let _ = std::fs::remove_dir_all(&profile);
-                    return Err(Error::tool(
-                        "browser",
-                        format!("rendering {url} timed out after {timeout_ms}ms"),
-                    ));
-                }
-            };
-            let status = child.wait().await.ok();
-            let _ = std::fs::remove_dir_all(&profile);
-            let elapsed = started.elapsed().as_millis() as u64;
-
-            if out.is_empty() {
-                // Chromium is chatty on stderr for perfectly ordinary reasons
-                // (D-Bus, GPU, sandbox notices), so only the tail is reported,
-                // but *something* must be reported, because silence would look
-                // like a page with no content.
-                let detail = String::from_utf8_lossy(&err_out);
-                let tail: Vec<&str> = detail.lines().rev().take(3).collect();
-                let tail: Vec<&str> = tail.into_iter().rev().collect();
+            let action = BrowserAction::parse(&input)?;
+            let timeout_ms = input
+                .get("timeout")
+                .and_then(Value::as_u64)
+                .map(|requested| requested.clamp(1_000, 120_000))
+                .unwrap_or_else(|| self.default_timeout_ms());
+            if self.proxy.is_none() {
                 return Err(Error::tool(
                     "browser",
-                    format!(
-                        "{name} produced no page for {url} (exit code {:?}, {}ms){}",
-                        status.and_then(|status| status.code()),
-                        elapsed,
-                        if tail.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {}", tail.join(" | "))
-                        }
-                    ),
+                    "browser calls require the isolated worker egress broker",
                 ));
             }
-            if out.len() > MAX_DOM_BYTES {
-                return Err(Error::tool(
+            let mut controller = self.controller.lock().await;
+            if controller.is_none() {
+                *controller =
+                    Some(BrowserController::start(&ctx.session_id, self.proxy.as_deref()).await?);
+            }
+            tokio::time::timeout(
+                Duration::from_millis(timeout_ms),
+                controller.as_mut().expect("controller started").act(
+                    action,
+                    &input,
+                    Duration::from_millis(timeout_ms),
+                ),
+            )
+            .await
+            .map_err(|_| {
+                Error::tool(
                     "browser",
-                    format!("{url} rendered to more than {MAX_DOM_BYTES} bytes"),
-                ));
-            }
-
-            let dom = String::from_utf8_lossy(&out).to_string();
-            let title = find_title(&dom);
-            let (rendered, _) = super::webfetch::render_for_model(&dom);
-
-            // An empty render is a real outcome, a JS app that failed to boot,
-            // and saying so is the difference between an honest answer and a
-            // confident one built on a blank page.
-            if rendered.trim().is_empty() {
-                return Err(Error::tool(
-                    "browser",
-                    format!(
-                        "{url} rendered to an empty page. The content is probably built by scripts \
-                         that did not finish, or the page needs a sign-in this tool cannot give it. \
-                         Use `webfetch` if the page serves real HTML."
-                    ),
-                ));
-            }
-
-            let worker_mode = self.proxy.is_some();
-            let (body_text, truncated, spill_metadata, spill_note) = if worker_mode {
-                let (prefix, truncated) = worker_output_prefix(&rendered);
-                (
-                    prefix,
-                    truncated,
-                    None,
-                    truncated.then(|| {
-                        format!(
-                            "\n\n[Worker output truncated at {} bytes.]",
-                            MAX_TEXT_BYTES - 16 * 1024
-                        )
-                    }),
+                    format!("browser {} action timed out after {timeout_ms}ms", action.as_str()),
                 )
-            } else {
-                let spilled = neurust::spill::bounded(
-                    &neurust::spill::root(&ctx.identity),
-                    &rendered,
-                    MAX_TEXT_BYTES,
-                    &ctx.session_id,
-                    &ctx.call_id,
-                );
-                (spilled.text.clone(), spilled.path.is_some(), spilled.metadata(), spilled.note())
-            };
-            let mut text = match &title {
-                Some(title) => format!("# {title}\n\n{body_text}"),
-                None => body_text,
-            };
-            if let Some(note) = spill_note {
-                text.push_str(&note);
-            }
-            let mut metadata = json!({
-                "url": url,
-                "browser": name,
-                "rendered": true,
-                "title": title,
-                "domBytes": out.len(),
-                "durationMs": elapsed,
-                "truncated": truncated,
-            });
-            if let (Value::Object(map), Some(spilled)) =
-                (&mut metadata, spill_metadata.and_then(|value| value.as_object().cloned()))
-            {
-                for (key, value) in spilled {
-                    map.insert(key, value);
-                }
-            }
-            Ok(ToolOutput { text, attachments: Vec::new(), metadata })
+            })?
         })
     }
-}
-
-fn find_title(dom: &str) -> Option<String> {
-    super::webfetch::html::title_of(dom)
 }
 
 #[cfg(test)]
@@ -521,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_declares_a_worker_contract_and_nonsecret_timeout() {
+    fn browser_declares_its_worker_contract() {
         assert_eq!(
             BrowserTool::new(9_000).worker_spec(),
             Some(neurust::tool::worker::WorkerTool::Browser { default_timeout_ms: 9_000 })
@@ -529,28 +883,73 @@ mod tests {
     }
 
     #[test]
-    fn worker_browser_uses_only_the_socks_proxy_and_disables_local_dns() {
-        let args = worker_args("/tmp/profile", "https://example.test/", "socks5://127.0.0.1:9000");
-        assert!(args.iter().any(|arg| arg == "--proxy-server=socks5://127.0.0.1:9000"));
-        assert!(args.iter().any(|arg| arg == "--host-resolver-rules=MAP * ~NOTFOUND"));
-        assert_eq!(args.last().map(String::as_str), Some("https://example.test/"));
-    }
-
-    #[test]
-    fn browser_policy_declares_the_initial_destination() {
-        assert_eq!(
-            declared_destination(&json!({ "url": "https://Docs.Example.com/render" })),
+    fn browser_actions_scope_network_to_open_and_navigate() {
+        let destination =
             neurust::tool::NetworkAccess::Destinations(vec![neurust::tool::NetworkDestination {
                 host: "docs.example.com".into(),
                 port: 443,
-            }])
+            }]);
+        assert_eq!(
+            declared_destination(
+                &json!({"action":"open", "url":"https://Docs.Example.com/render"})
+            ),
+            destination
         );
+        assert_eq!(
+            declared_destination(
+                &json!({"action":"navigate", "url":"https://docs.example.com/next"})
+            ),
+            destination
+        );
+        for action in ["read", "list", "close"] {
+            assert_eq!(
+                declared_destination(&json!({"action":action, "url":"https://example.com"})),
+                neurust::tool::NetworkAccess::None
+            );
+        }
         for url in ["file:///etc/passwd", "https://user:secret@example.com/"] {
             assert_eq!(
-                declared_destination(&json!({ "url": url })),
+                declared_destination(&json!({"action":"open", "url":url})),
                 neurust::tool::NetworkAccess::Unrestricted
             );
         }
+    }
+
+    #[test]
+    fn chromium_debug_endpoint_is_private_and_origin_scoped() {
+        let args = build_args("/tmp/profile");
+        let joined = args.join(" ");
+        assert!(joined.contains("--headless"));
+        assert!(joined.contains("--no-startup-window"));
+        assert!(joined.contains("--remote-debugging-address=127.0.0.1"));
+        assert!(joined.contains("--remote-debugging-port=0"));
+        assert!(joined.contains("--remote-allow-origins=http://picogent.invalid"));
+        assert!(!joined.contains("--dump-dom"));
+    }
+
+    #[test]
+    fn browser_network_is_forced_through_the_scoped_proxy() {
+        let args = worker_args("/tmp/profile", "socks5://127.0.0.1:9000");
+        assert!(args.iter().any(|arg| arg == "--proxy-server=socks5://127.0.0.1:9000"));
+        assert!(args.iter().any(|arg| arg == "--host-resolver-rules=MAP * ~NOTFOUND"));
+        assert!(args.iter().any(|arg| arg == "--proxy-bypass-list=<-loopback>"));
+    }
+
+    #[test]
+    fn profile_names_are_safe_and_stable() {
+        let first = profile_name("ses_1");
+        assert!(!first.is_empty() && first.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(first, profile_name("ses_1"));
+        assert_ne!(first, profile_name("ses_2"));
+    }
+
+    #[test]
+    fn browser_rejects_non_http_pages_and_embedded_credentials() {
+        for url in ["file:///etc/passwd", "javascript:alert(1)", "https://user:secret@example.com"]
+        {
+            assert!(validate_page_url(url).is_err(), "{url}");
+        }
+        assert!(validate_page_url("https://example.com/").is_ok());
     }
 
     #[tokio::test]
@@ -561,247 +960,11 @@ mod tests {
             .execute(
                 tool,
                 &context(dir.path()),
-                json!({"url": "https://example.com/"}),
+                json!({"action":"list"}),
                 neurust::tool::ToolExecutionCapabilities::default(),
             )
             .await
             .expect_err("browser calls require the sandbox worker executor");
-
         assert!(error.to_string().contains("requires an isolated worker"));
-    }
-
-    /// The rendering flags are the capability. If they change, this fails.
-    #[test]
-    fn the_render_captures_the_dom_after_scripts() {
-        let args = build_args("/tmp/p", "https://example.com");
-        let joined = args.join(" ");
-        assert!(joined.contains("--headless"));
-        assert!(joined.contains("--dump-dom"));
-    }
-
-    /// Both of these are silently rejected alongside `--dump-dom`, and the
-    /// rejection surfaces as an unrelated "multiple targets" error. Do not
-    /// reintroduce them.
-    #[test]
-    fn flags_that_break_dump_dom_are_not_used() {
-        let args = build_args("/tmp/p", "https://example.com");
-        for banned in ["--virtual-time-budget", "--timeout"] {
-            assert!(
-                !args.iter().any(|arg| arg == banned),
-                "`{banned}` breaks --dump-dom on current Chrome"
-            );
-        }
-    }
-
-    /// A URL is not a valid directory name. It contains `:` and `//`, and Windows
-    /// forbids both in a path component. Chrome rejects the whole invocation when
-    /// the profile path is malformed, with an error that mentions neither.
-    #[test]
-    fn the_profile_directory_name_is_safe_on_every_platform() {
-        for url in [
-            "http://127.0.0.1:8080/",
-            "https://example.com/a/b?c=d&e=f",
-            "file:///etc/passwd",
-            "https://user:pass@host:1/x",
-        ] {
-            let name = profile_name(url);
-            assert!(
-                name.chars().all(|c| c.is_ascii_alphanumeric()),
-                "{url} produced an unsafe directory name: {name}"
-            );
-            assert!(!name.is_empty());
-        }
-        // Stable for the same URL, so repeated renders reuse one directory.
-        assert_eq!(profile_name("https://example.com/"), profile_name("https://example.com/"));
-        assert_ne!(profile_name("https://example.com/"), profile_name("https://example.org/"));
-    }
-
-    /// Chromium reads every argument after the URL as another target to open and
-    /// refuses to start. The URL must therefore be the final argument. This was
-    /// not a guess: putting `--user-data-dir` after the URL fails every render.
-    #[test]
-    fn the_url_is_the_last_argument() {
-        let args = build_args("/tmp/p", "https://example.com");
-        assert_eq!(args.last().map(String::as_str), Some("https://example.com"));
-        let user_data = args
-            .iter()
-            .position(|arg| arg.starts_with("--user-data-dir"))
-            .expect("--user-data-dir must be present");
-        assert!(
-            user_data < args.len() - 1,
-            "--user-data-dir before the URL, or Chrome treats it as a second target"
-        );
-    }
-
-    /// The user's browser profile must never be touched by a render.
-    #[test]
-    fn the_render_does_not_prompt_for_first_run() {
-        let args = build_args("/tmp/p", "https://example.com");
-        let joined = args.join(" ");
-        assert!(joined.contains("--no-first-run"));
-        assert!(joined.contains("--no-default-browser-check"));
-        assert!(joined.contains("--user-data-dir=/tmp/p"), "a private profile, not the user's");
-    }
-
-    /// A non-http URL is refused. Rendering `file:///etc/passwd` is not a thing
-    /// this tool should do.
-    #[tokio::test]
-    async fn non_http_urls_are_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        for url in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,<h1>hi</h1>"] {
-            let err = BrowserTool::default()
-                .execute(&context(dir.path()), json!({"url": url}))
-                .await
-                .expect_err("only http(s) may be rendered");
-            assert!(err.to_string().contains("unsupported URL"), "{url}");
-        }
-    }
-
-    #[tokio::test]
-    async fn empty_input_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = BrowserTool::default()
-            .execute(&context(dir.path()), json!({}))
-            .await
-            .expect_err("no URL, no render");
-        assert!(err.to_string().contains("browser"));
-    }
-
-    /// No browser means no render, and the message must point at `webfetch`,
-    /// the honest alternative, rather than pretending to have worked.
-    #[test]
-    fn the_no_browser_message_points_at_the_real_alternative() {
-        let message = no_browser().to_string();
-        assert!(message.contains("webfetch"), "{message}");
-        assert!(message.contains("will not fall back"), "{message}");
-    }
-
-    /// If a browser is installed, a real page renders and its title comes
-    /// through. This is the only test that proves the tool does the thing.
-    #[tokio::test]
-    async fn spawn_probe() {
-        // The same guard the sibling test below uses. Without it this test
-        // failed on every machine without a Chromium-family browser, and the
-        // failure said "no browser found", which reads like a broken tool
-        // rather than a missing capability. A test that cannot run on the
-        // machine it is on must skip, with the reason named.
-        if find_browser().is_err() {
-            eprintln!("skipping: no Chromium-family browser installed");
-            return;
-        }
-        let srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = srv.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            while let Ok((mut stream, _)) = srv.accept().await {
-                let mut sink = [0u8; 8192];
-                let _ = stream.read(&mut sink).await;
-                let body =
-                    "<html><head><title>T</title></head><body><h1>visible</h1></body></html>";
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                stream.write_all(response.as_bytes()).await.ok();
-            }
-        });
-        let (name, path) = find_browser().unwrap();
-        let url = format!("http://127.0.0.1:{port}/");
-        let profile = std::env::temp_dir().join(format!("probe-{}", profile_name(&url)));
-        let _ = std::fs::remove_dir_all(&profile);
-        let args = build_args(&profile.to_string_lossy(), &url);
-        eprintln!("probe: {name} {path:?} args={args:?}");
-        let out = Command::new(&path)
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await
-            .expect("spawn");
-        eprintln!(
-            "probe result: status={:?} stdout={} stderr={} ok={}",
-            out.status,
-            out.stdout.len(),
-            out.stderr.len(),
-            String::from_utf8_lossy(&out.stdout).contains("visible")
-        );
-        eprintln!("probe stderr: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    #[tokio::test]
-    async fn a_real_page_is_rendered_when_a_browser_exists() {
-        if find_browser().is_err() {
-            eprintln!("skipping: no Chromium-family browser installed");
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        // A file served over loopback, so the test needs no network.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let body = "<html><head><title>Rendered Page</title></head><body><h1>visible</h1><script>document.body.insertAdjacentHTML('beforeend','<p id=late>after scripts ran</p>')</script></body></html>";
-            while let Ok((mut stream, _)) = listener.accept().await {
-                // Read and discard the request first: a browser still writing
-                // when the server answers can and does abort the load, which
-                // looks exactly like "the page did not render".
-                let mut sink = [0u8; 8192];
-                let _ = stream.read(&mut sink).await;
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.ok();
-                stream.flush().await.ok();
-            }
-        });
-
-        // Prove the harness really serves the page before blaming the browser.
-        // A silently-dead test server and a broken render look identical from
-        // outside.
-        let url = format!("http://127.0.0.1:{port}/");
-        let fetched = reqwest::Client::new()
-            .get(&url)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .expect("the test server should answer")
-            .text()
-            .await
-            .expect("the test server should send a body");
-        assert!(fetched.contains("visible"), "the test server served: {fetched}");
-
-        let output =
-            BrowserTool::default().execute(&context(dir.path()), json!({"url": url})).await;
-
-        // A cold browser start can exceed the default budget on a slow machine;
-        // one retry with a generous budget keeps this from being flaky without
-        // hiding a real failure.
-        let output = match output {
-            Ok(output) => output,
-            Err(err) => {
-                let message = err.to_string();
-                assert!(message.contains("timed out"), "{message}");
-                BrowserTool::default()
-                    .execute(
-                        &context(dir.path()),
-                        json!({
-                            "url": format!("http://127.0.0.1:{port}/"),
-                            "timeout": 100_000,
-                        }),
-                    )
-                    .await
-                    .unwrap_or_else(|retry| panic!("{message}; the retry also failed: {retry}"))
-            }
-        };
-
-        assert!(output.text.contains("visible"), "{}", output.text);
-        assert!(
-            output.text.contains("after scripts ran"),
-            "the script must have executed: {}",
-            output.text
-        );
-        assert_eq!(output.metadata["rendered"], json!(true));
-        assert_eq!(output.metadata["title"], json!("Rendered Page"));
     }
 }

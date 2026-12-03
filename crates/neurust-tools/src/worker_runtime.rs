@@ -35,6 +35,7 @@ where
 {
     let mut session_id: Option<String> = None;
     let mut browser_proxy: Option<ScopedSocks5Proxy> = None;
+    let mut browser_tool: Option<Arc<BrowserTool>> = None;
     while let Some(request) = read_request_or_eof(&mut input).await? {
         let response =
             if session_id.as_ref().is_some_and(|session_id| session_id != &request.session_id) {
@@ -59,22 +60,53 @@ where
                         };
                     }
                     let proxy = browser_proxy.as_ref().expect("browser proxy was initialized");
-                    if let Err(error) = proxy
+                    let proxy_url = format!("socks5h://{}", proxy.address());
+                    let tool = browser_tool
+                        .get_or_insert_with(|| {
+                            Arc::new(
+                                BrowserTool::new(match &request.tool {
+                                    neurust::tool::worker::WorkerTool::Browser {
+                                        default_timeout_ms,
+                                    } => *default_timeout_ms,
+                                    _ => unreachable!(
+                                        "browser tool only initialized for browser requests"
+                                    ),
+                                })
+                                .with_worker_proxy(
+                                    proxy_url.replacen("socks5h://", "socks5://", 1),
+                                ),
+                            )
+                        })
+                        .clone();
+                    if let Err(error) = tool.freeze_tabs().await {
+                        setup_failure(
+                            &request,
+                            &format!("cannot freeze inactive browser tabs: {error}"),
+                        )
+                    } else if let Err(error) = proxy
                         .set_scope(Some(request.execution_id.clone()), request.fence_generation)
                         .await
                     {
                         setup_failure(&request, &error)
                     } else {
-                        let proxy_url = format!("socks5h://{}", proxy.address());
-                        let response =
-                            run_request_with_proxy(request.clone(), Some(proxy_url)).await;
-                        if let Err(error) = proxy.set_scope(None, 0).await {
-                            setup_failure(
+                        let response = run_request_with_proxy(
+                            request.clone(),
+                            Some(proxy_url),
+                            Some(tool.clone()),
+                        )
+                        .await;
+                        let freeze_result = tool.freeze_tabs().await;
+                        let revoke_result = proxy.set_scope(None, 0).await;
+                        match (freeze_result, revoke_result) {
+                            (_, Err(error)) => setup_failure(
                                 &request,
                                 &format!("cannot revoke browser egress scope: {error}"),
-                            )
-                        } else {
-                            response
+                            ),
+                            (Err(error), Ok(())) => setup_failure(
+                                &request,
+                                &format!("cannot freeze browser tabs after call: {error}"),
+                            ),
+                            (Ok(()), Ok(())) => response,
                         }
                     }
                 } else {
@@ -92,12 +124,13 @@ where
 /// Execute one allowlisted worker request. Exported for protocol tests and
 /// alternate host launchers; it never accepts a host `ToolContext`.
 pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
-    run_request_with_proxy(request, None).await
+    run_request_with_proxy(request, None, None).await
 }
 
 async fn run_request_with_proxy(
     request: WorkerRequest,
     persistent_proxy_url: Option<String>,
+    persistent_browser_tool: Option<Arc<BrowserTool>>,
 ) -> WorkerResponse {
     let response = |outcome| WorkerResponse {
         protocol: PROTOCOL_VERSION,
@@ -175,13 +208,15 @@ async fn run_request_with_proxy(
                 .with_worker_proxy(proxy_url.as_ref().expect("network tool proxy").clone()),
         ),
         neurust::tool::worker::WorkerTool::Browser { default_timeout_ms } => {
-            Arc::new(BrowserTool::new(*default_timeout_ms).with_worker_proxy(
-                proxy_url.as_ref().expect("network tool proxy").replacen(
-                    "socks5h://",
-                    "socks5://",
-                    1,
-                ),
-            ))
+            persistent_browser_tool.unwrap_or_else(|| {
+                Arc::new(BrowserTool::new(*default_timeout_ms).with_worker_proxy(
+                    proxy_url.as_ref().expect("network tool proxy").replacen(
+                        "socks5h://",
+                        "socks5://",
+                        1,
+                    ),
+                ))
+            })
         }
     };
     let hardlinked = match neurust::tool::worker::hardlinked_write_targets(

@@ -345,6 +345,98 @@ where
     Ok(())
 }
 
+/// A worker-local SOCKS5 listener bound only to IPv4 loopback.
+pub struct Socks5Proxy {
+    address: std::net::SocketAddr,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Socks5Proxy {
+    /// Address for the worker tool's HTTP client or browser proxy setting.
+    #[must_use]
+    pub fn address(&self) -> std::net::SocketAddr {
+        self.address
+    }
+
+    /// Stop accepting connections and reap all active local proxy handlers.
+    pub async fn shutdown(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for Socks5Proxy {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Start a loopback-only SOCKS5 endpoint. `connect_broker` must create a new
+/// private daemon channel for each accepted SOCKS connection; a launcher can
+/// supply a Unix socket or named-pipe connector without exposing that endpoint
+/// to the tool protocol or model.
+pub async fn start_socks5_proxy<C, F, Fut>(
+    execution_id: String,
+    fence_generation: u64,
+    connect_broker: F,
+) -> Result<Socks5Proxy, String>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<C, String>> + Send + 'static,
+{
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio::task::JoinSet;
+
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|error| format!("cannot bind worker SOCKS5 proxy: {error}"))?;
+    let address = listener
+        .local_addr()
+        .map_err(|error| format!("cannot read worker SOCKS5 address: {error}"))?;
+    let connect_broker = Arc::new(connect_broker);
+    let execution_id = Arc::<str>::from(execution_id);
+    let (shutdown, mut stop) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                accepted = listener.accept() => {
+                    let Ok((client, _)) = accepted else { break };
+                    let connect_broker = Arc::clone(&connect_broker);
+                    let execution_id = Arc::clone(&execution_id);
+                    connections.spawn(async move {
+                        if let Ok(broker) = connect_broker().await {
+                            let _ = serve_socks5_connection(
+                                client,
+                                broker,
+                                &execution_id,
+                                fence_generation,
+                            ).await;
+                        }
+                    });
+                }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+    });
+    Ok(Socks5Proxy { address, shutdown: Some(shutdown), task: Some(task) })
+}
+
 async fn write_socks5_reply<W>(writer: &mut W, reply: u8) -> Result<(), String>
 where
     W: tokio::io::AsyncWrite + Unpin,
@@ -822,6 +914,57 @@ mod tests {
         proxy.await.expect("proxy task joins").expect("SOCKS connection succeeds");
         daemon.await.expect("daemon relay task joins");
         echo.await.expect("echo task joins");
+    }
+
+    #[tokio::test]
+    async fn socks5_listener_is_loopback_and_uses_a_fresh_broker_channel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let (broker_tx, mut broker_rx) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = start_socks5_proxy("exec_listener".into(), 13, move || {
+            let broker_tx = broker_tx.clone();
+            async move {
+                let (worker, daemon) = duplex(4096);
+                broker_tx.send(daemon).map_err(|error| error.to_string())?;
+                Ok(worker)
+            }
+        })
+        .await
+        .expect("worker proxy starts");
+        assert!(proxy.address().ip().is_loopback());
+
+        let mut client = tokio::net::TcpStream::connect(proxy.address())
+            .await
+            .expect("client connects to loopback proxy");
+        client.write_all(&[5, 1, 0]).await.expect("client offers no auth");
+        let mut method = [0; 2];
+        client.read_exact(&mut method).await.expect("client reads auth choice");
+        assert_eq!(method, [5, 0]);
+        client
+            .write_all(&[5, 1, 0, 1, 1, 1, 1, 1, 1, 187])
+            .await
+            .expect("client asks for an ungranted host");
+
+        let mut daemon = broker_rx.recv().await.expect("proxy opens a fresh broker stream");
+        let request = read_egress_open(&mut daemon).await.expect("daemon reads the request");
+        assert_eq!(request.execution_id, "exec_listener");
+        assert_eq!(request.fence_generation, 13);
+        assert_eq!(request.destination, NetworkDestination { host: "1.1.1.1".into(), port: 443 });
+        let denied = EgressOpenResponse {
+            protocol: PROTOCOL_VERSION,
+            execution_id: request.execution_id.clone(),
+            fence_generation: request.fence_generation,
+            request_id: request.request_id.clone(),
+            status: EgressOpenStatus::Denied,
+        };
+        write_egress_open_response(&mut daemon, &request, &denied)
+            .await
+            .expect("daemon sends denial");
+        let mut reply = [0; 10];
+        client.read_exact(&mut reply).await.expect("client reads SOCKS denial");
+        assert_eq!(&reply[..2], &[5, 2]);
+
+        proxy.shutdown().await;
     }
 
     #[tokio::test]

@@ -246,6 +246,117 @@ where
     write_frame(writer, &encode_frame(response, 16 * 1024)?).await
 }
 
+/// Serve one local SOCKS5 TCP client connection using a private daemon broker
+/// channel. The worker never opens a destination socket itself.
+pub async fn serve_socks5_connection<C>(
+    mut client: tokio::net::TcpStream,
+    mut broker: C,
+    execution_id: &str,
+    fence_generation: u64,
+) -> Result<(), String>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut greeting = [0_u8; 2];
+    client
+        .read_exact(&mut greeting)
+        .await
+        .map_err(|error| format!("cannot read SOCKS5 greeting: {error}"))?;
+    if greeting[0] != 5 || greeting[1] == 0 {
+        return Err("invalid SOCKS5 greeting".to_owned());
+    }
+    let mut methods = vec![0; usize::from(greeting[1])];
+    client
+        .read_exact(&mut methods)
+        .await
+        .map_err(|error| format!("cannot read SOCKS5 methods: {error}"))?;
+    if !methods.contains(&0) {
+        client.write_all(&[5, 0xff]).await.map_err(|error| error.to_string())?;
+        return Err("SOCKS5 client requires unsupported authentication".to_owned());
+    }
+    client.write_all(&[5, 0]).await.map_err(|error| error.to_string())?;
+
+    let mut header = [0_u8; 4];
+    client
+        .read_exact(&mut header)
+        .await
+        .map_err(|error| format!("cannot read SOCKS5 request: {error}"))?;
+    if header[0] != 5 || header[1] != 1 || header[2] != 0 {
+        write_socks5_reply(&mut client, 7).await?;
+        return Err("SOCKS5 supports only CONNECT requests".to_owned());
+    }
+    let host = match header[3] {
+        1 => {
+            let mut octets = [0; 4];
+            client.read_exact(&mut octets).await.map_err(|error| error.to_string())?;
+            std::net::Ipv4Addr::from(octets).to_string()
+        }
+        3 => {
+            let mut length = [0];
+            client.read_exact(&mut length).await.map_err(|error| error.to_string())?;
+            if length[0] == 0 {
+                write_socks5_reply(&mut client, 8).await?;
+                return Err("SOCKS5 domain name is empty".to_owned());
+            }
+            let mut bytes = vec![0; usize::from(length[0])];
+            client.read_exact(&mut bytes).await.map_err(|error| error.to_string())?;
+            String::from_utf8(bytes).map_err(|_| "SOCKS5 domain name is not UTF-8".to_owned())?
+        }
+        4 => {
+            let mut octets = [0; 16];
+            client.read_exact(&mut octets).await.map_err(|error| error.to_string())?;
+            std::net::Ipv6Addr::from(octets).to_string()
+        }
+        _ => {
+            write_socks5_reply(&mut client, 8).await?;
+            return Err("SOCKS5 address type is unsupported".to_owned());
+        }
+    };
+    let mut port = [0_u8; 2];
+    client.read_exact(&mut port).await.map_err(|error| error.to_string())?;
+    let request = EgressOpenRequest {
+        protocol: PROTOCOL_VERSION,
+        execution_id: execution_id.to_owned(),
+        fence_generation,
+        request_id: crate::id::ascending(),
+        destination: NetworkDestination { host, port: u16::from_be_bytes(port) },
+    };
+    if write_egress_open(&mut broker, &request).await.is_err() {
+        write_socks5_reply(&mut client, 1).await?;
+        return Err("cannot request the daemon egress broker".to_owned());
+    }
+    let response = match read_egress_open_response(&mut broker, &request).await {
+        Ok(response) => response,
+        Err(_) => {
+            write_socks5_reply(&mut client, 1).await?;
+            return Err("invalid daemon egress broker response".to_owned());
+        }
+    };
+    if response.status != EgressOpenStatus::Connected {
+        write_socks5_reply(&mut client, 2).await?;
+        return Ok(());
+    }
+    write_socks5_reply(&mut client, 0).await?;
+    tokio::io::copy_bidirectional(&mut client, &mut broker)
+        .await
+        .map_err(|_| "SOCKS5 broker stream relay failed".to_owned())?;
+    Ok(())
+}
+
+async fn write_socks5_reply<W>(writer: &mut W, reply: u8) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+
+    writer
+        .write_all(&[5, reply, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .map_err(|error| format!("cannot write SOCKS5 reply: {error}"))
+}
+
 async fn read_frame<R>(reader: &mut R, limit: usize) -> Result<Vec<u8>, String>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -640,6 +751,77 @@ mod tests {
             read_egress_open_response(&mut client, &request).await.expect("worker reads decision");
         assert_eq!(response.status, EgressOpenStatus::Connected);
         server.await.expect("broker task completes");
+    }
+
+    #[tokio::test]
+    async fn socks5_connect_uses_the_private_broker_channel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let echo_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("echo listener binds");
+        let port = echo_listener.local_addr().unwrap().port();
+        let echo = tokio::spawn(async move {
+            let (mut stream, _) = echo_listener.accept().await.expect("echo accepts");
+            let mut bytes = [0; 4];
+            stream.read_exact(&mut bytes).await.expect("echo reads");
+            stream.write_all(&bytes).await.expect("echo writes");
+        });
+
+        let local_proxy = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("local proxy listener binds");
+        let mut client = tokio::net::TcpStream::connect(local_proxy.local_addr().unwrap())
+            .await
+            .expect("client connects to local proxy");
+        let (accepted, _) = local_proxy.accept().await.expect("proxy accepts client");
+        let (worker_broker, mut daemon_broker) = duplex(4096);
+        let proxy = tokio::spawn(async move {
+            serve_socks5_connection(accepted, worker_broker, "exec_socks", 11).await
+        });
+        let daemon = tokio::spawn(async move {
+            let request = read_egress_open(&mut daemon_broker).await.expect("daemon reads open");
+            assert_eq!(request.execution_id, "exec_socks");
+            assert_eq!(request.fence_generation, 11);
+            assert_eq!(request.destination, NetworkDestination { host: "127.0.0.1".into(), port });
+            let response = EgressOpenResponse {
+                protocol: PROTOCOL_VERSION,
+                execution_id: request.execution_id.clone(),
+                fence_generation: request.fence_generation,
+                request_id: request.request_id.clone(),
+                status: EgressOpenStatus::Connected,
+            };
+            write_egress_open_response(&mut daemon_broker, &request, &response)
+                .await
+                .expect("daemon writes allow decision");
+            let mut remote = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+                .await
+                .expect("fake broker connects admitted target");
+            tokio::io::copy_bidirectional(&mut daemon_broker, &mut remote)
+                .await
+                .expect("fake broker relays stream");
+        });
+
+        client.write_all(&[5, 1, 0]).await.expect("client offers no-auth method");
+        let mut method = [0; 2];
+        client.read_exact(&mut method).await.expect("client reads method selection");
+        assert_eq!(method, [5, 0]);
+        client
+            .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, (port >> 8) as u8, port as u8])
+            .await
+            .expect("client sends CONNECT");
+        let mut reply = [0; 10];
+        client.read_exact(&mut reply).await.expect("client reads CONNECT result");
+        assert_eq!(&reply[..2], &[5, 0]);
+        client.write_all(b"ping").await.expect("client writes through proxy");
+        let mut echoed = [0; 4];
+        client.read_exact(&mut echoed).await.expect("client reads relayed response");
+        assert_eq!(&echoed, b"ping");
+        client.shutdown().await.expect("client closes proxy stream");
+
+        proxy.await.expect("proxy task joins").expect("SOCKS connection succeeds");
+        daemon.await.expect("daemon relay task joins");
+        echo.await.expect("echo task joins");
     }
 
     #[tokio::test]

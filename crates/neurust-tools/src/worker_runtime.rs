@@ -28,6 +28,160 @@ pub async fn run_stdio() -> Result<(), String> {
     run_worker_stream(&mut input, &mut output).await
 }
 
+/// Run one admitted background shell request and stream its output directly to
+/// the daemon-owned job spool. The outer supervisor owns this process's
+/// lifetime and resource cgroup.
+#[cfg(target_os = "linux")]
+pub async fn run_shell_job_stdio() -> Result<i32, String> {
+    use std::process::Stdio;
+    use tokio::io::{stderr, stdin, stdout};
+    use tokio::process::Command;
+
+    let mut input = stdin();
+    let request = neurust::tool::worker::read_request(&mut input).await?;
+    let neurust::tool::worker::WorkerTool::Shell { config } = &request.tool else {
+        return Err("shell job launcher received a non-shell request".into());
+    };
+    if !request.input.get("background").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+        return Err("shell job launcher requires background=true".into());
+    }
+    if request.capabilities.workspace != request.tool.workspace_access() {
+        return Err("shell job workspace rights do not match the worker contract".into());
+    }
+    #[cfg(target_os = "linux")]
+    bring_loopback_up()?;
+    let proxy = start_egress_proxy(&request).await?;
+    let context = worker_context(&request)?;
+    let shell_tool: Arc<dyn Tool> = Arc::new(ShellTool::new(config.clone()));
+    let hardlinked = neurust::tool::worker::hardlinked_write_targets(
+        shell_tool.as_ref(),
+        &context,
+        &request.input,
+    )?;
+    if !hardlinked.is_empty() && !request.capabilities.allow_hardlink_writes {
+        return Err(format!(
+            "workspace write blocked: target has hard links and may modify data outside the workspace: {}",
+            hardlinked.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let cwd_value = request
+        .input
+        .get("cwd")
+        .or_else(|| request.input.get("workdir"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(".");
+    let cwd = neurust::tool::resolve_path(&context.cwd, context.identity.paths().home(), cwd_value);
+    if neurust::tool::normalize(&cwd).strip_prefix(&context.workspace_root).is_err() {
+        return Err("background shell cwd is outside the granted workspace".into());
+    }
+    let mut command = if let Some(executable) =
+        request.input.get("executable").and_then(serde_json::Value::as_str)
+    {
+        let mut command = Command::new(executable);
+        let args = request
+            .input
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| "structured shell args must be an array".to_owned())?;
+        let args = args
+            .iter()
+            .map(|arg| {
+                arg.as_str().ok_or_else(|| "structured shell args must be strings".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        command.args(args);
+        command
+    } else {
+        let text = request
+            .input
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "background shell request has no command".to_owned())?;
+        let mut command = Command::new(neurust_tools_shell_program(config));
+        command.args(neurust_tools_shell_args(config, text));
+        command
+    };
+    let mut child = command
+        .current_dir(cwd)
+        .env("ALL_PROXY", &proxy.proxy_url)
+        .env("all_proxy", &proxy.proxy_url)
+        .env("HTTP_PROXY", &proxy.proxy_url)
+        .env("http_proxy", &proxy.proxy_url)
+        .env("HTTPS_PROXY", &proxy.proxy_url)
+        .env("https_proxy", &proxy.proxy_url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("cannot start background shell command: {error}"))?;
+    let mut child_stdout = child.stdout.take().ok_or("shell stdout was not piped")?;
+    let mut child_stderr = child.stderr.take().ok_or("shell stderr was not piped")?;
+    let output_limit =
+        Arc::new(std::sync::atomic::AtomicUsize::new(request.capabilities.output_bytes as usize));
+    let mut output = stdout();
+    let mut errors = stderr();
+    let stdout_limit = Arc::clone(&output_limit);
+    let stdout_task =
+        tokio::spawn(
+            async move { stream_capped(&mut child_stdout, &mut output, stdout_limit).await },
+        );
+    let stderr_task =
+        tokio::spawn(
+            async move { stream_capped(&mut child_stderr, &mut errors, output_limit).await },
+        );
+    let status = child
+        .wait()
+        .await
+        .map_err(|error| format!("cannot wait for background shell command: {error}"))?;
+    stdout_task.await.map_err(|error| error.to_string())??;
+    stderr_task.await.map_err(|error| error.to_string())??;
+    proxy.abort();
+    Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(target_os = "linux")]
+fn neurust_tools_shell_program(config: &neurust::config::ShellConfig) -> String {
+    crate::tool::shell::shell_program(config)
+}
+
+#[cfg(target_os = "linux")]
+fn neurust_tools_shell_args(config: &neurust::config::ShellConfig, command: &str) -> Vec<String> {
+    crate::tool::shell::shell_args(config, command)
+}
+
+#[cfg(target_os = "linux")]
+async fn stream_capped<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    remaining: Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<(), String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let count = reader.read(&mut buffer).await.map_err(|error| error.to_string())?;
+        if count == 0 {
+            return writer.flush().await.map_err(|error| error.to_string());
+        }
+        let allowed = remaining
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |left| Some(left.saturating_sub(count)),
+            )
+            .unwrap_or_default()
+            .min(count);
+        if allowed > 0 {
+            writer.write_all(&buffer[..allowed]).await.map_err(|error| error.to_string())?;
+        }
+    }
+}
+
 async fn run_worker_stream<R, W>(input: &mut R, output: &mut W) -> Result<(), String>
 where
     R: tokio::io::AsyncRead + Unpin,

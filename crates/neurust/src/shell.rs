@@ -937,9 +937,79 @@ pub fn shell_args(config: &crate::config::ShellConfig, command: &str) -> Vec<Str
 mod tests {
     use super::*;
 
+    struct TestBackgroundProcess {
+        stdout: Option<tokio::io::DuplexStream>,
+        exit: Option<tokio::sync::oneshot::Receiver<Option<i32>>>,
+    }
+
+    impl BackgroundProcess for TestBackgroundProcess {
+        fn take_stdout(&mut self) -> Option<Box<dyn AsyncRead + Send + Unpin>> {
+            self.stdout.take().map(|pipe| Box::new(pipe) as _)
+        }
+
+        fn take_stderr(&mut self) -> Option<Box<dyn AsyncRead + Send + Unpin>> {
+            None
+        }
+
+        fn wait(&mut self) -> BoxFuture<'_, Result<Option<i32>, String>> {
+            let exit = self.exit.take();
+            Box::pin(async move {
+                exit.ok_or_else(|| "test process was already waited".to_owned())?
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        }
+
+        fn terminate(&mut self) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
     fn shell() -> (Shell, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         (Shell::new(Bus::new(64), dir.path().join("shell")), dir)
+    }
+
+    #[tokio::test]
+    async fn a_supervised_process_uses_the_durable_job_spool() {
+        let (shell, dir) = shell();
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let (exit_sender, exit_receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            writer.write_all(b"supervised output").await.expect("write output");
+            drop(writer);
+            let _ = exit_sender.send(Some(7));
+        });
+        let job = shell
+            .start_with_process(
+                Start {
+                    session_id: "session".into(),
+                    command: "sandboxed command".into(),
+                    workdir: dir.path().to_path_buf(),
+                    shell_program: String::new(),
+                    shell_args: Vec::new(),
+                    wait: None,
+                },
+                Box::new(TestBackgroundProcess { stdout: Some(reader), exit: Some(exit_receiver) }),
+            )
+            .await
+            .expect("start supervised process");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !shell.get(&job.id).await.expect("job remains listed").running() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("supervised process finished");
+
+        let finished = shell.get(&job.id).await.expect("finished job");
+        assert_eq!(finished.outcome, Outcome::Exited(7));
+        let output = shell.output(&job.id, 0, READ_LIMIT).await.expect("spooled output");
+        assert_eq!(output.text, "supervised output");
     }
 
     fn program() -> &'static str {

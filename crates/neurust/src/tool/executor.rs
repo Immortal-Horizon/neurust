@@ -25,6 +25,17 @@ pub struct ToolExecutionCapabilities {
     pub policy_generation: u64,
     /// Host-approved exception for workspace targets with external hard links.
     pub allow_hardlink_writes: bool,
+    /// Canonical external files explicitly approved by this session. This is
+    /// host-only launcher state and is never serialized in `WorkerRequest`.
+    pub approved_external_paths: Vec<ApprovedExternalPath>,
+}
+
+/// A host-resolved target and the path through which the admitted tool will
+/// access it inside the worker's filesystem view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovedExternalPath {
+    pub host_path: std::path::PathBuf,
+    pub tool_path: std::path::PathBuf,
 }
 
 impl ToolExecutionCapabilities {
@@ -277,6 +288,7 @@ mod tests {
             task_policy: None,
             policy_generation: 0,
             allow_hardlink_writes: false,
+            approved_external_paths: Vec::new(),
         };
         let policy = capabilities.egress_policy("webfetch");
         assert_eq!(policy.egress.len(), 1);
@@ -301,6 +313,7 @@ mod tests {
             task_policy: Some(Arc::clone(&policy)),
             policy_generation: 0,
             allow_hardlink_writes: false,
+            approved_external_paths: Vec::new(),
         };
         assert_eq!(capabilities.egress_policy("browser"), *policy);
     }
@@ -322,6 +335,7 @@ mod tests {
             task_policy: Some(policy),
             policy_generation: 0,
             allow_hardlink_writes: false,
+            approved_external_paths: Vec::new(),
         };
         let worker = crate::tool::worker::WorkerTool::Browser { default_timeout_ms: 45_000 };
 
@@ -354,6 +368,7 @@ mod tests {
             task_policy: None,
             policy_generation: 3,
             allow_hardlink_writes: false,
+            approved_external_paths: Vec::new(),
         };
 
         let request = capabilities

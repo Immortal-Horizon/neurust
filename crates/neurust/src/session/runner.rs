@@ -17,7 +17,7 @@ use crate::provider::{
 
 use crate::log::InboxItem;
 use crate::model::{Message, Part, PartKind, Role as StoreRole, Session, TokenUsage, ToolStatus};
-use crate::tool::{Tool, ToolContext, ToolExecutionCapabilities};
+use crate::tool::{ApprovedExternalPath, Tool, ToolContext, ToolExecutionCapabilities};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -952,6 +952,7 @@ async fn run_tool(
     let task_policy = permissions.tool_access_policy();
     let mut allow_hardlink_writes =
         task_policy.as_ref().is_some_and(|policy| policy.allow_hardlink_writes);
+    let mut approved_external_paths = Vec::new();
 
     // `question` opts out: a permission prompt in front of every question is a
     // prompt people stop reading. The task allowlist above still applies.
@@ -1016,6 +1017,18 @@ async fn run_tool(
                     Some(json!({"denied": denied, "outsideWorkspace": true})),
                 );
                 return Ok(());
+            }
+            let external_path = std::path::PathBuf::from(external);
+            let workspace_root = crate::tool::normalize(&context.workspace_root);
+            let tool_path = crate::tool::normalize(&path);
+            let worker_path = if let Ok(relative) = tool_path.strip_prefix(&workspace_root) {
+                std::path::Path::new("/workspace").join(relative)
+            } else {
+                tool_path
+            };
+            let grant = ApprovedExternalPath { host_path: external_path, tool_path: worker_path };
+            if !approved_external_paths.contains(&grant) {
+                approved_external_paths.push(grant);
             }
         }
     }
@@ -1083,6 +1096,7 @@ async fn run_tool(
         task_policy,
         policy_generation,
         allow_hardlink_writes,
+        approved_external_paths,
     };
 
     collector.tool_started(&call, ordinal);

@@ -522,6 +522,173 @@ impl Drop for Socks5Proxy {
     }
 }
 
+/// A worker-local SOCKS proxy whose broker identity changes only at explicit
+/// call boundaries. Changing the identity aborts every open relay before the
+/// new scope becomes active.
+pub struct ScopedSocks5Proxy {
+    address: std::net::SocketAddr,
+    commands: tokio::sync::mpsc::Sender<ScopedProxyCommand>,
+}
+
+#[derive(Clone)]
+struct ProxyScope {
+    execution_id: String,
+    fence_generation: u64,
+}
+
+enum ScopedProxyCommand {
+    SetScope(Option<ProxyScope>, tokio::sync::oneshot::Sender<()>),
+    Shutdown(tokio::sync::oneshot::Sender<()>),
+}
+
+impl ScopedSocks5Proxy {
+    /// Address for a persistent browser's SOCKS proxy setting.
+    #[must_use]
+    pub fn address(&self) -> std::net::SocketAddr {
+        self.address
+    }
+
+    /// Change the current call identity after all previous relays have closed.
+    pub async fn set_scope(
+        &self,
+        execution_id: Option<String>,
+        fence_generation: u64,
+    ) -> Result<(), String> {
+        let scope = execution_id.map(|execution_id| ProxyScope { execution_id, fence_generation });
+        let (acknowledged, wait) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(ScopedProxyCommand::SetScope(scope, acknowledged))
+            .await
+            .map_err(|_| "worker SOCKS5 proxy stopped".to_owned())?;
+        wait.await.map_err(|_| "worker SOCKS5 proxy stopped before scope change".to_owned())
+    }
+
+    /// Stop the listener and close its active broker relays.
+    pub async fn shutdown(self) -> Result<(), String> {
+        let (acknowledged, wait) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(ScopedProxyCommand::Shutdown(acknowledged))
+            .await
+            .map_err(|_| "worker SOCKS5 proxy stopped".to_owned())?;
+        wait.await.map_err(|_| "worker SOCKS5 proxy stopped before shutdown".to_owned())
+    }
+}
+
+/// Start a loopback-only SOCKS5 proxy inactive. The host must activate each
+/// call's execution identity before the worker can open a broker connection.
+pub async fn start_scoped_socks5_proxy<C, F, Fut>(
+    connect_broker: F,
+) -> Result<ScopedSocks5Proxy, String>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<C, String>> + Send + 'static,
+{
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio::task::JoinSet;
+
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|error| format!("cannot bind worker SOCKS5 proxy: {error}"))?;
+    let address = listener
+        .local_addr()
+        .map_err(|error| format!("cannot read worker SOCKS5 address: {error}"))?;
+    let connect_broker = Arc::new(connect_broker);
+    let (commands, mut command_rx) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        let mut scope: Option<ProxyScope> = None;
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                command = command_rx.recv() => match command {
+                    Some(ScopedProxyCommand::SetScope(next, acknowledged)) => {
+                        connections.abort_all();
+                        while connections.join_next().await.is_some() {}
+                        // Drop clients queued while the proxy had no active call
+                        // before allowing the next call to use the listener.
+                        loop {
+                            tokio::select! {
+                                biased;
+                                accepted = listener.accept() => match accepted {
+                                    Ok((client, _)) => drop(client),
+                                    Err(_) => break,
+                                },
+                                () = tokio::task::yield_now() => break,
+                            }
+                        }
+                        scope = next;
+                        let _ = acknowledged.send(());
+                    }
+                    Some(ScopedProxyCommand::Shutdown(acknowledged)) => {
+                        connections.abort_all();
+                        while connections.join_next().await.is_some() {}
+                        let _ = acknowledged.send(());
+                        break;
+                    }
+                    None => break,
+                },
+                accepted = listener.accept(), if scope.is_some() => {
+                    let Ok((client, _)) = accepted else { break };
+                    let Some(active_scope) = scope.clone() else { continue };
+                    let connect_broker = Arc::clone(&connect_broker);
+                    connections.spawn(async move {
+                        if let Ok(broker) = connect_broker().await {
+                            let _ = serve_socks5_connection(
+                                client,
+                                broker,
+                                &active_scope.execution_id,
+                                active_scope.fence_generation,
+                            ).await;
+                        }
+                    });
+                }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+    });
+    Ok(ScopedSocks5Proxy { address, commands })
+}
+
+#[cfg(test)]
+mod scoped_proxy_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn scoped_proxy_is_inactive_until_a_call_scope_is_installed() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&attempts);
+        let proxy = start_scoped_socks5_proxy(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            async { Err::<tokio::io::DuplexStream, _>("test broker".to_owned()) }
+        })
+        .await
+        .unwrap();
+
+        assert!(proxy.address().ip().is_loopback());
+        let _inactive_client = tokio::net::TcpStream::connect(proxy.address()).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+
+        proxy.set_scope(Some("exec_test".into()), 7).await.unwrap();
+        let active_client = tokio::net::TcpStream::connect(proxy.address()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while attempts.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        proxy.set_scope(None, 0).await.unwrap();
+        drop(active_client);
+        proxy.shutdown().await.unwrap();
+    }
+}
+
 /// Start a loopback-only SOCKS5 endpoint. `connect_broker` must create a new
 /// private daemon channel for each accepted SOCKS connection; a launcher can
 /// supply a Unix socket or named-pipe connector without exposing that endpoint

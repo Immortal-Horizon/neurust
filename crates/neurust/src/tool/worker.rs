@@ -98,6 +98,39 @@ pub struct WorkerResponse {
     pub outcome: WorkerOutcome,
 }
 
+/// Opens one TCP stream through the daemon-owned egress broker.
+///
+/// The worker never resolves or connects to this destination itself. The host
+/// checks the exact tool grant, resolves the hostname, and returns a private
+/// byte stream only after the destination passes policy.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressOpenRequest {
+    pub protocol: u16,
+    pub execution_id: String,
+    pub request_id: String,
+    pub tool: String,
+    pub destination: NetworkDestination,
+}
+
+/// The broker's decision for one stream open. A denial intentionally carries
+/// no DNS or host-network detail back into the worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressOpenStatus {
+    Connected,
+    Denied,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressOpenResponse {
+    pub protocol: u16,
+    pub execution_id: String,
+    pub request_id: String,
+    pub status: EgressOpenStatus,
+}
+
 pub fn encode_request(request: &WorkerRequest) -> Result<Vec<u8>, String> {
     validate_request(request)?;
     encode_frame(request, MAX_REQUEST_FRAME_BYTES)
@@ -163,6 +196,53 @@ where
 {
     validate_reply(request, response)?;
     write_frame(writer, &encode_response(response)?).await
+}
+
+/// Reads one bounded egress open request from a private broker channel.
+pub async fn read_egress_open<R>(reader: &mut R) -> Result<EgressOpenRequest, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let frame = read_frame(reader, 16 * 1024).await?;
+    let request: EgressOpenRequest = decode_frame(&frame, 16 * 1024)?;
+    validate_egress_open(&request)?;
+    Ok(request)
+}
+
+/// Writes one bounded egress open request to the private broker channel.
+pub async fn write_egress_open<W>(writer: &mut W, request: &EgressOpenRequest) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    validate_egress_open(request)?;
+    write_frame(writer, &encode_frame(request, 16 * 1024)?).await
+}
+
+/// Reads a broker decision and verifies it belongs to the outstanding open.
+pub async fn read_egress_open_response<R>(
+    reader: &mut R,
+    request: &EgressOpenRequest,
+) -> Result<EgressOpenResponse, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let frame = read_frame(reader, 16 * 1024).await?;
+    let response: EgressOpenResponse = decode_frame(&frame, 16 * 1024)?;
+    validate_egress_open_response(request, &response)?;
+    Ok(response)
+}
+
+/// Writes a broker decision only for the matching open request.
+pub async fn write_egress_open_response<W>(
+    writer: &mut W,
+    request: &EgressOpenRequest,
+    response: &EgressOpenResponse,
+) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    validate_egress_open_response(request, response)?;
+    write_frame(writer, &encode_frame(response, 16 * 1024)?).await
 }
 
 async fn read_frame<R>(reader: &mut R, limit: usize) -> Result<Vec<u8>, String>
@@ -271,6 +351,46 @@ fn validate_response(response: &WorkerResponse) -> Result<(), String> {
         if message.len() > MAX_ERROR_BYTES {
             return Err("worker error message exceeds the protocol limit".to_owned());
         }
+    }
+    Ok(())
+}
+
+fn validate_egress_open(request: &EgressOpenRequest) -> Result<(), String> {
+    if request.protocol != PROTOCOL_VERSION {
+        return Err(format!("unsupported egress broker protocol version {}", request.protocol));
+    }
+    validate_identifier("execution id", &request.execution_id)?;
+    validate_identifier("egress request id", &request.request_id)?;
+    if request.tool.is_empty()
+        || request.tool.len() > 128
+        || request.tool.chars().any(char::is_control)
+    {
+        return Err("egress broker tool name is empty, too long, or contains controls".to_owned());
+    }
+    validate_destination(&request.destination)
+}
+
+fn validate_egress_open_response(
+    request: &EgressOpenRequest,
+    response: &EgressOpenResponse,
+) -> Result<(), String> {
+    if response.protocol != PROTOCOL_VERSION
+        || request.execution_id != response.execution_id
+        || request.request_id != response.request_id
+    {
+        return Err("egress broker response does not match the outstanding request".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_destination(destination: &NetworkDestination) -> Result<(), String> {
+    if destination.host.is_empty()
+        || destination.host.len() > 253
+        || destination.host.chars().any(char::is_control)
+        || destination.host.chars().any(char::is_whitespace)
+        || destination.port == 0
+    {
+        return Err("egress destination requires a valid host and nonzero port".to_owned());
     }
     Ok(())
 }
@@ -432,6 +552,32 @@ mod tests {
         assert!(decode_request(&frame).unwrap_err().contains("unknown field"));
     }
 
+    #[test]
+    fn egress_open_requires_a_valid_tool_destination_and_matching_reply() {
+        let request = EgressOpenRequest {
+            protocol: PROTOCOL_VERSION,
+            execution_id: "exec_01".into(),
+            request_id: "open_01".into(),
+            tool: "webfetch".into(),
+            destination: NetworkDestination { host: "docs.example.test".into(), port: 443 },
+        };
+        let response = EgressOpenResponse {
+            protocol: PROTOCOL_VERSION,
+            execution_id: request.execution_id.clone(),
+            request_id: request.request_id.clone(),
+            status: EgressOpenStatus::Connected,
+        };
+        validate_egress_open(&request).expect("valid egress open accepted");
+        validate_egress_open_response(&request, &response).expect("matching decision accepted");
+
+        let mut invalid = request.clone();
+        invalid.destination.port = 0;
+        assert!(validate_egress_open(&invalid).is_err());
+        let mut stale = response;
+        stale.execution_id = "exec_old".into();
+        assert!(validate_egress_open_response(&request, &stale).is_err());
+    }
+
     #[tokio::test]
     async fn private_channel_transports_a_request_and_response() {
         use tokio::io::duplex;
@@ -462,6 +608,40 @@ mod tests {
         write_request(&mut client, &request).await.expect("client writes request");
         let _received = read_response(&mut client, &request).await.expect("client reads response");
         server.await.expect("worker task completes");
+    }
+
+    #[tokio::test]
+    async fn private_channel_transports_an_egress_open_and_decision() {
+        use tokio::io::duplex;
+
+        let request = EgressOpenRequest {
+            protocol: PROTOCOL_VERSION,
+            execution_id: "exec_01".into(),
+            request_id: "open_01".into(),
+            tool: "browser".into(),
+            destination: NetworkDestination { host: "cdn.example.test".into(), port: 443 },
+        };
+        let (mut client, mut broker) = duplex(4096);
+        let expected = request.clone();
+        let server = tokio::spawn(async move {
+            let received = read_egress_open(&mut broker).await.expect("broker reads open");
+            assert_eq!(received, expected);
+            let response = EgressOpenResponse {
+                protocol: PROTOCOL_VERSION,
+                execution_id: received.execution_id.clone(),
+                request_id: received.request_id.clone(),
+                status: EgressOpenStatus::Connected,
+            };
+            write_egress_open_response(&mut broker, &received, &response)
+                .await
+                .expect("broker writes decision");
+        });
+
+        write_egress_open(&mut client, &request).await.expect("worker writes open");
+        let response =
+            read_egress_open_response(&mut client, &request).await.expect("worker reads decision");
+        assert_eq!(response.status, EgressOpenStatus::Connected);
+        server.await.expect("broker task completes");
     }
 
     #[tokio::test]

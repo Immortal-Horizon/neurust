@@ -76,7 +76,20 @@ CREATE INDEX scheduled_task_run_task_occurrence
     ON scheduled_task_run(task_id, occurrence_utc DESC);
 "##;
 
-pub const VERSION: u32 = 9;
+/// Durable shell-job metadata points to output spools kept in per-user state.
+const MIGRATIONS_V10: &str = r##"
+CREATE TABLE shell_job (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    owner_epoch TEXT NOT NULL,
+    job_json TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX shell_job_session_started ON shell_job(session_id, started_at DESC);
+"##;
+
+pub const VERSION: u32 = 10;
 
 /// The initial schema. Frozen at version 1: never edit this again.
 const BASE: &str = r#"
@@ -285,6 +298,7 @@ const STEPS: &[&str] = &[
     MIGRATIONS_V7,
     MIGRATIONS_V8,
     MIGRATIONS_V9,
+    MIGRATIONS_V10,
 ];
 
 /// Applies every migration that has not run yet, in order, each in its own

@@ -22,6 +22,7 @@ use neurust::log::{
     ProjectionSink, State, Transcript, UndoableRevert,
 };
 use neurust::model::{MessageWithParts, Project, SavedPermission, Session};
+use neurust::shell::{Job, ShellJobStore, StoredJob};
 use std::sync::Arc;
 
 /// An engine error, as SQLite's.
@@ -72,12 +73,72 @@ pub fn state(store: &Arc<Store>) -> Arc<dyn State> {
 /// four handles would mean four connections to one file.
 #[must_use]
 pub fn storage(store: &Arc<Store>) -> Arc<neurust::log::Storage> {
-    Arc::new(neurust::log::Storage::new(
-        Arc::clone(store) as Arc<dyn EventLog>,
-        Arc::clone(store) as Arc<dyn Transcript>,
-        Arc::clone(store) as Arc<dyn Inbox>,
-        Arc::clone(store) as Arc<dyn State>,
-    ))
+    Arc::new(
+        neurust::log::Storage::new(
+            Arc::clone(store) as Arc<dyn EventLog>,
+            Arc::clone(store) as Arc<dyn Transcript>,
+            Arc::clone(store) as Arc<dyn Inbox>,
+            Arc::clone(store) as Arc<dyn State>,
+        )
+        .with_shell_jobs(Arc::clone(store) as Arc<dyn ShellJobStore>),
+    )
+}
+
+impl ShellJobStore for Store {
+    fn load(&self) -> neurust::Result<Vec<StoredJob>> {
+        let rows = self
+            .exec(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT job_json, owner_epoch FROM shell_job ORDER BY started_at DESC, id DESC",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(engine_error)?;
+        rows.into_iter()
+            .map(|(json, owner_epoch)| {
+                let job = serde_json::from_str(&json)
+                    .map_err(|error| neurust::Error::Storage(error.to_string()))?;
+                Ok(StoredJob { job, owner_epoch })
+            })
+            .collect()
+    }
+
+    fn save(&self, job: &Job, owner_epoch: &str) -> neurust::Result<()> {
+        let json = serde_json::to_string(job)
+            .map_err(|error| neurust::Error::Storage(error.to_string()))?;
+        let id = job.id.clone();
+        let session_id = job.session_id.clone();
+        let owner_epoch = owner_epoch.to_owned();
+        let started_at = i64::try_from(job.started_at).unwrap_or(i64::MAX);
+        let updated_at = crate::store::now_ms();
+        self.exec(move |connection| {
+            connection.execute(
+                "INSERT INTO shell_job (id, session_id, owner_epoch, job_json, started_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                    session_id = excluded.session_id,
+                    owner_epoch = excluded.owner_epoch,
+                    job_json = excluded.job_json,
+                    started_at = excluded.started_at,
+                    updated_at = excluded.updated_at",
+                rusqlite::params![id, session_id, owner_epoch, json, started_at, updated_at],
+            )?;
+            Ok(())
+        })
+        .map_err(engine_error)
+    }
+
+    fn remove(&self, id: &str) -> neurust::Result<()> {
+        let id = id.to_owned();
+        self.exec(move |connection| {
+            connection.execute("DELETE FROM shell_job WHERE id = ?1", [id])?;
+            Ok(())
+        })
+        .map_err(engine_error)
+    }
 }
 
 impl EventLog for Store {
@@ -154,6 +215,51 @@ impl EventLog for Store {
 
     fn execution_claims(&self) -> neurust::Result<Vec<ExecutionClaim>> {
         self.execution_claims().map_err(engine_error)
+    }
+}
+
+#[cfg(test)]
+mod shell_job_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn shell_job_records_round_trip_and_can_be_removed() {
+        let store = Store::memory().expect("store");
+        let job = Job {
+            id: "sh_test".into(),
+            session_id: "ses_test".into(),
+            command: "cargo test".into(),
+            workdir: PathBuf::from("/workspace"),
+            path: PathBuf::from("/state/shell/ses_test/sh_test.out"),
+            started_at: 100,
+            sequence: 3,
+            elapsed_ms: None,
+            outcome: neurust::shell::Outcome::Running,
+            bytes: 0,
+        };
+
+        store.save(&job, "owner-a").expect("save running job");
+        let loaded = store.load().expect("load job");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].job.id, job.id);
+        assert_eq!(loaded[0].job.path, job.path);
+        assert_eq!(loaded[0].owner_epoch, "owner-a");
+        assert_eq!(loaded[0].job.outcome, neurust::shell::Outcome::Running);
+
+        let mut finished = loaded[0].job.clone();
+        finished.outcome = neurust::shell::Outcome::Killed;
+        finished.elapsed_ms = Some(50);
+        finished.bytes = 12;
+        store.save(&finished, "owner-b").expect("save terminal job");
+        let loaded = store.load().expect("reload terminal job");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].job.outcome, neurust::shell::Outcome::Killed);
+        assert_eq!(loaded[0].job.elapsed_ms, Some(50));
+        assert_eq!(loaded[0].job.bytes, 12);
+
+        store.remove(&job.id).expect("remove job");
+        assert!(store.load().expect("load after removal").is_empty());
     }
 }
 

@@ -120,6 +120,18 @@ impl Store {
                 "UPDATE scheduler_config SET generation = ?1, updated_at = ?2 WHERE id = 1",
                 params![generation_i64, updated_at],
             )?;
+            connection.execute(
+                "UPDATE scheduled_task_run
+                 SET state = 'cancelled', finished_at = ?2,
+                     error = 'task disabled or removed by config reload'
+                 WHERE state = 'queued'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM scheduled_task
+                       WHERE generation = ?1 AND task_id = scheduled_task_run.task_id
+                             AND enabled = 1
+                   )",
+                params![generation_i64, updated_at],
+            )?;
             Ok(())
         })
     }
@@ -556,6 +568,44 @@ mod tests {
         assert_eq!(definitions, vec![definition("daily")]);
         assert!(store.activate_task_generation(1, vec![definition("stale")], 11).is_err());
         assert_eq!(store.active_task_generation().expect("active config").1, definitions);
+    }
+
+    #[test]
+    fn activation_cancels_queued_runs_for_disabled_or_removed_tasks() {
+        let store = Store::memory().expect("a store");
+        store
+            .activate_task_generation(
+                1,
+                vec![definition("keep"), definition("disable"), definition("remove")],
+                10,
+            )
+            .expect("initial generation");
+        for id in ["keep", "disable", "remove"] {
+            let mut occurrence = run(&format!("run_{id}"));
+            occurrence.task_id = id.to_owned();
+            assert!(store.record_task_occurrence(occurrence, Some(200)).expect("occurrence"));
+        }
+
+        let mut disabled = definition("disable");
+        disabled.enabled = false;
+        store
+            .activate_task_generation(2, vec![definition("keep"), disabled], 20)
+            .expect("replacement generation");
+
+        assert_eq!(
+            store.task_run("run_keep").expect("kept run").expect("exists").state,
+            RunState::Queued
+        );
+        for id in ["disable", "remove"] {
+            let cancelled =
+                store.task_run(&format!("run_{id}")).expect("cancelled run").expect("exists");
+            assert_eq!(cancelled.state, RunState::Cancelled);
+            assert_eq!(
+                cancelled.error.as_deref(),
+                Some("task disabled or removed by config reload")
+            );
+        }
+        assert_eq!(store.claimable_task_runs(100, 30, 10).expect("claimable runs").len(), 1);
     }
 
     #[test]

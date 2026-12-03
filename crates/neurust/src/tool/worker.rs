@@ -108,8 +108,8 @@ pub struct WorkerResponse {
 pub struct EgressOpenRequest {
     pub protocol: u16,
     pub execution_id: String,
+    pub fence_generation: u64,
     pub request_id: String,
-    pub tool: String,
     pub destination: NetworkDestination,
 }
 
@@ -127,6 +127,7 @@ pub enum EgressOpenStatus {
 pub struct EgressOpenResponse {
     pub protocol: u16,
     pub execution_id: String,
+    pub fence_generation: u64,
     pub request_id: String,
     pub status: EgressOpenStatus,
 }
@@ -361,12 +362,6 @@ fn validate_egress_open(request: &EgressOpenRequest) -> Result<(), String> {
     }
     validate_identifier("execution id", &request.execution_id)?;
     validate_identifier("egress request id", &request.request_id)?;
-    if request.tool.is_empty()
-        || request.tool.len() > 128
-        || request.tool.chars().any(char::is_control)
-    {
-        return Err("egress broker tool name is empty, too long, or contains controls".to_owned());
-    }
     validate_destination(&request.destination)
 }
 
@@ -376,6 +371,7 @@ fn validate_egress_open_response(
 ) -> Result<(), String> {
     if response.protocol != PROTOCOL_VERSION
         || request.execution_id != response.execution_id
+        || request.fence_generation != response.fence_generation
         || request.request_id != response.request_id
     {
         return Err("egress broker response does not match the outstanding request".to_owned());
@@ -557,13 +553,14 @@ mod tests {
         let request = EgressOpenRequest {
             protocol: PROTOCOL_VERSION,
             execution_id: "exec_01".into(),
+            fence_generation: 7,
             request_id: "open_01".into(),
-            tool: "webfetch".into(),
             destination: NetworkDestination { host: "docs.example.test".into(), port: 443 },
         };
         let response = EgressOpenResponse {
             protocol: PROTOCOL_VERSION,
             execution_id: request.execution_id.clone(),
+            fence_generation: request.fence_generation,
             request_id: request.request_id.clone(),
             status: EgressOpenStatus::Connected,
         };
@@ -617,8 +614,8 @@ mod tests {
         let request = EgressOpenRequest {
             protocol: PROTOCOL_VERSION,
             execution_id: "exec_01".into(),
+            fence_generation: 7,
             request_id: "open_01".into(),
-            tool: "browser".into(),
             destination: NetworkDestination { host: "cdn.example.test".into(), port: 443 },
         };
         let (mut client, mut broker) = duplex(4096);
@@ -629,6 +626,7 @@ mod tests {
             let response = EgressOpenResponse {
                 protocol: PROTOCOL_VERSION,
                 execution_id: received.execution_id.clone(),
+                fence_generation: received.fence_generation,
                 request_id: received.request_id.clone(),
                 status: EgressOpenStatus::Connected,
             };

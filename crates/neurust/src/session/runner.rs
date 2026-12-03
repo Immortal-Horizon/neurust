@@ -342,7 +342,7 @@ impl SessionActor<'_> {
     ///
     /// Owned, because callers hold it across an await.
     fn request_history(&self, session_id: &str) -> Result<Vec<crate::model::MessageWithParts>> {
-        let page = self.runtime.config.limits.resolved().history_page_size;
+        let page = self.runtime.config().limits.resolved().history_page_size;
         let stored = self.runtime.storage.transcript().messages_with_parts(session_id, page)?;
         Ok(super::compact::window(&stored).to_vec())
     }
@@ -359,7 +359,7 @@ impl SessionActor<'_> {
         let session_id = self.session.id.clone();
         let agent = self.current_agent();
 
-        let limit = agent.steps.unwrap_or(self.runtime.config.limits.resolved().max_steps);
+        let limit = agent.steps.unwrap_or(self.runtime.config().limits.resolved().max_steps);
         if step > limit {
             return Err(Error::msg(format!(
                 "reached the agent step limit ({limit}); ask the user how to proceed"
@@ -369,19 +369,22 @@ impl SessionActor<'_> {
         let history = self.request_history(&session_id)?;
         let context_limit = self
             .runtime
-            .providers
+            .providers()
             .catalog()
             .context_limit(&self.model.provider, &self.model.model)
             .unwrap_or(128_000);
 
-        if super::compact::should_compact_with(&self.runtime.config.limits, &history, context_limit)
-        {
+        if super::compact::should_compact_with(
+            &self.runtime.config().limits,
+            &history,
+            context_limit,
+        ) {
             return self.compact().await;
         }
 
         let permissions = session_permissions(
             &self.runtime.permissions,
-            &self.runtime.config,
+            &self.runtime.config(),
             &agent,
             &self.session.project_id,
             &self.runtime.workspace_root.to_string_lossy(),
@@ -416,7 +419,7 @@ impl SessionActor<'_> {
                 "agent": self.agent_id,
                 "model": self.model.to_string_ref(),
                 "step": step,
-                "maxAttempts": self.runtime.config.retry.resolved().max_attempts,
+                "maxAttempts": self.runtime.config().retry.resolved().max_attempts,
             }),
         );
         self.runtime.bus.publish(
@@ -440,7 +443,7 @@ impl SessionActor<'_> {
         // the turn broke.
         let mut stream_interrupted = false;
 
-        let max_attempts = self.runtime.config.retry.resolved().max_attempts;
+        let max_attempts = self.runtime.config().retry.resolved().max_attempts;
         for attempt in 0..max_attempts {
             if self.stop_requested() {
                 stream_interrupted = true;
@@ -478,7 +481,7 @@ impl SessionActor<'_> {
                         break;
                     }
                     let delay = crate::retry::retry_delay_with(
-                        self.runtime.config.retry.resolved(),
+                        self.runtime.config().retry.resolved(),
                         &err,
                         attempt,
                     );
@@ -544,7 +547,7 @@ impl SessionActor<'_> {
         } else {
             finish.unwrap_or(FinishReason::Stop).as_str().to_string()
         };
-        let step_cost = cost_of(self.runtime.providers.catalog(), &self.model, tokens);
+        let step_cost = cost_of(self.runtime.providers().catalog(), &self.model, tokens);
 
         // The in-memory session is kept in step for display and the next turn;
         // the durable totals are rolled up by the projector.
@@ -593,7 +596,7 @@ impl SessionActor<'_> {
         // someone adding `"instructions": ["docs/HOUSE_STYLE.md"]` got no error
         // and no effect. Explicit beats discovered, so the configured files
         // lead the system prompt.
-        let mut instructions = instructions::from_config(&self.runtime.config);
+        let mut instructions = instructions::from_config(&self.runtime.config());
         instructions.extend(instructions::discover(&self.runtime.cwd, &self.runtime.identity));
         // Phase 1: durable instruction delta
         match instructions::persist_delta(
@@ -635,15 +638,16 @@ impl SessionActor<'_> {
             request.reasoning = Some(ReasoningOptions::Effort(effort.clone()));
         }
 
+        let config = self.runtime.config();
         let environment = Environment {
             cwd: &self.runtime.cwd,
             workspace_root: &self.runtime.workspace_root,
             platform: std::env::consts::OS,
             date: crate::time::utc_date(crate::time::now_ms()),
-            username: self.runtime.config.username.as_deref(),
+            username: config.username.as_deref(),
             git: Some(&self.repo),
             instructions: &instructions,
-            agents: &crate::agent::load(&self.runtime.config, &self.runtime.identity),
+            agents: &crate::agent::load(&config, &self.runtime.identity),
         };
         let guidance = self.runtime.tools.guidance(agent);
         let skills = self.runtime.skills();
@@ -655,7 +659,7 @@ impl SessionActor<'_> {
         //
         // A budget of zero marks nothing, the escape hatch for a provider that
         // rejects `cache_control`.
-        let budget = self.runtime.config.limits.resolved().cache_breakpoints;
+        let budget = self.runtime.config().limits.resolved().cache_breakpoints;
         request.system = vec![SystemBlock { text: sections.stable, cache: budget > 0 }];
         if !sections.volatile.is_empty() {
             request.system.push(SystemBlock { text: sections.volatile, cache: false });
@@ -675,9 +679,9 @@ impl SessionActor<'_> {
         // fallback when the catalog says nothing, and a 32k ceiling over what it
         // does say. A reasoning model with a 64k output limit was silently held
         // to half of it.
-        let limits = self.runtime.config.limits.resolved();
+        let limits = self.runtime.config().limits.resolved();
         self.runtime
-            .providers
+            .providers()
             .catalog()
             .model(&self.model.provider, &self.model.model)
             .and_then(|model| model.limit)
@@ -687,7 +691,7 @@ impl SessionActor<'_> {
     }
 
     fn current_agent(&self) -> Agent {
-        let agents = crate::agent::load(&self.runtime.config, &self.runtime.identity);
+        let agents = crate::agent::load(&self.runtime.config(), &self.runtime.identity);
         let mut agent = crate::agent::get(&agents, &self.agent_id)
             .cloned()
             .or_else(|| agents.first().cloned())
@@ -707,7 +711,7 @@ impl SessionActor<'_> {
         request: &ChatRequest,
         collector: &mut StreamCollector,
     ) -> Result<(Usage, Option<FinishReason>)> {
-        let mut stream = self.runtime.providers.stream(&self.model, request).await?;
+        let mut stream = self.runtime.providers().stream(&self.model, request).await?;
         let mut usage = Usage::default();
         let mut finish = None;
         while let Some(event) = futures_util::StreamExt::next(&mut stream).await {
@@ -778,7 +782,7 @@ impl SessionActor<'_> {
     }
 
     pub async fn switch_agent(&mut self, agent_id: &str) {
-        let agents = crate::agent::load(&self.runtime.config, &self.runtime.identity);
+        let agents = crate::agent::load(&self.runtime.config(), &self.runtime.identity);
         if crate::agent::get(&agents, agent_id).is_none() {
             return;
         }

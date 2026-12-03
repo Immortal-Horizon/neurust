@@ -126,7 +126,7 @@ impl SessionActor<'_> {
             json!({"reason": "auto"}),
         );
 
-        let page = self.runtime.config.limits.resolved().history_page_size;
+        let page = self.runtime.config().limits.resolved().history_page_size;
         let history = self.runtime.storage.transcript().messages_with_parts(&session_id, page)?;
         if history.len() < 4 {
             return Ok(Outcome::Done);
@@ -135,7 +135,7 @@ impl SessionActor<'_> {
         let keep_tokens = {
             let context_limit = self
                 .runtime
-                .providers
+                .providers()
                 .catalog()
                 .context_limit(&self.model.provider, &self.model.model)
                 .unwrap_or(128_000);
@@ -152,7 +152,7 @@ impl SessionActor<'_> {
         // tools and a fixed instruction, not worth frontier-model prices. Unset
         // falls back to the session model. A malformed reference is reported and
         // ignored rather than quietly summarizing on the wrong model.
-        let summary_model = match self.runtime.config.small_model.as_deref() {
+        let summary_model = match self.runtime.config().small_model.as_deref() {
             Some(reference) => match crate::catalog::ModelRef::parse(reference) {
                 Some(parsed) => parsed.model,
                 None => {
@@ -323,7 +323,7 @@ async fn summarize(
     model: &crate::catalog::ModelRef,
     request: ChatRequest,
 ) -> Result<String> {
-    let mut stream = runtime.providers.stream(model, &request).await?;
+    let mut stream = runtime.providers().stream(model, &request).await?;
     let mut summary = String::new();
     let mut usage = Usage::default();
     let mut finish = None;
@@ -349,7 +349,7 @@ async fn summarize(
         retry.messages.push(WireMessage::user(
             "The summary is too short. Expand it using the required headings.",
         ));
-        let mut stream = runtime.providers.stream(model, &retry).await?;
+        let mut stream = runtime.providers().stream(model, &retry).await?;
         let mut extra = String::new();
         while let Some(event) = futures_util::StreamExt::next(&mut stream).await {
             if let StreamEvent::TextDelta(text) = event? {

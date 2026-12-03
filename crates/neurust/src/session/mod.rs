@@ -158,6 +158,10 @@ pub enum Command {
     Interrupt,
     SwitchAgent(String),
     SwitchModel(String),
+    ReloadConfiguration {
+        config: Arc<Config>,
+        providers: Arc<crate::provider::registry::Registry>,
+    },
     SetMode(crate::permission::Mode, u64),
     Shutdown,
 }
@@ -223,6 +227,7 @@ async fn await_idle_signal(
 
 pub struct SessionManager {
     pub config: Arc<Config>,
+    configuration: Arc<std::sync::RwLock<Arc<SessionConfiguration>>>,
     /// Where the engine persists what it knows.
     ///
     /// Four ports, one handle. The engine names none of the implementation's
@@ -254,6 +259,12 @@ pub struct SessionManager {
     /// between turns, so this, not a command, is what a turn in flight can
     /// observe.
     shutting_down: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct SessionConfiguration {
+    config: Arc<Config>,
+    providers: Arc<crate::provider::registry::Registry>,
 }
 
 /// What a notifier needs: the queue to admit into, and the bus to report on.
@@ -383,6 +394,10 @@ impl SessionManager {
             identity.paths().state_dir.join("shell"),
         ));
         SessionManager {
+            configuration: Arc::new(std::sync::RwLock::new(Arc::new(SessionConfiguration {
+                config: Arc::clone(&config),
+                providers: Arc::clone(&providers),
+            }))),
             config,
             storage,
             bus,
@@ -412,26 +427,57 @@ impl SessionManager {
         self
     }
 
+    /// Installs a reloaded workspace configuration for newly created sessions
+    /// and queues the same provider/config generation for live actors. Actors
+    /// apply the replacement only after their current turn has ended.
+    pub fn reload_configuration(
+        &self,
+        config: Arc<Config>,
+        providers: Arc<crate::provider::registry::Registry>,
+    ) {
+        *self.configuration.write().unwrap_or_else(|error| error.into_inner()) =
+            Arc::new(SessionConfiguration {
+                config: Arc::clone(&config),
+                providers: Arc::clone(&providers),
+            });
+        let handles = self
+            .live
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for handle in handles {
+            let _ = handle.tx.send(Command::ReloadConfiguration {
+                config: Arc::clone(&config),
+                providers: Arc::clone(&providers),
+            });
+        }
+    }
+
     /// Creates a session row and starts its actor.
     ///
     /// # Errors
     ///
     /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub async fn create(&self, options: CreateOptions) -> Result<Session> {
-        let agents = self.agents();
+        let configuration =
+            self.configuration.read().unwrap_or_else(|error| error.into_inner()).clone();
+        let config = &configuration.config;
+        let agents = crate::agent::load(config, &self.identity);
         let project_id = self.storage.transcript().ensure_project(&self.cwd.to_string_lossy())?;
         let agent_id = options
             .agent
             .clone()
             .filter(|id| crate::agent::get(&agents, id).is_some())
-            .unwrap_or_else(|| crate::agent::default_id(&self.config, &agents));
+            .unwrap_or_else(|| crate::agent::default_id(&config, &agents));
         let configured_model = options
             .model
             .clone()
             .or_else(|| crate::agent::get(&agents, &agent_id).and_then(|agent| agent.model.clone()))
-            .or_else(|| self.config.model.clone())
+            .or_else(|| config.model.clone())
             .or_else(|| {
-                crate::provider::registry::default_model(&self.config, self.providers.catalog())
+                crate::provider::registry::default_model(config, configuration.providers.catalog())
                     .map(|model| model.to_string_ref())
             });
 
@@ -959,7 +1005,9 @@ impl SessionManager {
 
     #[must_use]
     pub fn agents(&self) -> Vec<Agent> {
-        crate::agent::load(&self.config, &self.identity)
+        let configuration =
+            self.configuration.read().unwrap_or_else(|error| error.into_inner()).clone();
+        crate::agent::load(&configuration.config, &self.identity)
     }
 
     async fn actor(&self, session_id: &str) -> Result<SessionHandle> {
@@ -1002,6 +1050,8 @@ impl SessionManager {
             .entry(session.id.clone())
             .or_insert_with(|| Arc::new(IdleSignal::default()))
             .clone();
+        let configuration =
+            self.configuration.read().unwrap_or_else(|error| error.into_inner()).clone();
         let handle =
             SessionHandle { id: session.id.clone(), tx, interrupted: Arc::clone(&interrupted) };
         // A std mutex is fine here: the lock is held only for a hash insert.
@@ -1012,10 +1062,9 @@ impl SessionManager {
 
         let runtime = SessionRuntime {
             services: Arc::new(SessionServices {
-                config: Arc::clone(&self.config),
+                configuration: Arc::new(std::sync::RwLock::new(configuration)),
                 storage: Arc::clone(&self.storage),
                 bus: self.bus.clone(),
-                providers: Arc::clone(&self.providers),
                 tools: Arc::clone(&self.tools),
                 tool_executor: Arc::clone(&self.tool_executor),
                 permissions: Arc::clone(&self.permissions),
@@ -1148,11 +1197,10 @@ pub fn discover_commands(
 /// own shutdown flag, its own discovered skills.
 #[derive(Clone)]
 pub struct SessionServices {
-    pub config: Arc<Config>,
+    configuration: Arc<std::sync::RwLock<Arc<SessionConfiguration>>>,
     /// Where the engine persists what it knows.
     pub storage: Arc<Storage>,
     pub bus: Bus,
-    pub providers: Arc<crate::provider::registry::Registry>,
     pub tools: Arc<ToolRegistry>,
     pub tool_executor: Arc<dyn ToolExecutor>,
     pub permissions: Arc<Permissions>,
@@ -1183,6 +1231,18 @@ pub struct SessionServices {
     pub shutting_down: Arc<AtomicBool>,
 }
 
+impl SessionServices {
+    #[must_use]
+    pub fn config_snapshot(&self) -> Arc<Config> {
+        Arc::clone(&self.configuration.read().unwrap_or_else(|error| error.into_inner()).config)
+    }
+
+    #[must_use]
+    pub fn providers_snapshot(&self) -> Arc<crate::provider::registry::Registry> {
+        Arc::clone(&self.configuration.read().unwrap_or_else(|error| error.into_inner()).providers)
+    }
+}
+
 /// Per-session runtime, shared immutably by the actor task.
 pub struct SessionRuntime {
     /// `Deref` so `runtime.cwd` reads the same as it always did. A session
@@ -1206,6 +1266,27 @@ impl std::ops::Deref for SessionRuntime {
 }
 
 impl SessionRuntime {
+    /// Returns the configuration snapshot installed for this actor.
+    #[must_use]
+    pub fn config(&self) -> Arc<Config> {
+        self.services.config_snapshot()
+    }
+
+    /// Returns the provider registry snapshot installed for this actor.
+    #[must_use]
+    pub fn providers(&self) -> Arc<crate::provider::registry::Registry> {
+        self.services.providers_snapshot()
+    }
+
+    fn reload_configuration(
+        &self,
+        config: Arc<Config>,
+        providers: Arc<crate::provider::registry::Registry>,
+    ) {
+        *self.services.configuration.write().unwrap_or_else(|error| error.into_inner()) =
+            Arc::new(SessionConfiguration { config, providers });
+    }
+
     /// The shared half, for handing to something that needs to run a turn.
     #[must_use]
     pub fn services(&self) -> Arc<SessionServices> {
@@ -1242,12 +1323,14 @@ impl SessionRuntime {
         } else {
             workspace_root.clone()
         };
-        let agents = crate::agent::load(&self.config, &self.identity);
+        let config = self.config();
+        let providers = self.providers();
+        let agents = crate::agent::load(&config, &self.identity);
         let agent_id = session
             .agent_id
             .clone()
             .filter(|id| crate::agent::get(&agents, id).is_some())
-            .unwrap_or_else(|| crate::agent::default_id(&self.config, &agents));
+            .unwrap_or_else(|| crate::agent::default_id(&config, &agents));
         let model = session
             .model_ref
             .clone()
@@ -1257,10 +1340,8 @@ impl SessionRuntime {
                     .and_then(|agent| agent.model.clone())
                     .and_then(|text| ModelRef::parse(&text))
             })
-            .or_else(|| self.config.model.as_deref().and_then(ModelRef::parse))
-            .or_else(|| {
-                crate::provider::registry::default_model(&self.config, self.providers.catalog())
-            })
+            .or_else(|| config.model.as_deref().and_then(ModelRef::parse))
+            .or_else(|| crate::provider::registry::default_model(&config, providers.catalog()))
             .unwrap_or_else(|| ModelRef {
                 provider: "anthropic".to_string(),
                 model: "claude-sonnet-4-6".to_string(),
@@ -1418,7 +1499,7 @@ impl SessionActor<'_> {
         mut rx: mpsc::UnboundedReceiver<Command>,
         interrupted: Arc<AtomicBool>,
     ) {
-        while let Some(command) = rx.recv().await {
+        'commands: while let Some(command) = rx.recv().await {
             match command {
                 // `run_prompt` is awaited here, so the actor never reaches the
                 // next command while a turn is in flight. An item admitted
@@ -1428,20 +1509,58 @@ impl SessionActor<'_> {
                         continue;
                     }
                     let mut turn = self;
+                    let mut shutdown = false;
                     loop {
                         let token = Arc::clone(&interrupted);
                         let deferred = SessionRuntime::run_prompt(&mut turn, token).await;
                         if !deferred {
                             break;
                         }
+                        // `deferred` means another inbox item is ready. Apply
+                        // queued control commands before starting it so a
+                        // reload affects every turn that has not begun yet.
+                        while let Ok(command) = rx.try_recv() {
+                            match command {
+                                Command::Run => {}
+                                Command::Interrupt => {
+                                    turn.interrupted.store(true, Ordering::SeqCst);
+                                }
+                                Command::SwitchAgent(agent_id) => {
+                                    turn.switch_agent(&agent_id).await;
+                                }
+                                Command::SwitchModel(model) => {
+                                    turn.switch_model(&model).await;
+                                }
+                                Command::ReloadConfiguration { config, providers } => {
+                                    turn.runtime.reload_configuration(config, providers);
+                                }
+                                Command::SetMode(mode, generation) => {
+                                    turn.session.permission_mode = mode;
+                                    turn.session.policy_generation = generation;
+                                }
+                                Command::Shutdown => {
+                                    shutdown = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if shutdown {
+                            break;
+                        }
                     }
                     self = turn;
+                    if shutdown {
+                        break 'commands;
+                    }
                 }
                 Command::Interrupt => {
                     self.interrupted.store(true, Ordering::SeqCst);
                 }
                 Command::SwitchAgent(agent_id) => self.switch_agent(&agent_id).await,
                 Command::SwitchModel(model) => self.switch_model(&model).await,
+                Command::ReloadConfiguration { config, providers } => {
+                    self.runtime.reload_configuration(config, providers);
+                }
                 Command::SetMode(mode, generation) => {
                     self.session.permission_mode = mode;
                     self.session.policy_generation = generation;
@@ -1560,6 +1679,53 @@ mod tests {
         assert_eq!(admitted.permission_mode, Some(crate::permission::Mode::DenyAll));
         assert_eq!(admitted.policy_generation, Some(0));
         assert!(!bus.is_durable(), "the bus still says it is not durable");
+    }
+
+    #[tokio::test]
+    async fn reloaded_configuration_is_used_by_new_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::new(16);
+        let identity = Arc::new(crate::identity::Identity::anonymous());
+        let manager = SessionManager::new(
+            Arc::new(config.clone()),
+            Arc::clone(&storage),
+            bus.clone(),
+            Arc::new(crate::provider::registry::Registry::build(
+                &config,
+                crate::catalog::Catalog::bundled(),
+                &identity,
+            )),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            Arc::new(crate::permission::Permissions::new(
+                &config,
+                "prj",
+                &dir.path().to_string_lossy(),
+                crate::permission::Mode::DenyAll,
+                bus.clone(),
+                storage.state().clone(),
+            )),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            identity.clone(),
+        );
+        let before = manager.create(CreateOptions::default()).await.unwrap();
+
+        let mut reloaded = Config::default();
+        reloaded.model = Some("example/reloaded-model".into());
+        let providers = Arc::new(crate::provider::registry::Registry::build(
+            &reloaded,
+            crate::catalog::Catalog::bundled(),
+            &identity,
+        ));
+        manager.reload_configuration(Arc::new(reloaded), providers);
+        let after = manager.create(CreateOptions::default()).await.unwrap();
+
+        assert_ne!(before.id, after.id);
+        assert_eq!(after.model_ref.as_deref(), Some("example/reloaded-model"));
+        manager.shutdown().await;
     }
 
     #[test]

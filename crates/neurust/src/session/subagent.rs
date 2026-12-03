@@ -140,7 +140,8 @@ impl SubagentHost {
             .session(&self.parent)?
             .ok_or_else(|| Error::msg(format!("session {} no longer exists", self.parent)))?;
 
-        let agents = crate::agent::load(&self.services.config, &self.services.identity);
+        let config = self.services.config_snapshot();
+        let agents = crate::agent::load(&config, &self.services.identity);
         let agent_id = spec
             .agent
             .as_deref()
@@ -169,7 +170,7 @@ impl SubagentHost {
                 .model
                 .clone()
                 .or_else(|| parent.model_ref.clone())
-                .or_else(|| self.services.config.model.clone()),
+                .or_else(|| config.model.clone()),
             permission_mode: parent.permission_mode,
             policy_generation: parent.policy_generation,
             created_at: now,

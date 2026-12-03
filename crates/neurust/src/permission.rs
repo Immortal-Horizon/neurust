@@ -83,6 +83,11 @@ pub struct Pending {
 pub struct ToolResourceGrant {
     pub name: String,
     pub resources: Vec<String>,
+    /// Structured command patterns for tools that launch executables.
+    /// Argument patterns match one argv element each, and the count must match
+    /// exactly so a grant cannot acquire additional flags through a wildcard.
+    #[serde(default)]
+    pub commands: Vec<CommandGrant>,
     /// Hard memory ceiling for one supervised worker call.
     pub memory_bytes: u64,
     /// Hard process-count ceiling for one supervised worker call.
@@ -90,6 +95,14 @@ pub struct ToolResourceGrant {
     /// Explicit unattended approval to read common secret files with this tool.
     #[serde(default)]
     pub allow_sensitive_reads: bool,
+}
+
+/// One executable and an exact-length argv pattern admitted by an unattended task.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandGrant {
+    pub executable: String,
+    pub args: Vec<String>,
 }
 
 /// A host and TCP port granted to one exact tool by an unattended policy.
@@ -540,6 +553,42 @@ impl SessionPermissions {
         }
     }
 
+    /// Checks a structured executable invocation against an unattended grant.
+    ///
+    /// Each argument pattern is matched against one argument; wildcard
+    /// characters cannot consume separators into additional arguments. The
+    /// argument count must be exact. Executable resolution and pinning remain
+    /// the launcher's responsibility.
+    pub fn check_command_access(
+        &self,
+        tool_name: &str,
+        executable: &str,
+        args: &[String],
+    ) -> Result<()> {
+        let Some(policy) = &self.tool_access else { return Ok(()) };
+        let permitted =
+            policy.tools.iter().find(|grant| grant.name == tool_name).is_some_and(|grant| {
+                grant.commands.iter().any(|pattern| {
+                    crate::util::wildcard::glob_match(executable, &pattern.executable)
+                        && args.len() == pattern.args.len()
+                        && args
+                            .iter()
+                            .zip(&pattern.args)
+                            .all(|(arg, expected)| crate::util::wildcard::glob_match(arg, expected))
+                })
+            });
+        if permitted {
+            Ok(())
+        } else {
+            Err(Error::PermissionDenied {
+                action: format!("command:{tool_name}"),
+                resources: std::iter::once(executable.to_owned())
+                    .chain(args.iter().cloned())
+                    .collect(),
+            })
+        }
+    }
+
     /// Checks every declared network destination against a task's egress grants.
     pub fn check_egress(&self, tool_name: &str, access: &crate::tool::NetworkAccess) -> Result<()> {
         let Some(policy) = &self.tool_access else { return Ok(()) };
@@ -829,6 +878,7 @@ mod tests {
                     ToolResourceGrant {
                         name: "read".to_string(),
                         resources: vec!["src/**".to_string()],
+                        commands: Vec::new(),
                         memory_bytes: 16 * 1024 * 1024,
                         process_count: 1,
                         allow_sensitive_reads: false,
@@ -836,6 +886,7 @@ mod tests {
                     ToolResourceGrant {
                         name: "question".to_string(),
                         resources: vec!["decision/**".to_string()],
+                        commands: Vec::new(),
                         memory_bytes: 16 * 1024 * 1024,
                         process_count: 1,
                         allow_sensitive_reads: false,
@@ -843,8 +894,20 @@ mod tests {
                     ToolResourceGrant {
                         name: "interaction".to_string(),
                         resources: vec!["*".to_string()],
+                        commands: Vec::new(),
                         memory_bytes: 16 * 1024 * 1024,
                         process_count: 1,
+                        allow_sensitive_reads: false,
+                    },
+                    ToolResourceGrant {
+                        name: "shell".to_string(),
+                        resources: vec!["workspace/**".to_string()],
+                        commands: vec![CommandGrant {
+                            executable: "/usr/bin/git".to_string(),
+                            args: vec!["status".to_string(), "--short".to_string()],
+                        }],
+                        memory_bytes: 64 * 1024 * 1024,
+                        process_count: 8,
                         allow_sensitive_reads: false,
                     },
                 ],
@@ -872,6 +935,26 @@ mod tests {
         assert!(session.check_tool_access("write", &["src/main.rs".to_string()]).is_err());
         assert!(session.check_tool_access("question", &[]).is_err());
         assert!(session.check_tool_access("interaction", &[]).is_ok());
+        assert!(
+            session
+                .check_command_access("shell", "/usr/bin/git", &["status".into(), "--short".into()])
+                .is_ok()
+        );
+        assert!(session.check_command_access("shell", "/usr/bin/git", &["status".into()]).is_err());
+        assert!(
+            session
+                .check_command_access(
+                    "shell",
+                    "/usr/bin/git",
+                    &["status".into(), "--short".into(), "--ignored".into()]
+                )
+                .is_err()
+        );
+        assert!(
+            session
+                .check_command_access("shell", "/usr/bin/sh", &["-c".into(), "git status".into()])
+                .is_err()
+        );
         assert!(session.check_tool_access("read", &["secrets.env".to_string()]).is_err());
         assert!(session.check_egress("read", &crate::tool::NetworkAccess::None).is_ok());
         assert!(
@@ -1139,6 +1222,7 @@ mod tests {
                 tools: vec![ToolResourceGrant {
                     name: "read".into(),
                     resources: vec!["src/**".into()],
+                    commands: Vec::new(),
                     memory_bytes: 16 * 1024 * 1024,
                     process_count: 1,
                     allow_sensitive_reads: false,

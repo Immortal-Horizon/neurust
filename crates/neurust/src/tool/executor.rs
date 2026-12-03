@@ -343,6 +343,7 @@ mod tests {
             tools: vec![crate::permission::ToolResourceGrant {
                 name: "browser".into(),
                 resources: vec!["https://docs.example.test/**".into()],
+                commands: Vec::new(),
                 memory_bytes: 2 * 1024 * 1024 * 1024,
                 process_count: 96,
                 allow_sensitive_reads: false,

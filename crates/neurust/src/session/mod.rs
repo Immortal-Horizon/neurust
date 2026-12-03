@@ -815,6 +815,14 @@ impl SessionManager {
             handle.tx.send(Command::Shutdown).ok();
         }
         self.live.lock().unwrap_or_else(|err| err.into_inner()).clear();
+        if let Err(error) = self.tool_executor.shutdown().await {
+            tracing::warn!(%error, "tool executor resource shutdown failed");
+        }
+    }
+
+    /// Release resources owned by a session before the host deletes it.
+    pub async fn close_session_resources(&self, session_id: &str) -> Result<()> {
+        self.tool_executor.close_session(session_id).await
     }
 
     /// True when a turn is executing for this session right now.

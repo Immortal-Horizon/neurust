@@ -159,6 +159,18 @@ pub trait ToolExecutor: Send + Sync {
         input: Value,
         capabilities: ToolExecutionCapabilities,
     ) -> BoxFuture<'a, Result<ToolOutput>>;
+
+    /// Release resources owned by one durable session, such as a persistent
+    /// sandbox worker. Executors without session-scoped resources need not
+    /// override this hook.
+    fn close_session<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Release every long-lived resource before the host shuts down.
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Compatibility executor for tools without a worker contract.

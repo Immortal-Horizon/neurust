@@ -458,6 +458,15 @@ pub struct SessionPermissions {
 }
 
 impl SessionPermissions {
+    /// Snapshot the host-installed task allowlist for an admitted worker call.
+    ///
+    /// The executor keeps this on the daemon side and uses it to authorize
+    /// broker opens; it must not send this policy to worker code.
+    #[must_use]
+    pub fn tool_access_policy(&self) -> Option<Arc<ToolAccessPolicy>> {
+        self.tool_access.as_ref().map(Arc::clone)
+    }
+
     /// Checks a tool grant by the exact registered tool name.
     ///
     /// This gate is independent from permission mode: even `Bypass` cannot

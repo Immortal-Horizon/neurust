@@ -5,11 +5,46 @@
 //! protocol and must never serialize [`super::ToolContext`]. In-process calls
 //! do not provide process isolation or sandboxing.
 
-use super::{Tool, ToolContext, ToolOutput};
+use super::{NetworkAccess, NetworkDestination, Tool, ToolContext, ToolOutput};
 use crate::error::Result;
+use crate::permission::{EgressGrant, ToolAccessPolicy};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::sync::Arc;
+
+/// Execution-scoped network authority captured after session admission.
+///
+/// A worker executor uses this snapshot to configure the daemon broker. Task
+/// policy remains authoritative for scheduled calls; interactive calls receive
+/// only the exact destinations declared by the selected tool call.
+#[derive(Clone, Debug, Default)]
+pub struct ToolExecutionCapabilities {
+    pub network_access: NetworkAccess,
+    pub task_policy: Option<Arc<ToolAccessPolicy>>,
+}
+
+impl ToolExecutionCapabilities {
+    /// The host-side egress policy for this call. This value must never be
+    /// serialized to the worker; it configures daemon-side broker admission.
+    #[must_use]
+    pub fn egress_policy(&self, tool: &str) -> ToolAccessPolicy {
+        if let Some(policy) = &self.task_policy {
+            return policy.as_ref().clone();
+        }
+        let egress = match &self.network_access {
+            NetworkAccess::Destinations(destinations) => destinations
+                .iter()
+                .map(|destination: &NetworkDestination| EgressGrant {
+                    tool: tool.to_owned(),
+                    host: destination.host.clone(),
+                    ports: vec![destination.port],
+                })
+                .collect(),
+            NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
+        };
+        ToolAccessPolicy { tools: Vec::new(), egress }
+    }
+}
 
 /// Runs one tool call after the session runner has admitted its permissions.
 ///
@@ -23,6 +58,7 @@ pub trait ToolExecutor: Send + Sync {
         tool: Arc<dyn Tool>,
         context: &'a ToolContext,
         input: Value,
+        capabilities: ToolExecutionCapabilities,
     ) -> BoxFuture<'a, Result<ToolOutput>>;
 }
 
@@ -40,6 +76,7 @@ impl ToolExecutor for InProcessToolExecutor {
         tool: Arc<dyn Tool>,
         context: &'a ToolContext,
         input: Value,
+        _capabilities: ToolExecutionCapabilities,
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             reject_unisolated_worker(tool.as_ref())?;
@@ -125,7 +162,10 @@ mod tests {
     async fn worker_contract_cannot_fall_back_to_in_process_execution() {
         let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tool = Arc::new(WorkerToolFixture(true, Arc::clone(&executed)));
-        let error = InProcessToolExecutor.execute(tool, &context(), Value::Null).await.unwrap_err();
+        let error = InProcessToolExecutor
+            .execute(tool, &context(), Value::Null, ToolExecutionCapabilities::default())
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("requires an isolated worker"));
         assert!(!executed.load(std::sync::atomic::Ordering::Relaxed));
     }
@@ -134,7 +174,43 @@ mod tests {
     async fn tools_without_worker_contract_remain_compatible() {
         let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tool = Arc::new(WorkerToolFixture(false, Arc::clone(&executed)));
-        InProcessToolExecutor.execute(tool, &context(), Value::Null).await.unwrap();
+        InProcessToolExecutor
+            .execute(tool, &context(), Value::Null, ToolExecutionCapabilities::default())
+            .await
+            .unwrap();
         assert!(executed.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn interactive_execution_is_limited_to_tool_declared_destinations() {
+        let capabilities = ToolExecutionCapabilities {
+            network_access: NetworkAccess::Destinations(vec![NetworkDestination {
+                host: "docs.example.test".into(),
+                port: 443,
+            }]),
+            task_policy: None,
+        };
+        let policy = capabilities.egress_policy("webfetch");
+        assert_eq!(policy.egress.len(), 1);
+        assert_eq!(policy.egress[0].tool, "webfetch");
+        assert_eq!(policy.egress[0].host, "docs.example.test");
+        assert_eq!(policy.egress[0].ports, [443]);
+    }
+
+    #[test]
+    fn task_execution_keeps_the_complete_task_egress_snapshot() {
+        let policy = Arc::new(ToolAccessPolicy {
+            tools: Vec::new(),
+            egress: vec![EgressGrant {
+                tool: "browser".into(),
+                host: "assets.example.test".into(),
+                ports: vec![443, 8443],
+            }],
+        });
+        let capabilities = ToolExecutionCapabilities {
+            network_access: NetworkAccess::None,
+            task_policy: Some(Arc::clone(&policy)),
+        };
+        assert_eq!(capabilities.egress_policy("browser"), *policy);
     }
 }

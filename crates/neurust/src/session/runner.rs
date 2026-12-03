@@ -17,7 +17,7 @@ use crate::provider::{
 
 use crate::log::InboxItem;
 use crate::model::{Message, Part, PartKind, Role as StoreRole, Session, TokenUsage, ToolStatus};
-use crate::tool::{Tool, ToolContext};
+use crate::tool::{Tool, ToolContext, ToolExecutionCapabilities};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -927,9 +927,8 @@ async fn run_tool(
         );
         return Ok(());
     }
-    if let Err(err) =
-        permissions.check_egress(tool.name(), &tool.network_access(&context, &call.input))
-    {
+    let network_access = tool.network_access(&context, &call.input);
+    if let Err(err) = permissions.check_egress(tool.name(), &network_access) {
         collector.finish_tool(
             &call,
             ordinal,
@@ -940,6 +939,8 @@ async fn run_tool(
         );
         return Ok(());
     }
+    let execution_capabilities =
+        ToolExecutionCapabilities { network_access, task_policy: permissions.tool_access_policy() };
 
     // `question` opts out: a permission prompt in front of every question is a
     // prompt people stop reading. The task allowlist above still applies.
@@ -1011,8 +1012,10 @@ async fn run_tool(
     collector.tool_started(&call, ordinal);
 
     let started = Instant::now();
-    let result =
-        runtime.tool_executor.execute(Arc::clone(&tool), &context, call.input.clone()).await;
+    let result = runtime
+        .tool_executor
+        .execute(Arc::clone(&tool), &context, call.input.clone(), execution_capabilities)
+        .await;
     let elapsed = started.elapsed().as_millis() as u64;
 
     match result {

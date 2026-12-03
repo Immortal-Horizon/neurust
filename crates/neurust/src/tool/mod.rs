@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 mod executor;
-pub use executor::{InProcessToolExecutor, ToolExecutor};
+pub use executor::{InProcessToolExecutor, ToolExecutionCapabilities, ToolExecutor};
 pub mod worker;
 
 /// Everything a tool needs to run, resolved once per call.

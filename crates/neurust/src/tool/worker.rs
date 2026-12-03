@@ -290,6 +290,18 @@ where
     decode_request(&frame)
 }
 
+/// Read the next bounded request from a persistent worker channel, returning
+/// `None` only when the channel reaches EOF between frames.
+pub async fn read_request_or_eof<R>(reader: &mut R) -> Result<Option<WorkerRequest>, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(frame) = read_frame_or_eof(reader, MAX_REQUEST_FRAME_BYTES).await? else {
+        return Ok(None);
+    };
+    decode_request(&frame).map(Some)
+}
+
 /// Write one request to a private worker channel.
 pub async fn write_request<W>(writer: &mut W, request: &WorkerRequest) -> Result<(), String>
 where
@@ -586,6 +598,40 @@ where
         .read_exact(&mut length)
         .await
         .map_err(|error| format!("cannot read worker frame length: {error}"))?;
+    read_frame_payload(reader, length, limit).await
+}
+
+async fn read_frame_or_eof<R>(reader: &mut R, limit: usize) -> Result<Option<Vec<u8>>, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut length = [0_u8; 4];
+    let read = reader
+        .read(&mut length[..1])
+        .await
+        .map_err(|error| format!("cannot read worker frame length: {error}"))?;
+    if read == 0 {
+        return Ok(None);
+    }
+    reader
+        .read_exact(&mut length[1..])
+        .await
+        .map_err(|error| format!("cannot read worker frame length: {error}"))?;
+    read_frame_payload(reader, length, limit).await.map(Some)
+}
+
+async fn read_frame_payload<R>(
+    reader: &mut R,
+    length: [u8; 4],
+    limit: usize,
+) -> Result<Vec<u8>, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
     let body_len = u32::from_be_bytes(length) as usize;
     if body_len == 0 || body_len > limit {
         return Err(format!("worker frame length is invalid or exceeds {limit} bytes"));
@@ -794,6 +840,35 @@ mod tests {
         let actual = decode_request(&frame).expect("request decodes");
         assert_eq!(actual, expected);
         assert_eq!(u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize, frame.len() - 4);
+    }
+
+    #[tokio::test]
+    async fn persistent_channel_reads_multiple_frames_then_clean_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let first = request();
+        let mut second = request();
+        second.execution_id = "exec_02".into();
+        second.call_id = "call_02".into();
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        write_request(&mut writer, &first).await.expect("first request writes");
+        write_request(&mut writer, &second).await.expect("second request writes");
+        writer.shutdown().await.expect("request stream closes cleanly");
+
+        assert_eq!(read_request_or_eof(&mut reader).await.unwrap(), Some(first));
+        assert_eq!(read_request_or_eof(&mut reader).await.unwrap(), Some(second));
+        assert_eq!(read_request_or_eof(&mut reader).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn persistent_channel_rejects_partial_frame_at_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        writer.write_all(&[0, 0]).await.unwrap();
+        writer.shutdown().await.unwrap();
+
+        assert!(read_request_or_eof(&mut reader).await.unwrap_err().contains("frame length"));
     }
 
     #[test]

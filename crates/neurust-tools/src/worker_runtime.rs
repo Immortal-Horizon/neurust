@@ -11,23 +11,32 @@ use crate::tool::{
 use neurust::tool::ToolContext;
 use neurust::tool::worker::{
     PROTOCOL_VERSION, WorkerFailureKind, WorkerOutcome, WorkerRequest, WorkerResponse,
-    WorkspaceAccess, read_request, write_response,
+    WorkspaceAccess, read_request_or_eof, write_response,
 };
 use std::sync::Arc;
 use tokio::net::{TcpListener, UnixStream};
 
 const BROKER_SOCKET: &str = "/run/picogent/broker.sock";
 
-/// Read one bounded worker request from stdin, run one compiled tool, and
-/// write its matching bounded response to stdout.
+/// Run bounded requests until the host closes a persistent worker channel.
 pub async fn run_stdio() -> Result<(), String> {
     use tokio::io::{stdin, stdout};
 
     let mut input = stdin();
-    let request = read_request(&mut input).await?;
-    let response = run_request(request.clone()).await;
     let mut output = stdout();
-    write_response(&mut output, &request, &response).await
+    run_worker_stream(&mut input, &mut output).await
+}
+
+async fn run_worker_stream<R, W>(input: &mut R, output: &mut W) -> Result<(), String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    while let Some(request) = read_request_or_eof(&mut input).await? {
+        let response = run_request(request.clone()).await;
+        write_response(&mut output, &request, &response).await?;
+    }
+    Ok(())
 }
 
 /// Execute one allowlisted worker request. Exported for protocol tests and
@@ -285,7 +294,7 @@ fn bounded_error(mut message: String) -> String {
 mod tests {
     use super::*;
     use neurust::tool::NetworkDestination;
-    use neurust::tool::worker::{CapabilityManifest, WorkerTool};
+    use neurust::tool::worker::{CapabilityManifest, WorkerTool, read_response, write_request};
 
     fn request(workspace: WorkspaceAccess) -> WorkerRequest {
         WorkerRequest {
@@ -318,6 +327,27 @@ mod tests {
             response.outcome,
             WorkerOutcome::Failed { kind: WorkerFailureKind::Setup, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn persistent_runtime_returns_one_response_per_request() {
+        use tokio::io::AsyncWriteExt;
+
+        let first = request(WorkspaceAccess::ReadWrite);
+        let mut second = request(WorkspaceAccess::ReadWrite);
+        second.execution_id = "exec_second".into();
+        second.call_id = "call_second".into();
+        let (mut host, mut worker) = tokio::io::duplex(4096);
+        write_request(&mut host, &first).await.unwrap();
+        write_request(&mut host, &second).await.unwrap();
+        host.shutdown().await.unwrap();
+
+        run_worker_stream(&mut worker, &mut host).await.unwrap();
+
+        let first_response = read_response(&mut host, &first).await.unwrap();
+        let second_response = read_response(&mut host, &second).await.unwrap();
+        assert!(matches!(first_response.outcome, WorkerOutcome::Failed { .. }));
+        assert!(matches!(second_response.outcome, WorkerOutcome::Failed { .. }));
     }
 
     #[test]

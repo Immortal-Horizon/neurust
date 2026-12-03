@@ -470,6 +470,20 @@ impl SessionManager {
             .ok_or_else(|| Error::SessionNotFound { session: id.to_string() })
     }
 
+    /// Installs or clears a host-owned tool policy for one durable session.
+    ///
+    /// Hosts must resolve the policy from trusted configuration. Do not expose
+    /// this method through a client request that accepts arbitrary grants.
+    pub async fn set_session_tool_access_policy(
+        &self,
+        session_id: &str,
+        policy: Option<crate::permission::ToolAccessPolicy>,
+    ) -> Result<()> {
+        self.get(session_id).await?;
+        self.permissions.set_session_tool_access_policy(session_id, policy);
+        Ok(())
+    }
+
     /// The sessions of this project, most recently updated first.
     ///
     /// # Errors
@@ -1453,11 +1467,13 @@ pub(crate) fn session_permissions(
     project_id: &str,
     workspace_root: &str,
     mode: crate::permission::Mode,
+    session_id: &str,
 ) -> SessionPermissions {
-    Permissions::scoped_with_mode(
+    Permissions::scoped_for_session_with_mode(
         permissions,
         crate::permission::policy_for(config, agent, project_id, workspace_root),
         mode,
+        session_id,
     )
 }
 

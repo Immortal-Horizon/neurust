@@ -72,14 +72,16 @@ pub struct Pending {
 }
 
 /// One tool name and the resources that an unattended policy permits it to use.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolResourceGrant {
     pub name: String,
     pub resources: Vec<String>,
 }
 
 /// A host and TCP port granted to one exact tool by an unattended policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EgressGrant {
     /// The tool name this destination grant applies to.
     pub tool: String,
@@ -90,7 +92,8 @@ pub struct EgressGrant {
 }
 
 /// Exact tool, resource, and network restrictions for unattended execution.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolAccessPolicy {
     pub tools: Vec<ToolResourceGrant>,
     pub egress: Vec<EgressGrant>,
@@ -188,6 +191,7 @@ pub struct Permissions {
     approved: std::sync::RwLock<Arc<[PermissionRule]>>,
     pending: tokio::sync::Mutex<HashMap<String, Pending>>,
     tool_access: Option<Arc<ToolAccessPolicy>>,
+    session_tool_access: std::sync::RwLock<HashMap<String, Arc<ToolAccessPolicy>>>,
 }
 
 /// Every configuration that applies to a session, resolved up front.
@@ -253,6 +257,25 @@ impl Permissions {
             approved: std::sync::RwLock::new(Arc::from(Vec::new())),
             pending: tokio::sync::Mutex::new(HashMap::new()),
             tool_access: tool_access.map(Arc::new),
+            session_tool_access: std::sync::RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Installs or clears a host-owned tool boundary for one session.
+    ///
+    /// This is deliberately keyed by session rather than prompt JSON: a client
+    /// cannot authorize tools by adding fields to a prompt request.
+    pub fn set_session_tool_access_policy(
+        &self,
+        session_id: &str,
+        policy: Option<ToolAccessPolicy>,
+    ) {
+        let mut policies =
+            self.session_tool_access.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(policy) = policy {
+            policies.insert(session_id.to_owned(), Arc::new(policy));
+        } else {
+            policies.remove(session_id);
         }
     }
 
@@ -279,6 +302,23 @@ impl Permissions {
             mode,
             tool_access: this.tool_access.clone(),
         }
+    }
+
+    /// Builds a session view using a host-owned task policy when one is set.
+    #[must_use]
+    pub fn scoped_for_session_with_mode(
+        this: &Arc<Permissions>,
+        policy: SessionPolicy,
+        mode: Mode,
+        session_id: &str,
+    ) -> SessionPermissions {
+        let mut scoped = Self::scoped_with_mode(this, policy, mode);
+        let overrides =
+            this.session_tool_access.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tool_access) = overrides.get(session_id) {
+            scoped.tool_access = Some(Arc::clone(tool_access));
+        }
+        scoped
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
@@ -908,6 +948,57 @@ mod tests {
         assert_eq!(interactive.mode(), Mode::Prompt);
         assert_eq!(automatic.mode(), Mode::AutoAccept);
         assert_eq!(permissions.mode(), Mode::DenyAll);
+    }
+
+    #[test]
+    fn host_owned_tool_policy_is_limited_to_its_session() {
+        let config = Config::default();
+        let permissions = Arc::new(Permissions::new(
+            &config,
+            "prj_t",
+            "/w",
+            Mode::AutoAccept,
+            Bus::new(8),
+            memory(),
+        ));
+        let session_policy = SessionPolicy {
+            agent_id: "build".into(),
+            agent_mode: AgentMode::Primary,
+            rules: Vec::new(),
+            project_id: "prj_t".into(),
+            workspace_root: "/w".into(),
+        };
+        permissions.set_session_tool_access_policy(
+            "ses_task",
+            Some(ToolAccessPolicy {
+                tools: vec![ToolResourceGrant {
+                    name: "read".into(),
+                    resources: vec!["src/**".into()],
+                }],
+                egress: vec![EgressGrant {
+                    tool: "webfetch".into(),
+                    host: "docs.example.com".into(),
+                    ports: vec![443],
+                }],
+            }),
+        );
+
+        let task = Permissions::scoped_for_session_with_mode(
+            &permissions,
+            session_policy.clone(),
+            Mode::AutoAccept,
+            "ses_task",
+        );
+        let user = Permissions::scoped_for_session_with_mode(
+            &permissions,
+            session_policy,
+            Mode::AutoAccept,
+            "ses_user",
+        );
+        assert!(task.check_tool_access("read", &["src/main.rs".into()]).is_ok());
+        assert!(task.check_tool_access("read", &["secrets.txt".into()]).is_err());
+        assert!(user.check_tool_access("read", &["src/main.rs".into()]).is_ok());
+        assert!(user.check_tool_access("write", &["src/main.rs".into()]).is_ok());
     }
 
     #[test]

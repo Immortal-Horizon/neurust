@@ -44,6 +44,27 @@ impl ToolExecutionCapabilities {
         };
         ToolAccessPolicy { tools: Vec::new(), egress }
     }
+
+    /// Effective worker ceilings after the call's permissions are admitted.
+    /// Task grants set memory and process bounds explicitly; interactive calls
+    /// use the worker type's compiled defaults.
+    #[must_use]
+    pub fn resource_limits(
+        &self,
+        tool: &str,
+        worker: &super::worker::WorkerTool,
+    ) -> super::worker::DefaultResourceLimits {
+        let mut limits = worker.default_resource_limits();
+        if let Some(grant) = self
+            .task_policy
+            .as_ref()
+            .and_then(|policy| policy.tools.iter().find(|grant| grant.name == tool))
+        {
+            limits.memory_bytes = grant.memory_bytes;
+            limits.process_count = grant.process_count;
+        }
+        limits
+    }
 }
 
 /// Runs one tool call after the session runner has admitted its permissions.
@@ -212,5 +233,40 @@ mod tests {
             task_policy: Some(Arc::clone(&policy)),
         };
         assert_eq!(capabilities.egress_policy("browser"), *policy);
+    }
+
+    #[test]
+    fn scheduled_worker_limits_override_compiled_defaults_per_tool() {
+        let policy = Arc::new(ToolAccessPolicy {
+            tools: vec![crate::permission::ToolResourceGrant {
+                name: "browser".into(),
+                resources: vec!["https://docs.example.test/**".into()],
+                memory_bytes: 2 * 1024 * 1024 * 1024,
+                process_count: 96,
+            }],
+            egress: Vec::new(),
+        });
+        let capabilities = ToolExecutionCapabilities {
+            network_access: NetworkAccess::None,
+            task_policy: Some(policy),
+        };
+        let worker = crate::tool::worker::WorkerTool::Browser { default_timeout_ms: 45_000 };
+
+        let limits = capabilities.resource_limits("browser", &worker);
+
+        assert_eq!(limits.memory_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(limits.process_count, 96);
+        assert_eq!(limits.output_bytes, 1024 * 1024);
+    }
+
+    #[test]
+    fn interactive_browser_uses_compiled_process_tree_limits() {
+        let capabilities = ToolExecutionCapabilities::default();
+        let worker = crate::tool::worker::WorkerTool::Browser { default_timeout_ms: 45_000 };
+
+        let limits = capabilities.resource_limits("browser", &worker);
+
+        assert_eq!(limits.memory_bytes, 1024 * 1024 * 1024);
+        assert_eq!(limits.process_count, 64);
     }
 }

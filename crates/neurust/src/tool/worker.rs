@@ -53,6 +53,34 @@ pub enum WorkerTool {
     Browser { default_timeout_ms: u64 },
 }
 
+/// Compiled per-tool ceilings used for interactive calls. Unattended calls
+/// replace memory and process ceilings with the explicit task grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DefaultResourceLimits {
+    pub memory_bytes: u64,
+    pub process_count: u32,
+    pub output_bytes: u32,
+}
+
+impl WorkerTool {
+    /// Conservative defaults compiled for this worker type.
+    #[must_use]
+    pub fn default_resource_limits(&self) -> DefaultResourceLimits {
+        match self {
+            Self::WebFetch { .. } => DefaultResourceLimits {
+                memory_bytes: 256 * 1024 * 1024,
+                process_count: 1,
+                output_bytes: 256 * 1024,
+            },
+            Self::Browser { .. } => DefaultResourceLimits {
+                memory_bytes: 1024 * 1024 * 1024,
+                process_count: 64,
+                output_bytes: 1024 * 1024,
+            },
+        }
+    }
+}
+
 /// One allowlisted tool invocation sent over a private worker channel.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -530,12 +558,13 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
             }
         }
     }
-    if request.capabilities.timeout_ms == 0
-        || request.capabilities.memory_bytes == 0
-        || request.capabilities.process_count == 0
-        || request.capabilities.output_bytes == 0
+    if !(1_000..=86_400_000).contains(&request.capabilities.timeout_ms)
+        || !(16 * 1024 * 1024..=16 * 1024 * 1024 * 1024)
+            .contains(&request.capabilities.memory_bytes)
+        || !(1..=256).contains(&request.capabilities.process_count)
+        || !(1..=16 * 1024 * 1024).contains(&request.capabilities.output_bytes)
     {
-        return Err("worker resource limits must be nonzero".to_owned());
+        return Err("worker resource limits are outside supported bounds".to_owned());
     }
     for destination in &request.capabilities.egress {
         if destination.host.is_empty() || destination.port == 0 {

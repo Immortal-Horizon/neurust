@@ -77,6 +77,10 @@ pub struct Pending {
 pub struct ToolResourceGrant {
     pub name: String,
     pub resources: Vec<String>,
+    /// Hard memory ceiling for one supervised worker call.
+    pub memory_bytes: u64,
+    /// Hard process-count ceiling for one supervised worker call.
+    pub process_count: u32,
 }
 
 /// A host and TCP port granted to one exact tool by an unattended policy.
@@ -775,14 +779,20 @@ mod tests {
                     ToolResourceGrant {
                         name: "read".to_string(),
                         resources: vec!["src/**".to_string()],
+                        memory_bytes: 16 * 1024 * 1024,
+                        process_count: 1,
                     },
                     ToolResourceGrant {
                         name: "question".to_string(),
                         resources: vec!["decision/**".to_string()],
+                        memory_bytes: 16 * 1024 * 1024,
+                        process_count: 1,
                     },
                     ToolResourceGrant {
                         name: "interaction".to_string(),
                         resources: vec!["*".to_string()],
+                        memory_bytes: 16 * 1024 * 1024,
+                        process_count: 1,
                     },
                 ],
                 egress: vec![EgressGrant {
@@ -1037,6 +1047,8 @@ mod tests {
                 tools: vec![ToolResourceGrant {
                     name: "read".into(),
                     resources: vec!["src/**".into()],
+                    memory_bytes: 16 * 1024 * 1024,
+                    process_count: 1,
                 }],
                 egress: vec![EgressGrant {
                     tool: "webfetch".into(),

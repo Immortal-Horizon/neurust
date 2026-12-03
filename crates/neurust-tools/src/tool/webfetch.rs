@@ -164,6 +164,10 @@ impl Tool for WebFetchTool {
         "webfetch"
     }
 
+    fn network_access(&self, _ctx: &ToolContext, input: &Value) -> neurust::tool::NetworkAccess {
+        declared_destination(input)
+    }
+
     fn worker_spec(&self) -> Option<WorkerTool> {
         Some(WorkerTool::WebFetch {
             default_timeout_ms: self.default_timeout_ms(),
@@ -333,6 +337,28 @@ async fn read_capped(
     }
 }
 
+fn declared_destination(input: &Value) -> neurust::tool::NetworkAccess {
+    let Some(raw_url) = input.get("url").and_then(Value::as_str) else {
+        return neurust::tool::NetworkAccess::Unrestricted;
+    };
+    let Ok(url) = reqwest::Url::parse(raw_url) else {
+        return neurust::tool::NetworkAccess::Unrestricted;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return neurust::tool::NetworkAccess::Unrestricted;
+    }
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return neurust::tool::NetworkAccess::Unrestricted;
+    };
+    neurust::tool::NetworkAccess::Destinations(vec![neurust::tool::NetworkDestination {
+        host: host.to_owned(),
+        port,
+    }])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,6 +386,35 @@ mod tests {
                 user_agent: "picogent-test/1".into(),
             })
         );
+    }
+
+    #[test]
+    fn network_access_declares_the_parsed_http_destination() {
+        assert_eq!(
+            declared_destination(&json!({ "url": "https://Docs.Example.com/path" })),
+            neurust::tool::NetworkAccess::Destinations(vec![neurust::tool::NetworkDestination {
+                host: "docs.example.com".into(),
+                port: 443,
+            }])
+        );
+        assert_eq!(
+            declared_destination(&json!({ "url": "http://127.0.0.1/status" })),
+            neurust::tool::NetworkAccess::Destinations(vec![neurust::tool::NetworkDestination {
+                host: "127.0.0.1".into(),
+                port: 80
+            }])
+        );
+    }
+
+    #[test]
+    fn invalid_or_credentialed_urls_do_not_claim_bounded_egress() {
+        for url in ["file:///etc/passwd", "https://user:secret@example.com/", "not a URL"] {
+            assert_eq!(
+                declared_destination(&json!({ "url": url })),
+                neurust::tool::NetworkAccess::Unrestricted,
+                "{url}"
+            );
+        }
     }
 
     #[test]

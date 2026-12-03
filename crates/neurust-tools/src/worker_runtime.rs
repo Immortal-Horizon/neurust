@@ -219,6 +219,20 @@ async fn run_request_with_proxy(
             })
         }
     };
+    if matches!(&request.tool, neurust::tool::worker::WorkerTool::Read)
+        && let Some(path) = request.input.get("path").and_then(serde_json::Value::as_str)
+    {
+        let resolved =
+            neurust::tool::resolve_path(&context.cwd, context.identity.paths().home(), path);
+        if neurust::tool::worker::is_sensitive_workspace_file(&context.workspace_root, &resolved)
+            && !request.capabilities.allow_sensitive_read
+        {
+            return response(WorkerOutcome::Failed {
+                kind: WorkerFailureKind::Tool,
+                message: "reading this common secret file requires explicit approval".into(),
+            });
+        }
+    }
     let hardlinked = match neurust::tool::worker::hardlinked_write_targets(
         tool.as_ref(),
         &context,
@@ -425,6 +439,7 @@ mod tests {
             policy_generation: 2,
             capabilities: CapabilityManifest {
                 workspace,
+                allow_sensitive_read: false,
                 allow_hardlink_writes: false,
                 egress: vec![NetworkDestination { host: "example.test".into(), port: 443 }],
                 timeout_ms: 30_000,

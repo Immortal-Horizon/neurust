@@ -81,7 +81,13 @@ impl Tool for GlobTool {
                 ..GlobOptions::default()
             };
 
-            let found = glob_paths(&root, &pattern, limit, &options);
+            let found: Vec<_> = glob_paths(&root, &pattern, limit.saturating_add(128), &options)
+                .into_iter()
+                .filter(|path| {
+                    !neurust::tool::worker::is_sensitive_workspace_file(&ctx.workspace_root, path)
+                })
+                .take(limit)
+                .collect();
             let mut out = String::new();
             for path in &found {
                 out.push_str(&super::display_path(&root, path));
@@ -171,6 +177,18 @@ mod tests {
                 .metadata["count"],
             1
         );
+    }
+
+    #[tokio::test]
+    async fn secret_files_stay_hidden_even_when_dotfiles_are_included() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".env"), "TOKEN=secret").unwrap();
+        fs::write(dir.path().join(".env.example"), "TOKEN=").unwrap();
+        let context = ctx(dir.path());
+        let output =
+            GlobTool.execute(&context, json!({"pattern": "**/*", "hidden": true})).await.unwrap();
+        assert!(!output.text.contains(".env\n"));
+        assert!(output.text.contains(".env.example"));
     }
 
     #[tokio::test]

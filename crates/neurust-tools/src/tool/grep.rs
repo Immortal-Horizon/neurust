@@ -114,7 +114,11 @@ impl Tool for GrepTool {
             let mut truncated = false;
 
             let files: Vec<std::path::PathBuf> = if root.is_file() {
-                vec![root.clone()]
+                if neurust::tool::worker::is_sensitive_workspace_file(&ctx.workspace_root, &root) {
+                    Vec::new()
+                } else {
+                    vec![root.clone()]
+                }
             } else {
                 // Built from `options` rather than by hand beside it, so the
                 // walk settings have one source and cannot disagree.
@@ -132,6 +136,12 @@ impl Tool for GrepTool {
                     .filter_map(|entry| entry.ok())
                     .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
                     .map(|entry| entry.path().to_path_buf())
+                    .filter(|path| {
+                        !neurust::tool::worker::is_sensitive_workspace_file(
+                            &ctx.workspace_root,
+                            path,
+                        )
+                    })
                     .filter(|path| {
                         include_regex
                             .as_ref()
@@ -214,6 +224,18 @@ mod tests {
         let output = GrepTool.execute(&context, json!({"pattern": "target"})).await.unwrap();
         assert!(output.text.contains("src/lib.rs:2:fn target() {}"));
         assert_eq!(output.metadata["count"], 1);
+    }
+
+    #[tokio::test]
+    async fn does_not_search_common_secret_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".env"), "needle=secret\n").unwrap();
+        fs::write(dir.path().join("visible.txt"), "needle=public\n").unwrap();
+        let context = ctx(dir.path());
+        let output = GrepTool.execute(&context, json!({"pattern": "needle"})).await.unwrap();
+        assert_eq!(output.metadata["count"], 1);
+        assert!(!output.text.contains("secret"));
+        assert!(output.text.contains("visible.txt"));
     }
 
     #[tokio::test]

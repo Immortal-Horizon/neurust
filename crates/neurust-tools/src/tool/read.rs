@@ -189,6 +189,9 @@ fn list_directory(ctx: &ToolContext, path: &Path, relative: &str) -> Result<Tool
             if visited >= DEFAULT_DIR_LIMIT {
                 break;
             }
+            if neurust::tool::worker::is_sensitive_workspace_file(&ctx.workspace_root, &item) {
+                continue;
+            }
             let Ok(metadata) = item.metadata() else { continue };
             let name = display_path(path, &item);
             entries.push((name, metadata.is_dir(), metadata.len()));
@@ -404,6 +407,19 @@ mod tests {
         assert!(output.text.contains("src/"));
         assert!(output.text.contains("README.md (4 bytes)"));
         assert_eq!(output.metadata["directory"], true);
+    }
+
+    #[tokio::test]
+    async fn directory_listing_hides_common_secret_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".env"), "TOKEN=secret").unwrap();
+        fs::write(dir.path().join("server.pem"), "private key").unwrap();
+        fs::write(dir.path().join("README.md"), "public").unwrap();
+        let (_, context) = ctx(dir.path());
+        let output = ReadTool.execute(&context, json!({"path": "."})).await.unwrap();
+        assert!(!output.text.contains(".env"));
+        assert!(!output.text.contains("server.pem"));
+        assert!(output.text.contains("README.md"));
     }
 
     #[tokio::test]

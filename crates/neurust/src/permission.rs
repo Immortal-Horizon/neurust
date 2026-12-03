@@ -31,6 +31,9 @@ pub const ACTION_EXTERNAL_DIRECTORY: &str = "external_directory";
 /// The separate approval required before writing through a workspace hard link.
 pub const ACTION_HARDLINK_WRITE: &str = "workspace_hardlink_write";
 
+/// The separate approval required to read a likely credential file in a workspace.
+pub const ACTION_SENSITIVE_WORKSPACE_READ: &str = "sensitive_workspace_read";
+
 /// Does this command line run anything beyond the program it names?
 ///
 /// `("shell", "git *", allow)` reads as "git is fine" only while `git *` is a
@@ -84,6 +87,9 @@ pub struct ToolResourceGrant {
     pub memory_bytes: u64,
     /// Hard process-count ceiling for one supervised worker call.
     pub process_count: u32,
+    /// Explicit unattended approval to read common secret files with this tool.
+    #[serde(default)]
+    pub allow_sensitive_reads: bool,
 }
 
 /// A host and TCP port granted to one exact tool by an unattended policy.
@@ -495,6 +501,15 @@ impl SessionPermissions {
         self.tool_access.as_ref().map(Arc::clone)
     }
 
+    /// Whether an unattended tool grant explicitly permits reading common secret files.
+    #[must_use]
+    pub fn allows_sensitive_reads(&self, tool_name: &str) -> bool {
+        self.tool_access
+            .as_ref()
+            .and_then(|policy| policy.tools.iter().find(|grant| grant.name == tool_name))
+            .is_some_and(|grant| grant.allow_sensitive_reads)
+    }
+
     /// Checks a tool grant by the exact registered tool name.
     ///
     /// This gate is independent from permission mode: even `Bypass` cannot
@@ -816,18 +831,21 @@ mod tests {
                         resources: vec!["src/**".to_string()],
                         memory_bytes: 16 * 1024 * 1024,
                         process_count: 1,
+                        allow_sensitive_reads: false,
                     },
                     ToolResourceGrant {
                         name: "question".to_string(),
                         resources: vec!["decision/**".to_string()],
                         memory_bytes: 16 * 1024 * 1024,
                         process_count: 1,
+                        allow_sensitive_reads: false,
                     },
                     ToolResourceGrant {
                         name: "interaction".to_string(),
                         resources: vec!["*".to_string()],
                         memory_bytes: 16 * 1024 * 1024,
                         process_count: 1,
+                        allow_sensitive_reads: false,
                     },
                 ],
                 egress: vec![EgressGrant {
@@ -1123,6 +1141,7 @@ mod tests {
                     resources: vec!["src/**".into()],
                     memory_bytes: 16 * 1024 * 1024,
                     process_count: 1,
+                    allow_sensitive_reads: false,
                 }],
                 egress: vec![EgressGrant {
                     tool: "webfetch".into(),

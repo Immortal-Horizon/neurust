@@ -956,7 +956,63 @@ async fn run_tool(
     let task_policy = permissions.tool_access_policy();
     let mut allow_hardlink_writes =
         task_policy.as_ref().is_some_and(|policy| policy.allow_hardlink_writes);
+    let mut allow_sensitive_read = false;
     let mut approved_external_paths = Vec::new();
+
+    // A general read grant must not silently include common credential files.
+    // Scheduled runs need a dedicated per-tool opt-in; interactive sessions
+    // receive a separate prompt for the exact path.
+    if tool.name() == "read" {
+        let workspace_root = crate::tool::normalize(&context.workspace_root);
+        let sensitive: Vec<String> = tool
+            .boundary_paths(&context, &call.input)
+            .into_iter()
+            .filter_map(|path| {
+                crate::tool::worker::is_sensitive_workspace_file(&workspace_root, &path)
+                    .then_some(())
+                    .map(|_| crate::tool::path_resource(&context, &path.to_string_lossy()))
+            })
+            .collect();
+        if !sensitive.is_empty() {
+            if task_policy.is_some() {
+                if !permissions.allows_sensitive_reads(tool.name()) {
+                    collector.finish_tool(
+                        &call,
+                        ordinal,
+                        ToolStatus::Error,
+                        None,
+                        Some("scheduled tool policy denies sensitive workspace reads".into()),
+                        Some(json!({"denied": true, "sensitiveWorkspaceRead": true})),
+                    );
+                    return Ok(());
+                }
+                allow_sensitive_read = true;
+            } else if let Err(err) = permissions
+                .check_with_message(
+                    crate::permission::ACTION_SENSITIVE_WORKSPACE_READ,
+                    &sensitive,
+                    &collector.session_id,
+                    Some(
+                        "This path matches common credential or private-key filenames. Allowing this read can expose its contents to the model.".into(),
+                    ),
+                )
+                .await
+            {
+                let denied = matches!(err, Error::PermissionDenied { .. });
+                collector.finish_tool(
+                    &call,
+                    ordinal,
+                    ToolStatus::Error,
+                    None,
+                    Some(err.to_string()),
+                    Some(json!({"denied": denied, "sensitiveWorkspaceRead": true})),
+                );
+                return Ok(());
+            } else {
+                allow_sensitive_read = true;
+            }
+        }
+    }
 
     // `question` opts out: a permission prompt in front of every question is a
     // prompt people stop reading. The task allowlist above still applies.
@@ -1100,6 +1156,7 @@ async fn run_tool(
         task_policy,
         policy_generation,
         allow_hardlink_writes,
+        allow_sensitive_read,
         approved_external_paths,
     };
 

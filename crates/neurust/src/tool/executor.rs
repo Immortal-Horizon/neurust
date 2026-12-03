@@ -25,6 +25,8 @@ pub struct ToolExecutionCapabilities {
     pub policy_generation: u64,
     /// Host-approved exception for workspace targets with external hard links.
     pub allow_hardlink_writes: bool,
+    /// Host approval for reading a sensitive path named by this exact call.
+    pub allow_sensitive_read: bool,
     /// Canonical external files explicitly approved by this session. This is
     /// host-only launcher state and is never serialized in `WorkerRequest`.
     pub approved_external_paths: Vec<ApprovedExternalPath>,
@@ -131,6 +133,7 @@ impl ToolExecutionCapabilities {
             policy_generation,
             capabilities: CapabilityManifest {
                 workspace,
+                allow_sensitive_read: self.allow_sensitive_read,
                 allow_hardlink_writes: self.allow_hardlink_writes
                     || self.task_policy.as_ref().is_some_and(|policy| policy.allow_hardlink_writes),
                 egress,
@@ -302,6 +305,7 @@ mod tests {
             task_policy: None,
             policy_generation: 0,
             allow_hardlink_writes: false,
+            allow_sensitive_read: false,
             approved_external_paths: Vec::new(),
         };
         let policy = capabilities.egress_policy("webfetch");
@@ -327,6 +331,7 @@ mod tests {
             task_policy: Some(Arc::clone(&policy)),
             policy_generation: 0,
             allow_hardlink_writes: false,
+            allow_sensitive_read: false,
             approved_external_paths: Vec::new(),
         };
         assert_eq!(capabilities.egress_policy("browser"), *policy);
@@ -340,6 +345,7 @@ mod tests {
                 resources: vec!["https://docs.example.test/**".into()],
                 memory_bytes: 2 * 1024 * 1024 * 1024,
                 process_count: 96,
+                allow_sensitive_reads: false,
             }],
             egress: Vec::new(),
             allow_hardlink_writes: false,
@@ -349,6 +355,7 @@ mod tests {
             task_policy: Some(policy),
             policy_generation: 0,
             allow_hardlink_writes: false,
+            allow_sensitive_read: false,
             approved_external_paths: Vec::new(),
         };
         let worker = crate::tool::worker::WorkerTool::Browser { default_timeout_ms: 45_000 };
@@ -382,6 +389,7 @@ mod tests {
             task_policy: None,
             policy_generation: 3,
             allow_hardlink_writes: false,
+            allow_sensitive_read: false,
             approved_external_paths: Vec::new(),
         };
 

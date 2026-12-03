@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const MAX_REQUEST_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 256;
@@ -33,6 +33,9 @@ pub enum WorkspaceAccess {
 #[serde(deny_unknown_fields)]
 pub struct CapabilityManifest {
     pub workspace: WorkspaceAccess,
+    /// The host admitted this call to read an exact sensitive workspace path.
+    /// This does not grant write access or apply to other paths.
+    pub allow_sensitive_read: bool,
     /// Host-approved writes through files with multiple hard links.
     pub allow_hardlink_writes: bool,
     /// Destinations already admitted for this exact tool call. The launcher
@@ -42,6 +45,74 @@ pub struct CapabilityManifest {
     pub memory_bytes: u64,
     pub process_count: u32,
     pub output_bytes: u32,
+}
+
+/// Whether a workspace-relative path commonly holds credentials or private keys.
+/// This is a conservative filename policy, not content detection.
+#[must_use]
+pub fn sensitive_workspace_path(path: &std::path::Path) -> bool {
+    let components: Vec<String> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if components.is_empty() {
+        return false;
+    }
+    let basename = components.last().map(String::as_str).unwrap_or_default();
+    if components.iter().any(|part| part == ".ssh") {
+        return true;
+    }
+    if basename == ".env"
+        || (basename.starts_with(".env.")
+            && ![".env.example", ".env.sample", ".env.template"].contains(&basename))
+        || matches!(
+            basename,
+            "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | "id_dsa"
+                | "credentials"
+                | "credentials.json"
+                | "application_default_credentials.json"
+                | ".netrc"
+                | ".git-credentials"
+                | ".npmrc"
+                | ".pypirc"
+        )
+        || [".pem", ".key", ".p12", ".pfx"].iter().any(|suffix| basename.ends_with(suffix))
+    {
+        return true;
+    }
+    components.windows(2).any(|pair| {
+        matches!(
+            (pair[0].as_str(), pair[1].as_str()),
+            (".aws", "credentials")
+                | (".docker", "config.json")
+                | (".config", "hosts.yml")
+                | (".config", "hosts.yaml")
+        )
+    }) || components.windows(3).any(|parts| {
+        (parts[0] == ".config"
+            && ((parts[1] == "gcloud" && parts[2] == "application_default_credentials.json")
+                || (parts[1] == "gh" && matches!(parts[2].as_str(), "hosts.yml" | "hosts.yaml"))))
+            || (parts[0] == ".kube" && parts[1] == "config")
+            || (parts[0] == ".azure" && parts[1] == "azureprofile.json")
+            || (parts[0] == ".terraform" && parts[1] == "credentials.tfrc.json")
+    })
+}
+
+/// Resolve a host path against its workspace before applying the sensitive-name policy.
+#[must_use]
+pub fn is_sensitive_workspace_file(
+    workspace_root: &std::path::Path,
+    path: &std::path::Path,
+) -> bool {
+    let root = workspace_root.canonicalize().unwrap_or_else(|_| super::normalize(workspace_root));
+    let resolved = path.canonicalize().unwrap_or_else(|_| super::normalize(path));
+    resolved.strip_prefix(root).map(sensitive_workspace_path).unwrap_or(false)
 }
 
 /// Tools the worker protocol currently permits. Add a variant only when that
@@ -995,6 +1066,7 @@ mod tests {
             policy_generation: 3,
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::None,
+                allow_sensitive_read: false,
                 allow_hardlink_writes: false,
                 egress: vec![NetworkDestination { host: "docs.example.test".into(), port: 443 }],
                 timeout_ms: 30_000,
@@ -1373,5 +1445,22 @@ mod tests {
         let error = read_request(&mut reader).await.unwrap_err();
 
         assert!(error.contains("exceeds"));
+    }
+
+    #[test]
+    fn common_workspace_secret_paths_are_classified() {
+        for path in [
+            ".env",
+            "service/.env.production",
+            ".ssh/id_ed25519",
+            "certs/server.pem",
+            ".aws/credentials",
+            ".config/gcloud/application_default_credentials.json",
+        ] {
+            assert!(sensitive_workspace_path(std::path::Path::new(path)), "{path}");
+        }
+        for path in [".env.example", "src/main.rs", "Cargo.lock"] {
+            assert!(!sensitive_workspace_path(std::path::Path::new(path)), "{path}");
+        }
     }
 }

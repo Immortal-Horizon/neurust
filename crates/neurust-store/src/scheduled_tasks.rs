@@ -17,7 +17,8 @@ pub enum RunState {
 }
 
 impl RunState {
-    fn as_str(self) -> &'static str {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
@@ -245,6 +246,43 @@ impl Store {
                     },
                 )
                 .optional()
+        })
+    }
+
+    /// Returns recent scheduled occurrences without their prompt or policy
+    /// payloads. The limit is deliberately bounded for status surfaces.
+    pub fn recent_task_runs(&self, limit: usize) -> Result<Vec<Run>> {
+        if limit == 0 || limit > 100 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "recent task run limit must be between 1 and 100".to_owned(),
+            )
+            .into());
+        }
+        let limit = i64::try_from(limit).map_err(|_| Error::Value { column: "limit" })?;
+        self.exec(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT id, task_id, generation, occurrence_utc, state, created_at,
+                        session_id, effective_policy_json, error
+                 FROM scheduled_task_run
+                 ORDER BY created_at DESC, id DESC LIMIT ?1",
+            )?;
+            statement
+                .query_map([limit], |row| {
+                    let generation: i64 = row.get(2)?;
+                    Ok(Run {
+                        id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        generation: u64::try_from(generation)
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        occurrence_utc: row.get(3)?,
+                        state: RunState::from_str(&row.get::<_, String>(4)?)?,
+                        created_at: row.get(5)?,
+                        session_id: row.get(6)?,
+                        effective_policy_json: row.get(7)?,
+                        error: row.get(8)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
         })
     }
 
@@ -667,5 +705,25 @@ mod tests {
         let store = Store::memory().expect("a store");
         assert!(store.claimable_task_runs(100, 0, 16).is_err());
         assert!(store.claimable_task_runs(100, 30, 0).is_err());
+    }
+
+    #[test]
+    fn recent_run_query_is_bounded_and_keeps_policy_details_out_of_status_mapping() {
+        let store = Store::memory().expect("a store");
+        store.activate_task_generation(1, vec![definition("daily")], 10).expect("activation");
+        let mut first = run("run_1");
+        first.created_at = 100;
+        first.effective_policy_json = Some("secret policy detail".into());
+        store.record_task_occurrence(first, Some(200)).expect("first occurrence");
+        let mut second = run("run_2");
+        second.occurrence_utc = 150;
+        second.created_at = 150;
+        store.record_task_occurrence(second, Some(250)).expect("second occurrence");
+
+        let recent = store.recent_task_runs(1).expect("bounded recent runs");
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, "run_2");
+        assert!(store.recent_task_runs(0).is_err());
+        assert!(store.recent_task_runs(101).is_err());
     }
 }

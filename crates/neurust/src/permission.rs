@@ -322,7 +322,25 @@ impl Permissions {
         mode: Mode,
         session_id: &str,
     ) -> SessionPermissions {
-        let mut scoped = Self::scoped_with_mode(this, policy, mode);
+        // `policy` is resolved from the configuration generation selected for
+        // this turn. Do not copy the manager's startup config rules here: that
+        // would make a removed rule survive every reload for the lifetime of
+        // the workspace runtime. Saved rules remain durable and apply after
+        // configured rules, as they did before.
+        let mut rules = vec![PermissionRule {
+            action: "*".to_string(),
+            resource: "*".to_string(),
+            effect: Effect::Ask,
+        }];
+        rules.extend(this.saved.iter().cloned());
+        rules.extend(policy.rules.iter().cloned());
+        let mut scoped = SessionPermissions {
+            inner: Arc::clone(this),
+            policy,
+            rules,
+            mode,
+            tool_access: this.tool_access.clone(),
+        };
         let overrides =
             this.session_tool_access.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(tool_access) = overrides.get(session_id) {
@@ -1039,6 +1057,43 @@ mod tests {
         assert_eq!(interactive.mode(), Mode::Prompt);
         assert_eq!(automatic.mode(), Mode::AutoAccept);
         assert_eq!(permissions.mode(), Mode::DenyAll);
+    }
+
+    #[test]
+    fn a_session_uses_the_reloaded_configured_permission_rules() {
+        let old_config = Config {
+            permissions: crate::config::PermissionSpec(vec![PermissionRule {
+                action: "edit".into(),
+                resource: "src/**".into(),
+                effect: Effect::Deny,
+            }]),
+            ..Config::default()
+        };
+        let permissions = Arc::new(Permissions::new(
+            &old_config,
+            "prj_t",
+            "/w",
+            Mode::Prompt,
+            Bus::new(8),
+            memory(),
+        ));
+        let new_config = Config {
+            permissions: crate::config::PermissionSpec(vec![PermissionRule {
+                action: "edit".into(),
+                resource: "src/**".into(),
+                effect: Effect::Allow,
+            }]),
+            ..Config::default()
+        };
+        let agent = crate::agent::Agent::fallback();
+        let scoped = Permissions::scoped_for_session_with_mode(
+            &permissions,
+            policy_for(&new_config, &agent, "prj_t", "/w"),
+            Mode::Prompt,
+            "ses_t",
+        );
+
+        assert_eq!(scoped.effect("edit", "src/main.rs"), Effect::Allow);
     }
 
     #[test]

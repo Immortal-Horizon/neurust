@@ -283,6 +283,12 @@ pub trait Tool: Send + Sync + std::any::Any {
         self.boundary_path(ctx, input).into_iter().collect()
     }
 
+    /// Workspace paths this call may modify. Used for hard-link admission and
+    /// worker-side revalidation; ordinary read tools leave this empty.
+    fn workspace_write_paths(&self, _ctx: &ToolContext, _input: &Value) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     /// Extra permission checks this call needs, beyond its own action.
     ///
     /// For an escalation that must not ride along on a blanket allow. A

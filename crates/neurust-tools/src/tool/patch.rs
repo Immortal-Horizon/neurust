@@ -87,6 +87,14 @@ impl Tool for PatchTool {
         "patch"
     }
 
+    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
+        Some(neurust::tool::worker::WorkerTool::Patch { formatter: self.formatter.clone() })
+    }
+
+    fn workspace_write_paths(&self, ctx: &ToolContext, input: &Value) -> Vec<PathBuf> {
+        self.boundary_paths(ctx, input)
+    }
+
     fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
         neurust::tool::NetworkAccess::None
     }

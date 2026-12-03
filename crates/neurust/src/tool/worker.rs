@@ -33,6 +33,8 @@ pub enum WorkspaceAccess {
 #[serde(deny_unknown_fields)]
 pub struct CapabilityManifest {
     pub workspace: WorkspaceAccess,
+    /// Host-approved writes through files with multiple hard links.
+    pub allow_hardlink_writes: bool,
     /// Destinations already admitted for this exact tool call. The launcher
     /// still has to enforce resolved addresses and redirects at connection time.
     pub egress: Vec<NetworkDestination>,
@@ -50,6 +52,15 @@ pub enum WorkerTool {
     Read,
     Glob,
     Grep,
+    Write {
+        formatter: crate::config::FormatterConfig,
+    },
+    Edit {
+        formatter: crate::config::FormatterConfig,
+    },
+    Patch {
+        formatter: crate::config::FormatterConfig,
+    },
     #[serde(rename = "webfetch")]
     WebFetch {
         default_timeout_ms: u64,
@@ -90,6 +101,11 @@ impl WorkerTool {
                 process_count: 1,
                 output_bytes: 4 * 1024 * 1024,
             },
+            Self::Write { .. } | Self::Edit { .. } | Self::Patch { .. } => DefaultResourceLimits {
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 16,
+                output_bytes: 2 * 1024 * 1024,
+            },
             Self::WebFetch { .. } => DefaultResourceLimits {
                 memory_bytes: 256 * 1024 * 1024,
                 process_count: 1,
@@ -108,8 +124,58 @@ impl WorkerTool {
     pub fn workspace_access(&self) -> WorkspaceAccess {
         match self {
             Self::Read | Self::Glob | Self::Grep => WorkspaceAccess::ReadOnly,
+            Self::Write { .. } | Self::Edit { .. } | Self::Patch { .. } => {
+                WorkspaceAccess::ReadWrite
+            }
             Self::WebFetch { .. } | Self::Browser { .. } => WorkspaceAccess::None,
         }
+    }
+}
+
+/// Return existing workspace write targets whose link count makes a write
+/// capable of changing data through another directory entry.
+pub fn hardlinked_write_targets(
+    tool: &dyn super::Tool,
+    context: &super::ToolContext,
+    input: &Value,
+) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+    let mut hardlinked = Vec::new();
+    for path in tool.workspace_write_paths(context, input) {
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!("cannot inspect write target {}: {error}", path.display()));
+            }
+        };
+        if filesystem_link_count(&metadata).is_some_and(|count| count > 1)
+            && !hardlinked.iter().any(|existing| existing == &path)
+        {
+            hardlinked.push(path);
+        }
+    }
+    Ok(hardlinked)
+}
+
+fn filesystem_link_count(metadata: &std::fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(metadata.nlink())
+    }
+    #[cfg(windows)]
+    {
+        // The standard library does not expose a stable Windows link-count
+        // query. Treat inspection as unavailable; the Windows worker backend
+        // remains disabled until it can provide an equivalent host check.
+        let _ = metadata;
+        None
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        None
     }
 }
 
@@ -576,6 +642,7 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
     }
     match &request.tool {
         WorkerTool::Read | WorkerTool::Glob | WorkerTool::Grep => {}
+        WorkerTool::Write { .. } | WorkerTool::Edit { .. } | WorkerTool::Patch { .. } => {}
         WorkerTool::WebFetch { default_timeout_ms, user_agent } => {
             if !(1_000..=120_000).contains(default_timeout_ms) {
                 return Err("webfetch worker timeout must be between 1000 and 120000 ms".to_owned());
@@ -710,6 +777,7 @@ mod tests {
             policy_generation: 3,
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::None,
+                allow_hardlink_writes: false,
                 egress: vec![NetworkDestination { host: "docs.example.test".into(), port: 443 }],
                 timeout_ms: 30_000,
                 memory_bytes: 256 * 1024 * 1024,

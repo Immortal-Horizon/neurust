@@ -28,6 +28,9 @@ pub const ACTION_SHELL: &str = "shell";
 /// thereby agreed to edits under `/etc`.
 pub const ACTION_EXTERNAL_DIRECTORY: &str = "external_directory";
 
+/// The separate approval required before writing through a workspace hard link.
+pub const ACTION_HARDLINK_WRITE: &str = "workspace_hardlink_write";
+
 /// Does this command line run anything beyond the program it names?
 ///
 /// `("shell", "git *", allow)` reads as "git is fine" only while `git *` is a
@@ -101,6 +104,9 @@ pub struct EgressGrant {
 pub struct ToolAccessPolicy {
     pub tools: Vec<ToolResourceGrant>,
     pub egress: Vec<EgressGrant>,
+    /// Explicit unattended opt-in to writes that may affect paths outside the workspace.
+    #[serde(default)]
+    pub allow_hardlink_writes: bool,
 }
 
 /// How a permission request is answered.
@@ -584,6 +590,17 @@ impl SessionPermissions {
     /// Returns [`crate::error::Error::PermissionDenied`] if a rule denies
     /// the action.
     pub async fn check(&self, action: &str, resources: &[String], session_id: &str) -> Result<()> {
+        self.check_with_message(action, resources, session_id, None).await
+    }
+
+    /// As [`Self::check`], with an explanation shown in the attached UI's prompt.
+    pub async fn check_with_message(
+        &self,
+        action: &str,
+        resources: &[String],
+        session_id: &str,
+        message: Option<String>,
+    ) -> Result<()> {
         if self.mode == Mode::Bypass {
             return Ok(());
         }
@@ -609,7 +626,7 @@ impl SessionPermissions {
             action: action.to_string(),
             resources,
             save,
-            message: None,
+            message,
             source: Some(serde_json::json!({"type": "tool", "agent": self.policy.agent_id})),
             metadata: None,
         };
@@ -800,6 +817,7 @@ mod tests {
                     host: "docs.example.com".to_string(),
                     ports: vec![443],
                 }],
+                allow_hardlink_writes: false,
             }),
         ));
         let session = Permissions::scoped_with_mode(
@@ -1055,6 +1073,7 @@ mod tests {
                     host: "docs.example.com".into(),
                     ports: vec![443],
                 }],
+                allow_hardlink_writes: false,
             }),
         );
 

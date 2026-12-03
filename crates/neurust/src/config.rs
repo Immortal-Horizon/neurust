@@ -19,7 +19,7 @@ pub const DEFAULT_AGENT: &str = "build";
 /// `formatter` is a key in the configuration file, so its meaning belongs to
 /// whoever reads that file. `command` replaces the built-in's detection and
 /// arguments entirely, the escape hatch for an unusual toolchain.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct FormatterEntry {
     pub disabled: bool,
@@ -37,7 +37,7 @@ pub struct FormatterEntry {
 /// enums match a unit variant against `null` and nothing else, `formatter = true`
 /// would not deserialise, and the key would parse in nobody's config file and be
 /// reported as unrecognised in everybody's.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum FormatterConfig {
     /// No key at all.

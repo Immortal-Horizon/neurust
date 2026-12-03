@@ -23,6 +23,8 @@ pub struct ToolExecutionCapabilities {
     pub task_policy: Option<Arc<ToolAccessPolicy>>,
     /// Durable session policy version captured when this turn was admitted.
     pub policy_generation: u64,
+    /// Host-approved exception for workspace targets with external hard links.
+    pub allow_hardlink_writes: bool,
 }
 
 impl ToolExecutionCapabilities {
@@ -44,7 +46,7 @@ impl ToolExecutionCapabilities {
                 .collect(),
             NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
         };
-        ToolAccessPolicy { tools: Vec::new(), egress }
+        ToolAccessPolicy { tools: Vec::new(), egress, allow_hardlink_writes: false }
     }
 
     /// Effective worker ceilings after the call's permissions are admitted.
@@ -91,7 +93,10 @@ impl ToolExecutionCapabilities {
             | super::worker::WorkerTool::Browser { default_timeout_ms } => *default_timeout_ms,
             super::worker::WorkerTool::Read
             | super::worker::WorkerTool::Glob
-            | super::worker::WorkerTool::Grep => 30_000,
+            | super::worker::WorkerTool::Grep
+            | super::worker::WorkerTool::Write { .. }
+            | super::worker::WorkerTool::Edit { .. }
+            | super::worker::WorkerTool::Patch { .. } => 30_000,
         };
         let timeout_ms = input
             .get("timeout")
@@ -113,6 +118,8 @@ impl ToolExecutionCapabilities {
             policy_generation,
             capabilities: CapabilityManifest {
                 workspace,
+                allow_hardlink_writes: self.allow_hardlink_writes
+                    || self.task_policy.as_ref().is_some_and(|policy| policy.allow_hardlink_writes),
                 egress,
                 timeout_ms,
                 memory_bytes: defaults.memory_bytes,
@@ -269,6 +276,7 @@ mod tests {
             }]),
             task_policy: None,
             policy_generation: 0,
+            allow_hardlink_writes: false,
         };
         let policy = capabilities.egress_policy("webfetch");
         assert_eq!(policy.egress.len(), 1);
@@ -286,11 +294,13 @@ mod tests {
                 host: "assets.example.test".into(),
                 ports: vec![443, 8443],
             }],
+            allow_hardlink_writes: false,
         });
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::None,
             task_policy: Some(Arc::clone(&policy)),
             policy_generation: 0,
+            allow_hardlink_writes: false,
         };
         assert_eq!(capabilities.egress_policy("browser"), *policy);
     }
@@ -305,11 +315,13 @@ mod tests {
                 process_count: 96,
             }],
             egress: Vec::new(),
+            allow_hardlink_writes: false,
         });
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::None,
             task_policy: Some(policy),
             policy_generation: 0,
+            allow_hardlink_writes: false,
         };
         let worker = crate::tool::worker::WorkerTool::Browser { default_timeout_ms: 45_000 };
 
@@ -341,6 +353,7 @@ mod tests {
             }]),
             task_policy: None,
             policy_generation: 3,
+            allow_hardlink_writes: false,
         };
 
         let request = capabilities

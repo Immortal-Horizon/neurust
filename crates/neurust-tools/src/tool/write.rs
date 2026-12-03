@@ -33,6 +33,14 @@ impl Tool for WriteTool {
         "write"
     }
 
+    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
+        Some(neurust::tool::worker::WorkerTool::Write { formatter: self.formatter.clone() })
+    }
+
+    fn workspace_write_paths(&self, ctx: &ToolContext, input: &Value) -> Vec<PathBuf> {
+        self.boundary_path(ctx, input).into_iter().collect()
+    }
+
     fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
         neurust::tool::NetworkAccess::None
     }

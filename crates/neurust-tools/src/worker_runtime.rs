@@ -5,8 +5,8 @@
 //! client. Network access exists only through the per-execution SOCKS bridge.
 
 use crate::tool::{
-    Tool, browser::BrowserTool, glob::GlobTool, grep::GrepTool, read::ReadTool,
-    webfetch::WebFetchTool,
+    Tool, browser::BrowserTool, edit::EditTool, glob::GlobTool, grep::GrepTool, patch::PatchTool,
+    read::ReadTool, webfetch::WebFetchTool, write::WriteTool,
 };
 use neurust::tool::ToolContext;
 use neurust::tool::worker::{
@@ -86,6 +86,15 @@ pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
         neurust::tool::worker::WorkerTool::Read => Arc::new(ReadTool),
         neurust::tool::worker::WorkerTool::Glob => Arc::new(GlobTool),
         neurust::tool::worker::WorkerTool::Grep => Arc::new(GrepTool),
+        neurust::tool::worker::WorkerTool::Write { formatter } => {
+            Arc::new(WriteTool::new(formatter.clone()))
+        }
+        neurust::tool::worker::WorkerTool::Edit { formatter } => {
+            Arc::new(EditTool::new(formatter.clone()))
+        }
+        neurust::tool::worker::WorkerTool::Patch { formatter } => {
+            Arc::new(PatchTool::new(formatter.clone()))
+        }
         neurust::tool::worker::WorkerTool::WebFetch { default_timeout_ms, user_agent } => Arc::new(
             WebFetchTool::new(*default_timeout_ms, user_agent.clone())
                 .with_worker_proxy(proxy.as_ref().expect("network tool proxy").proxy_url.clone()),
@@ -100,6 +109,38 @@ pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
             ))
         }
     };
+    let hardlinked = match neurust::tool::worker::hardlinked_write_targets(
+        tool.as_ref(),
+        &context,
+        &request.input,
+    ) {
+        Ok(paths) => paths,
+        Err(error) => {
+            if let Some(proxy) = proxy {
+                proxy.abort();
+            }
+            return response(WorkerOutcome::Failed {
+                kind: WorkerFailureKind::Setup,
+                message: error,
+            });
+        }
+    };
+    if !hardlinked.is_empty() && !request.capabilities.allow_hardlink_writes {
+        if let Some(proxy) = proxy {
+            proxy.abort();
+        }
+        return response(WorkerOutcome::Failed {
+            kind: WorkerFailureKind::Setup,
+            message: format!(
+                "workspace write blocked: target has hard links and may modify data outside the workspace: {}",
+                hardlinked
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        });
+    }
     let result = tool.execute(&context, request.input.clone()).await;
 
     if let Some(proxy) = proxy {
@@ -260,6 +301,7 @@ mod tests {
             policy_generation: 2,
             capabilities: CapabilityManifest {
                 workspace,
+                allow_hardlink_writes: false,
                 egress: vec![NetworkDestination { host: "example.test".into(), port: 443 }],
                 timeout_ms: 30_000,
                 memory_bytes: 256 * 1024 * 1024,

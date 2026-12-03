@@ -949,11 +949,9 @@ async fn run_tool(
         );
         return Ok(());
     }
-    let execution_capabilities = ToolExecutionCapabilities {
-        network_access,
-        task_policy: permissions.tool_access_policy(),
-        policy_generation,
-    };
+    let task_policy = permissions.tool_access_policy();
+    let mut allow_hardlink_writes =
+        task_policy.as_ref().is_some_and(|policy| policy.allow_hardlink_writes);
 
     // `question` opts out: a permission prompt in front of every question is a
     // prompt people stop reading. The task allowlist above still applies.
@@ -1021,6 +1019,71 @@ async fn run_tool(
             }
         }
     }
+
+    // Inspect existing write targets before a worker receives a read-write
+    // workspace mount. A hard link can point outside the workspace even when
+    // the target path itself is inside it, so this needs its own approval.
+    let hardlinked =
+        match crate::tool::worker::hardlinked_write_targets(tool.as_ref(), &context, &call.input) {
+            Ok(paths) => paths,
+            Err(message) => {
+                collector.finish_tool(
+                    &call,
+                    ordinal,
+                    ToolStatus::Error,
+                    None,
+                    Some(message.clone()),
+                    Some(json!({"denied": true, "hardlinkWrite": true, "warning": message})),
+                );
+                return Ok(());
+            }
+        };
+    if !hardlinked.is_empty() && !allow_hardlink_writes {
+        let paths = hardlinked.iter().map(|path| path.display().to_string()).collect::<Vec<_>>();
+        let warning = format!(
+            "These write targets have hard links and may also change files outside the workspace: {}",
+            paths.join(", ")
+        );
+        if task_policy.is_some() {
+            collector.finish_tool(
+                &call,
+                ordinal,
+                ToolStatus::Error,
+                None,
+                Some(warning.clone()),
+                Some(json!({"denied": true, "hardlinkWrite": true, "warning": warning})),
+            );
+            return Ok(());
+        }
+        if let Err(err) = permissions
+            .check_with_message(
+                crate::permission::ACTION_HARDLINK_WRITE,
+                &paths,
+                &collector.session_id,
+                Some(warning.clone()),
+            )
+            .await
+        {
+            let denied = matches!(err, Error::PermissionDenied { .. });
+            collector.finish_tool(
+                &call,
+                ordinal,
+                ToolStatus::Error,
+                None,
+                Some(err.to_string()),
+                Some(json!({"denied": denied, "hardlinkWrite": true, "warning": warning})),
+            );
+            return Ok(());
+        }
+        allow_hardlink_writes = true;
+    }
+
+    let execution_capabilities = ToolExecutionCapabilities {
+        network_access,
+        task_policy,
+        policy_generation,
+        allow_hardlink_writes,
+    };
 
     collector.tool_started(&call, ordinal);
 

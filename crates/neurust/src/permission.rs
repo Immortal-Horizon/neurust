@@ -644,12 +644,66 @@ impl SessionPermissions {
         if raw.is_empty() || raw == "/" {
             return None;
         }
-        let root = crate::tool::normalize(std::path::Path::new(raw));
-        let resolved = crate::tool::normalize(path);
+        let lexical_root = crate::tool::normalize(std::path::Path::new(raw));
+        let lexical_path = crate::tool::normalize(path);
+        let (root, resolve_filesystem_paths) = match std::fs::canonicalize(&lexical_root) {
+            Ok(root) => (root, true),
+            Err(_) => (lexical_root, false),
+        };
+        let resolved = if resolve_filesystem_paths {
+            match canonicalize_with_missing_tail(&lexical_path) {
+                Ok(resolved) => resolved,
+                Err(_) => {
+                    // Resolution errors, including dangling symlinks and
+                    // inaccessible parents, require explicit approval.
+                    return Some(lexical_path.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        } else {
+            // A workspace root that does not exist yet can only be compared
+            // lexically. Such a root cannot contain a live symlink escape.
+            lexical_path.clone()
+        };
         if resolved.starts_with(&root) {
             None
         } else {
             Some(resolved.to_string_lossy().replace('\\', "/"))
+        }
+    }
+}
+
+/// Canonicalizes the nearest existing ancestor and preserves a not-yet-created
+/// tail. This resolves symlinked parents for writes while still allowing a tool
+/// to create a new file. Ambiguous paths fail closed at the permission boundary.
+fn canonicalize_with_missing_tail(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::io::ErrorKind;
+
+    let mut cursor = path;
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::canonicalize(cursor) {
+            Ok(mut resolved) => {
+                for component in missing.iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(cursor)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    return Err(std::io::Error::new(
+                        ErrorKind::NotFound,
+                        "path contains a dangling symlink",
+                    ));
+                }
+                let Some(name) = cursor.file_name() else {
+                    return Err(error);
+                };
+                missing.push(name.to_os_string());
+                cursor = cursor.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error),
         }
     }
 }
@@ -1141,6 +1195,25 @@ mod tests {
         ] {
             assert!(outside(outside_path), "`{outside_path}` is outside the workspace");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_to_outside_targets_require_external_directory_approval() {
+        let parent = tempfile::tempdir().unwrap();
+        let workspace = parent.path().join("workspace");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), workspace.join("secret-link"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("outside-link")).unwrap();
+        let permissions = boundary_for(&workspace.to_string_lossy());
+
+        assert!(permissions.external_directory(&workspace.join("secret-link")).is_some());
+        assert!(permissions.external_directory(&workspace.join("outside-link/new.txt")).is_some());
+        assert!(permissions.external_directory(&workspace.join("new.txt")).is_none());
     }
 
     /// A session with no workspace root has no boundary to cross. Refusing

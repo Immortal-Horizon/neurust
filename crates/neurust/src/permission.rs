@@ -1080,7 +1080,7 @@ mod tests {
         let new_config = Config {
             permissions: crate::config::PermissionSpec(vec![PermissionRule {
                 action: "edit".into(),
-                resource: "src/**".into(),
+                resource: "docs/**".into(),
                 effect: Effect::Allow,
             }]),
             ..Config::default()
@@ -1093,7 +1093,8 @@ mod tests {
             "ses_t",
         );
 
-        assert_eq!(scoped.effect("edit", "src/main.rs"), Effect::Allow);
+        assert_eq!(scoped.effect("edit", "src/main.rs"), Effect::Ask);
+        assert_eq!(scoped.effect("edit", "docs/guide.md"), Effect::Allow);
     }
 
     #[test]

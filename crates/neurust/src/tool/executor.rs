@@ -65,6 +65,58 @@ impl ToolExecutionCapabilities {
         }
         limits
     }
+
+    /// Construct the closed worker envelope from a call that has already
+    /// passed session permission admission. Host authority stays here; only
+    /// the exact destination list and numeric ceilings enter the envelope.
+    pub fn worker_request(
+        &self,
+        tool: &dyn Tool,
+        input: Value,
+        execution_id: String,
+        fence_generation: u64,
+        policy_generation: u64,
+        call_id: String,
+    ) -> std::result::Result<super::worker::WorkerRequest, String> {
+        use super::worker::{CapabilityManifest, PROTOCOL_VERSION, WorkerRequest, WorkspaceAccess};
+
+        let spec = tool
+            .worker_spec()
+            .ok_or_else(|| format!("tool `{}` has no worker contract", tool.name()))?;
+        let defaults = self.resource_limits(tool.name(), &spec);
+        let default_timeout_ms = match &spec {
+            super::worker::WorkerTool::WebFetch { default_timeout_ms, .. }
+            | super::worker::WorkerTool::Browser { default_timeout_ms } => *default_timeout_ms,
+        };
+        let timeout_ms = input
+            .get("timeout")
+            .and_then(serde_json::Value::as_u64)
+            .map(|timeout| timeout.clamp(1_000, 120_000))
+            .unwrap_or(default_timeout_ms);
+        let egress = match &self.network_access {
+            NetworkAccess::Destinations(destinations) => destinations.clone(),
+            NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
+        };
+        let request = WorkerRequest {
+            protocol: PROTOCOL_VERSION,
+            execution_id,
+            fence_generation,
+            call_id,
+            tool: spec,
+            input,
+            policy_generation,
+            capabilities: CapabilityManifest {
+                workspace: WorkspaceAccess::None,
+                egress,
+                timeout_ms,
+                memory_bytes: defaults.memory_bytes,
+                process_count: defaults.process_count,
+                output_bytes: defaults.output_bytes,
+            },
+        };
+        super::worker::encode_request(&request)?;
+        Ok(request)
+    }
 }
 
 /// Runs one tool call after the session runner has admitted its permissions.
@@ -268,5 +320,40 @@ mod tests {
 
         assert_eq!(limits.memory_bytes, 1024 * 1024 * 1024);
         assert_eq!(limits.process_count, 64);
+    }
+
+    #[test]
+    fn worker_request_contains_only_admitted_destinations_and_compiled_caps() {
+        let tool = WorkerToolFixture(true, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let capabilities = ToolExecutionCapabilities {
+            network_access: NetworkAccess::Destinations(vec![NetworkDestination {
+                host: "docs.example.test".into(),
+                port: 443,
+            }]),
+            task_policy: None,
+        };
+
+        let request = capabilities
+            .worker_request(
+                &tool,
+                json!({"url": "https://docs.example.test/", "timeout": 90_000}),
+                "exec_01".into(),
+                8,
+                3,
+                "call_01".into(),
+            )
+            .expect("worker request validates");
+
+        assert_eq!(request.execution_id, "exec_01");
+        assert_eq!(request.fence_generation, 8);
+        assert_eq!(request.call_id, "call_01");
+        assert_eq!(request.policy_generation, 3);
+        assert_eq!(request.capabilities.workspace, super::super::worker::WorkspaceAccess::None);
+        assert_eq!(
+            request.capabilities.egress,
+            [NetworkDestination { host: "docs.example.test".into(), port: 443 }]
+        );
+        assert_eq!(request.capabilities.timeout_ms, 90_000);
+        assert_eq!(request.capabilities.memory_bytes, 256 * 1024 * 1024);
     }
 }

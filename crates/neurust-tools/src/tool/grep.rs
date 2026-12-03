@@ -16,6 +16,10 @@ impl Tool for GrepTool {
         "grep"
     }
 
+    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
+        Some(neurust::tool::worker::WorkerTool::Grep)
+    }
+
     fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
         neurust::tool::NetworkAccess::None
     }

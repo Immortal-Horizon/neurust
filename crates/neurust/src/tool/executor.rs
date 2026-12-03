@@ -80,7 +80,7 @@ impl ToolExecutionCapabilities {
         policy_generation: u64,
         call_id: String,
     ) -> std::result::Result<super::worker::WorkerRequest, String> {
-        use super::worker::{CapabilityManifest, PROTOCOL_VERSION, WorkerRequest, WorkspaceAccess};
+        use super::worker::{CapabilityManifest, PROTOCOL_VERSION, WorkerRequest};
 
         let spec = tool
             .worker_spec()
@@ -89,6 +89,9 @@ impl ToolExecutionCapabilities {
         let default_timeout_ms = match &spec {
             super::worker::WorkerTool::WebFetch { default_timeout_ms, .. }
             | super::worker::WorkerTool::Browser { default_timeout_ms } => *default_timeout_ms,
+            super::worker::WorkerTool::Read
+            | super::worker::WorkerTool::Glob
+            | super::worker::WorkerTool::Grep => 30_000,
         };
         let timeout_ms = input
             .get("timeout")
@@ -99,6 +102,7 @@ impl ToolExecutionCapabilities {
             NetworkAccess::Destinations(destinations) => destinations.clone(),
             NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
         };
+        let workspace = spec.workspace_access();
         let request = WorkerRequest {
             protocol: PROTOCOL_VERSION,
             execution_id,
@@ -108,7 +112,7 @@ impl ToolExecutionCapabilities {
             input,
             policy_generation,
             capabilities: CapabilityManifest {
-                workspace: WorkspaceAccess::None,
+                workspace,
                 egress,
                 timeout_ms,
                 memory_bytes: defaults.memory_bytes,

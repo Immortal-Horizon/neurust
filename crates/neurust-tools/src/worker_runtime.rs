@@ -4,7 +4,10 @@
 //! It has no provider, store, permission manager, shell, workspace, or daemon
 //! client. Network access exists only through the per-execution SOCKS bridge.
 
-use crate::tool::{Tool, browser::BrowserTool, webfetch::WebFetchTool};
+use crate::tool::{
+    Tool, browser::BrowserTool, glob::GlobTool, grep::GrepTool, read::ReadTool,
+    webfetch::WebFetchTool,
+};
 use neurust::tool::ToolContext;
 use neurust::tool::worker::{
     PROTOCOL_VERSION, WorkerFailureKind, WorkerOutcome, WorkerRequest, WorkerResponse,
@@ -38,15 +41,20 @@ pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
         outcome,
     };
 
-    if request.capabilities.workspace != WorkspaceAccess::None {
+    if request.capabilities.workspace != request.tool.workspace_access() {
         return response(WorkerOutcome::Failed {
             kind: WorkerFailureKind::Setup,
-            message: "this worker runtime does not accept workspace access".into(),
+            message: "workspace rights do not match the compiled worker tool".into(),
         });
     }
 
+    let network_tool = matches!(
+        &request.tool,
+        neurust::tool::worker::WorkerTool::WebFetch { .. }
+            | neurust::tool::worker::WorkerTool::Browser { .. }
+    );
     #[cfg(target_os = "linux")]
-    if let Err(error) = bring_loopback_up() {
+    if network_tool && let Err(error) = bring_loopback_up() {
         return response(WorkerOutcome::Failed { kind: WorkerFailureKind::Setup, message: error });
     }
 
@@ -60,32 +68,43 @@ pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
         }
     };
 
-    let proxy = match start_egress_proxy(&request).await {
-        Ok(proxy) => proxy,
-        Err(error) => {
-            return response(WorkerOutcome::Failed {
-                kind: WorkerFailureKind::Setup,
-                message: error,
-            });
+    let proxy = if network_tool {
+        match start_egress_proxy(&request).await {
+            Ok(proxy) => Some(proxy),
+            Err(error) => {
+                return response(WorkerOutcome::Failed {
+                    kind: WorkerFailureKind::Setup,
+                    message: error,
+                });
+            }
         }
+    } else {
+        None
     };
 
     let tool: Arc<dyn Tool> = match &request.tool {
+        neurust::tool::worker::WorkerTool::Read => Arc::new(ReadTool),
+        neurust::tool::worker::WorkerTool::Glob => Arc::new(GlobTool),
+        neurust::tool::worker::WorkerTool::Grep => Arc::new(GrepTool),
         neurust::tool::worker::WorkerTool::WebFetch { default_timeout_ms, user_agent } => Arc::new(
             WebFetchTool::new(*default_timeout_ms, user_agent.clone())
-                .with_worker_proxy(proxy.proxy_url.clone()),
+                .with_worker_proxy(proxy.as_ref().expect("network tool proxy").proxy_url.clone()),
         ),
-        neurust::tool::worker::WorkerTool::Browser { default_timeout_ms } => Arc::new(
-            BrowserTool::new(*default_timeout_ms).with_worker_proxy(proxy.proxy_url.replacen(
-                "socks5h://",
-                "socks5://",
-                1,
-            )),
-        ),
+        neurust::tool::worker::WorkerTool::Browser { default_timeout_ms } => {
+            Arc::new(BrowserTool::new(*default_timeout_ms).with_worker_proxy(
+                proxy.as_ref().expect("network tool proxy").proxy_url.replacen(
+                    "socks5h://",
+                    "socks5://",
+                    1,
+                ),
+            ))
+        }
     };
     let result = tool.execute(&context, request.input.clone()).await;
 
-    proxy.abort();
+    if let Some(proxy) = proxy {
+        proxy.abort();
+    }
 
     match result {
         Ok(output) => response(WorkerOutcome::Completed { output }),
@@ -170,25 +189,35 @@ async fn start_egress_proxy(request: &WorkerRequest) -> Result<EgressProxy, Stri
 }
 
 fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
-    let root = std::env::var_os("TMPDIR")
+    let scratch = std::env::var_os("TMPDIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
         .join("picogent-worker");
-    std::fs::create_dir_all(&root)
+    std::fs::create_dir_all(&scratch)
         .map_err(|error| format!("cannot create private worker scratch directory: {error}"))?;
     let identity = neurust::identity::Identity::under(
         "picogent-worker",
         env!("CARGO_PKG_VERSION"),
-        &root,
-        &root,
+        &scratch,
+        &scratch,
     );
+    let workspace = match request.capabilities.workspace {
+        WorkspaceAccess::None => scratch.clone(),
+        WorkspaceAccess::ReadOnly | WorkspaceAccess::ReadWrite => {
+            let path = std::path::PathBuf::from("/workspace");
+            if !path.is_dir() {
+                return Err("the granted workspace is not mounted".into());
+            }
+            path
+        }
+    };
     Ok(ToolContext {
         session_id: request.execution_id.clone(),
         message_id: request.call_id.clone(),
         call_id: request.call_id.clone(),
         agent: neurust::agent::Agent::fallback(),
-        cwd: root.clone(),
-        workspace_root: root,
+        cwd: workspace.clone(),
+        workspace_root: workspace,
         bus: neurust::bus::Bus::new(16),
         permissions: None,
         subagent: None,

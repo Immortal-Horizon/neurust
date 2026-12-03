@@ -47,10 +47,18 @@ pub struct CapabilityManifest {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "name", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkerTool {
+    Read,
+    Glob,
+    Grep,
     #[serde(rename = "webfetch")]
-    WebFetch { default_timeout_ms: u64, user_agent: String },
+    WebFetch {
+        default_timeout_ms: u64,
+        user_agent: String,
+    },
     #[serde(rename = "browser")]
-    Browser { default_timeout_ms: u64 },
+    Browser {
+        default_timeout_ms: u64,
+    },
 }
 
 /// Compiled per-tool ceilings used for interactive calls. Unattended calls
@@ -67,6 +75,21 @@ impl WorkerTool {
     #[must_use]
     pub fn default_resource_limits(&self) -> DefaultResourceLimits {
         match self {
+            Self::Read => DefaultResourceLimits {
+                memory_bytes: 256 * 1024 * 1024,
+                process_count: 1,
+                output_bytes: 4 * 1024 * 1024,
+            },
+            Self::Glob => DefaultResourceLimits {
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 1,
+                output_bytes: 2 * 1024 * 1024,
+            },
+            Self::Grep => DefaultResourceLimits {
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 1,
+                output_bytes: 4 * 1024 * 1024,
+            },
             Self::WebFetch { .. } => DefaultResourceLimits {
                 memory_bytes: 256 * 1024 * 1024,
                 process_count: 1,
@@ -77,6 +100,15 @@ impl WorkerTool {
                 process_count: 64,
                 output_bytes: 1024 * 1024,
             },
+        }
+    }
+
+    /// Minimum workspace rights needed by this compiled tool.
+    #[must_use]
+    pub fn workspace_access(&self) -> WorkspaceAccess {
+        match self {
+            Self::Read | Self::Glob | Self::Grep => WorkspaceAccess::ReadOnly,
+            Self::WebFetch { .. } | Self::Browser { .. } => WorkspaceAccess::None,
         }
     }
 }
@@ -539,7 +571,11 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
     }
     validate_identifier("execution id", &request.execution_id)?;
     validate_identifier("call id", &request.call_id)?;
+    if request.capabilities.workspace != request.tool.workspace_access() {
+        return Err("worker workspace rights do not match the compiled tool".to_owned());
+    }
     match &request.tool {
+        WorkerTool::Read | WorkerTool::Glob | WorkerTool::Grep => {}
         WorkerTool::WebFetch { default_timeout_ms, user_agent } => {
             if !(1_000..=120_000).contains(default_timeout_ms) {
                 return Err("webfetch worker timeout must be between 1000 and 120000 ms".to_owned());
@@ -690,6 +726,19 @@ mod tests {
         let actual = decode_request(&frame).expect("request decodes");
         assert_eq!(actual, expected);
         assert_eq!(u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize, frame.len() - 4);
+    }
+
+    #[test]
+    fn filesystem_workers_require_a_read_only_workspace_capability() {
+        let mut filesystem = request();
+        filesystem.tool = WorkerTool::Read;
+        filesystem.capabilities.workspace = WorkspaceAccess::ReadOnly;
+        filesystem.capabilities.egress.clear();
+        let encoded = encode_request(&filesystem).expect("read request encodes");
+        assert_eq!(decode_request(&encoded).expect("read request decodes"), filesystem);
+
+        filesystem.capabilities.workspace = WorkspaceAccess::None;
+        assert!(encode_request(&filesystem).unwrap_err().contains("workspace rights"));
     }
 
     #[test]

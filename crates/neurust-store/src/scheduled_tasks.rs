@@ -312,6 +312,36 @@ impl Store {
         })
     }
 
+    /// Returns queued and running tasks so a daemon can restore their
+    /// host-owned session policies before recovering workspace actors.
+    pub fn active_task_runs(&self) -> Result<Vec<Run>> {
+        self.exec(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT id, task_id, generation, occurrence_utc, state, created_at,
+                        session_id, effective_policy_json, error
+                 FROM scheduled_task_run WHERE state IN ('queued', 'running')
+                 ORDER BY created_at ASC, id ASC",
+            )?;
+            statement
+                .query_map([], |row| {
+                    let generation: i64 = row.get(2)?;
+                    Ok(Run {
+                        id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        generation: u64::try_from(generation)
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        occurrence_utc: row.get(3)?,
+                        state: RunState::from_str(&row.get::<_, String>(4)?)?,
+                        created_at: row.get(5)?,
+                        session_id: row.get(6)?,
+                        effective_policy_json: row.get(7)?,
+                        error: row.get(8)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+    }
+
     /// Associates the session and its effective policy with a run only while
     /// the caller still owns the current fencing token.
     pub fn set_task_run_session(
@@ -548,6 +578,7 @@ mod tests {
             store.claimable_task_runs(100, 30, 16).expect("queued work"),
             vec![run("run_1")]
         );
+        assert_eq!(store.active_task_runs().expect("active tasks"), vec![run("run_1")]);
         let first =
             store.claim_task_run("run_1", "worker-a", 100, 30).expect("claim").expect("owned");
         assert!(store.claimable_task_runs(120, 30, 16).expect("live lease").is_empty());
@@ -570,9 +601,13 @@ mod tests {
             store.task_run("run_1").expect("run").expect("exists").session_id.as_deref(),
             Some("ses_current")
         );
+        let active = store.active_task_runs().expect("active task policy");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].effective_policy_json.as_deref(), Some(r#"{"default":"deny"}"#));
 
         assert!(store.finish_task_run(&second, RunState::Succeeded, 132, None).expect("finish"));
         assert!(!store.task_has_active_run("daily").expect("overlap query"));
+        assert!(store.active_task_runs().expect("no active tasks").is_empty());
     }
 
     #[test]

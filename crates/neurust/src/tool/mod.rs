@@ -215,6 +215,11 @@ pub trait Tool: Send + Sync + std::any::Any {
     fn worker_spec(&self) -> Option<worker::WorkerTool> {
         None
     }
+    /// Whether this tool only coordinates daemon-owned sessions or UI prompts.
+    /// All other calls require an isolated worker in Picogent's strong profile.
+    fn runs_in_daemon(&self) -> bool {
+        false
+    }
     /// JSON Schema for the tool's input.
     fn schema(&self) -> Value;
     /// Permission action this tool is gated by; defaults to the tool name.

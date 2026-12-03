@@ -16,6 +16,10 @@ impl Tool for TaskTool {
         "task"
     }
 
+    fn runs_in_daemon(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &'static str {
         "Delegate a scoped task to a subagent. The subagent runs its own session \
          with its own tools and context and returns its final answer. Use it for \
@@ -192,6 +196,7 @@ mod tests {
     /// optional in the schema is a field the model will leave out.
     #[test]
     fn the_schema_marks_both_required_fields() {
+        assert!(TaskTool.runs_in_daemon());
         let schema = TaskTool.schema();
         assert_eq!(schema["required"], json!(["description", "prompt"]));
         assert_eq!(schema["additionalProperties"], false);

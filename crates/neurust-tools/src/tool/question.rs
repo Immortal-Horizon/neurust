@@ -38,6 +38,10 @@ impl Tool for QuestionTool {
         "question"
     }
 
+    fn runs_in_daemon(&self) -> bool {
+        true
+    }
+
     fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
         neurust::tool::NetworkAccess::None
     }
@@ -343,6 +347,7 @@ mod tests {
     #[test]
     fn asking_is_not_gated_by_a_permission() {
         assert!(!QuestionTool.requires_permission());
+        assert!(QuestionTool.runs_in_daemon());
         assert!(
             QuestionTool.permission_action() == QuestionTool.name(),
             "the action should still be nameable, just not checked"

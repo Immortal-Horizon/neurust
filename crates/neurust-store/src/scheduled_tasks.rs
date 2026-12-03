@@ -263,7 +263,7 @@ impl Store {
             )
             .into());
         }
-        let expired_before = now.saturating_sub(lease_seconds);
+        let expired_before = now.saturating_sub(lease_seconds.saturating_mul(1000));
         let limit = i64::try_from(limit).map_err(|_| Error::Value { column: "limit" })?;
         self.exec(move |connection| {
             let mut statement = connection.prepare(
@@ -381,6 +381,7 @@ impl Store {
             )
             .into());
         }
+        let expired_before = now.saturating_sub(lease_seconds.saturating_mul(1000));
         let id = id.to_owned();
         let owner = owner.to_owned();
         self.transaction(move |connection| {
@@ -390,7 +391,7 @@ impl Store {
                      fence = fence + 1, started_at = COALESCE(started_at, ?3)
                  WHERE id = ?1 AND (state = 'queued' OR
                      (state = 'running' AND claimed_at <= ?4))",
-                params![id, owner, now, now.saturating_sub(lease_seconds)],
+                params![id, owner, now, expired_before],
             )?;
             if changed == 0 {
                 return Ok(None);
@@ -421,6 +422,35 @@ impl Store {
                 },
             )?;
             Ok(Some(Claim { run, owner, fence }))
+        })
+    }
+
+    /// Renews a live claim without changing its fence. An expired claim cannot
+    /// be revived; only the current owner may extend the lease before its
+    /// deadline passes.
+    pub fn renew_task_run_claim(
+        &self,
+        claim: &Claim,
+        now: i64,
+        lease_seconds: i64,
+    ) -> Result<bool> {
+        if lease_seconds <= 0 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "a positive lease is required".to_owned(),
+            )
+            .into());
+        }
+        let fence = i64::try_from(claim.fence).map_err(|_| Error::Value { column: "fence" })?;
+        let id = claim.run.id.clone();
+        let owner = claim.owner.clone();
+        let expired_before = now.saturating_sub(lease_seconds.saturating_mul(1000));
+        self.exec(move |connection| {
+            Ok(connection.execute(
+                "UPDATE scheduled_task_run SET claimed_at = ?4
+                 WHERE id = ?1 AND state = 'running' AND claim_owner = ?2 AND fence = ?3
+                       AND claimed_at > ?5",
+                params![id, owner, fence, now, expired_before],
+            )? == 1)
         })
     }
 
@@ -548,23 +578,43 @@ mod tests {
         store.record_task_occurrence(run("run_1"), Some(200)).expect("occurrence");
 
         let first =
-            store.claim_task_run("run_1", "worker-a", 100, 30).expect("claim").expect("owned");
-        assert!(store.claim_task_run("run_1", "worker-b", 120, 30).expect("live lease").is_none());
+            store.claim_task_run("run_1", "worker-a", 100_000, 30).expect("claim").expect("owned");
+        assert!(
+            store.claim_task_run("run_1", "worker-b", 120_000, 30).expect("live lease").is_none()
+        );
         let second = store
-            .claim_task_run("run_1", "worker-b", 131, 30)
+            .claim_task_run("run_1", "worker-b", 130_001, 30)
             .expect("expired lease")
             .expect("reclaimed");
         assert!(second.fence > first.fence);
         assert!(
-            !store.finish_task_run(&first, RunState::Succeeded, 132, None).expect("stale finish")
+            !store
+                .finish_task_run(&first, RunState::Succeeded, 130_002, None)
+                .expect("stale finish")
         );
         assert!(
-            store.finish_task_run(&second, RunState::Succeeded, 133, None).expect("current finish")
+            store
+                .finish_task_run(&second, RunState::Succeeded, 130_003, None)
+                .expect("current finish")
         );
         assert_eq!(
             store.task_run("run_1").expect("run").expect("exists").state,
             RunState::Succeeded
         );
+    }
+
+    #[test]
+    fn a_live_claim_can_be_renewed_but_an_expired_claim_cannot() {
+        let store = Store::memory().expect("a store");
+        store.activate_task_generation(1, vec![definition("daily")], 10).expect("activation");
+        store.record_task_occurrence(run("run_1"), Some(200)).expect("occurrence");
+        let claim =
+            store.claim_task_run("run_1", "worker-a", 100_000, 30).expect("claim").expect("owned");
+
+        assert!(store.renew_task_run_claim(&claim, 120_000, 30).expect("renew live claim"));
+        assert!(store.claimable_task_runs(149_999, 30, 10).expect("before expiry").is_empty());
+        assert!(store.claimable_task_runs(150_000, 30, 10).expect("at expiry").len() == 1);
+        assert!(!store.renew_task_run_claim(&claim, 150_000, 30).expect("expired claim denied"));
     }
 
     #[test]
@@ -575,16 +625,16 @@ mod tests {
 
         assert!(store.task_has_active_run("daily").expect("overlap query"));
         assert_eq!(
-            store.claimable_task_runs(100, 30, 16).expect("queued work"),
+            store.claimable_task_runs(100_000, 30, 16).expect("queued work"),
             vec![run("run_1")]
         );
         assert_eq!(store.active_task_runs().expect("active tasks"), vec![run("run_1")]);
         let first =
-            store.claim_task_run("run_1", "worker-a", 100, 30).expect("claim").expect("owned");
-        assert!(store.claimable_task_runs(120, 30, 16).expect("live lease").is_empty());
+            store.claim_task_run("run_1", "worker-a", 100_000, 30).expect("claim").expect("owned");
+        assert!(store.claimable_task_runs(120_000, 30, 16).expect("live lease").is_empty());
 
         let second = store
-            .claim_task_run("run_1", "worker-b", 131, 30)
+            .claim_task_run("run_1", "worker-b", 130_001, 30)
             .expect("expired lease")
             .expect("reclaimed");
         assert!(
@@ -605,7 +655,9 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].effective_policy_json.as_deref(), Some(r#"{"default":"deny"}"#));
 
-        assert!(store.finish_task_run(&second, RunState::Succeeded, 132, None).expect("finish"));
+        assert!(
+            store.finish_task_run(&second, RunState::Succeeded, 130_002, None).expect("finish")
+        );
         assert!(!store.task_has_active_run("daily").expect("overlap query"));
         assert!(store.active_task_runs().expect("no active tasks").is_empty());
     }

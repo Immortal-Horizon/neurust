@@ -49,6 +49,8 @@ pub struct CapabilityManifest {
 pub enum WorkerTool {
     #[serde(rename = "webfetch")]
     WebFetch { default_timeout_ms: u64, user_agent: String },
+    #[serde(rename = "browser")]
+    Browser { default_timeout_ms: u64 },
 }
 
 /// One allowlisted tool invocation sent over a private worker channel.
@@ -238,6 +240,11 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
                     .to_owned());
             }
         }
+        WorkerTool::Browser { default_timeout_ms } => {
+            if !(1_000..=120_000).contains(default_timeout_ms) {
+                return Err("browser worker timeout must be between 1000 and 120000 ms".to_owned());
+            }
+        }
     }
     if request.capabilities.timeout_ms == 0
         || request.capabilities.memory_bytes == 0
@@ -393,6 +400,14 @@ mod tests {
         let mut invalid = request();
         invalid.tool = serde_json::from_str(source).expect("typed worker tool parses");
         assert!(encode_request(&invalid).unwrap_err().contains("timeout"));
+
+        let source = r#"{"name":"browser","default_timeout_ms":45000}"#;
+        let mut browser = request();
+        browser.tool = serde_json::from_str(source).expect("browser worker setting parses");
+        assert!(encode_request(&browser).is_ok());
+
+        browser.tool = WorkerTool::Browser { default_timeout_ms: 0 };
+        assert!(encode_request(&browser).unwrap_err().contains("browser worker timeout"));
     }
 
     #[test]

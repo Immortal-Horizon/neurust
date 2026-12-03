@@ -209,9 +209,41 @@ impl BrowserTool {
     }
 }
 
+fn declared_destination(input: &Value) -> neurust::tool::NetworkAccess {
+    let Some(raw_url) = input.get("url").and_then(Value::as_str) else {
+        return neurust::tool::NetworkAccess::Unrestricted;
+    };
+    let Ok(url) = reqwest::Url::parse(raw_url) else {
+        return neurust::tool::NetworkAccess::Unrestricted;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return neurust::tool::NetworkAccess::Unrestricted;
+    }
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return neurust::tool::NetworkAccess::Unrestricted;
+    };
+    neurust::tool::NetworkAccess::Destinations(vec![neurust::tool::NetworkDestination {
+        host: host.to_owned(),
+        port,
+    }])
+}
+
 impl Tool for BrowserTool {
     fn name(&self) -> &'static str {
         "browser"
+    }
+
+    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
+        Some(neurust::tool::worker::WorkerTool::Browser {
+            default_timeout_ms: self.default_timeout_ms(),
+        })
+    }
+
+    fn network_access(&self, _ctx: &ToolContext, input: &Value) -> neurust::tool::NetworkAccess {
+        declared_destination(input)
     }
 
     fn description(&self) -> &'static str {
@@ -417,6 +449,7 @@ mod tests {
     use super::*;
     use neurust::agent::Agent;
     use neurust::bus::Bus;
+    use neurust::tool::ToolExecutor;
 
     fn context(dir: &std::path::Path) -> ToolContext {
         ToolContext {
@@ -434,6 +467,43 @@ mod tests {
             bus: Bus::new(8),
             permissions: None,
         }
+    }
+
+    #[test]
+    fn browser_declares_a_worker_contract_and_nonsecret_timeout() {
+        assert_eq!(
+            BrowserTool::new(9_000).worker_spec(),
+            Some(neurust::tool::worker::WorkerTool::Browser { default_timeout_ms: 9_000 })
+        );
+    }
+
+    #[test]
+    fn browser_policy_declares_the_initial_destination() {
+        assert_eq!(
+            declared_destination(&json!({ "url": "https://Docs.Example.com/render" })),
+            neurust::tool::NetworkAccess::Destinations(vec![neurust::tool::NetworkDestination {
+                host: "docs.example.com".into(),
+                port: 443,
+            }])
+        );
+        for url in ["file:///etc/passwd", "https://user:secret@example.com/"] {
+            assert_eq!(
+                declared_destination(&json!({ "url": url })),
+                neurust::tool::NetworkAccess::Unrestricted
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_cannot_fall_back_to_an_unsandboxed_child_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = std::sync::Arc::new(BrowserTool::default());
+        let error = neurust::tool::InProcessToolExecutor
+            .execute(tool, &context(dir.path()), json!({"url": "https://example.com/"}))
+            .await
+            .expect_err("browser calls require the sandbox worker executor");
+
+        assert!(error.to_string().contains("requires an isolated worker"));
     }
 
     /// The rendering flags are the capability. If they change, this fails.

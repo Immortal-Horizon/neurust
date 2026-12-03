@@ -513,6 +513,12 @@ impl EgressProxy {
     }
 }
 
+impl Drop for EgressProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 async fn start_egress_proxy(request: &WorkerRequest) -> Result<EgressProxy, String> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await

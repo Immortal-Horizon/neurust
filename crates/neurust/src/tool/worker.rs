@@ -220,8 +220,19 @@ pub fn hardlinked_write_targets(
     context: &super::ToolContext,
     input: &Value,
 ) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+    hardlinked_write_targets_with_external_dirs(tool, context, input, &[])
+}
+
+/// Inspect workspace and explicitly admitted external directories for
+/// multiply-linked files before a broad shell write grant is given.
+pub fn hardlinked_write_targets_with_external_dirs(
+    tool: &dyn super::Tool,
+    context: &super::ToolContext,
+    input: &Value,
+    external_dirs: &[std::path::PathBuf],
+) -> std::result::Result<Vec<std::path::PathBuf>, String> {
     if tool.may_write_workspace() {
-        return hardlinked_workspace_files(&context.workspace_root);
+        return hardlinked_workspace_files_in_grants(&context.workspace_root, external_dirs);
     }
     let mut hardlinked = Vec::new();
     for path in tool.workspace_write_paths(context, input) {
@@ -240,6 +251,28 @@ pub fn hardlinked_write_targets(
         }
     }
     hardlinked.sort();
+    Ok(hardlinked)
+}
+
+fn hardlinked_workspace_files_in_grants(
+    workspace_root: &std::path::Path,
+    external_dirs: &[std::path::PathBuf],
+) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+    let workspace = workspace_root
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve workspace for hard-link scan: {error}"))?;
+    let mut hardlinked = hardlinked_workspace_files(&workspace)?;
+    for external in external_dirs {
+        let path = external.canonicalize().map_err(|error| {
+            format!("cannot resolve admitted external directory {}: {error}", external.display())
+        })?;
+        if !path.is_dir() || path.starts_with(&workspace) {
+            continue;
+        }
+        hardlinked.extend(hardlinked_workspace_files(&path)?);
+    }
+    hardlinked.sort();
+    hardlinked.dedup();
     Ok(hardlinked)
 }
 
@@ -1328,6 +1361,25 @@ mod tests {
             .expect("external symlink created");
 
         let found = hardlinked_workspace_files(root.path()).expect("workspace scan succeeds");
+        assert_eq!(found, vec![target]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admitted_external_directories_are_included_in_shell_hard_link_scan() {
+        let workspace = tempfile::tempdir().expect("workspace exists");
+        let external = tempfile::tempdir().expect("approved external directory exists");
+        let target = external.path().join("target.txt");
+        let outside = tempfile::tempdir().expect("outside directory exists");
+        std::fs::write(&target, "shared").expect("target written");
+        std::fs::hard_link(&target, outside.path().join("outside.txt"))
+            .expect("external hard link created");
+
+        let found = hardlinked_workspace_files_in_grants(
+            workspace.path(),
+            &[external.path().to_path_buf()],
+        )
+        .expect("workspace and approved directory scans succeed");
         assert_eq!(found, vec![target]);
     }
 

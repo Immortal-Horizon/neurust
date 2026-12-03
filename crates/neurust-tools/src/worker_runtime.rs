@@ -10,8 +10,9 @@ use crate::tool::{
 };
 use neurust::tool::ToolContext;
 use neurust::tool::worker::{
-    PROTOCOL_VERSION, WorkerFailureKind, WorkerOutcome, WorkerRequest, WorkerResponse,
-    WorkspaceAccess, read_request_or_eof, write_response,
+    PROTOCOL_VERSION, ScopedSocks5Proxy, WorkerFailureKind, WorkerOutcome, WorkerRequest,
+    WorkerResponse, WorkspaceAccess, read_request_or_eof, start_scoped_socks5_proxy,
+    write_response,
 };
 use std::sync::Arc;
 use tokio::net::{TcpListener, UnixStream};
@@ -32,9 +33,58 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
+    let mut session_id: Option<String> = None;
+    let mut browser_proxy: Option<ScopedSocks5Proxy> = None;
     while let Some(request) = read_request_or_eof(&mut input).await? {
-        let response = run_request(request.clone()).await;
+        let response =
+            if session_id.as_ref().is_some_and(|session_id| session_id != &request.session_id) {
+                setup_failure(&request, "worker channel cannot change its host-assigned session")
+            } else {
+                session_id.get_or_insert_with(|| request.session_id.clone());
+                if matches!(&request.tool, neurust::tool::worker::WorkerTool::Browser { .. }) {
+                    if browser_proxy.is_none() {
+                        browser_proxy = match start_scoped_socks5_proxy(|| async {
+                            UnixStream::connect(BROKER_SOCKET).await.map_err(|error| {
+                                format!("cannot reach the daemon egress broker: {error}")
+                            })
+                        })
+                        .await
+                        {
+                            Ok(proxy) => Some(proxy),
+                            Err(error) => {
+                                let response = setup_failure(&request, &error);
+                                write_response(&mut output, &request, &response).await?;
+                                continue;
+                            }
+                        };
+                    }
+                    let proxy = browser_proxy.as_ref().expect("browser proxy was initialized");
+                    if let Err(error) = proxy
+                        .set_scope(Some(request.execution_id.clone()), request.fence_generation)
+                        .await
+                    {
+                        setup_failure(&request, &error)
+                    } else {
+                        let proxy_url = format!("socks5h://{}", proxy.address());
+                        let response =
+                            run_request_with_proxy(request.clone(), Some(proxy_url)).await;
+                        if let Err(error) = proxy.set_scope(None, 0).await {
+                            setup_failure(
+                                &request,
+                                &format!("cannot revoke browser egress scope: {error}"),
+                            )
+                        } else {
+                            response
+                        }
+                    }
+                } else {
+                    run_request(request.clone()).await
+                }
+            };
         write_response(&mut output, &request, &response).await?;
+    }
+    if let Some(proxy) = browser_proxy {
+        proxy.shutdown().await?;
     }
     Ok(())
 }
@@ -42,6 +92,13 @@ where
 /// Execute one allowlisted worker request. Exported for protocol tests and
 /// alternate host launchers; it never accepts a host `ToolContext`.
 pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
+    run_request_with_proxy(request, None).await
+}
+
+async fn run_request_with_proxy(
+    request: WorkerRequest,
+    persistent_proxy_url: Option<String>,
+) -> WorkerResponse {
     let response = |outcome| WorkerResponse {
         protocol: PROTOCOL_VERSION,
         execution_id: request.execution_id.clone(),
@@ -77,14 +134,23 @@ pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
         }
     };
 
-    let proxy = if network_tool {
-        match start_egress_proxy(&request).await {
-            Ok(proxy) => Some(proxy),
-            Err(error) => {
-                return response(WorkerOutcome::Failed {
-                    kind: WorkerFailureKind::Setup,
-                    message: error,
-                });
+    let mut call_proxy = None;
+    let proxy_url = if network_tool {
+        if let Some(proxy_url) = persistent_proxy_url {
+            Some(proxy_url)
+        } else {
+            match start_egress_proxy(&request).await {
+                Ok(proxy) => {
+                    let proxy_url = proxy.proxy_url.clone();
+                    call_proxy = Some(proxy);
+                    Some(proxy_url)
+                }
+                Err(error) => {
+                    return response(WorkerOutcome::Failed {
+                        kind: WorkerFailureKind::Setup,
+                        message: error,
+                    });
+                }
             }
         }
     } else {
@@ -106,11 +172,11 @@ pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
         }
         neurust::tool::worker::WorkerTool::WebFetch { default_timeout_ms, user_agent } => Arc::new(
             WebFetchTool::new(*default_timeout_ms, user_agent.clone())
-                .with_worker_proxy(proxy.as_ref().expect("network tool proxy").proxy_url.clone()),
+                .with_worker_proxy(proxy_url.as_ref().expect("network tool proxy").clone()),
         ),
         neurust::tool::worker::WorkerTool::Browser { default_timeout_ms } => {
             Arc::new(BrowserTool::new(*default_timeout_ms).with_worker_proxy(
-                proxy.as_ref().expect("network tool proxy").proxy_url.replacen(
+                proxy_url.as_ref().expect("network tool proxy").replacen(
                     "socks5h://",
                     "socks5://",
                     1,
@@ -125,7 +191,7 @@ pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
     ) {
         Ok(paths) => paths,
         Err(error) => {
-            if let Some(proxy) = proxy {
+            if let Some(proxy) = call_proxy {
                 proxy.abort();
             }
             return response(WorkerOutcome::Failed {
@@ -152,7 +218,7 @@ pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
     }
     let result = tool.execute(&context, request.input.clone()).await;
 
-    if let Some(proxy) = proxy {
+    if let Some(proxy) = call_proxy {
         proxy.abort();
     }
 
@@ -162,6 +228,19 @@ pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
             kind: WorkerFailureKind::Tool,
             message: bounded_error(error.to_string()),
         }),
+    }
+}
+
+fn setup_failure(request: &WorkerRequest, message: &str) -> WorkerResponse {
+    WorkerResponse {
+        protocol: PROTOCOL_VERSION,
+        execution_id: request.execution_id.clone(),
+        fence_generation: request.fence_generation,
+        call_id: request.call_id.clone(),
+        outcome: WorkerOutcome::Failed {
+            kind: WorkerFailureKind::Setup,
+            message: bounded_error(message.to_owned()),
+        },
     }
 }
 
@@ -321,6 +400,18 @@ mod tests {
         }
     }
 
+    fn browser_request(execution_id: &str, call_id: &str) -> WorkerRequest {
+        let mut request = request(WorkspaceAccess::None);
+        request.execution_id = execution_id.to_owned();
+        request.call_id = call_id.to_owned();
+        request.tool = WorkerTool::Browser { default_timeout_ms: 5_000 };
+        request.input = serde_json::json!({"url": "file:///private"});
+        request.capabilities.egress.clear();
+        request.capabilities.memory_bytes = 1024 * 1024 * 1024;
+        request.capabilities.process_count = 64;
+        request
+    }
+
     #[tokio::test]
     async fn worker_runtime_rejects_workspace_capabilities_before_setup() {
         let response = run_request(request(WorkspaceAccess::ReadWrite)).await;
@@ -349,6 +440,30 @@ mod tests {
         let second_response = read_response(&mut host, &second).await.unwrap();
         assert!(matches!(first_response.outcome, WorkerOutcome::Failed { .. }));
         assert!(matches!(second_response.outcome, WorkerOutcome::Failed { .. }));
+    }
+
+    #[tokio::test]
+    async fn persistent_browser_runtime_accepts_sequential_call_fences() {
+        use tokio::io::AsyncWriteExt;
+
+        let first = browser_request("exec_browser_1", "call_browser_1");
+        let second = browser_request("exec_browser_2", "call_browser_2");
+        let (mut host, mut worker) = tokio::io::duplex(4096);
+        write_request(&mut host, &first).await.unwrap();
+        write_request(&mut host, &second).await.unwrap();
+        host.shutdown().await.unwrap();
+
+        run_worker_stream(&mut worker, &mut host).await.unwrap();
+
+        let first_response = read_response(&mut host, &first).await.unwrap();
+        let second_response = read_response(&mut host, &second).await.unwrap();
+        for response in [first_response, second_response] {
+            assert!(matches!(
+                response.outcome,
+                WorkerOutcome::Failed { kind: WorkerFailureKind::Tool, .. }
+                    | WorkerOutcome::Failed { kind: WorkerFailureKind::Setup, .. }
+            ));
+        }
     }
 
     #[test]

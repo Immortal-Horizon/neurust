@@ -142,10 +142,23 @@ pub enum WorkerTool {
         default_timeout_ms: u64,
         user_agent: String,
     },
+    #[serde(rename = "websearch")]
+    WebSearch {
+        config: WebSearchWorkerConfig,
+    },
     #[serde(rename = "browser")]
     Browser {
         default_timeout_ms: u64,
     },
+}
+
+/// Nonsecret provider settings for one sandboxed search call.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSearchWorkerConfig {
+    pub provider: Option<crate::config::WebSearchSelection>,
+    pub providers: std::collections::HashMap<String, crate::config::SearchProviderConfig>,
+    pub user_agent: String,
 }
 
 /// Compiled per-tool ceilings used for interactive calls. Unattended calls
@@ -192,6 +205,11 @@ impl WorkerTool {
                 process_count: 1,
                 output_bytes: 256 * 1024,
             },
+            Self::WebSearch { .. } => DefaultResourceLimits {
+                memory_bytes: 256 * 1024 * 1024,
+                process_count: 1,
+                output_bytes: 512 * 1024,
+            },
             Self::Browser { .. } => DefaultResourceLimits {
                 memory_bytes: 1024 * 1024 * 1024,
                 process_count: 64,
@@ -208,7 +226,9 @@ impl WorkerTool {
             Self::Write { .. } | Self::Edit { .. } | Self::Patch { .. } | Self::Shell { .. } => {
                 WorkspaceAccess::ReadWrite
             }
-            Self::WebFetch { .. } | Self::Browser { .. } => WorkspaceAccess::None,
+            Self::WebFetch { .. } | Self::WebSearch { .. } | Self::Browser { .. } => {
+                WorkspaceAccess::None
+            }
         }
     }
 }
@@ -1515,6 +1535,44 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
                     .to_owned());
             }
         }
+        WorkerTool::WebSearch { config } => {
+            if config.user_agent.is_empty()
+                || config.user_agent.len() > MAX_USER_AGENT_BYTES
+                || config.user_agent.chars().any(char::is_control)
+            {
+                return Err("websearch worker user agent is empty, too long, or contains controls"
+                    .to_owned());
+            }
+            if config.providers.len() > 64 {
+                return Err("websearch worker has too many configured providers".to_owned());
+            }
+            for (id, provider) in &config.providers {
+                if id.is_empty()
+                    || id.len() > 128
+                    || id.chars().any(char::is_control)
+                    || provider.categories.len() > 1024
+                    || provider.language.len() > 64
+                {
+                    return Err("websearch provider settings are outside supported bounds".into());
+                }
+                if let Some(endpoint) = provider.url.as_deref() {
+                    let url = reqwest::Url::parse(endpoint)
+                        .map_err(|_| "websearch provider URL is invalid".to_owned())?;
+                    if !matches!(url.scheme(), "http" | "https")
+                        || url.host_str().is_none()
+                        || !url.username().is_empty()
+                        || url.password().is_some()
+                        || url.query().is_some()
+                        || url.fragment().is_some()
+                    {
+                        return Err(
+                            "websearch provider URL must be http(s) without credentials, query, or fragment"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
         WorkerTool::Browser { default_timeout_ms } => {
             if !(1_000..=120_000).contains(default_timeout_ms) {
                 return Err("browser worker timeout must be between 1000 and 120000 ms".to_owned());
@@ -1947,6 +2005,26 @@ mod tests {
 
         browser.tool = WorkerTool::Browser { default_timeout_ms: 0 };
         assert!(encode_request(&browser).unwrap_err().contains("browser worker timeout"));
+    }
+
+    #[test]
+    fn websearch_worker_config_is_nonsecret_and_rejects_unsafe_provider_urls() {
+        let source = r#"{"name":"websearch","config":{"provider":"docs","providers":{"docs":{"url":"https://search.example.test/"}},"user_agent":"agent-test/1","api_key":"secret"}}"#;
+        assert!(
+            serde_json::from_str::<WorkerTool>(source)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field")
+        );
+
+        let source = r#"{"name":"websearch","config":{"provider":"docs","providers":{"docs":{"url":"https://user:secret@search.example.test/"}},"user_agent":"agent-test/1"}}"#;
+        let mut invalid = request();
+        invalid.tool = serde_json::from_str(source).expect("typed websearch config parses");
+        assert!(encode_request(&invalid).unwrap_err().contains("without credentials"));
+
+        let source = r#"{"name":"websearch","config":{"provider":"docs","providers":{"docs":{"url":"https://search.example.test/?token=secret"}},"user_agent":"agent-test/1"}}"#;
+        invalid.tool = serde_json::from_str(source).expect("typed websearch config parses");
+        assert!(encode_request(&invalid).unwrap_err().contains("without credentials"));
     }
 
     #[test]

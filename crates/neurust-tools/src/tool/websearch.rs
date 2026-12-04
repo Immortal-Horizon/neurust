@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 
 use super::{Tool, ToolContext, ToolOutput, object_schema};
 use crate::search::consent::{Answer, Consent, ConsentGate};
-use crate::search::{Failure, Query, Registry};
+use crate::search::{Failure, Query, Registry, Selection};
 use neurust::error::{Error, Result};
 use neurust::interaction::{Asked, Choice, Outcome, Prompt};
 
@@ -56,6 +56,66 @@ impl WebSearchTool {
 impl Tool for WebSearchTool {
     fn name(&self) -> &'static str {
         "websearch"
+    }
+
+    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
+        Some(neurust::tool::worker::WorkerTool::WebSearch {
+            config: self.registry.worker_config()?.clone(),
+        })
+    }
+
+    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
+        let Some(config) = self.registry.worker_config() else {
+            return neurust::tool::NetworkAccess::Unrestricted;
+        };
+        let ids = match self.registry.selection().unwrap_or(&Selection::Any) {
+            Selection::Any => self.registry.ids(),
+            Selection::Provider(id) => vec![id.clone()],
+            Selection::Off => Vec::new(),
+        };
+        let mut destinations = ids
+            .iter()
+            .filter_map(|id| config.providers.get(id))
+            .filter_map(|provider| provider.url.as_deref())
+            .filter_map(|endpoint| reqwest::Url::parse(endpoint).ok())
+            .filter_map(|url| {
+                Some(neurust::tool::NetworkDestination {
+                    host: url.host_str()?.to_owned(),
+                    port: url.port_or_known_default()?,
+                })
+            })
+            .collect::<Vec<_>>();
+        destinations.sort_by(|left, right| {
+            left.host.cmp(&right.host).then_with(|| left.port.cmp(&right.port))
+        });
+        destinations.dedup();
+        neurust::tool::NetworkAccess::Destinations(destinations)
+    }
+
+    fn prepare_worker<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: &'a Value,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<ToolOutput>>> {
+        Box::pin(async move {
+            let query = super::required_param("websearch", input, "query")?;
+            let query = query.trim();
+            if query.is_empty() {
+                return Err(Error::tool(
+                    "websearch",
+                    "the query is empty; there is nothing to search for",
+                ));
+            }
+            let provider = self
+                .registry
+                .resolve()
+                .map_err(|failure| Error::tool("websearch", failure.explain()))?;
+            if provider.reaches_the_internet() {
+                self.check_consent(ctx, provider.id()).await
+            } else {
+                Ok(None)
+            }
+        })
     }
 
     fn description(&self) -> &'static str {
@@ -388,6 +448,33 @@ pub fn absence_reason(registry: &Registry) -> Option<String> {
 mod tests {
     use super::*;
     use crate::search::{Hit, Results};
+
+    #[test]
+    fn configured_search_advertises_its_worker_contract_without_credentials() {
+        let config = neurust::config::WebSearchConfig {
+            provider: Some(neurust::config::WebSearchSelection::Provider("docs".into())),
+            providers: [(
+                "docs".to_owned(),
+                neurust::config::SearchProviderConfig {
+                    url: Some("https://search.example.test/searxng".into()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            consent: false,
+        };
+        let tool = WebSearchTool::new(crate::search::from_config(&config, "agent-test/1"));
+        let Some(neurust::tool::worker::WorkerTool::WebSearch { config }) = tool.worker_spec()
+        else {
+            panic!("configured websearch must use its verified worker");
+        };
+        assert_eq!(config.user_agent, "agent-test/1");
+        assert_eq!(
+            config.providers["docs"].url.as_deref(),
+            Some("https://search.example.test/searxng")
+        );
+    }
 
     fn hit(url: &str, title: &str) -> Hit {
         Hit {

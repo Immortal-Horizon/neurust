@@ -110,7 +110,7 @@ impl Default for SandboxLimits {
 /// One configured search instance.
 ///
 /// A key under `websearch.providers`, so the host's schema.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SearchProviderConfig {
     /// The instance. Nothing is searched without one.

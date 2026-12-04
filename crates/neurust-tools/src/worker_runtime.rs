@@ -7,7 +7,8 @@
 
 use crate::tool::{
     Tool, browser::BrowserTool, edit::EditTool, glob::GlobTool, grep::GrepTool, patch::PatchTool,
-    read::ReadTool, shell::ShellTool, webfetch::WebFetchTool, write::WriteTool,
+    read::ReadTool, shell::ShellTool, webfetch::WebFetchTool, websearch::WebSearchTool,
+    write::WriteTool,
 };
 use neurust::tool::ToolContext;
 use neurust::tool::worker::{
@@ -537,6 +538,7 @@ async fn run_request_with_proxy(
     let network_tool = matches!(
         &request.tool,
         neurust::tool::worker::WorkerTool::WebFetch { .. }
+            | neurust::tool::worker::WorkerTool::WebSearch { .. }
             | neurust::tool::worker::WorkerTool::Browser { .. }
             | neurust::tool::worker::WorkerTool::Shell { .. }
     );
@@ -602,6 +604,13 @@ async fn run_request_with_proxy(
             WebFetchTool::new(*default_timeout_ms, user_agent.clone())
                 .with_worker_proxy(proxy_url.as_ref().expect("network tool proxy").clone()),
         ),
+        neurust::tool::worker::WorkerTool::WebSearch { config } => {
+            let registry = crate::search::from_worker_config(
+                config,
+                proxy_url.as_deref().expect("network tool proxy"),
+            );
+            Arc::new(WebSearchTool::new(registry))
+        }
         neurust::tool::worker::WorkerTool::Browser { default_timeout_ms } => {
             persistent_browser_tool.unwrap_or_else(|| {
                 Arc::new(BrowserTool::new(*default_timeout_ms).with_worker_proxy(

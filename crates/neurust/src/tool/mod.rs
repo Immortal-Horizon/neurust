@@ -216,6 +216,16 @@ pub trait Tool: Send + Sync + std::any::Any {
     fn worker_spec(&self) -> Option<worker::WorkerTool> {
         None
     }
+    /// Performs a daemon-side interaction required before an isolated worker
+    /// may start. It must not launch the tool or make network requests. A
+    /// returned output completes the call without creating a worker.
+    fn prepare_worker<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _input: &'a Value,
+    ) -> BoxFuture<'a, Result<Option<ToolOutput>>> {
+        Box::pin(async { Ok(None) })
+    }
     /// Whether this call uses an explicitly trusted daemon service path.
     ///
     /// Daemon services may coordinate sessions or UI prompts, or perform a

@@ -530,6 +530,25 @@ impl Store {
             )? == 1)
         })
     }
+
+    /// Releases an interrupted run back to the durable queue after its worker
+    /// has stopped, preserving the session, policy snapshot, and monotonically
+    /// increasing fence for recovery by the next daemon owner.
+    pub fn release_task_run_for_recovery(&self, claim: &Claim, reason: &str) -> Result<bool> {
+        let fence = i64::try_from(claim.fence).map_err(|_| Error::Value { column: "fence" })?;
+        let id = claim.run.id.clone();
+        let owner = claim.owner.clone();
+        let reason = reason.to_owned();
+        self.transaction(move |connection| {
+            Ok(connection.execute(
+                "UPDATE scheduled_task_run
+                 SET state = 'queued', claim_owner = NULL, claimed_at = NULL,
+                     finished_at = NULL, error = ?4
+                 WHERE id = ?1 AND state = 'running' AND claim_owner = ?2 AND fence = ?3",
+                params![id, owner, fence, reason],
+            )? == 1)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -748,6 +767,51 @@ mod tests {
         );
         assert!(!store.task_has_active_run("daily").expect("overlap query"));
         assert!(store.active_task_runs().expect("no active tasks").is_empty());
+    }
+
+    #[test]
+    fn clean_shutdown_releases_a_stopped_run_for_immediate_recovery() {
+        let store = Store::memory().expect("a store");
+        store.activate_task_generation(1, vec![definition("daily")], 10).expect("activation");
+        store.record_task_occurrence(run("run_1"), Some(200)).expect("occurrence");
+        let claim =
+            store.claim_task_run("run_1", "daemon-a", 100_000, 30).expect("claim").expect("owned");
+        assert!(store.set_task_run_session(&claim, "ses_recover", "policy").expect("link"));
+
+        assert!(
+            store
+                .release_task_run_for_recovery(&claim, "daemon stopped after terminating worker")
+                .expect("release claim")
+        );
+        let queued = store.task_run("run_1").expect("run").expect("exists");
+        assert_eq!(queued.state, RunState::Queued);
+        assert_eq!(queued.session_id.as_deref(), Some("ses_recover"));
+        assert_eq!(queued.effective_policy_json.as_deref(), Some("policy"));
+        assert_eq!(queued.error.as_deref(), Some("daemon stopped after terminating worker"));
+        assert_eq!(store.claimable_task_runs(100_001, 30, 1).expect("claimable").len(), 1);
+    }
+
+    #[test]
+    fn stale_claim_cannot_release_a_reclaimed_run() {
+        let store = Store::memory().expect("a store");
+        store.activate_task_generation(1, vec![definition("daily")], 10).expect("activation");
+        store.record_task_occurrence(run("run_1"), Some(200)).expect("occurrence");
+        let first =
+            store.claim_task_run("run_1", "daemon-a", 100_000, 30).expect("claim").expect("owned");
+        let second = store
+            .claim_task_run("run_1", "daemon-b", 130_001, 30)
+            .expect("reclaim")
+            .expect("expired lease reclaimed");
+
+        assert!(
+            !store
+                .release_task_run_for_recovery(&first, "stale daemon shutdown")
+                .expect("stale release rejected")
+        );
+        assert_eq!(store.task_run("run_1").expect("run").unwrap().state, RunState::Running);
+        assert!(
+            store.finish_task_run(&second, RunState::Succeeded, 130_002, None).expect("finish")
+        );
     }
 
     #[test]

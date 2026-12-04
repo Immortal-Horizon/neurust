@@ -400,6 +400,62 @@ pub struct WorkerResponse {
     pub outcome: WorkerOutcome,
 }
 
+/// Immutable configuration for one sandboxed MCP service process.
+///
+/// The daemon repeats this value with each RPC so the persistent worker can
+/// reject a mid-lifetime configuration swap. Its executable and cwd must name
+/// paths already mounted by the verified launcher.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerSpec {
+    pub server_id: String,
+    pub command: Vec<String>,
+    pub cwd: Option<String>,
+    pub environment: std::collections::HashMap<String, String>,
+    pub workspace: WorkspaceAccess,
+    pub memory_bytes: u64,
+    pub process_count: u32,
+    pub timeout_ms: u64,
+}
+
+/// Per-call broker identity installed around one MCP `tools/call` request.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpCallScope {
+    pub execution_id: String,
+    pub fence_generation: u64,
+    pub timeout_ms: u64,
+}
+
+/// One MCP JSON-RPC request sent to a persistent sandbox service worker.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpWorkerRequest {
+    pub protocol: u16,
+    pub request_id: u64,
+    pub method: String,
+    pub params: Option<Value>,
+    pub server: McpServerSpec,
+    pub call: Option<McpCallScope>,
+}
+
+/// Result of one request sent to a persistent MCP service worker.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum McpWorkerOutcome {
+    Completed { result: Value },
+    Failed { message: String },
+}
+
+/// One terminal response from a persistent MCP service worker.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpWorkerResponse {
+    pub protocol: u16,
+    pub request_id: u64,
+    pub outcome: McpWorkerOutcome,
+}
+
 /// Opens one TCP stream through the daemon-owned egress broker.
 ///
 /// The worker never resolves or connects to this destination itself. The host
@@ -511,6 +567,83 @@ where
 {
     validate_reply(request, response)?;
     write_frame(writer, &encode_response(response)?).await
+}
+
+pub fn encode_mcp_request(request: &McpWorkerRequest) -> Result<Vec<u8>, String> {
+    validate_mcp_request(request)?;
+    encode_frame(request, MAX_REQUEST_FRAME_BYTES)
+}
+
+pub fn decode_mcp_request(frame: &[u8]) -> Result<McpWorkerRequest, String> {
+    let request: McpWorkerRequest = decode_frame(frame, MAX_REQUEST_FRAME_BYTES)?;
+    validate_mcp_request(&request)?;
+    Ok(request)
+}
+
+pub fn encode_mcp_response(response: &McpWorkerResponse) -> Result<Vec<u8>, String> {
+    validate_mcp_response(response)?;
+    encode_frame(response, MAX_RESPONSE_FRAME_BYTES)
+}
+
+pub fn decode_mcp_response(frame: &[u8]) -> Result<McpWorkerResponse, String> {
+    let response: McpWorkerResponse = decode_frame(frame, MAX_RESPONSE_FRAME_BYTES)?;
+    validate_mcp_response(&response)?;
+    Ok(response)
+}
+
+/// Read one bounded MCP worker request. The frame limit is checked before
+/// allocating its body.
+pub async fn read_mcp_request<R>(reader: &mut R) -> Result<McpWorkerRequest, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let frame = read_frame(reader, MAX_REQUEST_FRAME_BYTES).await?;
+    decode_mcp_request(&frame)
+}
+
+/// Read the next bounded MCP worker request, returning `None` only at EOF
+/// between complete frames.
+pub async fn read_mcp_request_or_eof<R>(reader: &mut R) -> Result<Option<McpWorkerRequest>, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(frame) = read_frame_or_eof(reader, MAX_REQUEST_FRAME_BYTES).await? else {
+        return Ok(None);
+    };
+    decode_mcp_request(&frame).map(Some)
+}
+
+pub async fn write_mcp_request<W>(writer: &mut W, request: &McpWorkerRequest) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    write_frame(writer, &encode_mcp_request(request)?).await
+}
+
+/// Read a response and verify its protocol version and request identity.
+pub async fn read_mcp_response<R>(
+    reader: &mut R,
+    request: &McpWorkerRequest,
+) -> Result<McpWorkerResponse, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let frame = read_frame(reader, MAX_RESPONSE_FRAME_BYTES).await?;
+    let response = decode_mcp_response(&frame)?;
+    validate_mcp_reply(request, &response)?;
+    Ok(response)
+}
+
+pub async fn write_mcp_response<W>(
+    writer: &mut W,
+    request: &McpWorkerRequest,
+    response: &McpWorkerResponse,
+) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    validate_mcp_reply(request, response)?;
+    write_frame(writer, &encode_mcp_response(response)?).await
 }
 
 /// Reads one bounded egress open request from a private broker channel.
@@ -1097,6 +1230,139 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_mcp_request(request: &McpWorkerRequest) -> Result<(), String> {
+    if request.protocol != PROTOCOL_VERSION {
+        return Err(format!("unsupported MCP worker protocol version {}", request.protocol));
+    }
+    if request.request_id == 0 {
+        return Err("MCP worker request id must be nonzero".to_owned());
+    }
+    validate_identifier("MCP method", &request.method)?;
+    validate_mcp_server_spec(&request.server)?;
+    match (request.method.as_str(), request.call.as_ref()) {
+        ("tools/call", Some(call)) => {
+            validate_identifier("execution id", &call.execution_id)?;
+            if call.fence_generation == 0 || !(1_000..=86_400_000).contains(&call.timeout_ms) {
+                return Err("MCP call scope has an invalid fence or timeout".to_owned());
+            }
+        }
+        ("tools/call", None) => return Err("MCP tools/call requires a fenced scope".to_owned()),
+        (_, Some(_)) => return Err("only MCP tools/call may carry an execution scope".to_owned()),
+        (_, None) => {}
+    }
+    Ok(())
+}
+
+fn validate_mcp_server_spec(server: &McpServerSpec) -> Result<(), String> {
+    validate_identifier("MCP server id", &server.server_id)?;
+    let Some(program) = server.command.first() else {
+        return Err("MCP server command must contain an executable".to_owned());
+    };
+    let executable = std::path::Path::new(program);
+    let mut executable_components = executable.components();
+    let executable_is_pinned = matches!(
+        executable_components.next(),
+        Some(std::path::Component::RootDir)
+    ) && matches!(executable_components.next(), Some(std::path::Component::Normal(root)) if root == "run")
+        && matches!(executable_components.next(), Some(std::path::Component::Normal(owner)) if owner == "picogent")
+        && matches!(executable_components.next(), Some(std::path::Component::Normal(kind)) if kind == "executables")
+        && matches!(executable_components.next(), Some(std::path::Component::Normal(index)) if index.to_str().is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())))
+        && executable_components.next().is_none();
+    if server.command.len() > 64
+        || server
+            .command
+            .iter()
+            .any(|arg| arg.is_empty() || arg.len() > 4096 || arg.chars().any(char::is_control))
+        || !executable_is_pinned
+    {
+        return Err("MCP server executable must use a pinned host-owned runtime mount".to_owned());
+    }
+    if server.environment.len() > 128 {
+        return Err("MCP server environment has too many entries".to_owned());
+    }
+    for (key, value) in &server.environment {
+        let reserved = [
+            "ALL_PROXY",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "API_KEY",
+            "TOKEN",
+            "PASSWORD",
+            "SECRET",
+            "CREDENTIAL",
+        ];
+        if key.is_empty()
+            || key.len() > 128
+            || !key.chars().all(|character| character.is_ascii_alphanumeric() || character == '_')
+            || reserved.iter().any(|reserved| key.eq_ignore_ascii_case(reserved))
+            || ["API_KEY", "TOKEN", "PASSWORD", "SECRET", "CREDENTIAL"]
+                .iter()
+                .any(|marker| key.to_ascii_uppercase().contains(marker))
+            || value.len() > 4096
+            || value.contains('\0')
+        {
+            return Err(format!("MCP server environment key `{key}` is invalid or reserved"));
+        }
+    }
+    if let Some(cwd) = &server.cwd {
+        let path = std::path::Path::new(cwd);
+        if !path.is_absolute()
+            || path.components().any(|component| {
+                !matches!(
+                    component,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                )
+            })
+            || (server.workspace == WorkspaceAccess::None && cwd != "/tmp")
+            || (server.workspace != WorkspaceAccess::None
+                && cwd != "/workspace"
+                && !cwd.starts_with("/workspace/"))
+        {
+            return Err("MCP server cwd is outside its mounted workspace".to_owned());
+        }
+    } else if server.workspace != WorkspaceAccess::None {
+        return Err("MCP server workspace access requires an explicit cwd".to_owned());
+    }
+    if !(16 * 1024 * 1024..=16 * 1024 * 1024 * 1024).contains(&server.memory_bytes)
+        || !(1..=256).contains(&server.process_count)
+        || !(1_000..=86_400_000).contains(&server.timeout_ms)
+    {
+        return Err("MCP server resource limits are outside supported bounds".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_mcp_response(response: &McpWorkerResponse) -> Result<(), String> {
+    if response.protocol != PROTOCOL_VERSION {
+        return Err(format!("unsupported MCP worker protocol version {}", response.protocol));
+    }
+    if response.request_id == 0 {
+        return Err("MCP worker response id must be nonzero".to_owned());
+    }
+    if let McpWorkerOutcome::Failed { message } = &response.outcome
+        && message.len() > MAX_ERROR_BYTES
+    {
+        return Err("MCP worker error exceeds the protocol limit".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_mcp_reply(
+    request: &McpWorkerRequest,
+    response: &McpWorkerResponse,
+) -> Result<(), String> {
+    if request.protocol != response.protocol || request.request_id != response.request_id {
+        return Err("MCP worker response does not match the outstanding request".to_owned());
+    }
+    validate_mcp_response(response)
+}
+
 fn validate_response(response: &WorkerResponse) -> Result<(), String> {
     if response.protocol != PROTOCOL_VERSION {
         return Err(format!("unsupported worker protocol version {}", response.protocol));
@@ -1207,6 +1473,56 @@ mod tests {
                 output_bytes: 256 * 1024,
             },
         }
+    }
+
+    fn mcp_request() -> McpWorkerRequest {
+        McpWorkerRequest {
+            protocol: PROTOCOL_VERSION,
+            request_id: 1,
+            method: "tools/call".into(),
+            params: Some(serde_json::json!({"name": "search", "arguments": {}})),
+            server: McpServerSpec {
+                server_id: "docs".into(),
+                command: vec!["/run/picogent/executables/0".into()],
+                cwd: Some("/tmp".into()),
+                environment: std::collections::HashMap::new(),
+                workspace: WorkspaceAccess::None,
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 16,
+                timeout_ms: 30_000,
+            },
+            call: Some(McpCallScope {
+                execution_id: "exec_1".into(),
+                fence_generation: 3,
+                timeout_ms: 10_000,
+            }),
+        }
+    }
+
+    #[test]
+    fn mcp_worker_envelope_round_trips_and_requires_call_fences() {
+        let request = mcp_request();
+        let encoded = encode_mcp_request(&request).expect("valid MCP worker request");
+        assert_eq!(decode_mcp_request(&encoded).expect("decode request"), request);
+
+        let mut invalid = request;
+        invalid.call = None;
+        assert!(encode_mcp_request(&invalid).is_err());
+    }
+
+    #[test]
+    fn mcp_worker_cannot_override_proxy_or_runtime_environment() {
+        let mut request = mcp_request();
+        request.server.environment.insert("HTTPS_PROXY".into(), "http://attacker".into());
+        assert!(encode_mcp_request(&request).is_err());
+
+        request = mcp_request();
+        request.server.command[0] = "/usr/bin/untrusted-server".into();
+        assert!(encode_mcp_request(&request).is_err());
+
+        request = mcp_request();
+        request.server.environment.insert("PROVIDER_API_KEY".into(), "credential".into());
+        assert!(encode_mcp_request(&request).is_err());
     }
 
     #[test]

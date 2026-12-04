@@ -1264,7 +1264,10 @@ mod scoped_proxy_tests {
         .unwrap();
 
         assert!(proxy.address().ip().is_loopback());
+        assert!(proxy.http_address().ip().is_loopback());
         let _inactive_client = tokio::net::TcpStream::connect(proxy.address()).await.unwrap();
+        let inactive_http = tokio::net::TcpStream::connect(proxy.http_address()).await.unwrap();
+        drop(inactive_http);
         tokio::task::yield_now().await;
         assert_eq!(attempts.load(Ordering::SeqCst), 0);
 
@@ -1278,8 +1281,23 @@ mod scoped_proxy_tests {
         .await
         .unwrap();
 
+        let active_http = tokio::net::TcpStream::connect(proxy.http_address()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while attempts.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
         proxy.set_scope(None, 0).await.unwrap();
         drop(active_client);
+        drop(active_http);
+        let inactive_after_call =
+            tokio::net::TcpStream::connect(proxy.http_address()).await.unwrap();
+        drop(inactive_after_call);
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
         proxy.shutdown().await.unwrap();
     }
 }

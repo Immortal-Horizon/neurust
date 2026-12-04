@@ -196,6 +196,28 @@ impl McpRegistry {
         config: &HashMap<String, McpServerConfig>,
         identity: &crate::identity::Identity,
     ) -> Self {
+        Self::connect_all_with_transport_factory(config, identity, |entry, timeout| {
+            transport::transport_for(&entry, timeout)
+        })
+        .await
+    }
+
+    /// Connects to every enabled server using a host-supplied transport factory.
+    ///
+    /// The factory lets a host own process creation and capability setup while
+    /// Neurust retains MCP handshake, discovery, and tool-call behavior. A host
+    /// that requires sandboxing should provide a factory that refuses to create
+    /// transports until its sandbox is verified.
+    pub async fn connect_all_with_transport_factory<F>(
+        config: &HashMap<String, McpServerConfig>,
+        identity: &crate::identity::Identity,
+        transport_factory: F,
+    ) -> Self
+    where
+        F: Fn(McpServerConfig, Duration) -> std::result::Result<transport::TransportFuture, String>
+            + Send
+            + Sync,
+    {
         let mut registry = McpRegistry::new();
         let mut pending = Vec::new();
 
@@ -211,11 +233,12 @@ impl McpRegistry {
             }
             let name = name.to_string();
             let entry = entry.clone();
+            let transport_factory = &transport_factory;
             // Cloned into the task: the registry outlives the call, and the
             // handshake has to name the host that is making it.
             let identity = identity.clone();
             pending.push(async move {
-                let reason = match transport::transport_for(&entry, DEFAULT_CONNECT_TIMEOUT) {
+                let reason = match transport_factory(entry.clone(), DEFAULT_CONNECT_TIMEOUT) {
                     Ok(transport) => match transport.await {
                         Err(err) => Some(err),
                         Ok(transport) => {

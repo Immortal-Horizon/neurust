@@ -12,6 +12,16 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::sync::Arc;
 
+/// Identifiers captured for one admitted worker execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerCallIdentity {
+    pub execution_id: String,
+    pub fence_generation: u64,
+    pub session_id: String,
+    pub policy_generation: u64,
+    pub call_id: String,
+}
+
 /// Execution-scoped network authority captured after session admission.
 ///
 /// A worker executor uses this snapshot to configure the daemon broker. Task
@@ -104,13 +114,17 @@ impl ToolExecutionCapabilities {
         &self,
         tool: &dyn Tool,
         input: Value,
-        execution_id: String,
-        fence_generation: u64,
-        session_id: String,
-        policy_generation: u64,
-        call_id: String,
+        identity: WorkerCallIdentity,
     ) -> std::result::Result<super::worker::WorkerRequest, String> {
         use super::worker::{CapabilityManifest, PROTOCOL_VERSION, WorkerRequest};
+
+        let WorkerCallIdentity {
+            execution_id,
+            fence_generation,
+            session_id,
+            policy_generation,
+            call_id,
+        } = identity;
 
         let spec = tool
             .worker_spec()
@@ -464,11 +478,13 @@ mod tests {
             .worker_request(
                 &tool,
                 json!({"url": "https://docs.example.test/", "timeout": 90_000}),
-                "exec_01".into(),
-                8,
-                "ses_01".into(),
-                3,
-                "call_01".into(),
+                WorkerCallIdentity {
+                    execution_id: "exec_01".into(),
+                    fence_generation: 8,
+                    session_id: "ses_01".into(),
+                    policy_generation: 3,
+                    call_id: "call_01".into(),
+                },
             )
             .expect("worker request validates");
 

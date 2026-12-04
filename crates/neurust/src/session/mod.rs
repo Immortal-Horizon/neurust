@@ -521,7 +521,7 @@ impl SessionManager {
             .agent
             .clone()
             .filter(|id| crate::agent::get(&agents, id).is_some())
-            .unwrap_or_else(|| crate::agent::default_id(&config, &agents));
+            .unwrap_or_else(|| crate::agent::default_id(config, &agents));
         let configured_model = options
             .model
             .clone()
@@ -1796,8 +1796,7 @@ mod tests {
         );
         let before = manager.create(CreateOptions::default()).await.unwrap();
 
-        let mut reloaded = Config::default();
-        reloaded.model = Some("example/reloaded-model".into());
+        let reloaded = Config { model: Some("example/reloaded-model".into()), ..Config::default() };
         let providers = Arc::new(crate::provider::registry::Registry::build(
             &reloaded,
             crate::catalog::Catalog::bundled(),

@@ -370,8 +370,10 @@ impl SessionActor<'_> {
             agent,
             collector,
             Nesting { depth: self.depth, ancestors: self.ancestors.clone() },
-            Arc::clone(&self.interrupted),
-            self.session.policy_generation,
+            ToolTurnState {
+                interrupt: Arc::clone(&self.interrupted),
+                policy_generation: self.session.policy_generation,
+            },
         )
         .await?;
 
@@ -880,8 +882,7 @@ impl SessionActor<'_> {
                 agent,
                 collector,
                 nesting.clone(),
-                Arc::clone(&self.interrupted),
-                policy_generation,
+                ToolTurnState { interrupt: Arc::clone(&self.interrupted), policy_generation },
             ));
         }
         for result in futures_util::future::join_all(futures).await {
@@ -960,6 +961,13 @@ struct Nesting {
     ancestors: Vec<Arc<AtomicBool>>,
 }
 
+/// Turn-scoped cancellation and policy generation shared by its tool calls.
+#[derive(Clone)]
+struct ToolTurnState {
+    interrupt: Arc<AtomicBool>,
+    policy_generation: u64,
+}
+
 async fn run_tool(
     runtime: &SessionRuntime,
     site: ToolCallSite,
@@ -967,11 +975,11 @@ async fn run_tool(
     agent: Agent,
     collector: StreamCollector,
     nesting: Nesting,
-    interrupt: Arc<AtomicBool>,
-    policy_generation: u64,
+    turn: ToolTurnState,
 ) -> Result<()> {
     let ToolCallSite { tool, call, ordinal } = site;
     let Nesting { depth, ancestors } = nesting;
+    let ToolTurnState { interrupt, policy_generation } = turn;
     let Some(tool) = tool else {
         let error = Error::tool(call.name.clone(), format!("unknown tool `{}`", call.name));
         collector.finish_tool(
@@ -1161,7 +1169,6 @@ async fn run_tool(
                     Some(json!({"denied": denied, "sensitiveWorkspaceRead": true})),
                 );
                 return Ok(());
-            } else {
             }
         }
     }

@@ -481,17 +481,17 @@ impl Shell {
         };
         let job_store =
             { self.inner.job_store.lock().unwrap_or_else(|err| err.into_inner()).clone() };
-        if let Some(store) = job_store {
-            if let Err(error) = store.save(&job, &self.inner.owner_epoch) {
-                let _ = process.terminate().await;
-                let _ = process.wait().await;
-                for pump in pumps {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
-                }
-                drop(sink);
-                let _ = tokio::fs::remove_file(&job.path).await;
-                return Err(format!("could not persist background job: {error}"));
+        if let Some(store) = job_store
+            && let Err(error) = store.save(&job, &self.inner.owner_epoch)
+        {
+            let _ = process.terminate().await;
+            let _ = process.wait().await;
+            for pump in pumps {
+                let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
             }
+            drop(sink);
+            let _ = tokio::fs::remove_file(&job.path).await;
+            return Err(format!("could not persist background job: {error}"));
         }
         let stop = Arc::new(tokio::sync::Notify::new());
         self.inner.jobs.lock().await.insert(

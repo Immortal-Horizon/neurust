@@ -19,6 +19,7 @@ use std::sync::Arc;
 mod executor;
 pub use executor::{
     ApprovedExternalPath, InProcessToolExecutor, ToolExecutionCapabilities, ToolExecutor,
+    WorkerCallIdentity,
 };
 pub mod worker;
 

@@ -1676,10 +1676,10 @@ fn validate_response(response: &WorkerResponse) -> Result<(), String> {
     }
     validate_identifier("execution id", &response.execution_id)?;
     validate_identifier("call id", &response.call_id)?;
-    if let WorkerOutcome::Failed { message, .. } = &response.outcome {
-        if message.len() > MAX_ERROR_BYTES {
-            return Err("worker error message exceeds the protocol limit".to_owned());
-        }
+    if let WorkerOutcome::Failed { message, .. } = &response.outcome
+        && message.len() > MAX_ERROR_BYTES
+    {
+        return Err("worker error message exceeds the protocol limit".to_owned());
     }
     Ok(())
 }

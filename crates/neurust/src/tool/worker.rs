@@ -792,6 +792,174 @@ where
     Ok(())
 }
 
+/// Serve one HTTP proxy connection using CONNECT or an absolute-form HTTP
+/// request. The destination stream is always opened by the daemon broker.
+pub async fn serve_http_proxy_connection<C>(
+    mut client: tokio::net::TcpStream,
+    mut broker: C,
+    execution_id: &str,
+    fence_generation: u64,
+) -> Result<(), String>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    let mut header = Vec::with_capacity(1024);
+    let mut byte = [0_u8; 1];
+    while !header.ends_with(b"\r\n\r\n") {
+        if header.len() == MAX_HEADER_BYTES {
+            return Err("HTTP proxy request headers exceed the size limit".into());
+        }
+        client.read_exact(&mut byte).await.map_err(|error| error.to_string())?;
+        header.push(byte[0]);
+    }
+    let text = std::str::from_utf8(&header)
+        .map_err(|_| "HTTP proxy request headers are not UTF-8/ASCII".to_owned())?;
+    if !text.is_ascii() {
+        return Err("HTTP proxy request headers must be ASCII".into());
+    }
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next().ok_or("HTTP proxy request line is missing")?;
+    let mut parts = request_line.split_ascii_whitespace();
+    let method = parts.next().ok_or("HTTP proxy method is missing")?;
+    let target = parts.next().ok_or("HTTP proxy destination is missing")?;
+    let version = parts.next().ok_or("HTTP proxy version is missing")?;
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+        return Err("invalid HTTP proxy request line".into());
+    }
+
+    let is_connect = method.eq_ignore_ascii_case("CONNECT");
+    let (host, port, origin_target) = if is_connect {
+        let (host, port) = parse_http_authority(target, None)?;
+        (host, port, None)
+    } else {
+        let absolute = target
+            .strip_prefix("http://")
+            .ok_or("HTTP proxy requires an absolute http:// request target")?;
+        if absolute.contains('#') {
+            return Err("HTTP proxy request target cannot contain a fragment".into());
+        }
+        let authority_end = absolute.find(['/', '?']).unwrap_or(absolute.len());
+        let authority = &absolute[..authority_end];
+        let (host, port) = parse_http_authority(authority, Some(80))?;
+        let suffix = &absolute[authority_end..];
+        let path = if suffix.starts_with('?') {
+            format!("/{suffix}")
+        } else if suffix.is_empty() {
+            "/".into()
+        } else {
+            suffix.into()
+        };
+        (host, port, Some(path))
+    };
+
+    let request = EgressOpenRequest {
+        protocol: PROTOCOL_VERSION,
+        execution_id: execution_id.to_owned(),
+        fence_generation,
+        request_id: crate::id::ascending(),
+        destination: NetworkDestination { host, port },
+    };
+    if write_egress_open(&mut broker, &request).await.is_err() {
+        client
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+            .await
+            .map_err(|error| error.to_string())?;
+        return Err("cannot request the daemon egress broker".into());
+    }
+    let response = read_egress_open_response(&mut broker, &request)
+        .await
+        .map_err(|_| "invalid daemon egress broker response".to_owned())?;
+    if response.status != EgressOpenStatus::Connected {
+        client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+
+    if is_connect {
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .map_err(|error| error.to_string())?;
+    } else {
+        let origin_target = origin_target.unwrap_or_else(|| "/".to_owned());
+        let mut forwarded = format!("{method} {origin_target} {version}\r\n");
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            let name = line.split_once(':').map(|(name, _)| name.trim()).unwrap_or_default();
+            if !name.eq_ignore_ascii_case("proxy-connection")
+                && !name.eq_ignore_ascii_case("proxy-authorization")
+            {
+                forwarded.push_str(line);
+                forwarded.push_str("\r\n");
+            }
+        }
+        forwarded.push_str("\r\n");
+        broker
+            .write_all(forwarded.as_bytes())
+            .await
+            .map_err(|_| "HTTP proxy could not forward the request".to_owned())?;
+    }
+    tokio::io::copy_bidirectional(&mut client, &mut broker)
+        .await
+        .map_err(|_| "HTTP proxy broker stream relay failed".to_owned())?;
+    Ok(())
+}
+
+fn parse_http_authority(
+    authority: &str,
+    default_port: Option<u16>,
+) -> Result<(String, u16), String> {
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, suffix) = bracketed
+            .split_once(']')
+            .ok_or_else(|| "invalid bracketed HTTP proxy host".to_owned())?;
+        host.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| "invalid IPv6 HTTP proxy host".to_owned())?;
+        let port = match suffix.strip_prefix(':') {
+            Some(value) => Some(value),
+            None if suffix.is_empty() => None,
+            _ => return Err("invalid HTTP proxy authority suffix".into()),
+        };
+        (host.to_owned(), port)
+    } else {
+        if authority.contains(['@', '[', ']', '/', '?', '#']) {
+            return Err("invalid HTTP proxy authority".into());
+        }
+        match authority.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') => (host.to_owned(), Some(port)),
+            Some(_) => return Err("IPv6 HTTP proxy hosts must be bracketed".into()),
+            None => (authority.to_owned(), None),
+        }
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':'))
+    {
+        return Err("invalid HTTP proxy host".into());
+    }
+    let port = match port {
+        Some(value) if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {
+            value.parse::<u16>().map_err(|_| "invalid HTTP proxy port".to_owned())?
+        }
+        Some(_) => return Err("invalid HTTP proxy port".into()),
+        None => {
+            default_port.ok_or_else(|| "HTTP CONNECT authority must include a port".to_owned())?
+        }
+    };
+    if port == 0 {
+        return Err("HTTP proxy port must be nonzero".into());
+    }
+    Ok((host, port))
+}
+
 /// A worker-local SOCKS5 listener bound only to IPv4 loopback.
 pub struct Socks5Proxy {
     address: std::net::SocketAddr,
@@ -833,6 +1001,7 @@ impl Drop for Socks5Proxy {
 /// new scope becomes active.
 pub struct ScopedSocks5Proxy {
     address: std::net::SocketAddr,
+    http_address: std::net::SocketAddr,
     commands: tokio::sync::mpsc::Sender<ScopedProxyCommand>,
 }
 
@@ -852,6 +1021,13 @@ impl ScopedSocks5Proxy {
     #[must_use]
     pub fn address(&self) -> std::net::SocketAddr {
         self.address
+    }
+
+    /// Address for HTTP proxy settings. Supports CONNECT and absolute-form
+    /// `http://` requests under the same call fence as SOCKS5.
+    #[must_use]
+    pub fn http_address(&self) -> std::net::SocketAddr {
+        self.http_address
     }
 
     /// Change the current call identity after all previous relays have closed.
@@ -900,6 +1076,12 @@ where
     let address = listener
         .local_addr()
         .map_err(|error| format!("cannot read worker SOCKS5 address: {error}"))?;
+    let http_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|error| format!("cannot bind worker HTTP proxy: {error}"))?;
+    let http_address = http_listener
+        .local_addr()
+        .map_err(|error| format!("cannot read worker HTTP proxy address: {error}"))?;
     let connect_broker = Arc::new(connect_broker);
     let (commands, mut command_rx) = tokio::sync::mpsc::channel(4);
     tokio::spawn(async move {
@@ -917,6 +1099,10 @@ where
                             tokio::select! {
                                 biased;
                                 accepted = listener.accept() => match accepted {
+                                    Ok((client, _)) => drop(client),
+                                    Err(_) => break,
+                                },
+                                accepted = http_listener.accept() => match accepted {
                                     Ok((client, _)) => drop(client),
                                     Err(_) => break,
                                 },
@@ -949,11 +1135,26 @@ where
                         }
                     });
                 }
+                accepted = http_listener.accept(), if scope.is_some() => {
+                    let Ok((client, _)) = accepted else { break };
+                    let Some(active_scope) = scope.clone() else { continue };
+                    let connect_broker = Arc::clone(&connect_broker);
+                    connections.spawn(async move {
+                        if let Ok(broker) = connect_broker().await {
+                            let _ = serve_http_proxy_connection(
+                                client,
+                                broker,
+                                &active_scope.execution_id,
+                                active_scope.fence_generation,
+                            ).await;
+                        }
+                    });
+                }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
             }
         }
     });
-    Ok(ScopedSocks5Proxy { address, commands })
+    Ok(ScopedSocks5Proxy { address, http_address, commands })
 }
 
 #[cfg(test)]

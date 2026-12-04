@@ -2,7 +2,8 @@
 //!
 //! This runtime deliberately builds a tiny context and a closed tool registry.
 //! It has no provider, store, permission manager, shell, workspace, or daemon
-//! client. Network access exists only through the per-execution SOCKS bridge.
+//! client. Network access exists only through the per-execution SOCKS/HTTP
+//! broker bridges.
 
 use crate::tool::{
     Tool, browser::BrowserTool, edit::EditTool, glob::GlobTool, grep::GrepTool, patch::PatchTool,
@@ -126,6 +127,7 @@ impl McpService {
 
         let program = spec.command.first().ok_or("MCP server executable is missing")?;
         let mut command = Command::new(program);
+        let http_proxy = format!("http://{}", proxy.http_address());
         command
             .args(spec.command.iter().skip(1))
             .env_clear()
@@ -134,6 +136,10 @@ impl McpService {
             .env("TMPDIR", "/tmp")
             .env("ALL_PROXY", format!("socks5h://{}", proxy.address()))
             .env("all_proxy", format!("socks5h://{}", proxy.address()))
+            .env("HTTP_PROXY", &http_proxy)
+            .env("http_proxy", &http_proxy)
+            .env("HTTPS_PROXY", &http_proxy)
+            .env("https_proxy", &http_proxy)
             .env("NO_PROXY", "")
             .env("no_proxy", "")
             .envs(&spec.environment)

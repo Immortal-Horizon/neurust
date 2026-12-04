@@ -580,8 +580,10 @@ impl Transport for HttpTransport {
         params: Option<Value>,
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            if self.egress_authorizer.is_some() && method == "tools/call" {
-                return Err("remote MCP tool calls require a call-scoped egress grant".to_owned());
+            if self.egress_authorizer.is_some() && !matches!(method, "initialize" | "tools/list") {
+                return Err(format!(
+                    "remote MCP request `{method}` is outside the reload-authorized bootstrap"
+                ));
             }
             let frame = super::protocol::Request::new(id, method, params);
             let response: Response = serde_json::from_value(self.post(&frame, None).await?)
@@ -601,6 +603,11 @@ impl Transport for HttpTransport {
         context: &'a CallContext,
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
+            if self.egress_authorizer.is_some() && method != "tools/call" {
+                return Err(format!(
+                    "remote MCP request `{method}` is not a call-scoped tool call"
+                ));
+            }
             let frame = super::protocol::Request::new(id, method, params);
             let response: Response =
                 serde_json::from_value(self.post(&frame, Some(context)).await?)
@@ -614,6 +621,13 @@ impl Transport for HttpTransport {
 
     fn notify<'a>(&'a self, method: &'a str, params: Option<Value>) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            if self.egress_authorizer.is_some() && method != "notifications/initialized" {
+                tracing::warn!(
+                    target: "engine::mcp",
+                    "dropping remote MCP notification `{method}` outside bootstrap"
+                );
+                return;
+            }
             let frame = super::protocol::Notification::new(method, params);
             // Bounded, so a server that accepts the connection and then never
             // answers cannot park the caller indefinitely. A notification is
@@ -932,7 +946,52 @@ mod tests {
         .unwrap();
         let error =
             transport.request(1, "tools/call", Some(serde_json::json!({}))).await.unwrap_err();
-        assert!(error.contains("call-scoped egress grant"));
+        assert!(error.contains("outside the reload-authorized bootstrap"));
+        let error =
+            transport.request(2, "resources/read", Some(serde_json::json!({}))).await.unwrap_err();
+        assert!(error.contains("outside the reload-authorized bootstrap"));
+
+        let context = CallContext {
+            session_id: "session".into(),
+            call_id: "call".into(),
+            tool: "mcp.docs.search".into(),
+            policy_generation: 3,
+            egress_policy: crate::permission::ToolAccessPolicy::default(),
+        };
+        let error = transport
+            .request_with_context(2, "resources/read", Some(serde_json::json!({})), &context)
+            .await
+            .unwrap_err();
+        assert!(error.contains("not a call-scoped tool call"));
+    }
+
+    #[tokio::test]
+    async fn brokered_http_transport_drops_non_bootstrap_notifications() {
+        struct FixedAuthorizer(SocketAddr);
+
+        impl HttpEgressAuthorizer for FixedAuthorizer {
+            fn authorize<'a>(
+                &'a self,
+                _context: &'a CallContext,
+                _destination: &'a crate::tool::NetworkDestination,
+            ) -> BoxFuture<'a, Result<Vec<SocketAddr>, String>> {
+                Box::pin(async move { Ok(vec![self.0]) })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let transport = HttpTransport::new_with_egress(
+            format!("http://127.0.0.1:{}/mcp", address.port()),
+            HashMap::new(),
+            Duration::from_secs(5),
+            &[address],
+            Arc::new(FixedAuthorizer(address)),
+        )
+        .unwrap();
+
+        transport.notify("notifications/progress", None).await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
     }
 
     #[test]

@@ -593,13 +593,12 @@ mod tests {
 
     #[test]
     fn structured_calls_require_an_absolute_executable() {
-        let valid = json!({"executable": "/usr/bin/git", "args": ["status"]});
+        let executable = std::env::current_exe().expect("test executable path");
+        let valid = json!({"executable": executable, "args": ["status"]});
+        let executable = valid["executable"].as_str().expect("executable path").to_owned();
         assert_eq!(
             parse_command_invocation(&valid),
-            Some(CommandInvocation {
-                executable: "/usr/bin/git".into(),
-                args: vec!["status".into()],
-            })
+            Some(CommandInvocation { executable, args: vec!["status".into()] })
         );
         assert!(parse_command_invocation(&json!({"executable": "git", "args": []})).is_none());
         assert!(

@@ -314,6 +314,7 @@ impl McpRegistry {
                     let specs = match client.list_tools().await {
                         Ok(specs) => specs,
                         Err(err) => {
+                            client.transport.close().await;
                             registry.failures.push(McpFailure { server: name, reason: err });
                             continue;
                         }
@@ -717,6 +718,8 @@ mod tests {
         /// *server* was sent rather than what the client believes it sent.
         calls: Mutex<Vec<(String, Value)>>,
         fail: AtomicBool,
+        fail_list: AtomicBool,
+        closed: AtomicBool,
         protocol: Mutex<String>,
     }
 
@@ -785,6 +788,9 @@ mod tests {
                         "protocolVersion": self.protocol.lock().await.clone(),
                     })),
                     "tools/list" => {
+                        if self.fail_list.load(Ordering::SeqCst) {
+                            return Err("the server refused tool discovery".to_owned());
+                        }
                         let tools = self.tools.lock().await.clone();
                         Ok(json!({"tools": tools
                             .into_iter()
@@ -822,7 +828,9 @@ mod tests {
         }
 
         fn close<'a>(&'a self) -> BoxFuture<'a, ()> {
-            Box::pin(async {})
+            Box::pin(async move {
+                self.closed.store(true, Ordering::SeqCst);
+            })
         }
 
         fn describe(&self) -> String {
@@ -926,6 +934,27 @@ mod tests {
         assert!(registry.tools().is_empty());
         assert_eq!(registry.failures().len(), 1);
         assert!(registry.failures()[0].reason.contains("unknown remote tool `serach`"));
+    }
+
+    #[tokio::test]
+    async fn failed_tool_discovery_closes_the_transport() {
+        let mut servers = HashMap::new();
+        servers.insert("docs".to_owned(), McpServerConfig::default());
+        let transport = Arc::new(FakeTransport::new(&[]));
+        transport.fail_list.store(true, Ordering::SeqCst);
+        let server_transport = Arc::clone(&transport);
+        let registry = McpRegistry::connect_all_with_transport_factory(
+            &servers,
+            &crate::identity::Identity::anonymous(),
+            move |_, _| {
+                let transport = Arc::clone(&server_transport);
+                Ok(Box::pin(async move { Ok(Box::new(transport) as Box<dyn Transport>) }))
+            },
+        )
+        .await;
+
+        assert_eq!(registry.failures().len(), 1);
+        assert!(transport.closed.load(Ordering::SeqCst));
     }
 
     /// A failure the server reported is an error, not output. Handing the model a

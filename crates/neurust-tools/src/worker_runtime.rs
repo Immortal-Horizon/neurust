@@ -10,8 +10,9 @@ use crate::tool::{
 };
 use neurust::tool::ToolContext;
 use neurust::tool::worker::{
-    PROTOCOL_VERSION, ScopedSocks5Proxy, WorkerFailureKind, WorkerOutcome, WorkerRequest,
-    WorkerResponse, WorkspaceAccess, read_request_or_eof, start_scoped_socks5_proxy,
+    McpWorkerOutcome, McpWorkerRequest, McpWorkerResponse, PROTOCOL_VERSION, ScopedSocks5Proxy,
+    WorkerFailureKind, WorkerOutcome, WorkerRequest, WorkerResponse, WorkspaceAccess,
+    read_mcp_request_or_eof, read_request_or_eof, start_scoped_socks5_proxy, write_mcp_response,
     write_response,
 };
 use std::sync::Arc;
@@ -26,6 +27,236 @@ pub async fn run_stdio() -> Result<(), String> {
     let mut input = stdin();
     let mut output = stdout();
     run_worker_stream(&mut input, &mut output).await
+}
+
+/// Run one persistent MCP server behind the worker-local, call-fenced SOCKS
+/// proxy. The daemon owns the outer worker's cgroup and broker grant; this
+/// process owns the MCP child's stdio and cannot open destination sockets.
+#[cfg(target_os = "linux")]
+pub async fn run_mcp_stdio() -> Result<(), String> {
+    use tokio::io::{stdin, stdout};
+
+    let mut input = stdin();
+    let mut output = stdout();
+    let mut service: Option<McpService> = None;
+    while let Some(request) = read_mcp_request_or_eof(&mut input).await? {
+        let response = match &service {
+            Some(active) if active.spec != request.server => McpWorkerResponse {
+                protocol: PROTOCOL_VERSION,
+                request_id: request.request_id,
+                outcome: McpWorkerOutcome::Failed {
+                    message: "MCP server configuration changed during worker lifetime".into(),
+                },
+            },
+            None => {
+                match McpService::spawn(request.server.clone()).await {
+                    Ok(active) => service = Some(active),
+                    Err(error) => {
+                        let response = McpWorkerResponse {
+                            protocol: PROTOCOL_VERSION,
+                            request_id: request.request_id,
+                            outcome: McpWorkerOutcome::Failed { message: error },
+                        };
+                        write_mcp_response(&mut output, &request, &response).await?;
+                        continue;
+                    }
+                }
+                process_mcp_request(service.as_mut().expect("service was installed"), &request)
+                    .await
+            }
+            Some(_) => {
+                process_mcp_request(service.as_mut().expect("service was present"), &request).await
+            }
+        };
+        if response.is_err() {
+            service = None;
+        }
+        write_mcp_response(&mut output, &request, &response.into_wire(request.request_id)).await?;
+    }
+    service = None;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct McpService {
+    spec: neurust::tool::worker::McpServerSpec,
+    child: tokio::process::Child,
+    input: tokio::process::ChildStdin,
+    output: tokio::io::BufReader<tokio::process::ChildStdout>,
+    proxy: ScopedSocks5Proxy,
+}
+
+#[cfg(target_os = "linux")]
+enum McpRequestResult {
+    Completed(serde_json::Value),
+    Failed(String),
+}
+
+#[cfg(target_os = "linux")]
+impl McpRequestResult {
+    fn is_err(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+
+    fn into_wire(self, request_id: u64) -> McpWorkerResponse {
+        McpWorkerResponse {
+            protocol: PROTOCOL_VERSION,
+            request_id,
+            outcome: match self {
+                Self::Completed(result) => McpWorkerOutcome::Completed { result },
+                Self::Failed(message) => McpWorkerOutcome::Failed { message },
+            },
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl McpService {
+    async fn spawn(spec: neurust::tool::worker::McpServerSpec) -> Result<Self, String> {
+        use std::process::Stdio;
+        use tokio::process::Command;
+
+        bring_loopback_up()?;
+        let proxy = start_scoped_socks5_proxy(|| async {
+            UnixStream::connect(BROKER_SOCKET)
+                .await
+                .map_err(|error| format!("cannot connect to daemon egress broker: {error}"))
+        })
+        .await?;
+
+        let program = spec.command.first().ok_or("MCP server executable is missing")?;
+        let mut command = Command::new(program);
+        command
+            .args(spec.command.iter().skip(1))
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("HOME", "/tmp")
+            .env("TMPDIR", "/tmp")
+            .env("ALL_PROXY", format!("socks5h://{}", proxy.address()))
+            .env("all_proxy", format!("socks5h://{}", proxy.address()))
+            .env("HTTP_PROXY", format!("socks5h://{}", proxy.address()))
+            .env("http_proxy", format!("socks5h://{}", proxy.address()))
+            .env("HTTPS_PROXY", format!("socks5h://{}", proxy.address()))
+            .env("https_proxy", format!("socks5h://{}", proxy.address()))
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .envs(&spec.environment)
+            .current_dir(spec.cwd.as_deref().unwrap_or("/tmp"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("cannot start sandboxed MCP server process: {error}"))?;
+        let input = child.stdin.take().ok_or("MCP server stdin was not piped")?;
+        let output = child.stdout.take().ok_or("MCP server stdout was not piped")?;
+        Ok(Self { spec, child, input, output: tokio::io::BufReader::new(output), proxy })
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn process_mcp_request(
+    service: &mut McpService,
+    request: &McpWorkerRequest,
+) -> McpRequestResult {
+    use tokio::io::AsyncWriteExt;
+
+    let scope = request.call.as_ref();
+    let timeout_ms = scope
+        .map(|scope| scope.timeout_ms)
+        .unwrap_or(service.spec.timeout_ms)
+        .min(service.spec.timeout_ms);
+    let apply_scope = async {
+        service
+            .proxy
+            .set_scope(
+                scope.map(|scope| scope.execution_id.clone()),
+                scope.map_or(0, |s| s.fence_generation),
+            )
+            .await
+    };
+    if let Err(error) = apply_scope.await {
+        return McpRequestResult::Failed(error);
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), async {
+        let notification = request.method.starts_with("notifications/");
+        let mut frame = serde_json::Map::new();
+        frame.insert("jsonrpc".into(), serde_json::Value::String("2.0".into()));
+        frame.insert("method".into(), serde_json::Value::String(request.method.clone()));
+        if let Some(params) = &request.params {
+            frame.insert("params".into(), params.clone());
+        }
+        if !notification {
+            frame.insert("id".into(), serde_json::Value::from(request.request_id));
+        }
+        let mut bytes = serde_json::to_vec(&serde_json::Value::Object(frame))
+            .map_err(|error| error.to_string())?;
+        bytes.push(b'\n');
+        service.input.write_all(&bytes).await.map_err(|error| error.to_string())?;
+        service.input.flush().await.map_err(|error| error.to_string())?;
+        if notification {
+            return Ok(serde_json::Value::Null);
+        }
+        loop {
+            let line = read_mcp_line(&mut service.output, 8 * 1024 * 1024)
+                .await
+                .map_err(|error| error.to_string())?;
+            let Some(line) = line else {
+                return Err("MCP server closed stdout before replying".into());
+            };
+            let response: serde_json::Value = serde_json::from_slice(&line)
+                .map_err(|error| format!("MCP server returned invalid JSON-RPC: {error}"))?;
+            if response.get("id").and_then(serde_json::Value::as_u64) != Some(request.request_id) {
+                continue;
+            }
+            if let Some(error) = response.get("error") {
+                return Err(format!("MCP server returned an error: {error}"));
+            }
+            return response
+                .get("result")
+                .cloned()
+                .ok_or_else(|| "MCP response had neither result nor error".into());
+        }
+    })
+    .await;
+    let _ = service.proxy.set_scope(None, 0).await;
+    match result {
+        Ok(Ok(result)) => McpRequestResult::Completed(result),
+        Ok(Err(error)) => McpRequestResult::Failed(error),
+        Err(_) => McpRequestResult::Failed("MCP server request timed out".into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn read_mcp_line<R>(reader: &mut R, limit: usize) -> std::io::Result<Option<Vec<u8>>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return if line.is_empty() { Ok(None) } else { Ok(Some(line)) };
+        }
+        let take = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(available.len(), |position| position + 1);
+        if line.len().saturating_add(take) > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "MCP server response exceeded the 8 MiB frame limit",
+            ));
+        }
+        let ended = available.get(take.saturating_sub(1)) == Some(&b'\n');
+        line.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if ended {
+            return Ok(Some(line));
+        }
+    }
 }
 
 /// Run one admitted background shell request and stream its output directly to

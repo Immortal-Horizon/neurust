@@ -615,9 +615,6 @@ impl SessionPermissions {
             crate::tool::NetworkAccess::None => return Ok(()),
             crate::tool::NetworkAccess::Destinations(destinations) => destinations,
             crate::tool::NetworkAccess::Unrestricted => {
-                if policy.egress.iter().any(|grant| grant.tool == tool_name) {
-                    return Ok(());
-                }
                 return Err(Error::PermissionDenied {
                     action: format!("network:{tool_name}"),
                     resources: vec!["unclassified network access".to_string()],

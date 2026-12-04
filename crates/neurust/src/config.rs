@@ -1227,6 +1227,24 @@ pub fn merge_into(base: &mut Map<String, Value>, overlay: Value) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mcp_egress_is_keyed_by_remote_tool_name() {
+        let config: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "toolEgress": {
+                "search": [{ "host": "api.example.test", "port": 443 }]
+            }
+        }))
+        .expect("MCP tool egress config");
+
+        assert_eq!(
+            config.tool_egress.get("search"),
+            Some(&vec![crate::tool::NetworkDestination {
+                host: "api.example.test".to_owned(),
+                port: 443,
+            }])
+        );
+    }
+
     /// A config that says nothing must resolve to exactly what the hardcoded
     /// constants said, or every existing user gets different behaviour from an
     /// upgrade that claims only to add settings.

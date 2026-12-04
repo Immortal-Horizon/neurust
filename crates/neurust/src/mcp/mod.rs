@@ -56,24 +56,32 @@ impl McpClient {
         let name = name.into();
         let client = McpClient { name, transport, next_id: AtomicU64::new(1), call_timeout };
 
-        let result = client
+        let result = match client
             .request(
                 "initialize",
                 Some(protocol::initialize_params(identity.name(), identity.version())),
             )
-            .await?;
-        client.notify("notifications/initialized", None).await;
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                client.transport.close().await;
+                return Err(error);
+            }
+        };
 
         // A server speaking a different revision may not have the methods we
         // are about to call. Say so rather than failing later on a missing one.
         if let Some(version) = result.get("protocolVersion").and_then(Value::as_str)
             && version != protocol::PROTOCOL_VERSION
         {
+            client.transport.close().await;
             return Err(format!(
                 "server speaks protocol {version}, this client speaks {}",
                 protocol::PROTOCOL_VERSION
             ));
         }
+        client.notify("notifications/initialized", None).await;
         Ok(client)
     }
 
@@ -851,11 +859,11 @@ mod tests {
     /// Failing at the handshake says so; failing later looks like a bug.
     #[tokio::test]
     async fn a_protocol_mismatch_is_refused_at_the_handshake() {
-        let transport = FakeTransport::new(&[]);
+        let transport = Arc::new(FakeTransport::new(&[]));
         transport.set_protocol("1999-01-01").await;
         let Err(err) = McpClient::connect(
             "fake",
-            Box::new(transport),
+            Box::new(Arc::clone(&transport)),
             Duration::from_secs(5),
             &crate::identity::Identity::anonymous(),
         )
@@ -865,6 +873,7 @@ mod tests {
         };
         assert!(err.contains("1999-01-01"), "unhelpful error: {err}");
         assert!(err.contains(protocol::PROTOCOL_VERSION), "unhelpful error: {err}");
+        assert!(transport.closed.load(Ordering::SeqCst));
     }
 
     /// The whole point: a discovered tool reaches its server with the arguments

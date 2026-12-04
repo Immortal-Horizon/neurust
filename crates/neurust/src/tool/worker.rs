@@ -960,6 +960,94 @@ fn parse_http_authority(
     Ok((host, port))
 }
 
+#[cfg(test)]
+mod http_proxy_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn http_authority_parsing_requires_explicit_connect_ports() {
+        assert_eq!(
+            parse_http_authority("docs.example.test:443", None).expect("CONNECT authority"),
+            ("docs.example.test".to_owned(), 443)
+        );
+        assert_eq!(
+            parse_http_authority("[2001:db8::1]:8080", None).expect("IPv6 CONNECT authority"),
+            ("2001:db8::1".to_owned(), 8080)
+        );
+        assert!(parse_http_authority("docs.example.test", None).is_err());
+        assert!(parse_http_authority("2001:db8::1:443", None).is_err());
+        assert!(parse_http_authority("docs.example.test:0", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn absolute_http_requests_use_the_broker_and_strip_proxy_credentials() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("proxy listener binds");
+        let address = listener.local_addr().expect("proxy address is available");
+        let client = tokio::net::TcpStream::connect(address).await.expect("client connects");
+        let (proxy_client, _) = listener.accept().await.expect("proxy accepts client");
+        let (worker_broker, mut daemon_broker) = tokio::io::duplex(16 * 1024);
+
+        let proxy = tokio::spawn(serve_http_proxy_connection(
+            proxy_client,
+            worker_broker,
+            "exec_http_test",
+            17,
+        ));
+        let daemon = tokio::spawn(async move {
+            let open = read_egress_open(&mut daemon_broker).await.expect("broker reads request");
+            assert_eq!(open.execution_id, "exec_http_test");
+            assert_eq!(open.fence_generation, 17);
+            assert_eq!(
+                open.destination,
+                NetworkDestination { host: "docs.example.test".into(), port: 80 }
+            );
+            let response = EgressOpenResponse {
+                protocol: PROTOCOL_VERSION,
+                execution_id: open.execution_id.clone(),
+                fence_generation: open.fence_generation,
+                request_id: open.request_id.clone(),
+                status: EgressOpenStatus::Connected,
+            };
+            write_egress_open_response(&mut daemon_broker, &open, &response)
+                .await
+                .expect("broker approves request");
+
+            let mut forwarded = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !forwarded.ends_with(b"\r\n\r\n") {
+                daemon_broker.read_exact(&mut byte).await.expect("broker receives HTTP request");
+                forwarded.push(byte[0]);
+            }
+            let forwarded = String::from_utf8(forwarded).expect("forwarded request is ASCII");
+            assert!(forwarded.starts_with("GET /guide?q=1 HTTP/1.1\r\n"));
+            assert!(forwarded.contains("Host: docs.example.test\r\n"));
+            assert!(!forwarded.to_ascii_lowercase().contains("proxy-authorization:"));
+            daemon_broker
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .expect("origin response is written");
+            daemon_broker.shutdown().await.expect("origin write side closes");
+        });
+
+        let mut client = client;
+        client
+            .write_all(
+                b"GET http://docs.example.test/guide?q=1 HTTP/1.1\r\nHost: docs.example.test\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n",
+            )
+            .await
+            .expect("client writes absolute-form request");
+        client.shutdown().await.expect("client request side closes");
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.expect("client receives origin response");
+        assert!(String::from_utf8_lossy(&response).ends_with("ok"));
+        daemon.await.expect("broker task joins");
+        proxy.await.expect("proxy task joins").expect("proxy call succeeds");
+    }
+}
+
 /// A worker-local SOCKS5 listener bound only to IPv4 loopback.
 pub struct Socks5Proxy {
     address: std::net::SocketAddr,

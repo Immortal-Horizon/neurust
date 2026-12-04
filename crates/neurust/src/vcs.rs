@@ -150,6 +150,25 @@ pub fn discover(start: &Path, stop: &Path) -> RepoState {
 /// [`discover`] is the one to call unless the root is already known.
 #[must_use]
 pub fn read_at(root: &Path) -> RepoState {
+    read_at_with_status(root, porcelain(root))
+}
+
+/// Builds repository context from a host-supplied, bounded `git status`
+/// result. `None` means the query could not be run or returned a failure.
+///
+/// This lets a host run Git inside its verified worker boundary while the
+/// engine retains ownership of porcelain parsing and prompt representation.
+#[must_use]
+pub fn from_status_output(start: &Path, stop: &Path, status: Option<&str>) -> RepoState {
+    match find_root(start, stop) {
+        Some(root) => read_at_with_status(&root, status.map(split_porcelain)),
+        None => {
+            RepoState { is_repo: false, cleanliness: Cleanliness::Unknown, ..Default::default() }
+        }
+    }
+}
+
+fn read_at_with_status(root: &Path, lines: Option<Vec<String>>) -> RepoState {
     let Some(git_dir) = git_dir(root) else {
         return RepoState {
             is_repo: false,
@@ -167,7 +186,7 @@ pub fn read_at(root: &Path) -> RepoState {
         changed_total: 0,
         git_missing: false,
     };
-    match porcelain(root) {
+    match lines {
         None => {
             state.git_missing = true;
             state

@@ -831,6 +831,16 @@ mod tests {
             })
         }
 
+        fn request_with_context<'a>(
+            &'a self,
+            id: u64,
+            method: &'a str,
+            params: Option<Value>,
+            _context: &'a transport::CallContext,
+        ) -> BoxFuture<'a, std::result::Result<Value, String>> {
+            self.request(id, method, params)
+        }
+
         fn notify<'a>(&'a self, _method: &'a str, _params: Option<Value>) -> BoxFuture<'a, ()> {
             Box::pin(async {})
         }

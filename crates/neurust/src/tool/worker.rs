@@ -1791,7 +1791,7 @@ mod tests {
             server: McpServerSpec {
                 server_id: "docs".into(),
                 command: vec!["/run/picogent/executables/0".into()],
-                cwd: Some("/tmp".into()),
+                cwd: None,
                 environment: std::collections::HashMap::new(),
                 workspace: WorkspaceAccess::None,
                 memory_bytes: 512 * 1024 * 1024,

@@ -196,11 +196,69 @@ pub struct Expansion {
     pub subagent: bool,
 }
 
+/// One piece of a command template before sandboxed shell steps are resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandSegment {
+    Text(String),
+    Shell(String),
+}
+
+/// A command expansion plan. Shell segments are data for the host to execute
+/// through its admitted shell path; resolving a plan never starts a process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpansionPlan {
+    pub segments: Vec<CommandSegment>,
+    pub command: String,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub subagent: bool,
+}
+
+impl ExpansionPlan {
+    /// Fill shell segments in order and produce the final prompt expansion.
+    #[must_use]
+    pub fn finish(self, shell_outputs: &[String]) -> Option<Expansion> {
+        let expected = self
+            .segments
+            .iter()
+            .filter(|segment| matches!(segment, CommandSegment::Shell(_)))
+            .count();
+        if expected != shell_outputs.len() {
+            return None;
+        }
+        let mut outputs = shell_outputs.iter();
+        let mut text = String::new();
+        for segment in self.segments {
+            match segment {
+                CommandSegment::Text(part) => text.push_str(&part),
+                CommandSegment::Shell(_) => text.push_str(outputs.next()?.trim()),
+            }
+        }
+        Some(Expansion {
+            text,
+            command: self.command,
+            agent: self.agent,
+            model: self.model,
+            subagent: self.subagent,
+        })
+    }
+}
+
 /// Expands a leading `/name` if it names a command.
 ///
 /// `None` means "not a command", which is not an error. `/help` with no `help`
 /// command is a message the user wants to send, not a typo to refuse.
 pub fn resolve(input: &str, commands: &[Command]) -> Option<Expansion> {
+    let plan = plan(input, commands)?;
+    if plan.segments.iter().any(|segment| matches!(segment, CommandSegment::Shell(_))) {
+        return None;
+    }
+    plan.finish(&[])
+}
+
+/// Builds a side-effect-free plan for a leading `/name` command.
+#[must_use]
+pub fn plan(input: &str, commands: &[Command]) -> Option<ExpansionPlan> {
     let trimmed = input.trim();
     let body = trimmed.strip_prefix('/')?;
     let (name, rest) = match body.find(char::is_whitespace) {
@@ -211,8 +269,8 @@ pub fn resolve(input: &str, commands: &[Command]) -> Option<Expansion> {
         return None;
     }
     let command = commands.iter().find(|command| command.name == name)?;
-    Some(Expansion {
-        text: expand(&command.template, rest)?,
+    Some(ExpansionPlan {
+        segments: expand_segments(&command.template, rest)?,
         command: command.name.clone(),
         agent: command.agent.clone(),
         model: command.model.clone(),
@@ -244,16 +302,31 @@ pub fn check_expansion(input: &str, commands: &[Command]) -> std::result::Result
 /// Returns `None` only when a shell interpolation failed, because a command that
 /// silently sends a half-expanded prompt is worse than one that says why.
 pub fn expand(template: &str, arguments: &str) -> Option<String> {
+    let segments = expand_segments(template, arguments)?;
+    if segments.iter().any(|segment| matches!(segment, CommandSegment::Shell(_))) {
+        return None;
+    }
+    let mut text = String::new();
+    for segment in segments {
+        if let CommandSegment::Text(part) = segment {
+            text.push_str(&part);
+        }
+    }
+    Some(text)
+}
+
+fn expand_segments(template: &str, arguments: &str) -> Option<Vec<CommandSegment>> {
     let catch_all = highest_index(template);
-    let mut out = String::with_capacity(template.len() + arguments.len());
+    let mut segments =
+        vec![CommandSegment::Text(String::with_capacity(template.len() + arguments.len()))];
 
     let mut rest = template;
     while let Some(at) = rest.find(['$', '!']) {
-        out.push_str(&rest[..at]);
+        push_text(&mut segments, &rest[..at]);
         let tail = &rest[at..];
 
         if let Some(after) = tail.strip_prefix("$ARGUMENTS") {
-            out.push_str(arguments);
+            push_text(&mut segments, arguments);
             rest = after;
             continue;
         }
@@ -262,11 +335,12 @@ pub fn expand(template: &str, arguments: &str) -> Option<String> {
             // The highest index used absorbs the rest of the line, so a trailing
             // catch-all is possible and `$1` in a command given three arguments
             // does not quietly drop two of them.
-            out.push_str(&if catch_all == Some(index) {
+            let value = if catch_all == Some(index) {
                 from_nth_word(arguments, index)
             } else {
                 nth_word(arguments, index)
-            });
+            };
+            push_text(&mut segments, &value);
             rest = &tail[index.to_string().len() + 1..];
             continue;
         }
@@ -275,30 +349,39 @@ pub fn expand(template: &str, arguments: &str) -> Option<String> {
             let Some(end) = after.find('`') else {
                 // An unterminated `` !` `` is a typo in a template, not a reason to
                 // refuse the command; pass it through so the user sees it.
-                out.push('!');
+                push_text(&mut segments, "!");
                 rest = &tail[1..];
                 continue;
             };
-            out.push_str(&run_shell(&after[..end])?);
+            segments.push(CommandSegment::Shell(after[..end].to_string()));
+            segments.push(CommandSegment::Text(String::new()));
             rest = &after[end + 1..];
             continue;
         }
 
         // A `$` or `!` that starts nothing we recognise is just a character.
-        out.push_str(&tail[..1]);
+        push_text(&mut segments, &tail[..1]);
         rest = &tail[1..];
     }
-    out.push_str(rest);
+    push_text(&mut segments, rest);
 
     // A template with no placeholder at all still gets its arguments: dropping
     // them would mean `/review` looked like it worked and did nothing with the
     // branch name the user typed after it.
     let uses_arguments = template.contains("$ARGUMENTS") || catch_all.is_some();
     if !arguments.is_empty() && !uses_arguments {
-        out.push_str("\n\n");
-        out.push_str(arguments);
+        push_text(&mut segments, "\n\n");
+        push_text(&mut segments, arguments);
     }
-    Some(out)
+    Some(segments)
+}
+
+fn push_text(segments: &mut Vec<CommandSegment>, text: &str) {
+    if let Some(CommandSegment::Text(current)) = segments.last_mut() {
+        current.push_str(text);
+    } else {
+        segments.push(CommandSegment::Text(text.to_owned()));
+    }
 }
 
 /// `$1` … `$9`. Returns the number and nothing else, so `$12` is `$1` then a `2`.
@@ -380,29 +463,6 @@ fn from_nth_word(input: &str, index: usize) -> String {
         .map(|(word, _)| word)
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// Runs a shell interpolation and returns its stdout.
-///
-/// Stderr is dropped rather than folded in: a command that prints progress to
-/// stderr while producing the value would otherwise have the progress pasted into
-/// the prompt. Failure is `None`, which stops the expansion, a prompt missing
-/// its data is visibly wrong, where a prompt with an error line in it is not.
-fn run_shell(command: &str) -> Option<String> {
-    use std::process::{Command, Stdio};
-    let config = crate::config::ShellConfig::default();
-    let program = crate::shell::shell_program(&config);
-    let args = crate::shell::shell_args(&config, command);
-    let output = Command::new(program)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 #[cfg(test)]
@@ -507,16 +567,25 @@ mod tests {
     }
 
     #[test]
-    fn shell_interpolation_is_substituted() {
-        let expanded = expand("The diff is:\n!`echo hello`\n", "").expect("echo succeeds");
-        assert!(expanded.contains("hello"), "{expanded}");
-        assert!(!expanded.contains('`'), "{expanded}");
+    fn shell_interpolation_is_a_deferred_plan_segment() {
+        let plan = plan("/review", &[command("review", "The diff is:\n!`git diff --stat`\n")])
+            .expect("review is a command");
+        assert_eq!(
+            plan.segments,
+            [
+                CommandSegment::Text("The diff is:\n".into()),
+                CommandSegment::Shell("git diff --stat".into()),
+                CommandSegment::Text("\n".into()),
+            ]
+        );
+        let expanded = plan.finish(&["hello\n".into()]).expect("one output per shell step");
+        assert_eq!(expanded.text, "The diff is:\nhello\n");
+        assert!(resolve("/review", &[command("review", "!`echo hello`")]).is_none());
     }
 
-    /// A command that cannot run must stop the expansion rather than send a
-    /// prompt missing its data.
+    /// A shell template is never executed by the pure string-expansion API.
     #[test]
-    fn a_failing_shell_interpolation_stops_the_expansion() {
+    fn shell_interpolation_requires_the_host_admission_path() {
         assert!(expand("!`exit 3`", "").is_none());
     }
 

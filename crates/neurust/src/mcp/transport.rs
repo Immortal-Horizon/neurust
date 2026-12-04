@@ -9,8 +9,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 /// The authority for one already-admitted MCP tool call.
@@ -102,9 +102,8 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
 // stdio
 
 struct StdioIo {
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    child: Child,
+    stdin: Box<dyn AsyncWrite + Send + Unpin>,
+    stdout: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
 }
 
 /// A ceiling on frames skipped while looking for an answer, so a server that
@@ -126,6 +125,7 @@ const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// operation, two concurrent requests would each consume the other's frames.
 pub struct StdioTransport {
     io: Mutex<StdioIo>,
+    child: Mutex<Option<Child>>,
     description: String,
 }
 
@@ -181,10 +181,30 @@ impl StdioTransport {
             });
         }
 
-        Ok(StdioTransport {
-            io: Mutex::new(StdioIo { stdin, stdout: BufReader::new(stdout), child }),
+        let mut transport = Self::from_streams(stdout, stdin, description);
+        *transport.child.get_mut() = Some(child);
+        Ok(transport)
+    }
+
+    /// Builds an MCP stdio transport around pipes created by a host-owned
+    /// process launcher. The caller retains responsibility for process
+    /// supervision and termination; [`Transport::close`] only closes stdin.
+    ///
+    /// This lets a host keep sandbox setup, cgroups, and broker control outside
+    /// Neurust while reusing its bounded MCP framing and response matching.
+    pub fn from_streams<R, W>(stdout: R, stdin: W, description: String) -> Self
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        StdioTransport {
+            io: Mutex::new(StdioIo {
+                stdin: Box::new(stdin),
+                stdout: BufReader::new(Box::new(stdout)),
+            }),
+            child: Mutex::new(None),
             description,
-        })
+        }
     }
 
     /// Writes one frame and reads until something answers `id`.
@@ -267,8 +287,11 @@ impl Transport for StdioTransport {
             // stdin closes first: a well-behaved server exits when its client
             // goes away.
             let _ = io.stdin.shutdown().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), io.child.wait()).await;
-            let _ = io.child.kill().await;
+            drop(io);
+            if let Some(mut child) = self.child.lock().await.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                let _ = child.kill().await;
+            }
         })
     }
 
@@ -561,6 +584,29 @@ mod tests {
     use super::*;
     use crate::config::McpServerConfig;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn stdio_transport_accepts_host_owned_async_pipes() {
+        let (client, server) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(client);
+        let transport = StdioTransport::from_streams(reader, writer, "fixture".to_owned());
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let response = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {"ok": true}
+            });
+            reader.get_mut().write_all(format!("{response}\n").as_bytes()).await.unwrap();
+        });
+
+        let response = transport.request(17, "initialize", None).await.unwrap();
+        assert_eq!(response["ok"], true);
+        server.await.unwrap();
+    }
 
     /// The session id the server hands out on initialize must be presented on
     /// every later call. Dropping it makes each request look like a new client.

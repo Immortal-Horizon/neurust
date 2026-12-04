@@ -1088,6 +1088,11 @@ async fn run_tool(
         return Ok(());
     }
     let task_policy = permissions.tool_access_policy();
+    let session_shell_egress = if task_policy.is_none() && tool.name() == "shell" {
+        permissions.shell_egress()
+    } else {
+        Vec::new()
+    };
     let mut allow_hardlink_writes =
         task_policy.as_ref().is_some_and(|policy| policy.allow_hardlink_writes);
     let mut sensitive_read_paths = Vec::new();
@@ -1305,6 +1310,7 @@ async fn run_tool(
     let execution_capabilities = ToolExecutionCapabilities {
         network_access,
         task_policy,
+        session_shell_egress,
         policy_generation,
         allow_hardlink_writes,
         sensitive_read_paths,

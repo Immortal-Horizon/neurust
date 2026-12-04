@@ -89,7 +89,18 @@ CREATE TABLE shell_job (
 CREATE INDEX shell_job_session_started ON shell_job(session_id, started_at DESC);
 "##;
 
-pub const VERSION: u32 = 10;
+/// Session-specific interactive shell egress. Scheduled task policy is stored
+/// separately and remains authoritative for scheduled turns.
+const MIGRATIONS_V11: &str = r##"
+CREATE TABLE session_shell_egress (
+    session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    PRIMARY KEY (session_id, host, port)
+);
+"##;
+
+pub const VERSION: u32 = 11;
 
 /// The initial schema. Frozen at version 1: never edit this again.
 const BASE: &str = r#"
@@ -299,6 +310,7 @@ const STEPS: &[&str] = &[
     MIGRATIONS_V8,
     MIGRATIONS_V9,
     MIGRATIONS_V10,
+    MIGRATIONS_V11,
 ];
 
 /// Applies every migration that has not run yet, in order, each in its own
@@ -370,6 +382,7 @@ mod tests {
             "scheduler_config",
             "scheduled_task",
             "scheduled_task_run",
+            "session_shell_egress",
         ] {
             let exists: i64 = connection
                 .query_row(

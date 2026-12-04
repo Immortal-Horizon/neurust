@@ -21,6 +21,8 @@ use std::sync::Arc;
 pub struct ToolExecutionCapabilities {
     pub network_access: NetworkAccess,
     pub task_policy: Option<Arc<ToolAccessPolicy>>,
+    /// Interactive session shell destinations. Ignored whenever task policy is set.
+    pub session_shell_egress: Vec<NetworkDestination>,
     /// Durable session policy version captured when this turn was admitted.
     pub policy_generation: u64,
     /// Host-approved exception for workspace targets with external hard links.
@@ -58,6 +60,18 @@ impl ToolExecutionCapabilities {
                 })
                 .collect(),
             NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
+        };
+        let egress = if tool == "shell" {
+            self.session_shell_egress
+                .iter()
+                .map(|destination| EgressGrant {
+                    tool: tool.to_owned(),
+                    host: destination.host.clone(),
+                    ports: vec![destination.port],
+                })
+                .collect()
+        } else {
+            egress
         };
         ToolAccessPolicy { tools: Vec::new(), egress, allow_hardlink_writes: false }
     }
@@ -135,6 +149,8 @@ impl ToolExecutionCapabilities {
                         .map(|port| NetworkDestination { host: grant.host.clone(), port: *port })
                 })
                 .collect()
+        } else if tool.name() == "shell" {
+            self.session_shell_egress.clone()
         } else {
             match &self.network_access {
                 NetworkAccess::Destinations(destinations) => destinations.clone(),
@@ -323,6 +339,7 @@ mod tests {
                 port: 443,
             }]),
             task_policy: None,
+            session_shell_egress: Vec::new(),
             policy_generation: 0,
             allow_hardlink_writes: false,
             sensitive_read_paths: Vec::new(),
@@ -349,12 +366,39 @@ mod tests {
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::None,
             task_policy: Some(Arc::clone(&policy)),
+            session_shell_egress: vec![NetworkDestination {
+                host: "ignored.example".into(),
+                port: 443,
+            }],
             policy_generation: 0,
             allow_hardlink_writes: false,
             sensitive_read_paths: Vec::new(),
             approved_external_paths: Vec::new(),
         };
         assert_eq!(capabilities.egress_policy("browser"), *policy);
+        assert!(
+            capabilities
+                .egress_policy("shell")
+                .egress
+                .iter()
+                .all(|grant| grant.host != "ignored.example")
+        );
+    }
+
+    #[test]
+    fn interactive_shell_egress_comes_only_from_its_session_snapshot() {
+        let capabilities = ToolExecutionCapabilities {
+            network_access: NetworkAccess::Unrestricted,
+            session_shell_egress: vec![NetworkDestination {
+                host: "build.example.test".into(),
+                port: 443,
+            }],
+            ..ToolExecutionCapabilities::default()
+        };
+        let policy = capabilities.egress_policy("shell");
+        assert_eq!(policy.egress.len(), 1);
+        assert_eq!(policy.egress[0].host, "build.example.test");
+        assert_eq!(policy.egress[0].ports, [443]);
     }
 
     #[test]
@@ -374,6 +418,7 @@ mod tests {
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::None,
             task_policy: Some(policy),
+            session_shell_egress: Vec::new(),
             policy_generation: 0,
             allow_hardlink_writes: false,
             sensitive_read_paths: Vec::new(),
@@ -408,6 +453,7 @@ mod tests {
                 port: 443,
             }]),
             task_policy: None,
+            session_shell_egress: Vec::new(),
             policy_generation: 3,
             allow_hardlink_writes: false,
             sensitive_read_paths: Vec::new(),

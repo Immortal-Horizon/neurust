@@ -45,6 +45,46 @@ fn read_forked_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<String>>
 }
 
 impl Store {
+    /// Reads the interactive shell destinations for a session.
+    pub fn session_shell_egress(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<neurust::tool::NetworkDestination>> {
+        let session_id = session_id.to_string();
+        self.exec(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT host, port FROM session_shell_egress WHERE session_id = ?1 ORDER BY host, port",
+            )?;
+            let rows = statement.query_map([session_id], |row| {
+                Ok(neurust::tool::NetworkDestination {
+                    host: row.get(0)?,
+                    port: row.get(1)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Replaces the interactive shell destinations for a session atomically.
+    pub fn set_session_shell_egress(
+        &self,
+        session_id: &str,
+        destinations: Vec<neurust::tool::NetworkDestination>,
+    ) -> Result<()> {
+        let session_id = session_id.to_string();
+        self.transaction(move |connection| {
+            connection
+                .execute("DELETE FROM session_shell_egress WHERE session_id = ?1", [&session_id])?;
+            for destination in destinations {
+                connection.execute(
+                    "INSERT INTO session_shell_egress (session_id, host, port) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![session_id, destination.host, destination.port],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// The id of the project a directory belongs to, created if it does not exist.
     ///
     /// # Errors
@@ -366,6 +406,19 @@ mod usage_tests {
             })
             .unwrap();
         "ses_1".to_string()
+    }
+
+    #[test]
+    fn session_shell_egress_round_trips_and_replaces_atomically() {
+        let store = Store::memory().unwrap();
+        let session_id = seeded_session(&store);
+        let first = neurust::tool::NetworkDestination { host: "example.test".into(), port: 443 };
+        store.set_session_shell_egress(&session_id, vec![first.clone()]).unwrap();
+        assert_eq!(store.session_shell_egress(&session_id).unwrap(), vec![first]);
+        let second =
+            neurust::tool::NetworkDestination { host: "api.example.test".into(), port: 8443 };
+        store.set_session_shell_egress(&session_id, vec![second.clone()]).unwrap();
+        assert_eq!(store.session_shell_egress(&session_id).unwrap(), vec![second]);
     }
 
     /// Usage totals have exactly one writer.

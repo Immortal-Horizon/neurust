@@ -228,6 +228,8 @@ pub struct Permissions {
     pending: tokio::sync::Mutex<HashMap<String, Pending>>,
     tool_access: Option<Arc<ToolAccessPolicy>>,
     session_tool_access: std::sync::RwLock<HashMap<String, Arc<ToolAccessPolicy>>>,
+    session_shell_egress:
+        std::sync::RwLock<HashMap<String, Arc<[crate::tool::NetworkDestination]>>>,
 }
 
 /// Every configuration that applies to a session, resolved up front.
@@ -294,6 +296,7 @@ impl Permissions {
             pending: tokio::sync::Mutex::new(HashMap::new()),
             tool_access: tool_access.map(Arc::new),
             session_tool_access: std::sync::RwLock::new(HashMap::new()),
+            session_shell_egress: std::sync::RwLock::new(HashMap::new()),
         }
     }
 
@@ -313,6 +316,17 @@ impl Permissions {
         } else {
             policies.remove(session_id);
         }
+    }
+
+    /// Installs the daemon-persisted interactive shell destination list.
+    pub fn set_session_shell_egress(
+        &self,
+        session_id: &str,
+        destinations: Vec<crate::tool::NetworkDestination>,
+    ) {
+        let mut policies =
+            self.session_shell_egress.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        policies.insert(session_id.to_owned(), Arc::from(destinations));
     }
 
     /// Builds a session-scoped view. Callers hold `Permissions` in an `Arc` so
@@ -337,6 +351,7 @@ impl Permissions {
             rules,
             mode,
             tool_access: this.tool_access.clone(),
+            shell_egress: None,
         }
     }
 
@@ -366,11 +381,17 @@ impl Permissions {
             rules,
             mode,
             tool_access: this.tool_access.clone(),
+            shell_egress: None,
         };
         let overrides =
             this.session_tool_access.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(tool_access) = overrides.get(session_id) {
             scoped.tool_access = Some(Arc::clone(tool_access));
+        }
+        let egress =
+            this.session_shell_egress.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(destinations) = egress.get(session_id) {
+            scoped.shell_egress = Some(Arc::clone(destinations));
         }
         scoped
     }
@@ -509,9 +530,15 @@ pub struct SessionPermissions {
     rules: Vec<PermissionRule>,
     mode: Mode,
     tool_access: Option<Arc<ToolAccessPolicy>>,
+    shell_egress: Option<Arc<[crate::tool::NetworkDestination]>>,
 }
 
 impl SessionPermissions {
+    /// Snapshot of the session's interactive shell destinations.
+    #[must_use]
+    pub fn shell_egress(&self) -> Vec<crate::tool::NetworkDestination> {
+        self.shell_egress.as_deref().unwrap_or_default().to_vec()
+    }
     /// Snapshot the host-installed task allowlist for an admitted worker call.
     ///
     /// The executor keeps this on the daemon side and uses it to authorize
@@ -610,6 +637,29 @@ impl SessionPermissions {
 
     /// Checks every declared network destination against a task's egress grants.
     pub fn check_egress(&self, tool_name: &str, access: &crate::tool::NetworkAccess) -> Result<()> {
+        if self.tool_access.is_none() && tool_name == "shell" {
+            return match access {
+                crate::tool::NetworkAccess::None => Ok(()),
+                crate::tool::NetworkAccess::Unrestricted
+                    if self.shell_egress.as_ref().is_some_and(|list| !list.is_empty()) =>
+                {
+                    Ok(())
+                }
+                crate::tool::NetworkAccess::Destinations(destinations)
+                    if destinations.iter().all(|destination| {
+                        self.shell_egress.as_ref().is_some_and(|list| list.contains(destination))
+                    }) =>
+                {
+                    Ok(())
+                }
+                _ => Err(Error::PermissionDenied {
+                    action: format!("network:{tool_name}"),
+                    resources: vec![
+                        "destination is not in this session's shell egress list".to_string(),
+                    ],
+                }),
+            };
+        }
         let Some(policy) = &self.tool_access else { return Ok(()) };
         let destinations = match access {
             crate::tool::NetworkAccess::None => return Ok(()),
@@ -1273,6 +1323,74 @@ mod tests {
         assert!(task.check_tool_access("read", &["secrets.txt".into()]).is_err());
         assert!(user.check_tool_access("read", &["src/main.rs".into()]).is_ok());
         assert!(user.check_tool_access("write", &["src/main.rs".into()]).is_ok());
+    }
+
+    #[test]
+    fn shell_egress_is_session_scoped_and_task_policy_takes_precedence() {
+        let config = Config::default();
+        let permissions = Arc::new(Permissions::new(
+            &config,
+            "prj_t",
+            "/w",
+            Mode::AutoAccept,
+            Bus::new(8),
+            memory(),
+        ));
+        let destination =
+            crate::tool::NetworkDestination { host: "example.test".into(), port: 443 };
+        permissions.set_session_shell_egress("ses_user", vec![destination.clone()]);
+        let session_policy = SessionPolicy {
+            agent_id: "build".into(),
+            agent_mode: AgentMode::Primary,
+            rules: Vec::new(),
+            project_id: "prj_t".into(),
+            workspace_root: "/w".into(),
+        };
+        let user = Permissions::scoped_for_session_with_mode(
+            &permissions,
+            session_policy.clone(),
+            Mode::AutoAccept,
+            "ses_user",
+        );
+        assert!(user.check_egress("shell", &crate::tool::NetworkAccess::Unrestricted).is_ok());
+        assert!(
+            user.check_egress(
+                "shell",
+                &crate::tool::NetworkAccess::Destinations(vec![crate::tool::NetworkDestination {
+                    host: "other.test".into(),
+                    port: 443
+                }])
+            )
+            .is_err()
+        );
+        assert!(user.shell_egress().contains(&destination));
+
+        let task_policy = ToolAccessPolicy {
+            tools: Vec::new(),
+            egress: vec![EgressGrant {
+                tool: "shell".into(),
+                host: "scheduled.test".into(),
+                ports: vec![443],
+            }],
+            allow_hardlink_writes: false,
+        };
+        permissions.set_session_tool_access_policy("ses_user", Some(task_policy));
+        let scheduled = Permissions::scoped_for_session_with_mode(
+            &permissions,
+            session_policy,
+            Mode::AutoAccept,
+            "ses_user",
+        );
+        assert!(
+            scheduled
+                .check_egress(
+                    "shell",
+                    &crate::tool::NetworkAccess::Destinations(vec![
+                        crate::tool::NetworkDestination { host: "example.test".into(), port: 443 }
+                    ])
+                )
+                .is_err()
+        );
     }
 
     #[test]

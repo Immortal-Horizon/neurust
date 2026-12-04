@@ -318,6 +318,19 @@ impl McpRegistry {
                             continue;
                         }
                     };
+                    if let Some(unknown) = tool_egress
+                        .keys()
+                        .find(|configured| !specs.iter().any(|spec| &spec.name == *configured))
+                    {
+                        client.transport.close().await;
+                        registry.failures.push(McpFailure {
+                            server: name,
+                            reason: format!(
+                                "egress configuration names unknown remote tool `{unknown}`"
+                            ),
+                        });
+                        continue;
+                    }
                     for spec in specs {
                         let egress = tool_egress.get(&spec.name).cloned().unwrap_or_default();
                         registry.tools.push(Arc::new(McpTool::new_with_egress(
@@ -884,6 +897,35 @@ mod tests {
             tool.permission_resources(&context(), &json!({})),
             vec!["network:api.example.test:443"]
         );
+    }
+
+    #[tokio::test]
+    async fn unknown_mcp_egress_tool_name_fails_server_startup() {
+        let mut servers = HashMap::new();
+        servers.insert(
+            "docs".to_owned(),
+            McpServerConfig {
+                tool_egress: HashMap::from([(
+                    "serach".to_owned(),
+                    vec![NetworkDestination { host: "api.example.test".into(), port: 443 }],
+                )]),
+                ..Default::default()
+            },
+        );
+        let transport = Arc::new(FakeTransport::new(&["search"]));
+        let registry = McpRegistry::connect_all_with_transport_factory(
+            &servers,
+            &crate::identity::Identity::anonymous(),
+            move |_, _| {
+                let transport = Arc::clone(&transport);
+                Ok(Box::pin(async move { Ok(Box::new(transport) as Box<dyn Transport>) }))
+            },
+        )
+        .await;
+
+        assert!(registry.tools().is_empty());
+        assert_eq!(registry.failures().len(), 1);
+        assert!(registry.failures()[0].reason.contains("unknown remote tool `serach`"));
     }
 
     /// A failure the server reported is an error, not output. Handing the model a

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 pub const DEFAULT_MAX_STEPS: u32 = 100;
 
@@ -163,6 +163,12 @@ pub enum Command {
         providers: Arc<crate::provider::registry::Registry>,
     },
     SetMode(crate::permission::Mode, u64),
+    /// Run one command-template shell interpolation through normal tool
+    /// admission before its enclosing prompt is admitted.
+    PreflightShell {
+        command: String,
+        reply: oneshot::Sender<Result<String>>,
+    },
     Shutdown,
 }
 
@@ -736,6 +742,19 @@ impl SessionManager {
     pub async fn resume(&self, session_id: &str) -> Result<()> {
         let handle = self.actor(session_id).await?;
         handle.tx.send(Command::Run).map_err(|_| Error::msg("session is no longer running"))
+    }
+
+    /// Runs a slash-command interpolation through the session actor's ordinary
+    /// shell permission and worker path. It completes before the caller admits
+    /// the expanded prompt, and therefore observes the session's current mode.
+    pub async fn preflight_shell(&self, session_id: &str, command: &str) -> Result<String> {
+        let handle = self.actor(session_id).await?;
+        let (reply, result) = oneshot::channel();
+        handle
+            .tx
+            .send(Command::PreflightShell { command: command.to_owned(), reply })
+            .map_err(|_| Error::msg("session is no longer running"))?;
+        result.await.map_err(|_| Error::msg("session ended before shell preflight completed"))?
     }
 
     /// Stops the session's running turn.
@@ -1566,6 +1585,10 @@ impl SessionActor<'_> {
                                     turn.session.permission_mode = mode;
                                     turn.session.policy_generation = generation;
                                 }
+                                Command::PreflightShell { command, reply } => {
+                                    let result = turn.preflight_shell(&command).await;
+                                    let _ = reply.send(result);
+                                }
                                 Command::Shutdown => {
                                     shutdown = true;
                                     break;
@@ -1592,6 +1615,10 @@ impl SessionActor<'_> {
                 Command::SetMode(mode, generation) => {
                     self.session.permission_mode = mode;
                     self.session.policy_generation = generation;
+                }
+                Command::PreflightShell { command, reply } => {
+                    let result = self.preflight_shell(&command).await;
+                    let _ = reply.send(result);
                 }
                 Command::Shutdown => break,
             }

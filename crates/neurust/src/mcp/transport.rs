@@ -7,6 +7,7 @@ use crate::permission::ToolAccessPolicy;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -24,6 +25,31 @@ pub struct CallContext {
     pub tool: String,
     pub policy_generation: u64,
     pub egress_policy: ToolAccessPolicy,
+}
+
+/// Host broker that admits one remote MCP request under the active tool call.
+pub trait HttpEgressAuthorizer: Send + Sync {
+    fn authorize<'a>(
+        &'a self,
+        context: &'a CallContext,
+        destination: &'a crate::tool::NetworkDestination,
+    ) -> BoxFuture<'a, Result<Vec<SocketAddr>, String>>;
+}
+
+/// The one TCP destination a configured HTTP MCP endpoint contacts.
+pub fn http_destination(url: &str) -> Result<crate::tool::NetworkDestination, String> {
+    let url = reqwest::Url::parse(url).map_err(|_| "MCP server URL is invalid".to_owned())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("MCP server URL must use HTTP(S) without credentials or a fragment".to_owned());
+    }
+    let host = url.host_str().ok_or_else(|| "MCP server URL has no host".to_owned())?;
+    let port =
+        url.port_or_known_default().ok_or_else(|| "MCP server URL has no TCP port".to_owned())?;
+    Ok(crate::tool::NetworkDestination { host: host.to_owned(), port })
 }
 
 /// A bidirectional JSON-RPC channel to one MCP server.
@@ -309,9 +335,11 @@ impl Transport for StdioTransport {
 pub struct HttpTransport {
     client: reqwest::Client,
     url: String,
+    timeout: Duration,
     headers: HashMap<String, String>,
     description: String,
     session: Mutex<Option<String>>,
+    egress_authorizer: Option<Arc<dyn HttpEgressAuthorizer>>,
 }
 
 /// Builds a client that honours the configured timeout.
@@ -327,8 +355,36 @@ pub fn client_with_timeout(timeout: Duration) -> reqwest::Client {
         // The total timeout covers the response body too, so a server that
         // streams headers promptly and then stalls still ends.
         .connect_timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn client_with_pinned_addresses(
+    timeout: Duration,
+    destination: &crate::tool::NetworkDestination,
+    addresses: &[SocketAddr],
+) -> Result<reqwest::Client, String> {
+    if addresses.is_empty()
+        || addresses.iter().any(|address| address.port() != destination.port)
+        || destination
+            .host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| addresses.iter().any(|address| address.ip() != ip))
+    {
+        return Err("egress broker returned invalid destination addresses".to_owned());
+    }
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        // Environment proxies can route a pinned URL to a different host or
+        // perform their own DNS lookup, defeating the daemon's admission.
+        .no_proxy();
+    if destination.host.parse::<IpAddr>().is_err() {
+        builder = builder.resolve_to_addrs(&destination.host, addresses);
+    }
+    builder.build().map_err(|_| "cannot create the broker-pinned MCP client".to_owned())
 }
 
 impl HttpTransport {
@@ -338,15 +394,51 @@ impl HttpTransport {
             client: client_with_timeout(timeout),
             description: url.clone(),
             url,
+            timeout,
             headers,
             session: Mutex::new(None),
+            egress_authorizer: None,
         }
     }
 
-    async fn post(&self, frame: &impl serde::Serialize) -> Result<Value, String> {
+    pub fn new_with_egress(
+        url: String,
+        headers: HashMap<String, String>,
+        timeout: Duration,
+        bootstrap_addresses: &[SocketAddr],
+        egress_authorizer: Arc<dyn HttpEgressAuthorizer>,
+    ) -> Result<Self, String> {
+        let destination = http_destination(&url)?;
+        let client = client_with_pinned_addresses(timeout, &destination, bootstrap_addresses)?;
+        Ok(HttpTransport {
+            client,
+            description: url.clone(),
+            url,
+            timeout,
+            headers,
+            session: Mutex::new(None),
+            egress_authorizer: Some(egress_authorizer),
+        })
+    }
+
+    async fn post(
+        &self,
+        frame: &impl serde::Serialize,
+        context: Option<&CallContext>,
+    ) -> Result<Value, String> {
+        let client = if let Some(context) = context {
+            let authorizer = self
+                .egress_authorizer
+                .as_ref()
+                .ok_or_else(|| "remote MCP transport has no daemon egress broker".to_owned())?;
+            let destination = http_destination(&self.url)?;
+            let addresses = authorizer.authorize(context, &destination).await?;
+            client_with_pinned_addresses(self.timeout, &destination, &addresses)?
+        } else {
+            self.client.clone()
+        };
         let body = serde_json::to_string(frame).map_err(|err| err.to_string())?;
-        let mut request = self
-            .client
+        let mut request = client
             .post(&self.url)
             .header("content-type", "application/json")
             // Streamable HTTP asks for both; the server picks one.
@@ -488,9 +580,31 @@ impl Transport for HttpTransport {
         params: Option<Value>,
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
+            if self.egress_authorizer.is_some() && method == "tools/call" {
+                return Err("remote MCP tool calls require a call-scoped egress grant".to_owned());
+            }
             let frame = super::protocol::Request::new(id, method, params);
-            let response: Response = serde_json::from_value(self.post(&frame).await?)
+            let response: Response = serde_json::from_value(self.post(&frame, None).await?)
                 .map_err(|err| format!("{}: {err}", self.url))?;
+            if !response.answers(id) {
+                return Err(format!("the server answered a different request (id {id})"));
+            }
+            response.into_result()
+        })
+    }
+
+    fn request_with_context<'a>(
+        &'a self,
+        id: u64,
+        method: &'a str,
+        params: Option<Value>,
+        context: &'a CallContext,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move {
+            let frame = super::protocol::Request::new(id, method, params);
+            let response: Response =
+                serde_json::from_value(self.post(&frame, Some(context)).await?)
+                    .map_err(|err| format!("{}: {err}", self.url))?;
             if !response.answers(id) {
                 return Err(format!("the server answered a different request (id {id})"));
             }
@@ -505,7 +619,7 @@ impl Transport for HttpTransport {
             // answers cannot park the caller indefinitely. A notification is
             // fire-and-forget by protocol, so giving up on it is the only
             // correct outcome, but it has to *end*.
-            let posted = self.post(&frame);
+            let posted = self.post(&frame, None);
             match tokio::time::timeout(NOTIFY_TIMEOUT, posted).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) => {
@@ -533,6 +647,33 @@ impl Transport for HttpTransport {
 
 /// A transport future: the boxed future `Transport` methods return.
 pub type TransportFuture = BoxFuture<'static, Result<Box<dyn Transport>, String>>;
+
+/// Builds a remote HTTP MCP transport with a reload-time bootstrap address
+/// pin and a host broker for later, individually admitted tool calls.
+pub fn transport_for_http_with_egress(
+    config: &crate::config::McpServerConfig,
+    default_timeout: Duration,
+    bootstrap_addresses: Vec<SocketAddr>,
+    egress_authorizer: Arc<dyn HttpEgressAuthorizer>,
+) -> Result<TransportFuture, String> {
+    let Some(url) = &config.server_url else {
+        return Err("brokered HTTP MCP requires a server URL".to_owned());
+    };
+    let headers =
+        crate::credential::build_headers(&config.headers, |name| std::env::var(name).ok())
+            .map_err(|unresolved| unresolved.to_string())?;
+    let url = url.clone();
+    Ok(Box::pin(async move {
+        let transport = HttpTransport::new_with_egress(
+            url,
+            headers,
+            default_timeout,
+            &bootstrap_addresses,
+            egress_authorizer,
+        )?;
+        Ok(Box::new(transport) as Box<dyn Transport>)
+    }))
+}
 
 /// Builds the transport a server configuration asks for.
 ///
@@ -661,6 +802,146 @@ mod tests {
             seen[1].as_deref(),
             Some("abc123"),
             "the session id must be replayed on the next request"
+        );
+    }
+
+    #[tokio::test]
+    async fn brokered_http_tool_calls_use_the_admitted_destination() {
+        use crate::permission::ToolAccessPolicy;
+        use crate::tool::NetworkDestination;
+
+        struct FixedAuthorizer {
+            address: SocketAddr,
+            observed: Arc<Mutex<Vec<NetworkDestination>>>,
+        }
+
+        impl HttpEgressAuthorizer for FixedAuthorizer {
+            fn authorize<'a>(
+                &'a self,
+                _context: &'a CallContext,
+                destination: &'a NetworkDestination,
+            ) -> BoxFuture<'a, Result<Vec<SocketAddr>, String>> {
+                Box::pin(async move {
+                    self.observed.lock().await.push(destination.clone());
+                    Ok(vec![self.address])
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            let body_start = loop {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "HTTP request ended before its headers");
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    break position + 4;
+                }
+            };
+            let header_text = String::from_utf8_lossy(&request[..body_start]);
+            let content_length = header_text
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .expect("test request uses a content length");
+            while request.len() < body_start + content_length {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "HTTP request ended before its body");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let body =
+                std::str::from_utf8(&request[body_start..body_start + content_length]).unwrap();
+            let frame: Value = serde_json::from_str(body).unwrap();
+            let response = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": frame["id"],
+                "result": {"ok": true}
+            })
+            .to_string();
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                response.len()
+            );
+            stream.write_all(wire.as_bytes()).await.unwrap();
+        });
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let destination = NetworkDestination { host: "127.0.0.1".into(), port: address.port() };
+        let transport = HttpTransport::new_with_egress(
+            format!("http://127.0.0.1:{}/mcp", address.port()),
+            HashMap::new(),
+            Duration::from_secs(5),
+            &[address],
+            Arc::new(FixedAuthorizer { address, observed: Arc::clone(&observed) }),
+        )
+        .unwrap();
+        let context = CallContext {
+            session_id: "session".into(),
+            call_id: "call".into(),
+            tool: "mcp.docs.search".into(),
+            policy_generation: 3,
+            egress_policy: ToolAccessPolicy::default(),
+        };
+        let result = transport
+            .request_with_context(
+                7,
+                "tools/call",
+                Some(serde_json::json!({"name": "search"})),
+                &context,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result["ok"], true);
+        assert_eq!(observed.lock().await.as_slice(), &[destination]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn brokered_http_tool_calls_cannot_bypass_the_call_context() {
+        struct FixedAuthorizer(SocketAddr);
+
+        impl HttpEgressAuthorizer for FixedAuthorizer {
+            fn authorize<'a>(
+                &'a self,
+                _context: &'a CallContext,
+                _destination: &'a crate::tool::NetworkDestination,
+            ) -> BoxFuture<'a, Result<Vec<SocketAddr>, String>> {
+                Box::pin(async move { Ok(vec![self.0]) })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let transport = HttpTransport::new_with_egress(
+            format!("http://127.0.0.1:{}/mcp", address.port()),
+            HashMap::new(),
+            Duration::from_secs(5),
+            &[address],
+            Arc::new(FixedAuthorizer(address)),
+        )
+        .unwrap();
+        let error =
+            transport.request(1, "tools/call", Some(serde_json::json!({}))).await.unwrap_err();
+        assert!(error.contains("call-scoped egress grant"));
+    }
+
+    #[test]
+    fn http_mcp_rejects_urls_with_credentials_or_redirect_fragments() {
+        assert!(http_destination("https://user:secret@example.test/mcp").is_err());
+        assert!(http_destination("https://example.test/mcp#fragment").is_err());
+        assert_eq!(
+            http_destination("https://example.test/mcp").unwrap(),
+            crate::tool::NetworkDestination { host: "example.test".into(), port: 443 }
         );
     }
 

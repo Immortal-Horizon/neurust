@@ -305,7 +305,12 @@ impl McpRegistry {
                                 }
                                 Ok(Err(err)) => Some(err),
                                 Ok(Ok(client)) => {
-                                    return Ok((name, Arc::new(client), entry.tool_egress));
+                                    return Ok((
+                                        name,
+                                        Arc::new(client),
+                                        entry.tool_egress,
+                                        entry.server_url,
+                                    ));
                                 }
                             }
                         }
@@ -318,7 +323,7 @@ impl McpRegistry {
 
         for outcome in futures_util::future::join_all(pending).await {
             match outcome {
-                Ok((name, client, tool_egress)) => {
+                Ok((name, client, tool_egress, server_url)) => {
                     let specs = match client.list_tools().await {
                         Ok(specs) => specs,
                         Err(err) => {
@@ -327,6 +332,13 @@ impl McpRegistry {
                             continue;
                         }
                     };
+                    if let Some(url) = server_url.as_deref()
+                        && let Err(reason) = validate_remote_tool_egress(url, &specs, &tool_egress)
+                    {
+                        client.transport.close().await;
+                        registry.failures.push(McpFailure { server: name, reason });
+                        continue;
+                    }
                     if let Some(unknown) = tool_egress
                         .keys()
                         .find(|configured| !specs.iter().any(|spec| &spec.name == *configured))
@@ -375,6 +387,34 @@ impl McpRegistry {
     pub fn server_names(&self) -> Vec<String> {
         self.clients.iter().map(|client| client.name.clone()).collect()
     }
+}
+
+fn validate_remote_tool_egress(
+    server_url: &str,
+    specs: &[ToolSpec],
+    tool_egress: &HashMap<String, Vec<NetworkDestination>>,
+) -> std::result::Result<(), String> {
+    let endpoint = transport::http_destination(server_url)?;
+    for spec in specs {
+        let destinations = tool_egress.get(&spec.name).ok_or_else(|| {
+            format!(
+                "remote MCP tool `{}` must declare its server endpoint {}:{} in toolEgress; Picogent cannot constrain the remote server's own network access",
+                spec.name, endpoint.host, endpoint.port
+            )
+        })?;
+        if destinations.is_empty()
+            || destinations.iter().any(|destination| {
+                !destination.host.eq_ignore_ascii_case(&endpoint.host)
+                    || destination.port != endpoint.port
+            })
+        {
+            return Err(format!(
+                "remote MCP tool `{}` must grant only its server endpoint {}:{}; Picogent cannot constrain the remote server's own network access",
+                spec.name, endpoint.host, endpoint.port
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One MCP tool, exposed through the ordinary `Tool` trait.
@@ -923,6 +963,31 @@ mod tests {
         assert_eq!(
             tool.permission_resources(&context(), &json!({})),
             vec!["network:api.example.test:443"]
+        );
+    }
+
+    #[test]
+    fn remote_mcp_tools_must_grant_only_their_configured_endpoint() {
+        let tools = vec![spec("search")];
+        let endpoint = NetworkDestination { host: "mcp.example.test".into(), port: 443 };
+        let grants = HashMap::from([("search".into(), vec![endpoint.clone()])]);
+        validate_remote_tool_egress("https://mcp.example.test/mcp", &tools, &grants)
+            .expect("remote endpoint is granted per tool");
+
+        let missing = HashMap::new();
+        assert!(
+            validate_remote_tool_egress("https://mcp.example.test/mcp", &tools, &missing)
+                .unwrap_err()
+                .contains("cannot constrain the remote server's own network access")
+        );
+
+        let overbroad = HashMap::from([(
+            "search".into(),
+            vec![endpoint, NetworkDestination { host: "other.example.test".into(), port: 443 }],
+        )]);
+        assert!(
+            validate_remote_tool_egress("https://mcp.example.test/mcp", &tools, &overbroad)
+                .is_err()
         );
     }
 

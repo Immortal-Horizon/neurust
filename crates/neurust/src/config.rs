@@ -414,6 +414,13 @@ pub struct AgentConfig {
 
 // MCP
 
+/// Default cgroup memory ceiling for a persistent MCP server when its config
+/// does not override the server-level resource budget.
+pub const DEFAULT_MCP_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Default cgroup process ceiling for a persistent MCP server.
+pub const DEFAULT_MCP_PROCESS_COUNT: u32 = 16;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct McpServerConfig {
@@ -423,6 +430,11 @@ pub struct McpServerConfig {
     pub cwd: Option<String>,
     pub environment: HashMap<String, String>,
     pub headers: HashMap<String, String>,
+    /// Shared cgroup memory ceiling for this persistent MCP server. Calls to
+    /// its individual tools still receive separate egress and time fences.
+    pub memory_bytes: Option<u64>,
+    /// Shared cgroup process ceiling for this persistent MCP server.
+    pub process_count: Option<u32>,
     /// Allow a persistent sandboxed MCP server to write through workspace
     /// hard links, which can modify an inode also reachable outside the
     /// workspace. Disabled unless the user explicitly accepts that risk.
@@ -1236,7 +1248,9 @@ mod tests {
         let config: McpServerConfig = serde_json::from_value(serde_json::json!({
             "toolEgress": {
                 "search": [{ "host": "api.example.test", "port": 443 }]
-            }
+            },
+            "memoryBytes": 268435456,
+            "processCount": 8
         }))
         .expect("MCP tool egress config");
 
@@ -1247,6 +1261,10 @@ mod tests {
                 port: 443,
             }])
         );
+        assert_eq!(config.memory_bytes, Some(268_435_456));
+        assert_eq!(config.process_count, Some(8));
+        assert_eq!(McpServerConfig::default().memory_bytes, None);
+        assert_eq!(McpServerConfig::default().process_count, None);
     }
 
     /// A config that says nothing must resolve to exactly what the hardcoded

@@ -423,6 +423,10 @@ pub struct McpServerConfig {
     pub cwd: Option<String>,
     pub environment: HashMap<String, String>,
     pub headers: HashMap<String, String>,
+    /// Allow a persistent sandboxed MCP server to write through workspace
+    /// hard links, which can modify an inode also reachable outside the
+    /// workspace. Disabled unless the user explicitly accepts that risk.
+    pub allow_hardlink_writes: bool,
     /// Per-tool outbound destinations available to an interactive permission
     /// prompt and the daemon egress broker. Tools omitted here have no network
     /// access through the sandbox broker.

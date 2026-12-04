@@ -122,7 +122,6 @@ mod tests {
     use neurust::memory::Memory;
     use neurust::session::subagent::SubagentHost;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
 
     /// The services a host needs, with a seeded parent session.
     ///
@@ -159,37 +158,33 @@ mod tests {
         let storage = neurust::memory::storage(&memory);
         let config = neurust::Config::default();
         let bus = neurust::bus::Bus::new(8);
-        let interaction = Arc::new(neurust::interaction::Interaction::new(bus.clone()));
-        let shell = Arc::new(neurust::shell::Shell::new(
-            bus.clone(),
-            std::path::PathBuf::from(dir).join("shell"),
+        let identity = Arc::new(neurust::identity::Identity::anonymous());
+        let providers = Arc::new(neurust::provider::registry::Registry::build(
+            &config,
+            neurust::catalog::Catalog::bundled(),
+            &identity,
         ));
-        Arc::new(neurust::session::SessionServices {
-            identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
-            config: Arc::new(config.clone()),
-            storage: Arc::clone(&storage),
-            bus: bus.clone(),
-            providers: Arc::new(neurust::provider::registry::Registry::build(
-                &config,
-                neurust::catalog::Catalog::bundled(),
-                &neurust::identity::Identity::anonymous(),
-            )),
-            tools: Arc::new(neurust::tool::ToolRegistry::new(Vec::new())),
-            tool_executor: Arc::new(neurust::tool::InProcessToolExecutor),
-            permissions: Arc::new(neurust::permission::Permissions::new(
-                &config,
-                "prj",
-                &dir.to_string_lossy(),
-                neurust::permission::Mode::DenyAll,
-                bus,
-                neurust::memory::storage(&memory).state().clone(),
-            )),
-            interaction,
-            shell,
-            cwd: dir.to_path_buf(),
-            workspace_root: dir.to_path_buf(),
-            shutting_down: Arc::new(AtomicBool::new(false)),
-        })
+        let cwd = dir.to_path_buf();
+        let permissions = Arc::new(neurust::permission::Permissions::new(
+            &config,
+            "prj",
+            &dir.to_string_lossy(),
+            neurust::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.state().clone(),
+        ));
+        neurust::session::SessionManager::new(
+            Arc::new(config),
+            storage,
+            bus,
+            providers,
+            Arc::new(neurust::tool::ToolRegistry::new(Vec::new())),
+            permissions,
+            cwd.clone(),
+            cwd,
+            identity,
+        )
+        .services_snapshot()
     }
 
     /// The schema is what the model sees. A field that is required in prose and

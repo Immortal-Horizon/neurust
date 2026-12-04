@@ -418,6 +418,33 @@ impl SessionManager {
         }
     }
 
+    /// Returns a host service snapshot for integrations that need to create a
+    /// child session or subagent host.
+    ///
+    /// The returned handle shares this manager's stores, tools, permissions,
+    /// shell registry and shutdown signal. Its configuration snapshot is
+    /// isolated from later reloads, matching the configuration lifetime of a
+    /// session actor created at the same point.
+    #[must_use]
+    pub fn services_snapshot(&self) -> Arc<SessionServices> {
+        let configuration =
+            self.configuration.read().unwrap_or_else(|error| error.into_inner()).clone();
+        Arc::new(SessionServices {
+            configuration: Arc::new(std::sync::RwLock::new(configuration)),
+            storage: Arc::clone(&self.storage),
+            bus: self.bus.clone(),
+            tools: Arc::clone(&self.tools),
+            tool_executor: Arc::clone(&self.tool_executor),
+            permissions: Arc::clone(&self.permissions),
+            interaction: Arc::clone(&self.interaction),
+            shell: Arc::clone(&self.shell),
+            cwd: self.cwd.clone(),
+            workspace_root: self.workspace_root.clone(),
+            identity: Arc::clone(&self.identity),
+            shutting_down: Arc::clone(&self.shutting_down),
+        })
+    }
+
     /// Replaces the compatibility in-process executor for this manager.
     ///
     /// The executor does not bypass session admission or durable result

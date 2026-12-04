@@ -4,6 +4,7 @@ use crate::bus::{Bus, kind};
 use crate::model::{Part, PartKind, ToolStatus};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
 pub struct ToolCall {
@@ -40,6 +41,7 @@ pub struct StreamCollector {
     /// Deltas that arrived before their block was announced.
     buffered: HashMap<usize, String>,
     last_publish: std::time::Instant,
+    completed_tools: Arc<Mutex<HashMap<String, crate::model::Part>>>,
 }
 
 impl StreamCollector {
@@ -60,6 +62,7 @@ impl StreamCollector {
             positions: HashMap::new(),
             buffered: HashMap::new(),
             last_publish: std::time::Instant::now(),
+            completed_tools: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -302,7 +305,18 @@ impl StreamCollector {
         metadata: Option<Value>,
     ) {
         let part = self.tool_part(call, ordinal, status, output, error, metadata);
+        self.completed_tools
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(call.id.clone(), part.clone());
         self.publish_part(&part);
+    }
+
+    /// The final part for a completed call. Shared collector clones expose the
+    /// result to host-side preflight callers without scraping the event stream.
+    #[must_use]
+    pub fn completed_tool(&self, call_id: &str) -> Option<Part> {
+        self.completed_tools.lock().unwrap_or_else(|error| error.into_inner()).get(call_id).cloned()
     }
 
     fn publish_part(&self, part: &Part) {

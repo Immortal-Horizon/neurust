@@ -338,12 +338,12 @@ impl SessionActor<'_> {
         };
         self.runtime.bus.publish(kind::MESSAGE_UPDATED, Some(&self.session.id), &message);
 
-        let mut events = self.runtime.bus.subscribe();
         let collector = StreamCollector::new(
             message_id.clone(),
             self.session.id.clone(),
             self.runtime.bus.clone(),
         );
+        let completed = collector.clone();
         let permissions = session_permissions(
             &self.runtime.permissions,
             &self.runtime.config(),
@@ -370,42 +370,35 @@ impl SessionActor<'_> {
             Some(&self.session.id),
             &Message { completed_at: Some(crate::time::now_ms_i64()), ..message },
         );
-        while let Ok(event) = events.try_recv() {
-            if event.kind != kind::MESSAGE_PART_UPDATED {
-                continue;
-            }
-            let Ok(part) = serde_json::from_value::<Part>(event.data) else { continue };
-            if part.message_id != message_id || part.tool_call_id.as_deref() != Some(&call_id) {
-                continue;
-            }
-            return match part.tool_status {
-                Some(ToolStatus::Completed) => {
-                    let metadata = part.tool_metadata.as_ref();
-                    if metadata
-                        .and_then(|metadata| metadata.get("timedOut"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                        || metadata
-                            .and_then(|metadata| metadata.get("exitCode"))
-                            .and_then(Value::as_i64)
-                            != Some(0)
-                    {
-                        return Err(Error::tool("shell", "shell interpolation failed"));
-                    }
-                    metadata
-                        .and_then(|metadata| metadata.get("stdout"))
-                        .and_then(Value::as_str)
-                        .map(|stdout| stdout.trim().to_string())
-                        .ok_or_else(|| Error::tool("shell", "shell preflight returned no stdout"))
+        let part = completed
+            .completed_tool(&call_id)
+            .ok_or_else(|| Error::tool("shell", "shell preflight produced no terminal result"))?;
+        match part.tool_status {
+            Some(ToolStatus::Completed) => {
+                let metadata = part.tool_metadata.as_ref();
+                if metadata
+                    .and_then(|metadata| metadata.get("timedOut"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || metadata
+                        .and_then(|metadata| metadata.get("exitCode"))
+                        .and_then(Value::as_i64)
+                        != Some(0)
+                {
+                    return Err(Error::tool("shell", "shell interpolation failed"));
                 }
-                Some(ToolStatus::Error) => Err(Error::tool(
-                    "shell",
-                    part.tool_error.unwrap_or_else(|| "shell preflight failed".to_string()),
-                )),
-                _ => continue,
-            };
+                metadata
+                    .and_then(|metadata| metadata.get("stdout"))
+                    .and_then(Value::as_str)
+                    .map(|stdout| stdout.trim().to_string())
+                    .ok_or_else(|| Error::tool("shell", "shell preflight returned no stdout"))
+            }
+            Some(ToolStatus::Error) => Err(Error::tool(
+                "shell",
+                part.tool_error.unwrap_or_else(|| "shell preflight failed".to_string()),
+            )),
+            _ => Err(Error::tool("shell", "shell preflight did not finish")),
         }
-        Err(Error::tool("shell", "shell preflight produced no terminal result"))
     }
 
     /// Turns a delivered inbox item into work for the turn.

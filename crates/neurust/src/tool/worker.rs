@@ -1571,7 +1571,7 @@ fn validate_mcp_server_spec(server: &McpServerSpec) -> Result<(), String> {
         executable_components.next(),
         Some(std::path::Component::RootDir)
     ) && matches!(executable_components.next(), Some(std::path::Component::Normal(root)) if root == "run")
-        && matches!(executable_components.next(), Some(std::path::Component::Normal(owner)) if owner == "picogent")
+        && matches!(executable_components.next(), Some(std::path::Component::Normal(owner)) if owner == "agent")
         && matches!(executable_components.next(), Some(std::path::Component::Normal(kind)) if kind == "executables")
         && matches!(executable_components.next(), Some(std::path::Component::Normal(index)) if index.to_str().is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())))
         && executable_components.next().is_none();
@@ -1765,7 +1765,7 @@ mod tests {
             call_id: "call_01".into(),
             tool: WorkerTool::WebFetch {
                 default_timeout_ms: 30_000,
-                user_agent: "picogent-test/1".into(),
+                user_agent: "agent-test/1".into(),
             },
             input: serde_json::json!({"url": "https://docs.example.test/"}),
             policy_generation: 3,
@@ -1790,7 +1790,7 @@ mod tests {
             params: Some(serde_json::json!({"name": "search", "arguments": {}})),
             server: McpServerSpec {
                 server_id: "docs".into(),
-                command: vec!["/run/picogent/executables/0".into()],
+                command: vec!["/run/agent/executables/0".into()],
                 cwd: None,
                 environment: std::collections::HashMap::new(),
                 workspace: WorkspaceAccess::None,

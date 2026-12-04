@@ -12,7 +12,8 @@ pub mod transport;
 use crate::config::McpServerConfig;
 use crate::error::{Error, Result};
 use crate::tool::{
-    Attachment, AttachmentKind, Tool, ToolContext, ToolExecutionCapabilities, ToolOutput,
+    Attachment, AttachmentKind, NetworkAccess, NetworkDestination, Tool, ToolContext,
+    ToolExecutionCapabilities, ToolOutput,
 };
 use futures_util::future::BoxFuture;
 use protocol::{CallResult, Content, ToolSpec};
@@ -295,7 +296,9 @@ impl McpRegistry {
                                     Some("did not complete the handshake in time".to_string())
                                 }
                                 Ok(Err(err)) => Some(err),
-                                Ok(Ok(client)) => return Ok((name, Arc::new(client))),
+                                Ok(Ok(client)) => {
+                                    return Ok((name, Arc::new(client), entry.tool_egress));
+                                }
                             }
                         }
                     },
@@ -307,7 +310,7 @@ impl McpRegistry {
 
         for outcome in futures_util::future::join_all(pending).await {
             match outcome {
-                Ok((name, client)) => {
+                Ok((name, client, tool_egress)) => {
                     let specs = match client.list_tools().await {
                         Ok(specs) => specs,
                         Err(err) => {
@@ -316,10 +319,12 @@ impl McpRegistry {
                         }
                     };
                     for spec in specs {
-                        registry.tools.push(Arc::new(McpTool::new(
+                        let egress = tool_egress.get(&spec.name).cloned().unwrap_or_default();
+                        registry.tools.push(Arc::new(McpTool::new_with_egress(
                             name.clone(),
                             client.clone(),
                             spec,
+                            egress,
                         )));
                     }
                     registry.clients.push(client);
@@ -371,17 +376,28 @@ pub struct McpTool {
     server: String,
     remote_name: String,
     schema: Value,
+    egress: Vec<NetworkDestination>,
     client: Arc<McpClient>,
 }
 
 impl McpTool {
     pub fn new(server: String, client: Arc<McpClient>, spec: ToolSpec) -> Self {
+        Self::new_with_egress(server, client, spec, Vec::new())
+    }
+
+    pub fn new_with_egress(
+        server: String,
+        client: Arc<McpClient>,
+        spec: ToolSpec,
+        egress: Vec<NetworkDestination>,
+    ) -> Self {
         McpTool {
             name: intern(format!("mcp__{server}__{}", spec.name)),
             description: intern(spec.description),
             server,
             remote_name: spec.name,
             schema: spec.input_schema,
+            egress,
             client,
         }
     }
@@ -448,6 +464,21 @@ impl Tool for McpTool {
     /// unless the user wrote a rule for it.
     fn boundary_path(&self, _ctx: &ToolContext, _input: &Value) -> Option<std::path::PathBuf> {
         None
+    }
+
+    fn permission_resources(&self, _ctx: &ToolContext, _input: &Value) -> Vec<String> {
+        self.egress
+            .iter()
+            .map(|destination| format!("network:{}:{}", destination.host, destination.port))
+            .collect()
+    }
+
+    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> NetworkAccess {
+        if self.egress.is_empty() {
+            NetworkAccess::None
+        } else {
+            NetworkAccess::Destinations(self.egress.clone())
+        }
     }
 
     fn execute<'a>(
@@ -832,6 +863,27 @@ mod tests {
         // assertion cannot pass by inspecting what the client believes it sent.
         let transcript = transport.calls.lock().await.clone();
         assert_eq!(transcript, vec![("search".to_string(), json!({"q": "rust"}))]);
+    }
+
+    #[tokio::test]
+    async fn configured_egress_is_declared_per_mcp_tool() {
+        let client = connect(Arc::new(FakeTransport::new(&["search"]))).await.unwrap();
+        let destination = NetworkDestination { host: "api.example.test".into(), port: 443 };
+        let tool = McpTool::new_with_egress(
+            "docs".into(),
+            client,
+            spec("search"),
+            vec![destination.clone()],
+        );
+
+        assert_eq!(
+            tool.network_access(&context(), &json!({})),
+            NetworkAccess::Destinations(vec![destination])
+        );
+        assert_eq!(
+            tool.permission_resources(&context(), &json!({})),
+            vec!["network:api.example.test:443"]
+        );
     }
 
     /// A failure the server reported is an error, not output. Handing the model a

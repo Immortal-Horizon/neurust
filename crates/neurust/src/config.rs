@@ -423,6 +423,10 @@ pub struct McpServerConfig {
     pub cwd: Option<String>,
     pub environment: HashMap<String, String>,
     pub headers: HashMap<String, String>,
+    /// Per-tool outbound destinations available to an interactive permission
+    /// prompt and the daemon egress broker. Tools omitted here have no network
+    /// access through the sandbox broker.
+    pub tool_egress: HashMap<String, Vec<crate::tool::NetworkDestination>>,
     pub disabled: bool,
     pub enabled: Option<bool>,
     pub timeout_ms: Option<u64>,

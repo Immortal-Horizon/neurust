@@ -827,6 +827,10 @@ impl SessionManager {
     /// The mode is persisted before the actor command is queued. A turn already
     /// running keeps the mode snapshot in its `SessionActor` until that turn ends.
     pub async fn set_mode(&self, session_id: &str, mode: crate::permission::Mode) -> Result<u64> {
+        let current = self.get(session_id).await?;
+        if current.permission_mode == mode {
+            return Ok(current.policy_generation);
+        }
         let generation = self.storage.transcript().set_session_mode(session_id, mode)?;
         let handle = self.actor(session_id).await?;
         handle

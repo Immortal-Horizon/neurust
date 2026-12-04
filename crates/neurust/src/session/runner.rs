@@ -379,9 +379,25 @@ impl SessionActor<'_> {
                 continue;
             }
             return match part.tool_status {
-                Some(ToolStatus::Completed) => part
-                    .tool_output
-                    .ok_or_else(|| Error::tool("shell", "shell preflight returned no output")),
+                Some(ToolStatus::Completed) => {
+                    let metadata = part.tool_metadata.as_ref();
+                    if metadata
+                        .and_then(|metadata| metadata.get("timedOut"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || metadata
+                            .and_then(|metadata| metadata.get("exitCode"))
+                            .and_then(Value::as_i64)
+                            != Some(0)
+                    {
+                        return Err(Error::tool("shell", "shell interpolation failed"));
+                    }
+                    metadata
+                        .and_then(|metadata| metadata.get("stdout"))
+                        .and_then(Value::as_str)
+                        .map(|stdout| stdout.trim().to_string())
+                        .ok_or_else(|| Error::tool("shell", "shell preflight returned no stdout"))
+                }
                 Some(ToolStatus::Error) => Err(Error::tool(
                     "shell",
                     part.tool_error.unwrap_or_else(|| "shell preflight failed".to_string()),

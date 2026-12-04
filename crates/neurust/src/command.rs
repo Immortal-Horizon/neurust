@@ -185,7 +185,7 @@ pub fn load_one(name: &str, path: &Path) -> Option<Command> {
 }
 
 /// What a `/name args…` line turned into.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Expansion {
     /// The prompt to send.
     pub text: String,

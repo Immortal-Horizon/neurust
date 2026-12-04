@@ -216,8 +216,13 @@ pub trait Tool: Send + Sync + std::any::Any {
     fn worker_spec(&self) -> Option<worker::WorkerTool> {
         None
     }
-    /// Whether this tool only coordinates daemon-owned sessions or UI prompts.
-    /// All other calls require an isolated worker in Picogent's strong profile.
+    /// Whether this call uses an explicitly trusted daemon service path.
+    ///
+    /// Daemon services may coordinate sessions or UI prompts, or perform a
+    /// bounded operation over daemon-owned in-memory state. They must not
+    /// spawn an external process, open arbitrary paths, or make unbrokered
+    /// network requests. Other calls require an isolated worker in Picogent's
+    /// strong profile.
     fn runs_in_daemon(&self) -> bool {
         false
     }

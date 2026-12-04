@@ -53,6 +53,13 @@ impl Tool for SkillTool {
         "skill"
     }
 
+    /// Skill bodies were loaded by the daemon at workspace startup. Resolving
+    /// an id only selects that immutable in-memory value; it performs no file
+    /// access or process launch during a tool call.
+    fn runs_in_daemon(&self) -> bool {
+        true
+    }
+
     fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
         neurust::tool::NetworkAccess::None
     }

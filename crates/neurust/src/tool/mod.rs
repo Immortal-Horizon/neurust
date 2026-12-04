@@ -343,6 +343,18 @@ pub trait Tool: Send + Sync + std::any::Any {
         ctx: &'a ToolContext,
         input: Value,
     ) -> BoxFuture<'a, Result<ToolOutput>>;
+
+    /// Executes a tool with the capabilities captured after permission
+    /// admission. Daemon-coordinated tools can use this to scope brokered
+    /// work to the admitted call; ordinary tools keep their existing entrypoint.
+    fn execute_with_capabilities<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+        _capabilities: ToolExecutionCapabilities,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
+        self.execute(ctx, input)
+    }
 }
 
 pub struct ToolRegistry {

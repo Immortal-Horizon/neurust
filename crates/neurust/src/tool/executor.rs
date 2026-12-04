@@ -210,11 +210,11 @@ impl ToolExecutor for InProcessToolExecutor {
         tool: Arc<dyn Tool>,
         context: &'a ToolContext,
         input: Value,
-        _capabilities: ToolExecutionCapabilities,
+        capabilities: ToolExecutionCapabilities,
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             reject_unisolated_worker(tool.as_ref(), &input)?;
-            tool.execute(context, input).await
+            tool.execute_with_capabilities(context, input, capabilities).await
         })
     }
 }

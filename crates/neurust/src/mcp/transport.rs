@@ -3,6 +3,7 @@
 
 use super::protocol::Response;
 use crate::error::Error;
+use crate::permission::ToolAccessPolicy;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -11,6 +12,19 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
+
+/// The authority for one already-admitted MCP tool call.
+///
+/// A persistent host transport can use this identity to fence a broker lease
+/// to one call. It must revoke the lease when the request completes or fails.
+#[derive(Clone, Debug)]
+pub struct CallContext {
+    pub session_id: String,
+    pub call_id: String,
+    pub tool: String,
+    pub policy_generation: u64,
+    pub egress_policy: ToolAccessPolicy,
+}
 
 /// A bidirectional JSON-RPC channel to one MCP server.
 ///
@@ -28,6 +42,23 @@ pub trait Transport: Send + Sync {
         method: &'a str,
         params: Option<Value>,
     ) -> BoxFuture<'a, Result<Value, String>>;
+
+    /// Sends a request under one admitted call's fenced capabilities.
+    ///
+    /// Existing transports remain source compatible, but a sandboxed host
+    /// transport should override this method and bind/revoke its broker lease.
+    fn request_with_context<'a>(
+        &'a self,
+        id: u64,
+        method: &'a str,
+        params: Option<Value>,
+        _context: &'a CallContext,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        let _ = (id, method, params);
+        Box::pin(async {
+            Err("MCP transport does not support fenced call capabilities".to_owned())
+        })
+    }
 
     /// Fire and forget. Failures are logged, never propagated: a notification
     /// has no response, so there is nothing for a caller to act on.
@@ -47,6 +78,15 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
         params: Option<Value>,
     ) -> BoxFuture<'a, Result<Value, String>> {
         (**self).request(id, method, params)
+    }
+    fn request_with_context<'a>(
+        &'a self,
+        id: u64,
+        method: &'a str,
+        params: Option<Value>,
+        context: &'a CallContext,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        (**self).request_with_context(id, method, params, context)
     }
     fn notify<'a>(&'a self, method: &'a str, params: Option<Value>) -> BoxFuture<'a, ()> {
         (**self).notify(method, params)

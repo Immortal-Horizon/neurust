@@ -11,7 +11,9 @@ pub mod transport;
 
 use crate::config::McpServerConfig;
 use crate::error::{Error, Result};
-use crate::tool::{Attachment, AttachmentKind, Tool, ToolContext, ToolOutput};
+use crate::tool::{
+    Attachment, AttachmentKind, Tool, ToolContext, ToolExecutionCapabilities, ToolOutput,
+};
 use futures_util::future::BoxFuture;
 use protocol::{CallResult, Content, ToolSpec};
 use serde_json::{Value, json};
@@ -93,6 +95,22 @@ impl McpClient {
         }
     }
 
+    async fn request_with_context(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        context: &transport::CallContext,
+    ) -> std::result::Result<Value, String> {
+        let id = self.next_id();
+        let call = self.transport.request_with_context(id, method, params, context);
+        match tokio::time::timeout(self.call_timeout, call).await {
+            Ok(result) => result,
+            Err(_) => {
+                Err(format!("`{method}` did not answer within {}s", self.call_timeout.as_secs()))
+            }
+        }
+    }
+
     async fn notify(&self, method: &str, params: Option<Value>) {
         self.transport.notify(method, params).await;
     }
@@ -126,19 +144,40 @@ impl McpClient {
     ) -> std::result::Result<CallResult, String> {
         let result =
             self.request("tools/call", Some(json!({"name": name, "arguments": arguments}))).await?;
-        // MCP servers wrap the payload in `content`, but the spec allows a bare
-        // result with structuredContent. Accept both rather than failing on a
-        // shape a server is allowed to send.
-        if result.get("content").is_some() {
-            return serde_json::from_value::<CallResult>(result).map_err(|err| err.to_string());
-        }
-        Ok(CallResult {
-            content: vec![Content::Text {
-                text: serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?,
-            }],
-            is_error: false,
-        })
+        parse_call_result(result)
     }
+
+    /// Calls one tool under the host's already-admitted execution context.
+    pub async fn call_tool_with_context(
+        &self,
+        name: &str,
+        arguments: Value,
+        context: &transport::CallContext,
+    ) -> std::result::Result<CallResult, String> {
+        let result = self
+            .request_with_context(
+                "tools/call",
+                Some(json!({"name": name, "arguments": arguments})),
+                context,
+            )
+            .await?;
+        parse_call_result(result)
+    }
+}
+
+fn parse_call_result(result: Value) -> std::result::Result<CallResult, String> {
+    // MCP servers wrap the payload in `content`, but the spec allows a bare
+    // result with structuredContent. Accept both rather than failing on a
+    // shape a server is allowed to send.
+    if result.get("content").is_some() {
+        return serde_json::from_value::<CallResult>(result).map_err(|err| err.to_string());
+    }
+    Ok(CallResult {
+        content: vec![Content::Text {
+            text: serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?,
+        }],
+        is_error: false,
+    })
 }
 
 /// A configured server that never came up.
@@ -413,13 +452,29 @@ impl Tool for McpTool {
 
     fn execute<'a>(
         &'a self,
-        _ctx: &'a ToolContext,
+        ctx: &'a ToolContext,
         input: Value,
     ) -> BoxFuture<'a, Result<ToolOutput>> {
+        self.execute_with_capabilities(ctx, input, ToolExecutionCapabilities::default())
+    }
+
+    fn execute_with_capabilities<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+        capabilities: ToolExecutionCapabilities,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
+            let call_context = transport::CallContext {
+                session_id: ctx.session_id.clone(),
+                call_id: ctx.call_id.clone(),
+                tool: self.name().to_owned(),
+                policy_generation: capabilities.policy_generation,
+                egress_policy: capabilities.egress_policy(self.name()),
+            };
             let result = self
                 .client
-                .call_tool(&self.remote_name, input)
+                .call_tool_with_context(&self.remote_name, input, &call_context)
                 .await
                 .map_err(|err| transport::transport_error(&self.server, err))?;
 

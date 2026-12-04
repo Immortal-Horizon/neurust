@@ -398,7 +398,7 @@ fn validate_remote_tool_egress(
     for spec in specs {
         let destinations = tool_egress.get(&spec.name).ok_or_else(|| {
             format!(
-                "remote MCP tool `{}` must declare its server endpoint {}:{} in toolEgress; Picogent cannot constrain the remote server's own network access",
+                "remote MCP tool `{}` must declare its server endpoint {}:{} in toolEgress; the host cannot constrain the remote server's own network access",
                 spec.name, endpoint.host, endpoint.port
             )
         })?;
@@ -409,7 +409,7 @@ fn validate_remote_tool_egress(
             })
         {
             return Err(format!(
-                "remote MCP tool `{}` must grant only its server endpoint {}:{}; Picogent cannot constrain the remote server's own network access",
+                "remote MCP tool `{}` must grant only its server endpoint {}:{}; the host cannot constrain the remote server's own network access",
                 spec.name, endpoint.host, endpoint.port
             ));
         }

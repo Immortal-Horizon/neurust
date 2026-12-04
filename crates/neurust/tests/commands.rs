@@ -28,8 +28,14 @@ fn a_command_on_disk_becomes_an_expansion() {
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].name, "review");
 
-    let expansion =
-        command::resolve("/review", &commands).expect("review is a command, so it expands");
+    let plan = command::plan("/review", &commands).expect("review is a command, so it plans");
+    assert!(plan.segments.iter().any(|segment| matches!(
+        segment,
+        command::CommandSegment::Shell(command) if command == "git diff --stat"
+    )));
+    let expansion = plan
+        .finish(&["1 file changed, 2 insertions(+), 1 deletion(-)".into()])
+        .expect("the sandboxed shell result completes the expansion");
     assert!(expansion.text.contains("Review the changes since HEAD."), "{}", expansion.text);
     // The shell step ran. A template whose backticks survive into the prompt is a
     // template the model cannot act on.

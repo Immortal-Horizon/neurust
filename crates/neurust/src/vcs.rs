@@ -14,9 +14,40 @@
 //! not as `Clean`; telling a model a dirty tree is clean because a subprocess
 //! failed is a confident wrong answer.
 
+use futures_util::future::BoxFuture;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+/// Supplies repository context for an agent turn.
+///
+/// Hosts that enforce process isolation can run the fixed status query inside
+/// their verified worker sandbox. If that backend is unavailable, they should
+/// return an unknown snapshot instead of falling back to a host subprocess.
+pub trait RepoStateProvider: Send + Sync {
+    fn snapshot<'a>(&'a self, start: &'a Path, stop: &'a Path) -> BoxFuture<'a, RepoState>;
+}
+
+/// Compatibility provider for library hosts that have not installed a
+/// sandboxed implementation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessRepoStateProvider;
+
+impl RepoStateProvider for ProcessRepoStateProvider {
+    fn snapshot<'a>(&'a self, start: &'a Path, stop: &'a Path) -> BoxFuture<'a, RepoState> {
+        Box::pin(async move { discover(start, stop) })
+    }
+}
+
+/// A fail-closed provider for hosts that cannot safely launch the query.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnavailableRepoStateProvider;
+
+impl RepoStateProvider for UnavailableRepoStateProvider {
+    fn snapshot<'a>(&'a self, _start: &'a Path, _stop: &'a Path) -> BoxFuture<'a, RepoState> {
+        Box::pin(async { RepoState::default() })
+    }
+}
 
 /// One path git reports as changed.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -244,6 +244,9 @@ pub struct SessionManager {
     pub tools: Arc<ToolRegistry>,
     /// Executes calls only after the session runner has admitted them.
     tool_executor: Arc<dyn ToolExecutor>,
+    /// Supplies per-turn repository context without baking a host process
+    /// launch policy into the session engine.
+    repo_state_provider: Arc<dyn crate::vcs::RepoStateProvider>,
     pub permissions: Arc<Permissions>,
     /// Where the user can be asked something. Built from the bus rather than
     /// passed in, because it is the bus that carries questions to whichever
@@ -412,6 +415,7 @@ impl SessionManager {
             providers,
             tools,
             tool_executor: Arc::new(InProcessToolExecutor),
+            repo_state_provider: Arc::new(crate::vcs::ProcessRepoStateProvider),
             permissions,
             interaction,
             shell,
@@ -441,6 +445,7 @@ impl SessionManager {
             bus: self.bus.clone(),
             tools: Arc::clone(&self.tools),
             tool_executor: Arc::clone(&self.tool_executor),
+            repo_state_provider: Arc::clone(&self.repo_state_provider),
             permissions: Arc::clone(&self.permissions),
             interaction: Arc::clone(&self.interaction),
             shell: Arc::clone(&self.shell),
@@ -459,6 +464,17 @@ impl SessionManager {
     #[must_use]
     pub fn with_tool_executor(mut self, executor: Arc<dyn ToolExecutor>) -> Self {
         self.tool_executor = executor;
+        self
+    }
+
+    /// Replaces the compatibility Git subprocess with a host-owned repository
+    /// context provider, such as one backed by the verified worker sandbox.
+    #[must_use]
+    pub fn with_repo_state_provider(
+        mut self,
+        provider: Arc<dyn crate::vcs::RepoStateProvider>,
+    ) -> Self {
+        self.repo_state_provider = provider;
         self
     }
 
@@ -1118,6 +1134,7 @@ impl SessionManager {
                 bus: self.bus.clone(),
                 tools: Arc::clone(&self.tools),
                 tool_executor: Arc::clone(&self.tool_executor),
+                repo_state_provider: Arc::clone(&self.repo_state_provider),
                 permissions: Arc::clone(&self.permissions),
                 interaction: Arc::clone(&self.interaction),
                 shell: Arc::clone(&self.shell),
@@ -1254,6 +1271,8 @@ pub struct SessionServices {
     pub bus: Bus,
     pub tools: Arc<ToolRegistry>,
     pub tool_executor: Arc<dyn ToolExecutor>,
+    /// Host-selected source for the repository summary attached to each turn.
+    pub repo_state_provider: Arc<dyn crate::vcs::RepoStateProvider>,
     pub permissions: Arc<Permissions>,
     /// Where the user can be asked something.
     ///
@@ -1368,12 +1387,6 @@ impl SessionRuntime {
         session: Session,
         ancestors: Vec<Arc<AtomicBool>>,
     ) -> SessionActor<'_> {
-        let workspace_root = self.workspace_root.clone();
-        let cwd_for_repo = if self.cwd.starts_with(&workspace_root) {
-            self.cwd.clone()
-        } else {
-            workspace_root.clone()
-        };
         let config = self.config();
         let providers = self.providers();
         let agents = crate::agent::load(&config, &self.identity);
@@ -1414,7 +1427,7 @@ impl SessionRuntime {
             ancestors,
             tool_restrictions: HashMap::new(),
             running: false,
-            repo: crate::vcs::discover(&cwd_for_repo, &workspace_root),
+            repo: crate::vcs::RepoState::default(),
         }
     }
 }

@@ -56,6 +56,16 @@ impl SessionRuntime {
         actor.step = 0;
         actor.runtime.idle.set_running(true);
         let session_id = actor.session.id.clone();
+        let repo_start = if actor.runtime.cwd.starts_with(&actor.runtime.workspace_root) {
+            actor.runtime.cwd.as_path()
+        } else {
+            actor.runtime.workspace_root.as_path()
+        };
+        actor.repo = actor
+            .runtime
+            .repo_state_provider
+            .snapshot(repo_start, &actor.runtime.workspace_root)
+            .await;
 
         // The claim is projected from this event in the same transaction, so an
         // execution can never be recorded without one.

@@ -43,13 +43,9 @@ pub async fn run_mcp_stdio() -> Result<(), String> {
     let mut service: Option<McpService> = None;
     while let Some(request) = read_mcp_request_or_eof(&mut input).await? {
         let response = match &service {
-            Some(active) if active.spec != request.server => McpWorkerResponse {
-                protocol: PROTOCOL_VERSION,
-                request_id: request.request_id,
-                outcome: McpWorkerOutcome::Failed {
-                    message: "MCP server configuration changed during worker lifetime".into(),
-                },
-            },
+            Some(active) if active.spec != request.server => McpRequestResult::Failed(
+                "MCP server configuration changed during worker lifetime".into(),
+            ),
             None => {
                 match McpService::spawn(request.server.clone()).await {
                     Ok(active) => service = Some(active),
@@ -75,14 +71,13 @@ pub async fn run_mcp_stdio() -> Result<(), String> {
         }
         write_mcp_response(&mut output, &request, &response.into_wire(request.request_id)).await?;
     }
-    service = None;
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 struct McpService {
     spec: neurust::tool::worker::McpServerSpec,
-    child: tokio::process::Child,
+    _child: tokio::process::Child,
     input: tokio::process::ChildStdin,
     output: tokio::io::BufReader<tokio::process::ChildStdout>,
     proxy: ScopedSocks5Proxy,
@@ -154,7 +149,7 @@ impl McpService {
             .map_err(|error| format!("cannot start sandboxed MCP server process: {error}"))?;
         let input = child.stdin.take().ok_or("MCP server stdin was not piped")?;
         let output = child.stdout.take().ok_or("MCP server stdout was not piped")?;
-        Ok(Self { spec, child, input, output: tokio::io::BufReader::new(output), proxy })
+        Ok(Self { spec, _child: child, input, output: tokio::io::BufReader::new(output), proxy })
     }
 }
 
@@ -403,7 +398,7 @@ where
             return writer.flush().await.map_err(|error| error.to_string());
         }
         let allowed = remaining
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::AcqRel,
                 std::sync::atomic::Ordering::Acquire,
                 |left| Some(left.saturating_sub(count)),
@@ -424,7 +419,7 @@ where
     let mut session_id: Option<String> = None;
     let mut browser_proxy: Option<ScopedSocks5Proxy> = None;
     let mut browser_tool: Option<Arc<BrowserTool>> = None;
-    while let Some(request) = read_request_or_eof(&mut input).await? {
+    while let Some(request) = read_request_or_eof(&mut *input).await? {
         let response =
             if session_id.as_ref().is_some_and(|session_id| session_id != &request.session_id) {
                 setup_failure(&request, "worker channel cannot change its host-assigned session")
@@ -442,7 +437,7 @@ where
                             Ok(proxy) => Some(proxy),
                             Err(error) => {
                                 let response = setup_failure(&request, &error);
-                                write_response(&mut output, &request, &response).await?;
+                                write_response(&mut *output, &request, &response).await?;
                                 continue;
                             }
                         };
@@ -501,7 +496,7 @@ where
                     run_request(request.clone()).await
                 }
             };
-        write_response(&mut output, &request, &response).await?;
+        write_response(&mut *output, &request, &response).await?;
     }
     if let Some(proxy) = browser_proxy {
         proxy.shutdown().await?;
@@ -667,7 +662,7 @@ async fn run_request_with_proxy(
         }
     };
     if !hardlinked.is_empty() && !request.capabilities.allow_hardlink_writes {
-        if let Some(proxy) = proxy {
+        if let Some(proxy) = call_proxy {
             proxy.abort();
         }
         return response(WorkerOutcome::Failed {
@@ -714,16 +709,23 @@ fn setup_failure(request: &WorkerRequest, message: &str) -> WorkerResponse {
 /// only that namespace's loopback interface so tools can reach the local SOCKS
 /// bridge; the namespace still has no external interfaces or routes.
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 fn bring_loopback_up() -> Result<(), String> {
     use std::ffi::CStr;
 
+    // SAFETY: socket is called with a supported address family and datagram type;
+    // the returned descriptor is checked before use and closed on every path.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err("cannot open a socket to configure sandbox loopback".into());
     }
     let result = (|| {
+        // SAFETY: an all-zero `ifreq` is a valid starting value before the
+        // interface name is copied into its fixed-size name field.
         let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
         let interface = CStr::from_bytes_with_nul(b"lo\0").expect("static interface name");
+        // SAFETY: `ifr_name` is a fixed-size array larger than this static
+        // NUL-terminated interface name, and the ranges do not overlap.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 interface.as_ptr(),
@@ -731,15 +733,25 @@ fn bring_loopback_up() -> Result<(), String> {
                 interface.to_bytes_with_nul().len(),
             );
         }
+        // SAFETY: `request` points to a live, writable `ifreq`; the ioctl fills
+        // the flags union field before it is read below.
         if unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut request) } < 0 {
             return Err("cannot inspect sandbox loopback interface".into());
         }
-        request.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        // SAFETY: successful SIOCGIFFLAGS initialized the flags member of the
+        // ifreq union, and we write that same member back to the ioctl.
+        unsafe {
+            request.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        }
+        // SAFETY: `request` contains the interface name and initialized flags
+        // read from SIOCGIFFLAGS, and remains valid for the duration of ioctl.
         if unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS, &request) } < 0 {
             return Err("cannot enable sandbox loopback interface".into());
         }
         Ok(())
     })();
+    // SAFETY: `fd` is the live descriptor returned by socket above; this is its
+    // single close site, reached regardless of the ioctl result.
     unsafe { libc::close(fd) };
     result
 }

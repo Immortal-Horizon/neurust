@@ -11,6 +11,7 @@ use crate::tool::{
     write::WriteTool,
 };
 use neurust::tool::ToolContext;
+use neurust::tool::ToolOutput;
 use neurust::tool::worker::{
     McpWorkerOutcome, McpWorkerRequest, McpWorkerResponse, PROTOCOL_VERSION, ScopedSocks5Proxy,
     WorkerFailureKind, WorkerOutcome, WorkerRequest, WorkerResponse, WorkspaceAccess,
@@ -552,6 +553,38 @@ async fn run_request_with_proxy(
         }
     };
 
+    if let neurust::tool::worker::WorkerTool::Formatter { config } = &request.tool {
+        let relative = request
+            .input
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .expect("validated formatter target");
+        let path = context.workspace_root.join(relative);
+        let bom = request
+            .input
+            .get("bom")
+            .and_then(serde_json::Value::as_bool)
+            .expect("validated formatter marker state");
+        let formatted =
+            crate::tool::formatter::format_file(config, &path, &context.workspace_root, bom);
+        let output = match formatted {
+            Some(formatted) => ToolOutput {
+                text: format!("Reformatted by {}.", formatted.name),
+                attachments: Vec::new(),
+                metadata: serde_json::json!({
+                    "formatted": formatted.name,
+                    "content": formatted.content,
+                }),
+            },
+            None => ToolOutput {
+                text: "Formatter completed without changing the target.".to_owned(),
+                attachments: Vec::new(),
+                metadata: serde_json::json!({"formatted": null}),
+            },
+        };
+        return response(WorkerOutcome::Completed { output });
+    }
+
     let mut call_proxy = None;
     let proxy_url = if network_tool {
         if let Some(proxy_url) = persistent_proxy_url {
@@ -588,6 +621,9 @@ async fn run_request_with_proxy(
         neurust::tool::worker::WorkerTool::Patch { formatter } => {
             Arc::new(PatchTool::new(formatter.clone()))
         }
+        neurust::tool::worker::WorkerTool::Formatter { .. } => unreachable!(
+            "formatter worker requests return before constructing an agent-facing tool"
+        ),
         neurust::tool::worker::WorkerTool::Shell { config } => {
             let tool = ShellTool::new(config.clone());
             Arc::new(match proxy_url {

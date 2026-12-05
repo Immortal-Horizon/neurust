@@ -26,6 +26,9 @@ pub enum WorkspaceAccess {
     None,
     ReadOnly,
     ReadWrite,
+    /// Read-only workspace view with write access restricted by the launcher
+    /// to the one target named in a formatter request.
+    TargetWrite,
 }
 
 /// Resource ceilings and explicit external capabilities for one call.
@@ -134,6 +137,12 @@ pub enum WorkerTool {
     Patch {
         formatter: crate::config::FormatterConfig,
     },
+    /// Runs a configured formatter over one host-selected workspace file.
+    /// The launcher must mount that exact target writable and keep the rest of
+    /// the workspace read-only.
+    Formatter {
+        config: crate::config::FormatterConfig,
+    },
     Shell {
         config: crate::config::ShellConfig,
     },
@@ -195,6 +204,11 @@ impl WorkerTool {
                 process_count: 16,
                 output_bytes: 2 * 1024 * 1024,
             },
+            Self::Formatter { .. } => DefaultResourceLimits {
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 16,
+                output_bytes: 2 * 1024 * 1024,
+            },
             Self::Shell { .. } => DefaultResourceLimits {
                 memory_bytes: 4 * 1024 * 1024 * 1024,
                 process_count: 128,
@@ -226,6 +240,7 @@ impl WorkerTool {
             Self::Write { .. } | Self::Edit { .. } | Self::Patch { .. } | Self::Shell { .. } => {
                 WorkspaceAccess::ReadWrite
             }
+            Self::Formatter { .. } => WorkspaceAccess::TargetWrite,
             Self::WebFetch { .. } | Self::WebSearch { .. } | Self::Browser { .. } => {
                 WorkspaceAccess::None
             }
@@ -1582,6 +1597,25 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
     if request.capabilities.workspace != request.tool.workspace_access() {
         return Err("worker workspace rights do not match the compiled tool".to_owned());
     }
+    if let WorkerTool::Formatter { .. } = &request.tool {
+        if !request.capabilities.egress.is_empty() {
+            return Err("formatter workers cannot receive network access".to_owned());
+        }
+        let target =
+            request.input.get("path").and_then(Value::as_str).ok_or_else(|| {
+                "formatter worker requires one workspace-relative target".to_owned()
+            })?;
+        let path = std::path::Path::new(target);
+        if path.as_os_str().is_empty()
+            || path.is_absolute()
+            || path.components().any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err("formatter target must be a normalized workspace-relative path".to_owned());
+        }
+        if request.input.get("bom").and_then(Value::as_bool).is_none() {
+            return Err("formatter worker requires the target's UTF-8 marker state".to_owned());
+        }
+    }
     if !request.capabilities.sensitive_read_paths.is_empty()
         && !matches!(&request.tool, WorkerTool::Read)
     {
@@ -1600,7 +1634,10 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
     }
     match &request.tool {
         WorkerTool::Read | WorkerTool::Glob | WorkerTool::Grep => {}
-        WorkerTool::Write { .. } | WorkerTool::Edit { .. } | WorkerTool::Patch { .. } => {}
+        WorkerTool::Write { .. }
+        | WorkerTool::Edit { .. }
+        | WorkerTool::Patch { .. }
+        | WorkerTool::Formatter { .. } => {}
         WorkerTool::Shell { config } => {
             if !(1_000..=600_000).contains(&config.timeout_ms)
                 || config.path.as_ref().is_some_and(|path| {
@@ -2031,6 +2068,33 @@ mod tests {
 
         filesystem.capabilities.workspace = WorkspaceAccess::None;
         assert!(encode_request(&filesystem).unwrap_err().contains("workspace rights"));
+    }
+
+    #[test]
+    fn formatter_workers_are_target_scoped_and_networkless() {
+        let mut formatter = request();
+        formatter.tool =
+            WorkerTool::Formatter { config: crate::config::FormatterConfig::Enabled(true) };
+        formatter.input = serde_json::json!({"path": "src/lib.rs", "bom": false});
+        formatter.capabilities.workspace = WorkspaceAccess::TargetWrite;
+        formatter.capabilities.egress.clear();
+        let encoded = encode_request(&formatter).expect("scoped formatter request encodes");
+        assert_eq!(decode_request(&encoded).expect("request decodes"), formatter);
+
+        let mut invalid = formatter.clone();
+        invalid.input["path"] = "../outside.rs".into();
+        assert!(encode_request(&invalid).unwrap_err().contains("normalized workspace-relative"));
+
+        let mut invalid = formatter.clone();
+        invalid.input["bom"] = serde_json::Value::Null;
+        assert!(encode_request(&invalid).unwrap_err().contains("marker state"));
+
+        let mut invalid = formatter;
+        invalid
+            .capabilities
+            .egress
+            .push(NetworkDestination { host: "example.test".into(), port: 443 });
+        assert!(encode_request(&invalid).unwrap_err().contains("cannot receive network access"));
     }
 
     #[test]

@@ -167,6 +167,7 @@ impl ToolExecutionCapabilities {
             | super::worker::WorkerTool::Write { .. }
             | super::worker::WorkerTool::Edit { .. }
             | super::worker::WorkerTool::Patch { .. }
+            | super::worker::WorkerTool::Formatter { .. }
             | super::worker::WorkerTool::WebSearch { .. } => 30_000,
         };
         let max_timeout_ms = if matches!(&spec, super::worker::WorkerTool::Shell { .. }) {

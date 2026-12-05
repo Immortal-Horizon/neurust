@@ -27,11 +27,14 @@ mod unix {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::Component;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{collections::VecDeque, ffi::OsString};
 
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) struct DirectoryWorkspaceFs {
         root: File,
+        visible_root: std::path::PathBuf,
+        workspace_origin: std::path::PathBuf,
         rights: Rights,
         sensitive_read_paths: Vec<WorkspacePath>,
     }
@@ -39,11 +42,13 @@ mod unix {
     impl DirectoryWorkspaceFs {
         pub(crate) fn open(
             root: &Path,
+            workspace_origin: &Path,
             rights: Rights,
             sensitive_read_paths: Vec<WorkspacePath>,
         ) -> io::Result<Self> {
             use std::os::unix::fs::OpenOptionsExt;
 
+            let visible_root = root.to_path_buf();
             let root = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -54,7 +59,23 @@ mod unix {
                     "workspace root is not a directory",
                 ));
             }
-            Ok(Self { root, rights, sensitive_read_paths })
+            if !workspace_origin.is_absolute()
+                || workspace_origin.components().any(|component| {
+                    !matches!(component, Component::RootDir | Component::Normal(_))
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "workspace origin must be an absolute normalized path",
+                ));
+            }
+            Ok(Self {
+                root,
+                visible_root,
+                workspace_origin: workspace_origin.to_path_buf(),
+                rights,
+                sensitive_read_paths,
+            })
         }
 
         fn check_read(&self, path: &WorkspacePath) -> io::Result<()> {
@@ -94,7 +115,7 @@ mod unix {
             }
         }
 
-        fn open_directory(&self, path: &WorkspacePath) -> io::Result<File> {
+        fn open_directory_physical(&self, path: &WorkspacePath) -> io::Result<File> {
             let dot = c_name(OsStr::new("."))?;
             let root_fd = unsafe {
                 libc::openat(
@@ -130,6 +151,99 @@ mod unix {
             Ok(current)
         }
 
+        fn resolve_internal_path(
+            &self,
+            path: &WorkspacePath,
+            follow_final: bool,
+        ) -> io::Result<WorkspacePath> {
+            const MAX_SYMLINKS: usize = 40;
+
+            let mut pending = VecDeque::new();
+            for component in path.as_path().components() {
+                let Component::Normal(name) = component else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid workspace path component",
+                    ));
+                };
+                pending.push_back(name.to_os_string());
+            }
+
+            let mut resolved = std::path::PathBuf::new();
+            let mut followed_symlinks = 0;
+            while let Some(component) = pending.pop_front() {
+                if component == OsStr::new(".") {
+                    continue;
+                }
+                if component == OsStr::new("..") {
+                    if !resolved.pop() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "workspace symlink escapes its granted root",
+                        ));
+                    }
+                    continue;
+                }
+
+                let parent_path = WorkspacePath::new(&resolved)?;
+                let parent = self.open_directory_physical(&parent_path)?;
+                let name = c_name(&component)?;
+                let entry = Self::metadata_at(&parent, &name)?;
+                if entry.kind == WorkspaceEntryKind::Symlink
+                    && (follow_final || !pending.is_empty())
+                {
+                    followed_symlinks += 1;
+                    if followed_symlinks > MAX_SYMLINKS {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "workspace symlink resolution exceeded its limit",
+                        ));
+                    }
+                    let target = Self::read_symlink_at(&parent, &name)?;
+                    let target = if target.is_absolute() {
+                        let target = Self::normalize_absolute_path(&target)?;
+                        let relative = target
+                            .strip_prefix(&self.workspace_origin)
+                            .or_else(|_| target.strip_prefix(&self.visible_root))
+                            .map_err(|_| {
+                                io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "workspace symlink target requires a separate approved root",
+                                )
+                            })?;
+                        resolved.clear();
+                        relative.to_path_buf()
+                    } else {
+                        target
+                    };
+                    let mut target_components = Vec::new();
+                    for target_component in target.components() {
+                        match target_component {
+                            Component::CurDir => target_components.push(OsString::from(".")),
+                            Component::ParentDir => target_components.push(OsString::from("..")),
+                            Component::Normal(name) => target_components.push(name.to_os_string()),
+                            Component::RootDir | Component::Prefix(_) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "workspace symlink target requires a separate approved root",
+                                ));
+                            }
+                        }
+                    }
+                    for target_component in target_components.into_iter().rev() {
+                        pending.push_front(target_component);
+                    }
+                    continue;
+                }
+
+                if !pending.is_empty() && entry.kind != WorkspaceEntryKind::Directory {
+                    return Err(io::Error::from(io::ErrorKind::NotADirectory));
+                }
+                resolved.push(component);
+            }
+            WorkspacePath::new(resolved)
+        }
+
         fn parent_and_name(&self, path: &WorkspacePath) -> io::Result<(File, CString)> {
             let parent = path
                 .as_path()
@@ -143,7 +257,8 @@ mod unix {
                 )
             })?;
             let parent = WorkspacePath::new(parent)?;
-            Ok((self.open_directory(&parent)?, c_name(name)?))
+            let resolved_parent = self.resolve_internal_path(&parent, true)?;
+            Ok((self.open_directory_physical(&resolved_parent)?, c_name(name)?))
         }
 
         fn metadata_at(parent: &File, name: &CStr) -> io::Result<WorkspaceMetadata> {
@@ -162,8 +277,65 @@ mod unix {
             metadata(unsafe { stat.assume_init() })
         }
 
+        fn read_symlink_at(parent: &File, name: &CStr) -> io::Result<std::path::PathBuf> {
+            const MAX_LINK_BYTES: usize = 64 * 1024;
+            let mut capacity = 256;
+            loop {
+                let mut buffer = vec![0_u8; capacity];
+                let length = unsafe {
+                    libc::readlinkat(
+                        parent.as_raw_fd(),
+                        name.as_ptr(),
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len(),
+                    )
+                };
+                if length < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let length = length as usize;
+                if length < buffer.len() {
+                    buffer.truncate(length);
+                    return Ok(std::path::PathBuf::from(OsString::from_vec(buffer)));
+                }
+                if capacity >= MAX_LINK_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "workspace symlink target exceeds the supported size",
+                    ));
+                }
+                capacity = (capacity * 2).min(MAX_LINK_BYTES);
+            }
+        }
+
+        fn normalize_absolute_path(path: &Path) -> io::Result<std::path::PathBuf> {
+            let mut normalized = std::path::PathBuf::new();
+            for component in path.components() {
+                match component {
+                    Component::RootDir => normalized.push(component.as_os_str()),
+                    Component::Normal(name) => normalized.push(name),
+                    Component::CurDir => {}
+                    Component::ParentDir if normalized.pop() => {}
+                    Component::ParentDir | Component::Prefix(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "workspace symlink target escapes the filesystem root",
+                        ));
+                    }
+                }
+            }
+            if !normalized.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "absolute workspace symlink target is malformed",
+                ));
+            }
+            Ok(normalized)
+        }
+
         fn open_file(&self, path: &WorkspacePath) -> io::Result<File> {
-            let (parent, name) = self.parent_and_name(path)?;
+            let resolved = self.resolve_internal_path(path, true)?;
+            let (parent, name) = self.parent_and_name(&resolved)?;
             let fd = unsafe {
                 libc::openat(
                     parent.as_raw_fd(),
@@ -217,6 +389,8 @@ mod unix {
     impl WorkspaceFs for DirectoryWorkspaceFs {
         fn metadata(&self, path: &WorkspacePath) -> io::Result<WorkspaceMetadata> {
             self.check_read(path)?;
+            let resolved = self.resolve_internal_path(path, false)?;
+            self.check_read(&resolved)?;
             if path.as_path().as_os_str().is_empty() {
                 let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
                 if unsafe { libc::fstat(self.root.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
@@ -224,13 +398,15 @@ mod unix {
                 }
                 return metadata(unsafe { stat.assume_init() });
             }
-            let (parent, name) = self.parent_and_name(path)?;
+            let (parent, name) = self.parent_and_name(&resolved)?;
             Self::metadata_at(&parent, &name)
         }
 
         fn read_file(&self, path: &WorkspacePath) -> io::Result<Vec<u8>> {
             self.check_read(path)?;
-            let mut file = self.open_file(path)?;
+            let resolved = self.resolve_internal_path(path, true)?;
+            self.check_read(&resolved)?;
+            let mut file = self.open_file(&resolved)?;
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
             Ok(bytes)
@@ -238,7 +414,9 @@ mod unix {
 
         fn read_dir(&self, path: &WorkspacePath) -> io::Result<Vec<WorkspaceDirEntry>> {
             self.check_read(path)?;
-            let directory = self.open_directory(path)?;
+            let resolved = self.resolve_internal_path(path, true)?;
+            self.check_read(&resolved)?;
+            let directory = self.open_directory_physical(&resolved)?;
             let fd = unsafe { libc::dup(directory.as_raw_fd()) };
             if fd < 0 {
                 return Err(io::Error::last_os_error());
@@ -261,7 +439,7 @@ mod unix {
                     continue;
                 }
                 let os_name = std::ffi::OsString::from_vec(name.to_bytes().to_vec());
-                let child_path = WorkspacePath::new(path.as_path().join(&os_name))?;
+                let child_path = WorkspacePath::new(resolved.as_path().join(&os_name))?;
                 if neurust::tool::worker::sensitive_workspace_path(child_path.as_path()) {
                     continue;
                 }
@@ -274,7 +452,7 @@ mod unix {
         fn create_dir_all(&self, path: &WorkspacePath) -> io::Result<()> {
             self.check_write(path)?;
             self.check_not_sensitive_write(path)?;
-            let mut current = self.root.try_clone()?;
+            let mut prefix = std::path::PathBuf::new();
             for component in path.as_path().components() {
                 let Component::Normal(name) = component else {
                     return Err(io::Error::new(
@@ -282,7 +460,21 @@ mod unix {
                         "invalid workspace path component",
                     ));
                 };
-                current = Self::open_or_create_directory(&current, &c_name(name)?)?;
+                prefix.push(name);
+                let prefix_path = WorkspacePath::new(&prefix)?;
+                match self.resolve_internal_path(&prefix_path, true) {
+                    Ok(resolved) => {
+                        self.open_directory_physical(&resolved)?;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        let parent_path =
+                            WorkspacePath::new(prefix.parent().unwrap_or_else(|| Path::new(".")))?;
+                        let resolved_parent = self.resolve_internal_path(&parent_path, true)?;
+                        let parent = self.open_directory_physical(&resolved_parent)?;
+                        Self::open_or_create_directory(&parent, &c_name(name)?)?;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             Ok(())
         }
@@ -290,7 +482,9 @@ mod unix {
         fn write_atomic(&self, path: &WorkspacePath, bytes: &[u8]) -> io::Result<()> {
             self.check_write(path)?;
             self.check_not_sensitive_write(path)?;
-            let (parent, name) = self.parent_and_name(path)?;
+            let resolved = self.resolve_internal_path(path, true)?;
+            self.check_not_sensitive_write(&resolved)?;
+            let (parent, name) = self.parent_and_name(&resolved)?;
             if let Ok(existing) = Self::metadata_at(&parent, &name)
                 && existing.kind != WorkspaceEntryKind::File
             {
@@ -399,10 +593,16 @@ mod unix {
 
     pub(crate) fn open(
         root: &Path,
+        workspace_origin: &Path,
         rights: Rights,
         sensitive_read_paths: Vec<WorkspacePath>,
     ) -> io::Result<Arc<dyn WorkspaceFs>> {
-        Ok(Arc::new(DirectoryWorkspaceFs::open(root, rights, sensitive_read_paths)?))
+        Ok(Arc::new(DirectoryWorkspaceFs::open(
+            root,
+            workspace_origin,
+            rights,
+            sensitive_read_paths,
+        )?))
     }
 }
 
@@ -422,8 +622,8 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         let outside = tempfile::tempdir().expect("outside directory");
         std::fs::write(outside.path().join("secret.txt"), b"outside").expect("outside file");
-        let fs =
-            open(workspace.path(), Rights::ReadWrite, Vec::new()).expect("workspace capability");
+        let fs = open(workspace.path(), workspace.path(), Rights::ReadWrite, Vec::new())
+            .expect("workspace capability");
 
         fs.create_dir_all(&path("src/nested")).expect("create nested directory");
         fs.write_atomic(&path("src/nested/main.rs"), b"fn main() {}\n")
@@ -447,12 +647,102 @@ mod tests {
     }
 
     #[test]
+    fn workspace_internal_symlinks_resolve_without_leaving_the_pinned_root() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir(workspace.path().join("real")).expect("target directory");
+        std::fs::write(workspace.path().join("real/file.txt"), b"inside").expect("target file");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("real", workspace.path().join("relative-dir"))
+                .expect("relative directory symlink");
+            std::os::unix::fs::symlink(
+                workspace.path().join("real/file.txt"),
+                workspace.path().join("absolute-file"),
+            )
+            .expect("absolute file symlink");
+        }
+        let fs = open(workspace.path(), workspace.path(), Rights::ReadWrite, Vec::new())
+            .expect("workspace capability");
+
+        assert_eq!(fs.read_file(&path("relative-dir/file.txt")).unwrap(), b"inside");
+        assert_eq!(fs.read_file(&path("absolute-file")).unwrap(), b"inside");
+        assert_eq!(fs.read_dir(&path("relative-dir")).unwrap()[0].name, "file.txt");
+        fs.create_dir_all(&path("relative-dir/new/nested")).unwrap();
+        fs.write_atomic(&path("relative-dir/new/nested/data.txt"), b"linked write").unwrap();
+        assert_eq!(
+            std::fs::read(workspace.path().join("real/new/nested/data.txt")).unwrap(),
+            b"linked write"
+        );
+        fs.write_atomic(&path("absolute-file"), b"updated through link").unwrap();
+        assert_eq!(
+            std::fs::read(workspace.path().join("real/file.txt")).unwrap(),
+            b"updated through link"
+        );
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../../outside", workspace.path().join("escape-up"))
+            .expect("escaping relative symlink");
+        assert_eq!(
+            fs.read_file(&path("escape-up/file.txt")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let outside = tempfile::tempdir().expect("outside directory");
+        std::fs::write(outside.path().join("file.txt"), b"outside").expect("outside file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join("escape-absolute"))
+            .expect("escaping absolute symlink");
+        assert_eq!(
+            fs.read_file(&path("escape-absolute/file.txt")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn absolute_symlink_to_another_host_path_is_mapped_to_the_worker_mount() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir(workspace.path().join("target")).expect("target directory");
+        std::fs::write(workspace.path().join("target/file.txt"), b"mounted").expect("target file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            workspace.path().join("target/file.txt"),
+            workspace.path().join("absolute-file"),
+        )
+        .expect("absolute file symlink");
+
+        let fs = open(
+            workspace.path(),
+            Path::new("/host/original/workspace"),
+            Rights::ReadOnly,
+            Vec::new(),
+        )
+        .expect("workspace capability");
+        // Replace the host-style test link with the value it would contain if
+        // the workspace were mounted at /workspace in the worker.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(workspace.path().join("absolute-file")).expect("remove link");
+            std::os::unix::fs::symlink(
+                "/host/original/workspace/target/file.txt",
+                workspace.path().join("absolute-file"),
+            )
+            .expect("host-root absolute link");
+            std::os::unix::fs::symlink(
+                "/host/original/workspace/../workspace/target/file.txt",
+                workspace.path().join("absolute-normalized-file"),
+            )
+            .expect("absolute link with an internal parent component");
+        }
+        assert_eq!(fs.read_file(&path("absolute-file")).unwrap(), b"mounted");
+        assert_eq!(fs.read_file(&path("absolute-normalized-file")).unwrap(), b"mounted");
+    }
+
+    #[test]
     fn listing_the_workspace_root_does_not_consume_its_pinned_descriptor_offset() {
         let workspace = tempfile::tempdir().expect("workspace");
         std::fs::write(workspace.path().join("one.txt"), b"one").expect("first file");
         std::fs::write(workspace.path().join("two.txt"), b"two").expect("second file");
-        let fs =
-            open(workspace.path(), Rights::ReadOnly, Vec::new()).expect("workspace capability");
+        let fs = open(workspace.path(), workspace.path(), Rights::ReadOnly, Vec::new())
+            .expect("workspace capability");
 
         let mut first = fs.read_dir(&path(".")).expect("first root listing");
         let mut second = fs.read_dir(&path(".")).expect("second root listing");
@@ -467,8 +757,8 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         std::fs::write(workspace.path().join("one.txt"), b"one").expect("first file");
         std::fs::write(workspace.path().join("two.txt"), b"two").expect("second file");
-        let read_only =
-            open(workspace.path(), Rights::ReadOnly, Vec::new()).expect("read-only capability");
+        let read_only = open(workspace.path(), workspace.path(), Rights::ReadOnly, Vec::new())
+            .expect("read-only capability");
         assert_eq!(read_only.read_file(&path("one.txt")).unwrap(), b"one");
         assert_eq!(
             read_only.write_atomic(&path("one.txt"), b"changed").unwrap_err().kind(),
@@ -476,8 +766,13 @@ mod tests {
         );
 
         let target = path("one.txt");
-        let target_write = open(workspace.path(), Rights::TargetWrite(target.clone()), Vec::new())
-            .expect("target-write capability");
+        let target_write = open(
+            workspace.path(),
+            workspace.path(),
+            Rights::TargetWrite(target.clone()),
+            Vec::new(),
+        )
+        .expect("target-write capability");
         target_write.write_atomic(&target, b"changed").expect("write admitted target");
         assert_eq!(
             target_write.write_atomic(&path("two.txt"), b"not admitted").unwrap_err().kind(),
@@ -494,8 +789,8 @@ mod tests {
         std::fs::write(workspace.path().join(".ssh/id_ed25519"), b"private key")
             .expect("private key");
 
-        let denied =
-            open(workspace.path(), Rights::ReadWrite, Vec::new()).expect("workspace capability");
+        let denied = open(workspace.path(), workspace.path(), Rights::ReadWrite, Vec::new())
+            .expect("workspace capability");
         assert_eq!(
             denied.read_file(&path(".env")).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
@@ -514,8 +809,9 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
 
-        let approved = open(workspace.path(), Rights::ReadOnly, vec![path(".env")])
-            .expect("exact read capability");
+        let approved =
+            open(workspace.path(), workspace.path(), Rights::ReadOnly, vec![path(".env")])
+                .expect("exact read capability");
         assert_eq!(approved.read_file(&path(".env")).unwrap(), b"token=secret");
         assert_eq!(
             approved.read_file(&path(".ssh/id_ed25519")).unwrap_err().kind(),

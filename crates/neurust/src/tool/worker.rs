@@ -1,10 +1,12 @@
-//! Bounded, versioned envelopes for a future supervised tool worker.
+//! Bounded, versioned envelopes for supervised tool workers.
 //!
 //! The envelope contains call input and explicit capability limits only. It
 //! deliberately has no `ToolContext`, credentials, database or daemon paths,
-//! session manager, or ambient environment. A workspace directory is conveyed
-//! by a launcher-established handle, never by a path in this message. Encoding
-//! this protocol does not itself create a process or establish confinement.
+//! session manager, or ambient environment. Workspace access is established by
+//! the launcher; the optional origin path only lets the worker translate an
+//! absolute symlink that points back into that mounted workspace. It grants no
+//! host filesystem access and is never opened by the worker. Encoding this
+//! protocol does not itself create a process or establish confinement.
 
 use super::{NetworkDestination, ToolOutput};
 use serde::de::DeserializeOwned;
@@ -36,6 +38,10 @@ pub enum WorkspaceAccess {
 #[serde(deny_unknown_fields)]
 pub struct CapabilityManifest {
     pub workspace: WorkspaceAccess,
+    /// Canonical host path used only to translate absolute symlinks back into
+    /// the already-granted workspace root. It is never opened by the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_origin: Option<std::path::PathBuf>,
     /// Exact workspace-relative sensitive paths admitted by the host. Every
     /// other matching path is hidden by the launcher before worker code runs.
     pub sensitive_read_paths: Vec<std::path::PathBuf>,
@@ -1958,6 +1964,7 @@ mod tests {
             policy_generation: 3,
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::None,
+                workspace_origin: None,
                 sensitive_read_paths: Vec::new(),
                 allow_hardlink_writes: false,
                 egress: vec![NetworkDestination { host: "docs.example.test".into(), port: 443 }],

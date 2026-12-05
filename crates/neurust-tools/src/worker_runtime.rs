@@ -869,9 +869,18 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
             } else {
                 super::tool::workspace_fs::Rights::ReadWrite
             };
-            let workspace_fs =
-                super::tool::workspace_fs::open(&path, rights, sensitive_read_paths.clone())
-                    .map_err(|error| format!("cannot open descriptor-backed workspace: {error}"))?;
+            let workspace_origin = request
+                .capabilities
+                .workspace_origin
+                .as_deref()
+                .ok_or_else(|| "worker request is missing its workspace identity".to_owned())?;
+            let workspace_fs = super::tool::workspace_fs::open(
+                &path,
+                workspace_origin,
+                rights,
+                sensitive_read_paths.clone(),
+            )
+            .map_err(|error| format!("cannot open descriptor-backed workspace: {error}"))?;
             (path, Some(workspace_fs))
         }
         WorkspaceAccess::TargetWrite => {
@@ -886,8 +895,13 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
                 .ok_or_else(|| "the formatter target is missing".to_owned())?;
             let target = neurust::tool::WorkspacePath::new(target)
                 .map_err(|error| format!("invalid formatter target capability: {error}"))?;
+            let workspace_origin =
+                request.capabilities.workspace_origin.as_deref().ok_or_else(|| {
+                    "formatter request is missing its workspace identity".to_owned()
+                })?;
             let workspace_fs = super::tool::workspace_fs::open(
                 &path,
+                workspace_origin,
                 super::tool::workspace_fs::Rights::TargetWrite(target),
                 sensitive_read_paths,
             )
@@ -948,6 +962,7 @@ mod tests {
             policy_generation: 2,
             capabilities: CapabilityManifest {
                 workspace,
+                workspace_origin: None,
                 sensitive_read_paths: Vec::new(),
                 allow_hardlink_writes: false,
                 egress: vec![NetworkDestination { host: "example.test".into(), port: 443 }],

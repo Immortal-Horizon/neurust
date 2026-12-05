@@ -1038,10 +1038,47 @@ impl Config {
         identity: &crate::identity::Identity,
         cwd: &Path,
     ) -> Result<Self, String> {
+        Self::load_with_system_dir_optional(identity, cwd, None)
+    }
+
+    /// Loads system configuration first, followed by the user's configuration
+    /// and project configuration. The system directory is selected by the
+    /// host; it is not inferred from the process environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any selected configuration document is invalid or
+    /// cannot be read.
+    pub fn load_with_system_dir(
+        identity: &crate::identity::Identity,
+        cwd: &Path,
+        system_dir: &Path,
+    ) -> Result<Self, String> {
+        Self::load_with_system_dir_optional(identity, cwd, Some(system_dir))
+    }
+
+    fn load_with_system_dir_optional(
+        identity: &crate::identity::Identity,
+        cwd: &Path,
+        system_dir: Option<&Path>,
+    ) -> Result<Self, String> {
         let global_dir = identity.paths().config_dir.as_path();
         let mut document = Map::new();
         let mut sources = Vec::new();
-        let mut dirs = vec![global_dir.to_path_buf()];
+        let mut dirs = Vec::new();
+
+        if let Some(system_dir) = system_dir.filter(|dir| *dir != global_dir) {
+            dirs.push(system_dir.to_path_buf());
+            for file in global_candidates(system_dir, identity) {
+                if let Some(value) = read_document(&file)? {
+                    merge_into(&mut document, value);
+                    sources.push(file);
+                    break;
+                }
+            }
+        }
+
+        dirs.push(global_dir.to_path_buf());
 
         for file in global_candidates(global_dir, identity) {
             if let Some(value) = read_document(&file)? {
@@ -1539,6 +1576,35 @@ mod tests {
         assert_eq!(config.model.as_deref(), Some("c/d"));
         assert_eq!(config.theme.as_deref(), Some("nord"));
         assert_eq!(config.sources.len(), 2);
+    }
+
+    #[test]
+    fn loads_system_user_and_project_documents_in_order() {
+        let dir = tempdir().unwrap();
+        let system = dir.path().join("system");
+        let user = dir.path().join("user");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&system).unwrap();
+        std::fs::create_dir_all(user.join("config")).unwrap();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+
+        let identity = crate::identity::Identity::under("host", "0.0.0", &user, dir.path());
+        let name = &identity.config_files()[0];
+        std::fs::write(system.join(name), r#"{"model":"system/model","theme":"system-theme"}"#)
+            .unwrap();
+        std::fs::write(user.join("config").join(name), r#"{"theme":"user-theme"}"#).unwrap();
+        std::fs::write(project.join(name), r#"{"model":"project/model"}"#).unwrap();
+
+        let config = Config::load_with_system_dir(&identity, &project, &system).unwrap();
+
+        assert_eq!(config.model.as_deref(), Some("project/model"));
+        assert_eq!(config.theme.as_deref(), Some("user-theme"));
+        assert_eq!(
+            config.sources,
+            vec![system.join(name), user.join("config").join(name), project.join(name)]
+        );
+        assert_eq!(config.dirs[0], system);
+        assert_eq!(config.dirs[1], user.join("config"));
     }
 
     #[test]

@@ -2035,6 +2035,29 @@ mod tests {
         assert_eq!(u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize, frame.len() - 4);
     }
 
+    #[test]
+    fn workspace_origin_is_optional_for_older_envelopes_and_round_trips_when_present() {
+        let mut legacy = serde_json::to_value(request()).expect("request serializes");
+        legacy
+            .get_mut("capabilities")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("capability object")
+            .remove("workspace_origin");
+        let decoded: WorkerRequest =
+            serde_json::from_value(legacy).expect("legacy request decodes");
+        assert_eq!(decoded.capabilities.workspace_origin, None);
+
+        let mut current = request();
+        current.capabilities.workspace = WorkspaceAccess::ReadOnly;
+        current.capabilities.egress.clear();
+        current.tool = WorkerTool::Read;
+        current.input = serde_json::json!({"path": "README.md"});
+        current.capabilities.workspace_origin =
+            Some(std::path::PathBuf::from("/original/workspace"));
+        let frame = encode_request(&current).expect("workspace request encodes");
+        assert_eq!(decode_request(&frame).expect("workspace request decodes"), current);
+    }
+
     #[tokio::test]
     async fn persistent_channel_reads_multiple_frames_then_clean_eof() {
         use tokio::io::AsyncWriteExt;

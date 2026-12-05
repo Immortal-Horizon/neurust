@@ -838,6 +838,13 @@ async fn start_egress_proxy(request: &WorkerRequest) -> Result<EgressProxy, Stri
 }
 
 fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
+    let sensitive_read_paths = request
+        .capabilities
+        .sensitive_read_paths
+        .iter()
+        .map(|path| neurust::tool::WorkspacePath::new(path))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("invalid sensitive workspace capability: {error}"))?;
     let scratch = std::env::var_os("TMPDIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
@@ -862,8 +869,9 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
             } else {
                 super::tool::workspace_fs::Rights::ReadWrite
             };
-            let workspace_fs = super::tool::workspace_fs::open(&path, rights)
-                .map_err(|error| format!("cannot open descriptor-backed workspace: {error}"))?;
+            let workspace_fs =
+                super::tool::workspace_fs::open(&path, rights, sensitive_read_paths.clone())
+                    .map_err(|error| format!("cannot open descriptor-backed workspace: {error}"))?;
             (path, Some(workspace_fs))
         }
         WorkspaceAccess::TargetWrite => {
@@ -881,6 +889,7 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
             let workspace_fs = super::tool::workspace_fs::open(
                 &path,
                 super::tool::workspace_fs::Rights::TargetWrite(target),
+                sensitive_read_paths,
             )
             .map_err(|error| {
                 format!("cannot open descriptor-backed formatter workspace: {error}")

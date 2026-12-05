@@ -33,10 +33,15 @@ mod unix {
     pub(crate) struct DirectoryWorkspaceFs {
         root: File,
         rights: Rights,
+        sensitive_read_paths: Vec<WorkspacePath>,
     }
 
     impl DirectoryWorkspaceFs {
-        pub(crate) fn open(root: &Path, rights: Rights) -> io::Result<Self> {
+        pub(crate) fn open(
+            root: &Path,
+            rights: Rights,
+            sensitive_read_paths: Vec<WorkspacePath>,
+        ) -> io::Result<Self> {
             use std::os::unix::fs::OpenOptionsExt;
 
             let root = std::fs::OpenOptions::new()
@@ -49,7 +54,29 @@ mod unix {
                     "workspace root is not a directory",
                 ));
             }
-            Ok(Self { root, rights })
+            Ok(Self { root, rights, sensitive_read_paths })
+        }
+
+        fn check_read(&self, path: &WorkspacePath) -> io::Result<()> {
+            if neurust::tool::worker::sensitive_workspace_path(path.as_path())
+                && !self.sensitive_read_paths.iter().any(|approved| approved == path)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "workspace capability hides common secret files",
+                ));
+            }
+            Ok(())
+        }
+
+        fn check_not_sensitive_write(&self, path: &WorkspacePath) -> io::Result<()> {
+            if neurust::tool::worker::sensitive_workspace_path(path.as_path()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "workspace capability does not permit writes to common secret files",
+                ));
+            }
+            Ok(())
         }
 
         fn check_write(&self, path: &WorkspacePath) -> io::Result<()> {
@@ -178,6 +205,7 @@ mod unix {
 
     impl WorkspaceFs for DirectoryWorkspaceFs {
         fn metadata(&self, path: &WorkspacePath) -> io::Result<WorkspaceMetadata> {
+            self.check_read(path)?;
             if path.as_path().as_os_str().is_empty() {
                 let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
                 if unsafe { libc::fstat(self.root.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
@@ -190,6 +218,7 @@ mod unix {
         }
 
         fn read_file(&self, path: &WorkspacePath) -> io::Result<Vec<u8>> {
+            self.check_read(path)?;
             let mut file = self.open_file(path)?;
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
@@ -197,6 +226,7 @@ mod unix {
         }
 
         fn read_dir(&self, path: &WorkspacePath) -> io::Result<Vec<WorkspaceDirEntry>> {
+            self.check_read(path)?;
             let directory = self.open_directory(path)?;
             let fd = unsafe { libc::dup(directory.as_raw_fd()) };
             if fd < 0 {
@@ -220,6 +250,10 @@ mod unix {
                     continue;
                 }
                 let os_name = std::ffi::OsString::from_vec(name.to_bytes().to_vec());
+                let child_path = WorkspacePath::new(path.as_path().join(&os_name))?;
+                if neurust::tool::worker::sensitive_workspace_path(child_path.as_path()) {
+                    continue;
+                }
                 if let Ok(metadata) = Self::metadata_at(&directory, name) {
                     entries.push(WorkspaceDirEntry { name: os_name, metadata });
                 }
@@ -229,6 +263,7 @@ mod unix {
 
         fn create_dir_all(&self, path: &WorkspacePath) -> io::Result<()> {
             self.check_write(path)?;
+            self.check_not_sensitive_write(path)?;
             let mut current = self.root.try_clone()?;
             for component in path.as_path().components() {
                 let Component::Normal(name) = component else {
@@ -244,6 +279,7 @@ mod unix {
 
         fn write_atomic(&self, path: &WorkspacePath, bytes: &[u8]) -> io::Result<()> {
             self.check_write(path)?;
+            self.check_not_sensitive_write(path)?;
             let (parent, name) = self.parent_and_name(path)?;
             if let Ok(existing) = Self::metadata_at(&parent, &name)
                 && existing.kind != WorkspaceEntryKind::File
@@ -297,6 +333,7 @@ mod unix {
 
         fn remove_file(&self, path: &WorkspacePath) -> io::Result<()> {
             self.check_write(path)?;
+            self.check_not_sensitive_write(path)?;
             let (parent, name) = self.parent_and_name(path)?;
             if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
                 return Err(io::Error::last_os_error());
@@ -307,6 +344,8 @@ mod unix {
         fn rename(&self, from: &WorkspacePath, to: &WorkspacePath) -> io::Result<()> {
             self.check_write(from)?;
             self.check_write(to)?;
+            self.check_not_sensitive_write(from)?;
+            self.check_not_sensitive_write(to)?;
             let (source_parent, source_name) = self.parent_and_name(from)?;
             let (target_parent, target_name) = self.parent_and_name(to)?;
             if unsafe {
@@ -348,8 +387,12 @@ mod unix {
         Ok(WorkspaceMetadata { kind, len: stat.st_size.max(0) as u64 })
     }
 
-    pub(crate) fn open(root: &Path, rights: Rights) -> io::Result<Arc<dyn WorkspaceFs>> {
-        Ok(Arc::new(DirectoryWorkspaceFs::open(root, rights)?))
+    pub(crate) fn open(
+        root: &Path,
+        rights: Rights,
+        sensitive_read_paths: Vec<WorkspacePath>,
+    ) -> io::Result<Arc<dyn WorkspaceFs>> {
+        Ok(Arc::new(DirectoryWorkspaceFs::open(root, rights, sensitive_read_paths)?))
     }
 }
 
@@ -369,7 +412,8 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         let outside = tempfile::tempdir().expect("outside directory");
         std::fs::write(outside.path().join("secret.txt"), b"outside").expect("outside file");
-        let fs = open(workspace.path(), Rights::ReadWrite).expect("workspace capability");
+        let fs =
+            open(workspace.path(), Rights::ReadWrite, Vec::new()).expect("workspace capability");
 
         fs.create_dir_all(&path("src/nested")).expect("create nested directory");
         fs.write_atomic(&path("src/nested/main.rs"), b"fn main() {}\n")
@@ -397,7 +441,8 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         std::fs::write(workspace.path().join("one.txt"), b"one").expect("first file");
         std::fs::write(workspace.path().join("two.txt"), b"two").expect("second file");
-        let read_only = open(workspace.path(), Rights::ReadOnly).expect("read-only capability");
+        let read_only =
+            open(workspace.path(), Rights::ReadOnly, Vec::new()).expect("read-only capability");
         assert_eq!(read_only.read_file(&path("one.txt")).unwrap(), b"one");
         assert_eq!(
             read_only.write_atomic(&path("one.txt"), b"changed").unwrap_err().kind(),
@@ -405,7 +450,7 @@ mod tests {
         );
 
         let target = path("one.txt");
-        let target_write = open(workspace.path(), Rights::TargetWrite(target.clone()))
+        let target_write = open(workspace.path(), Rights::TargetWrite(target.clone()), Vec::new())
             .expect("target-write capability");
         target_write.write_atomic(&target, b"changed").expect("write admitted target");
         assert_eq!(
@@ -413,5 +458,42 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(std::fs::read(workspace.path().join("two.txt")).unwrap(), b"two");
+    }
+
+    #[test]
+    fn common_secret_paths_are_hidden_except_for_an_exact_read_grant() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir(workspace.path().join(".ssh")).expect("secret directory");
+        std::fs::write(workspace.path().join(".env"), b"token=secret").expect("secret file");
+        std::fs::write(workspace.path().join(".ssh/id_ed25519"), b"private key")
+            .expect("private key");
+
+        let denied =
+            open(workspace.path(), Rights::ReadWrite, Vec::new()).expect("workspace capability");
+        assert_eq!(
+            denied.read_file(&path(".env")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            denied.metadata(&path(".env")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(denied.read_dir(&path(".")).unwrap().is_empty());
+        assert_eq!(
+            denied.write_atomic(&path(".env"), b"overwritten").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            denied.read_file(&path(".ssh/id_ed25519")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let approved = open(workspace.path(), Rights::ReadOnly, vec![path(".env")])
+            .expect("exact read capability");
+        assert_eq!(approved.read_file(&path(".env")).unwrap(), b"token=secret");
+        assert_eq!(
+            approved.read_file(&path(".ssh/id_ed25519")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }

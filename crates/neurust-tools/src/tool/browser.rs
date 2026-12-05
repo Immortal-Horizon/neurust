@@ -858,6 +858,7 @@ mod tests {
 
     fn context(dir: &std::path::Path) -> ToolContext {
         ToolContext {
+            workspace_fs: None,
             identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,

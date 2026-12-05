@@ -1023,6 +1023,7 @@ async fn run_tool(
     // against `src/main.rs` rather than against whatever wording of it the model
     // happened to send.
     let context = ToolContext {
+        workspace_fs: None,
         session_id: collector.session_id.clone(),
         message_id: collector.message_id.clone(),
         call_id: call.id.clone(),

@@ -205,6 +205,7 @@ mod tests {
     async fn a_task_outside_a_turn_refuses_rather_than_returning_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext {
+            workspace_fs: None,
             identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,

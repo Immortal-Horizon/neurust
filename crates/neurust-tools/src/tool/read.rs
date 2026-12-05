@@ -70,6 +70,33 @@ impl Tool for ReadTool {
             let resolved = resolve_path(&ctx.cwd, ctx.identity.paths().home(), &path);
             let relative = display_path(&ctx.workspace_root, &resolved);
 
+            if let Some(workspace_fs) = &ctx.workspace_fs {
+                let workspace_path = resolved.strip_prefix(&ctx.workspace_root).map_err(|_| {
+                    Error::tool(
+                        "read",
+                        format!("{relative}: path is outside the workspace capability"),
+                    )
+                })?;
+                let workspace_path = neurust::tool::WorkspacePath::new(workspace_path)
+                    .map_err(|err| Error::tool("read", format!("{relative}: {err}")))?;
+                let metadata = workspace_fs
+                    .metadata(&workspace_path)
+                    .map_err(|err| Error::tool("read", format!("{relative}: {err}")))?;
+                if metadata.kind == neurust::tool::WorkspaceEntryKind::Directory {
+                    return list_capability_directory(
+                        ctx,
+                        workspace_fs.as_ref(),
+                        &workspace_path,
+                        &relative,
+                    );
+                }
+
+                let bytes = workspace_fs
+                    .read_file(&workspace_path)
+                    .map_err(|err| Error::tool("read", format!("{relative}: {err}")))?;
+                return render_file(&resolved, &relative, &input, bytes);
+            }
+
             let metadata = std::fs::metadata(&resolved)
                 .map_err(|err| Error::tool("read", format!("{relative}: {err}")))?;
             if metadata.is_dir() {
@@ -78,75 +105,84 @@ impl Tool for ReadTool {
 
             let bytes = std::fs::read(&resolved)
                 .map_err(|err| Error::tool("read", format!("{relative}: {err}")))?;
-            let kind = neurust::mime::kind_for(&resolved, &bytes);
-            if kind.is_binary() {
-                if let Some(attachment) = attachment_for(&resolved, &bytes, &kind) {
-                    // `kind` has to be carried on the attachment, not just named
-                    // in the metadata: a reader sees the key and assumes it
-                    // reaches a consumer.
-                    return Ok(ToolOutput {
-                        text: attachment_text(&relative, &kind),
-                        attachments: vec![attachment],
-                        metadata: json!({"path": relative, "kind": kind.as_str(), "attachment": true}),
-                    });
-                }
-                return Err(Error::tool("read", format!("{relative} is a binary file")));
-            }
-
-            // The marker is stripped before the model sees it. Terminals render
-            // U+FEFF as zero-width, so the model read `1: use strict` and the
-            // bytes said something else, and whether it reproduced the marker
-            // on the way back was a coin flip. `write`, `edit` and `patch` all
-            // put it back, so there is nothing to reproduce.
-            let text = crate::util::bom::split(&String::from_utf8_lossy(&bytes)).text;
-            if text.trim().is_empty() {
-                return ok(format!("{relative} is empty"));
-            }
-
-            let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-            let limit = input
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(MAX_LINES as u64)
-                .clamp(1, MAX_LINES as u64) as usize;
-
-            let lines: Vec<&str> = text.lines().collect();
-            let start = (offset - 1).min(lines.len());
-            let end = (start + limit).min(lines.len());
-            let mut body = String::new();
-            for (index, line) in lines[start..end].iter().enumerate() {
-                if index > 0 {
-                    body.push('\n');
-                }
-                write!(body, "{}: {}", start + index + 1, line).ok();
-            }
-
-            let (body, byte_truncated) = crate::util::truncate_bytes(&body, MAX_BYTES);
-            let mut out = body;
-            // Either bound can stop the page, so both report it: a reader that
-            // silently truncates is indistinguishable from one that read the
-            // whole file.
-            //
-            // The offset counts source lines, not the text that survived, or a
-            // resume after a byte cut lands in the middle of the file.
-            let line_truncated = end < lines.len();
-            if byte_truncated || line_truncated {
-                let resume = if line_truncated {
-                    end + 1
-                } else {
-                    // A byte cut can fall mid-page, so resume at the next line
-                    // after the last one that actually made it out.
-                    start + 1 + out.lines().count()
-                };
-                write!(out, "\n... [{relative} truncated; use offset={resume} to continue]").ok();
-            }
-            Ok(ToolOutput {
-                text: out,
-                attachments: Vec::new(),
-                metadata: json!({"path": relative, "lines": end.saturating_sub(start), "offset": offset}),
-            })
+            render_file(&resolved, &relative, &input, bytes)
         })
     }
+}
+
+fn render_file(
+    resolved: &Path,
+    relative: &str,
+    input: &Value,
+    bytes: Vec<u8>,
+) -> Result<ToolOutput> {
+    let kind = neurust::mime::kind_for(resolved, &bytes);
+    if kind.is_binary() {
+        if let Some(attachment) = attachment_for(resolved, &bytes, &kind) {
+            // `kind` has to be carried on the attachment, not just named
+            // in the metadata: a reader sees the key and assumes it
+            // reaches a consumer.
+            return Ok(ToolOutput {
+                text: attachment_text(&relative, &kind),
+                attachments: vec![attachment],
+                metadata: json!({"path": relative, "kind": kind.as_str(), "attachment": true}),
+            });
+        }
+        return Err(Error::tool("read", format!("{relative} is a binary file")));
+    }
+
+    // The marker is stripped before the model sees it. Terminals render
+    // U+FEFF as zero-width, so the model read `1: use strict` and the
+    // bytes said something else, and whether it reproduced the marker
+    // on the way back was a coin flip. `write`, `edit` and `patch` all
+    // put it back, so there is nothing to reproduce.
+    let text = crate::util::bom::split(&String::from_utf8_lossy(&bytes)).text;
+    if text.trim().is_empty() {
+        return ok(format!("{relative} is empty"));
+    }
+
+    let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_LINES as u64)
+        .clamp(1, MAX_LINES as u64) as usize;
+
+    let lines: Vec<&str> = text.lines().collect();
+    let start = (offset - 1).min(lines.len());
+    let end = (start + limit).min(lines.len());
+    let mut body = String::new();
+    for (index, line) in lines[start..end].iter().enumerate() {
+        if index > 0 {
+            body.push('\n');
+        }
+        write!(body, "{}: {}", start + index + 1, line).ok();
+    }
+
+    let (body, byte_truncated) = crate::util::truncate_bytes(&body, MAX_BYTES);
+    let mut out = body;
+    // Either bound can stop the page, so both report it: a reader that
+    // silently truncates is indistinguishable from one that read the
+    // whole file.
+    //
+    // The offset counts source lines, not the text that survived, or a
+    // resume after a byte cut lands in the middle of the file.
+    let line_truncated = end < lines.len();
+    if byte_truncated || line_truncated {
+        let resume = if line_truncated {
+            end + 1
+        } else {
+            // A byte cut can fall mid-page, so resume at the next line
+            // after the last one that actually made it out.
+            start + 1 + out.lines().count()
+        };
+        write!(out, "\n... [{relative} truncated; use offset={resume} to continue]").ok();
+    }
+    Ok(ToolOutput {
+        text: out,
+        attachments: Vec::new(),
+        metadata: json!({"path": relative, "lines": end.saturating_sub(start), "offset": offset}),
+    })
 }
 
 fn attachment_text(relative: &str, kind: &neurust::mime::Kind) -> String {
@@ -225,15 +261,131 @@ fn list_directory(ctx: &ToolContext, path: &Path, relative: &str) -> Result<Tool
     })
 }
 
+fn list_capability_directory(
+    ctx: &ToolContext,
+    workspace_fs: &dyn neurust::tool::WorkspaceFs,
+    path: &neurust::tool::WorkspacePath,
+    relative: &str,
+) -> Result<ToolOutput> {
+    let mut entries: Vec<(String, bool, u64)> = Vec::new();
+    let mut stack = vec![path.clone()];
+    let mut visited = 0;
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = workspace_fs.read_dir(&dir) else { continue };
+        let mut items = read;
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        for item in items {
+            if visited >= DEFAULT_DIR_LIMIT {
+                break;
+            }
+            let mut child = dir.as_path().to_path_buf();
+            child.push(&item.name);
+            let Ok(child) = neurust::tool::WorkspacePath::new(child) else { continue };
+            let host_display = ctx.workspace_root.join(child.as_path());
+            if neurust::tool::worker::is_sensitive_workspace_file(
+                &ctx.workspace_root,
+                &host_display,
+            ) {
+                continue;
+            }
+            let name = item.name.to_string_lossy().into_owned();
+            let is_dir = item.metadata.kind == neurust::tool::WorkspaceEntryKind::Directory;
+            entries.push((name, is_dir, item.metadata.len));
+            visited += 1;
+            if is_dir && item.name != ".git" {
+                stack.push(child);
+            }
+        }
+    }
+    entries.sort_by(|a, b| match (a.1, b.1) {
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        _ => a.0.cmp(&b.0),
+    });
+    let mut out = format!("{relative}/\n");
+    for (name, is_dir, size) in entries.iter().take(DEFAULT_DIR_LIMIT) {
+        if *is_dir {
+            writeln!(out, "  {name}/").ok();
+        } else {
+            writeln!(out, "  {name} ({size} bytes)").ok();
+        }
+    }
+    if entries.len() > DEFAULT_DIR_LIMIT {
+        writeln!(out, "... [{} more entries]", entries.len() - DEFAULT_DIR_LIMIT).ok();
+    }
+    Ok(ToolOutput {
+        text: out,
+        attachments: Vec::new(),
+        metadata: json!({"path": relative, "entries": entries.len(), "directory": true}),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tool::ToolContext;
+    use std::collections::HashMap;
     use std::fs;
+    use std::io;
+
+    struct MemoryWorkspaceFs(HashMap<PathBuf, Vec<u8>>);
+
+    impl neurust::tool::WorkspaceFs for MemoryWorkspaceFs {
+        fn metadata(
+            &self,
+            path: &neurust::tool::WorkspacePath,
+        ) -> io::Result<neurust::tool::WorkspaceMetadata> {
+            let bytes = self.0.get(path.as_path()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "not found in memory workspace")
+            })?;
+            Ok(neurust::tool::WorkspaceMetadata {
+                kind: neurust::tool::WorkspaceEntryKind::File,
+                len: bytes.len() as u64,
+            })
+        }
+
+        fn read_file(&self, path: &neurust::tool::WorkspacePath) -> io::Result<Vec<u8>> {
+            self.0.get(path.as_path()).cloned().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "not found in memory workspace")
+            })
+        }
+
+        fn read_dir(
+            &self,
+            _path: &neurust::tool::WorkspacePath,
+        ) -> io::Result<Vec<neurust::tool::WorkspaceDirEntry>> {
+            Ok(Vec::new())
+        }
+
+        fn create_dir_all(&self, _path: &neurust::tool::WorkspacePath) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "read only"))
+        }
+
+        fn write_atomic(
+            &self,
+            _path: &neurust::tool::WorkspacePath,
+            _bytes: &[u8],
+        ) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "read only"))
+        }
+
+        fn remove_file(&self, _path: &neurust::tool::WorkspacePath) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "read only"))
+        }
+
+        fn rename(
+            &self,
+            _from: &neurust::tool::WorkspacePath,
+            _to: &neurust::tool::WorkspacePath,
+        ) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "read only"))
+        }
+    }
 
     fn ctx(cwd: &Path) -> (PathBuf, ToolContext) {
         let root = cwd.to_path_buf();
         let context = ToolContext {
+            workspace_fs: None,
             identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
@@ -278,6 +430,32 @@ mod tests {
         assert!(output.text.contains("3: }"));
         assert_eq!(output.metadata["lines"], 3);
         assert_eq!(context.workspace_root, root);
+    }
+
+    #[tokio::test]
+    async fn reads_through_the_injected_workspace_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.rs"), "host file contents").unwrap();
+        let (_, mut context) = ctx(dir.path());
+        context.workspace_fs = Some(std::sync::Arc::new(MemoryWorkspaceFs(HashMap::from([(
+            PathBuf::from("main.rs"),
+            b"capability file contents".to_vec(),
+        )]))));
+
+        let output = ReadTool.execute(&context, json!({"path": "main.rs"})).await.unwrap();
+        assert!(output.text.contains("1: capability file contents"));
+        assert!(!output.text.contains("host file contents"));
+    }
+
+    #[tokio::test]
+    async fn capability_reads_reject_paths_outside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut context) = ctx(dir.path());
+        context.workspace_fs = Some(std::sync::Arc::new(MemoryWorkspaceFs(HashMap::new())));
+
+        let error =
+            ReadTool.execute(&context, json!({"path": "../outside.txt"})).await.unwrap_err();
+        assert!(error.to_string().contains("outside the workspace capability"));
     }
 
     /// A file past the line cap must say there is more, and say where to resume.

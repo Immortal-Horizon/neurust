@@ -142,6 +142,7 @@ mod tests {
 
     fn context(dir: &Path) -> ToolContext {
         ToolContext {
+            workspace_fs: None,
             identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
@@ -262,6 +263,7 @@ mod tests {
         let skills = neurust::skill::load(dir.path());
         let tool = crate::tool::skill::SkillTool::new(skills.clone());
         let ctx = neurust::tool::ToolContext {
+            workspace_fs: None,
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),

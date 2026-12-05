@@ -360,6 +360,7 @@ mod tests {
 
     fn context() -> ToolContext {
         ToolContext {
+            workspace_fs: None,
             identity: Arc::new(crate::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,

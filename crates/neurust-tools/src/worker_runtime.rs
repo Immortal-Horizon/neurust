@@ -825,6 +825,7 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
         }
     };
     Ok(ToolContext {
+        workspace_fs: None,
         session_id: request.session_id.clone(),
         message_id: request.call_id.clone(),
         call_id: request.call_id.clone(),

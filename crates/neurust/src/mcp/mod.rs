@@ -807,6 +807,7 @@ mod tests {
 
     fn context() -> ToolContext {
         ToolContext {
+            workspace_fs: None,
             identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,

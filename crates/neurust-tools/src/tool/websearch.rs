@@ -457,6 +457,7 @@ mod tests {
     fn context() -> ToolContext {
         let cwd = std::env::temp_dir();
         ToolContext {
+            workspace_fs: None,
             identity: Arc::new(neurust::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,

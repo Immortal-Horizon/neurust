@@ -12,8 +12,10 @@ use crate::provider::ToolDefinition;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 mod executor;
@@ -22,6 +24,77 @@ pub use executor::{
     WorkerCallIdentity,
 };
 pub mod worker;
+
+/// A normalized workspace-relative path. Absolute paths and attempts to walk
+/// above the workspace root cannot be represented.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WorkspacePath(PathBuf);
+
+impl WorkspacePath {
+    /// Normalize a relative path and reject any component that escapes its
+    /// capability root.
+    pub fn new(path: impl AsRef<Path>) -> io::Result<Self> {
+        let mut normalized = PathBuf::new();
+        for component in path.as_ref().components() {
+            match component {
+                Component::Normal(name) => normalized.push(name),
+                Component::CurDir => {}
+                Component::ParentDir if normalized.pop() => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "workspace path must stay relative to its capability root",
+                    ));
+                }
+            }
+        }
+        Ok(Self(normalized))
+    }
+
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_path_buf(self) -> PathBuf {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceEntryKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceMetadata {
+    pub kind: WorkspaceEntryKind,
+    pub len: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceDirEntry {
+    pub name: OsString,
+    pub metadata: WorkspaceMetadata,
+}
+
+/// Filesystem operations rooted at a host-admitted workspace capability.
+/// Implementations must not resolve a request outside the granted root;
+/// symlinks need the separate grants supplied by the host. Paths are relative
+/// names only and never carry authority to open a host path.
+pub trait WorkspaceFs: Send + Sync {
+    fn metadata(&self, path: &WorkspacePath) -> io::Result<WorkspaceMetadata>;
+    fn read_file(&self, path: &WorkspacePath) -> io::Result<Vec<u8>>;
+    fn read_dir(&self, path: &WorkspacePath) -> io::Result<Vec<WorkspaceDirEntry>>;
+    fn create_dir_all(&self, path: &WorkspacePath) -> io::Result<()>;
+    fn write_atomic(&self, path: &WorkspacePath, bytes: &[u8]) -> io::Result<()>;
+    fn remove_file(&self, path: &WorkspacePath) -> io::Result<()>;
+    fn rename(&self, from: &WorkspacePath, to: &WorkspacePath) -> io::Result<()>;
+}
 
 /// Everything a tool needs to run, resolved once per call.
 #[derive(Clone)]
@@ -32,6 +105,9 @@ pub struct ToolContext {
     pub agent: Agent,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,
+    /// Present when the host supplied a workspace filesystem capability.
+    /// Isolated workers must not substitute path-based host access when absent.
+    pub workspace_fs: Option<Arc<dyn WorkspaceFs>>,
     pub bus: Bus,
     pub permissions: Option<Arc<crate::permission::SessionPermissions>>,
     /// How to start a child session, when the caller is inside a turn.
@@ -888,6 +964,7 @@ mod tests {
 
     fn context(dir: &std::path::Path) -> ToolContext {
         ToolContext {
+            workspace_fs: None,
             identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
@@ -970,6 +1047,16 @@ mod tests {
         );
         // A `..` that survives is a genuinely relative one.
         assert_eq!(normalize(std::path::Path::new("a/../../b")), PathBuf::from("../b"));
+    }
+
+    #[test]
+    fn workspace_paths_normalize_inside_the_capability_root() {
+        assert_eq!(
+            WorkspacePath::new("src/./nested/../main.rs").unwrap().as_path(),
+            Path::new("src/main.rs")
+        );
+        assert!(WorkspacePath::new("../outside.txt").is_err());
+        assert!(WorkspacePath::new("/etc/passwd").is_err());
     }
 
     /// The permission resource is relative to the workspace when it can be, so a

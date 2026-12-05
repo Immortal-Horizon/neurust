@@ -223,6 +223,7 @@ pub trait Tool: Send + Sync + std::any::Any {
         &'a self,
         _ctx: &'a ToolContext,
         _input: &'a Value,
+        _capabilities: &'a ToolExecutionCapabilities,
     ) -> BoxFuture<'a, Result<Option<ToolOutput>>> {
         Box::pin(async { Ok(None) })
     }

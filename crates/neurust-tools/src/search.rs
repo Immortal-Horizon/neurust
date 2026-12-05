@@ -468,6 +468,22 @@ impl Registry {
         self.order.clone()
     }
 
+    /// Providers a query may reach in its configured order, including failover.
+    #[must_use]
+    pub fn candidate_ids(&self) -> Vec<String> {
+        match self.selection.as_ref() {
+            Some(Selection::Off) => Vec::new(),
+            Some(Selection::Provider(id)) => vec![id.clone()],
+            Some(Selection::Any) | None => self.order.clone(),
+        }
+    }
+
+    /// Whether a configured provider may send the query outside the local network.
+    #[must_use]
+    pub fn provider_reaches_the_internet(&self, id: &str) -> bool {
+        self.providers.get(id).is_some_and(|provider| provider.reaches_the_internet())
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.providers.is_empty()
@@ -912,6 +928,25 @@ mod tests {
 
         let hosted = Fake::online("tavily", Ok(Results::default()));
         assert!(registry(vec![hosted], Selection::Any).reaches_the_internet());
+    }
+
+    #[test]
+    fn consent_candidates_follow_failover_selection_order() {
+        let local = Fake::new("local", Ok(Results::default()));
+        let hosted = Fake::online("hosted", Ok(Results::default()));
+        let any = registry(vec![local, hosted], Selection::Any);
+        assert_eq!(any.candidate_ids(), ["local", "hosted"]);
+        assert!(!any.provider_reaches_the_internet("local"));
+        assert!(any.provider_reaches_the_internet("hosted"));
+
+        let selected = registry(
+            vec![
+                Fake::new("local", Ok(Results::default())),
+                Fake::online("hosted", Ok(Results::default())),
+            ],
+            Selection::Provider("hosted".into()),
+        );
+        assert_eq!(selected.candidate_ids(), ["hosted"]);
     }
 
     #[test]

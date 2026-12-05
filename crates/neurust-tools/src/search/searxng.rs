@@ -96,10 +96,47 @@ impl Provider for Searxng {
         "SearXNG"
     }
 
+    fn reaches_the_internet(&self) -> bool {
+        let Some(endpoint) = self.config.url.as_deref() else { return false };
+        let Ok(url) = reqwest::Url::parse(endpoint) else { return true };
+        let Some(host) = url.host_str() else { return true };
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .map(is_public_ip)
+            .unwrap_or(true)
+    }
+
     fn search<'a>(&'a self, query: &'a Query) -> BoxFuture<'a, Result<Results, Failure>> {
         Box::pin(
             async move { run(&self.config, query, &self.user_agent, self.proxy.as_deref()).await },
         )
+    }
+}
+
+fn is_public_ip(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(address) => {
+            !(address.is_private()
+                || address.is_loopback()
+                || address.is_link_local()
+                || address.is_unspecified()
+                || address.is_multicast())
+        }
+        std::net::IpAddr::V6(address) => {
+            if address.is_loopback()
+                || address.is_unique_local()
+                || address.is_unicast_link_local()
+                || address.is_unspecified()
+                || address.is_multicast()
+            {
+                return false;
+            }
+            if let Some(mapped) = address.to_ipv4() {
+                return is_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            true
+        }
     }
 }
 
@@ -384,6 +421,39 @@ mod tests {
         SearchProviderConfig {
             url: Some("http://searx.local".into()),
             ..SearchProviderConfig::default()
+        }
+    }
+
+    #[test]
+    fn consent_classification_treats_only_private_ip_literals_as_local() {
+        for endpoint in [
+            "http://127.0.0.1:8080",
+            "http://10.20.30.40",
+            "http://169.254.1.2",
+            "http://[::1]:8080",
+            "http://[fd00::1]",
+            "http://[::ffff:127.0.0.1]",
+        ] {
+            let provider = Searxng::new(
+                "local",
+                SearchProviderConfig { url: Some(endpoint.into()), ..Default::default() },
+                "agent-test/1",
+            );
+            assert!(!provider.reaches_the_internet(), "{endpoint} should be treated as local");
+        }
+
+        for endpoint in [
+            "https://search.example.test",
+            "http://localhost:8080",
+            "http://8.8.8.8",
+            "http://[2001:4860:4860::8888]",
+        ] {
+            let provider = Searxng::new(
+                "remote",
+                SearchProviderConfig { url: Some(endpoint.into()), ..Default::default() },
+                "agent-test/1",
+            );
+            assert!(provider.reaches_the_internet(), "{endpoint} should require consent");
         }
     }
 

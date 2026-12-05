@@ -96,6 +96,7 @@ impl Tool for WebSearchTool {
         &'a self,
         ctx: &'a ToolContext,
         input: &'a Value,
+        capabilities: &'a neurust::tool::ToolExecutionCapabilities,
     ) -> futures_util::future::BoxFuture<'a, Result<Option<ToolOutput>>> {
         Box::pin(async move {
             let query = super::required_param("websearch", input, "query")?;
@@ -106,14 +107,12 @@ impl Tool for WebSearchTool {
                     "the query is empty; there is nothing to search for",
                 ));
             }
-            let provider = self
-                .registry
-                .resolve()
-                .map_err(|failure| Error::tool("websearch", failure.explain()))?;
-            if provider.reaches_the_internet() {
-                self.check_consent(ctx, provider.id()).await
-            } else {
+            if capabilities.task_policy.is_some() {
+                // The enabled task's explicit per-tool destination grant is its
+                // authorization. The worker's broker still enforces that scope.
                 Ok(None)
+            } else {
+                self.check_candidate_consents(ctx).await
             }
         })
     }
@@ -166,13 +165,7 @@ impl Tool for WebSearchTool {
             // Asked before the query, not after. A provider that sends the query
             // to somebody else on the user's credit should not find out whether
             // that is acceptable by looking at a bill.
-            let provider = self
-                .registry
-                .resolve()
-                .map_err(|failure| Error::tool("websearch", failure.explain()))?;
-            if provider.reaches_the_internet()
-                && let Some(paused) = self.check_consent(ctx, provider.id()).await?
-            {
+            if let Some(paused) = self.check_candidate_consents(ctx).await? {
                 return Ok(paused);
             }
 
@@ -211,6 +204,18 @@ impl Tool for WebSearchTool {
 }
 
 impl WebSearchTool {
+    async fn check_candidate_consents(&self, ctx: &ToolContext) -> Result<Option<ToolOutput>> {
+        self.registry.resolve().map_err(|failure| Error::tool("websearch", failure.explain()))?;
+        for id in self.registry.candidate_ids() {
+            if self.registry.provider_reaches_the_internet(&id)
+                && let Some(paused) = self.check_consent(ctx, &id).await?
+            {
+                return Ok(Some(paused));
+            }
+        }
+        Ok(None)
+    }
+
     /// Asks, if this has not been decided, and waits for the answer.
     ///
     /// Blocking is the point. A consent dialog that the search can race ahead of
@@ -449,6 +454,25 @@ mod tests {
     use super::*;
     use crate::search::{Hit, Results};
 
+    fn context() -> ToolContext {
+        let cwd = std::env::temp_dir();
+        ToolContext {
+            identity: Arc::new(neurust::identity::Identity::anonymous()),
+            subagent: None,
+            interaction: None,
+            interrupt: None,
+            shell: None,
+            session_id: "ses_search_test".into(),
+            message_id: "msg_search_test".into(),
+            call_id: "call_search_test".into(),
+            agent: neurust::agent::Agent::fallback(),
+            cwd: cwd.clone(),
+            workspace_root: cwd,
+            bus: neurust::bus::Bus::new(8),
+            permissions: None,
+        }
+    }
+
     #[test]
     fn configured_search_advertises_its_worker_contract_without_credentials() {
         let config = neurust::config::WebSearchConfig {
@@ -474,6 +498,44 @@ mod tests {
             config.providers["docs"].url.as_deref(),
             Some("https://search.example.test/searxng")
         );
+    }
+
+    #[tokio::test]
+    async fn scheduled_destination_policy_authorizes_search_without_interactive_consent() {
+        let config = neurust::config::WebSearchConfig {
+            provider: Some(neurust::config::WebSearchSelection::Provider("docs".into())),
+            providers: [(
+                "docs".to_owned(),
+                neurust::config::SearchProviderConfig {
+                    url: Some("https://search.example.test/searxng".into()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            consent: false,
+        };
+        let tool = WebSearchTool::with_consent(
+            crate::search::from_config(&config, "agent-test/1"),
+            Arc::new(crate::search::consent::ConsentGate::new(None, false)),
+        );
+        let execution = neurust::tool::ToolExecutionCapabilities {
+            task_policy: Some(Arc::new(neurust::permission::ToolAccessPolicy {
+                tools: Vec::new(),
+                egress: vec![neurust::permission::EgressGrant {
+                    tool: "websearch".into(),
+                    host: "search.example.test".into(),
+                    ports: vec![443],
+                }],
+                allow_hardlink_writes: false,
+            })),
+            ..Default::default()
+        };
+        let output = tool
+            .prepare_worker(&context(), &json!({"query": "rust"}), &execution)
+            .await
+            .expect("explicit task policy should authorize its scoped search destination");
+        assert!(output.is_none(), "scheduled runs should not require an attached UI");
     }
 
     fn hit(url: &str, title: &str) -> Hit {

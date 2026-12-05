@@ -737,6 +737,38 @@ mod tests {
     }
 
     #[test]
+    fn internal_symlink_aliases_do_not_bypass_secret_path_masks() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace.path().join(".env"), b"token=secret").expect("secret file");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(".env", workspace.path().join("relative-secret"))
+                .expect("relative secret alias");
+            std::os::unix::fs::symlink(
+                workspace.path().join(".env"),
+                workspace.path().join("absolute-secret"),
+            )
+            .expect("absolute secret alias");
+        }
+
+        let fs = open(workspace.path(), workspace.path(), Rights::ReadOnly, Vec::new())
+            .expect("workspace capability");
+        for alias in [".env", "relative-secret", "absolute-secret"] {
+            assert_eq!(
+                fs.read_file(&path(alias)).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "secret alias {alias} was readable"
+            );
+        }
+
+        let approved =
+            open(workspace.path(), workspace.path(), Rights::ReadOnly, vec![path(".env")])
+                .expect("exact secret-read capability");
+        assert_eq!(approved.read_file(&path("relative-secret")).unwrap(), b"token=secret");
+        assert_eq!(approved.read_file(&path("absolute-secret")).unwrap(), b"token=secret");
+    }
+
+    #[test]
     fn listing_the_workspace_root_does_not_consume_its_pinned_descriptor_offset() {
         let workspace = tempfile::tempdir().expect("workspace");
         std::fs::write(workspace.path().join("one.txt"), b"one").expect("first file");

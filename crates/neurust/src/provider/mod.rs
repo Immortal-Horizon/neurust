@@ -9,9 +9,26 @@ pub mod responses;
 
 use crate::error::{Error, Result};
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Credentials supplied immediately before a provider request.
+///
+/// Hosts that broker secrets can resolve them at request time instead of
+/// retaining them in a provider registry for the lifetime of a session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderCredentials {
+    pub api_key: Option<String>,
+    pub headers: HashMap<String, String>,
+}
+
+/// Resolves one provider's credentials immediately before a request begins.
+pub type CredentialResolver = Arc<
+    dyn Fn(String) -> BoxFuture<'static, crate::error::Result<ProviderCredentials>> + Send + Sync,
+>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {

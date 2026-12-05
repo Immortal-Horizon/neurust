@@ -4,7 +4,10 @@
 use crate::catalog::{Catalog, ModelRef};
 use crate::config::Config;
 use crate::error::Result;
-use crate::provider::{ChatRequest, Dialect, ProviderStream, anthropic, gemini, openai, responses};
+use crate::provider::{
+    ChatRequest, CredentialResolver, Dialect, ProviderCredentials, ProviderStream, anthropic,
+    gemini, openai, responses,
+};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -109,12 +112,28 @@ pub enum DialectClient {
 }
 
 impl DialectClient {
-    async fn stream(&self, request: &ChatRequest) -> Result<ProviderStream> {
+    async fn stream(
+        &self,
+        request: &ChatRequest,
+        credentials: Option<&ProviderCredentials>,
+    ) -> Result<ProviderStream> {
         match self {
-            DialectClient::Anthropic(inner) => inner.stream(request).await,
-            DialectClient::OpenAi(inner) => inner.stream(request).await,
-            DialectClient::Responses(inner) => inner.stream(request).await,
-            DialectClient::Gemini(inner) => inner.stream(request).await,
+            DialectClient::Anthropic(inner) => match credentials {
+                Some(credentials) => inner.stream_with_credentials(request, credentials).await,
+                None => inner.stream(request).await,
+            },
+            DialectClient::OpenAi(inner) => match credentials {
+                Some(credentials) => inner.stream_with_credentials(request, credentials).await,
+                None => inner.stream(request).await,
+            },
+            DialectClient::Responses(inner) => match credentials {
+                Some(credentials) => inner.stream_with_credentials(request, credentials).await,
+                None => inner.stream(request).await,
+            },
+            DialectClient::Gemini(inner) => match credentials {
+                Some(credentials) => inner.stream_with_credentials(request, credentials).await,
+                None => inner.stream(request).await,
+            },
         }
     }
 }
@@ -131,6 +150,7 @@ pub struct Client {
 pub struct Registry {
     clients: HashMap<String, Client>,
     catalog: Catalog,
+    credential_resolver: Option<CredentialResolver>,
 }
 
 impl Registry {
@@ -163,6 +183,18 @@ impl Registry {
         catalog: &Catalog,
         identity: &crate::identity::Identity,
     ) -> Registry {
+        Self::build_with_credential_resolver(config, catalog, identity, None)
+    }
+
+    /// Builds the provider registry with an optional request-time credential
+    /// broker. When present, every provider request uses the credentials it
+    /// returns instead of the request adapter's construction-time values.
+    pub fn build_with_credential_resolver(
+        config: &Config,
+        catalog: &Catalog,
+        identity: &crate::identity::Identity,
+        credential_resolver: Option<CredentialResolver>,
+    ) -> Registry {
         let http = reqwest::Client::builder()
             .user_agent(identity.user_agent())
             .pool_max_idle_per_host(8)
@@ -181,6 +213,9 @@ impl Registry {
                 config.provider(id).and_then(|entry| entry.key()).or_else(|| env_key(catalog, id));
             let has_key = api_key.is_some() || base_url_is_local(base_url.as_deref());
             let headers = config.provider(id).map(|entry| entry.headers()).unwrap_or_default();
+            let cached_api_key = if credential_resolver.is_some() { None } else { api_key.clone() };
+            let cached_headers =
+                if credential_resolver.is_some() { HashMap::new() } else { headers.clone() };
             // Per-provider, falling back to the shared default. A self-hosted
             // endpoint and a hosted API do not have the same patience, and one
             // constant for both meant the slow one decided for everyone.
@@ -196,15 +231,15 @@ impl Registry {
                 Dialect::Anthropic => DialectClient::Anthropic(anthropic::Request {
                     client: http.clone(),
                     base_url: base_url.clone(),
-                    api_key: api_key.clone(),
-                    headers: headers.clone(),
+                    api_key: cached_api_key.clone(),
+                    headers: cached_headers.clone(),
                     timeout,
                 }),
                 Dialect::Responses => DialectClient::Responses(responses::Request {
                     client: http.clone(),
                     base_url: base_url.clone(),
-                    api_key: api_key.clone(),
-                    headers: headers.clone(),
+                    api_key: cached_api_key.clone(),
+                    headers: cached_headers.clone(),
                     timeout,
                 }),
                 Dialect::OpenAi | Dialect::OpenAiCompatible => {
@@ -213,8 +248,8 @@ impl Registry {
                     DialectClient::OpenAi(openai::Request {
                         client: http.clone(),
                         base_url: base_url.clone(),
-                        api_key: api_key.clone(),
-                        headers: headers.clone(),
+                        api_key: cached_api_key.clone(),
+                        headers: cached_headers.clone(),
                         timeout,
                         max_completion_tokens: reasoning,
                         stream_usage: true,
@@ -223,15 +258,22 @@ impl Registry {
                 Dialect::Google => DialectClient::Gemini(gemini::Request {
                     client: http.clone(),
                     base_url: base_url.clone(),
-                    api_key: api_key.clone(),
-                    headers: headers.clone(),
+                    api_key: cached_api_key.clone(),
+                    headers: cached_headers.clone(),
                     timeout,
                 }),
             };
 
             clients.insert(
                 id.to_string(),
-                Client { id: id.to_string(), dialect, base_url, has_key, headers, client },
+                Client {
+                    id: id.to_string(),
+                    dialect,
+                    base_url,
+                    has_key,
+                    headers: cached_headers,
+                    client,
+                },
             );
         };
 
@@ -245,7 +287,7 @@ impl Registry {
             register(id);
         }
 
-        Registry { clients, catalog: catalog.clone() }
+        Registry { clients, catalog: catalog.clone(), credential_resolver }
     }
 
     #[must_use]
@@ -276,7 +318,12 @@ impl Registry {
             .clients
             .get(&model.provider)
             .ok_or_else(|| crate::Error::ModelUnavailable { model: model.to_string_ref() })?;
-        client.client.stream(request).await
+        if let Some(resolver) = &self.credential_resolver {
+            let credentials = resolver(client.id.clone()).await?;
+            client.client.stream(request, Some(&credentials)).await
+        } else {
+            client.client.stream(request, None).await
+        }
     }
 
     /// Applies per-model and per-provider quirks to a request: temperature
@@ -462,6 +509,7 @@ fn local_detection_looks_at_the_host_not_at_the_url_text() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn catalog() -> &'static Catalog {
         Catalog::bundled()
@@ -554,5 +602,54 @@ mod tests {
         let catalog = catalog();
         assert!(is_reasoning_family(catalog, "openai", Some("gpt-5.2-pro")));
         assert!(!is_reasoning_family(catalog, "openai", Some("gpt-4o")));
+    }
+
+    #[tokio::test]
+    async fn request_time_credentials_are_not_cached_in_provider_clients() {
+        let mut config = Config::default();
+        config.provider.insert(
+            "credential-test".into(),
+            crate::config::ProviderConfig {
+                api: Some("openai-compatible".into()),
+                base_url: Some("http://127.0.0.1:1/v1".into()),
+                api_key: Some("config-secret".into()),
+                headers: HashMap::from([("x-test-secret".into(), "header-secret".into())]),
+                ..Default::default()
+            },
+        );
+        let resolved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback_state = Arc::clone(&resolved);
+        let resolver: CredentialResolver = Arc::new(move |_| {
+            let callback_state = Arc::clone(&callback_state);
+            Box::pin(async move {
+                callback_state.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(ProviderCredentials {
+                    api_key: Some("request-secret".into()),
+                    headers: HashMap::from([("x-test-secret".into(), "request-header".into())]),
+                })
+            })
+        });
+        let registry = Registry::build_with_credential_resolver(
+            &config,
+            catalog(),
+            &crate::identity::Identity::anonymous(),
+            Some(resolver),
+        );
+        let client = registry.client("credential-test").unwrap();
+        assert!(client.has_key);
+        assert!(client.headers.is_empty());
+        let DialectClient::OpenAi(request) = &client.client else {
+            panic!("expected OpenAI-compatible adapter")
+        };
+        assert!(request.api_key.is_none());
+        assert!(request.headers.is_empty());
+
+        let model = ModelRef {
+            provider: "credential-test".into(),
+            model: "test-model".into(),
+            variant: None,
+        };
+        let _ = registry.stream(&model, &ChatRequest::default()).await;
+        assert!(resolved.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

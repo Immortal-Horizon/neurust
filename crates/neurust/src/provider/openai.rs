@@ -97,15 +97,28 @@ impl Request {
     ///
     /// Returns [`crate::error::Error::Http`] if the request could not be made, and [`crate::error::Error::Provider`] if the response was not a usable one.
     pub async fn stream(&self, request: &ChatRequest) -> Result<ProviderStream> {
+        let credentials = crate::provider::ProviderCredentials {
+            api_key: self.api_key.clone(),
+            headers: self.headers.clone(),
+        };
+        self.stream_with_credentials(request, &credentials).await
+    }
+
+    /// Opens a stream using credentials resolved for this request.
+    pub async fn stream_with_credentials(
+        &self,
+        request: &ChatRequest,
+        credentials: &crate::provider::ProviderCredentials,
+    ) -> Result<ProviderStream> {
         let url = self.url();
         let mut builder = build_request(
             &self.client,
             &url,
-            &self.headers,
+            &credentials.headers,
             &self.body(request),
             request.session_id.as_deref(),
         )?;
-        if let Some(key) = &self.api_key {
+        if let Some(key) = &credentials.api_key {
             builder = builder.header("authorization", format!("Bearer {key}"));
         }
         let response = builder.timeout(self.timeout).send().await?;

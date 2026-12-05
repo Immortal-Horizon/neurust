@@ -95,7 +95,18 @@ mod unix {
         }
 
         fn open_directory(&self, path: &WorkspacePath) -> io::Result<File> {
-            let mut current = self.root.try_clone()?;
+            let dot = c_name(OsStr::new("."))?;
+            let root_fd = unsafe {
+                libc::openat(
+                    self.root.as_raw_fd(),
+                    dot.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                )
+            };
+            if root_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut current = unsafe { File::from_raw_fd(root_fd) };
             for component in path.as_path().components() {
                 let Component::Normal(name) = component else {
                     return Err(io::Error::new(
@@ -254,9 +265,8 @@ mod unix {
                 if neurust::tool::worker::sensitive_workspace_path(child_path.as_path()) {
                     continue;
                 }
-                if let Ok(metadata) = Self::metadata_at(&directory, name) {
-                    entries.push(WorkspaceDirEntry { name: os_name, metadata });
-                }
+                let metadata = Self::metadata_at(&directory, name)?;
+                entries.push(WorkspaceDirEntry { name: os_name, metadata });
             }
             Ok(entries)
         }
@@ -434,6 +444,22 @@ mod tests {
             .expect("outside symlink");
         assert!(fs.read_file(&path("escape/secret.txt")).is_err());
         assert_eq!(fs.metadata(&path("escape")).unwrap().kind, WorkspaceEntryKind::Symlink);
+    }
+
+    #[test]
+    fn listing_the_workspace_root_does_not_consume_its_pinned_descriptor_offset() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace.path().join("one.txt"), b"one").expect("first file");
+        std::fs::write(workspace.path().join("two.txt"), b"two").expect("second file");
+        let fs =
+            open(workspace.path(), Rights::ReadOnly, Vec::new()).expect("workspace capability");
+
+        let mut first = fs.read_dir(&path(".")).expect("first root listing");
+        let mut second = fs.read_dir(&path(".")).expect("second root listing");
+        first.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        second.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 2);
     }
 
     #[test]

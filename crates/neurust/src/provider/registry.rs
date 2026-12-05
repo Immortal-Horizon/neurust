@@ -319,7 +319,10 @@ impl Registry {
             .get(&model.provider)
             .ok_or_else(|| crate::Error::ModelUnavailable { model: model.to_string_ref() })?;
         if let Some(resolver) = &self.credential_resolver {
-            let credentials = resolver(client.id.clone()).await?;
+            let mut credentials = resolver(client.id.clone()).await?;
+            if credentials.api_key.is_none() {
+                credentials.api_key = env_key(&self.catalog, &client.id);
+            }
             client.client.stream(request, Some(&credentials)).await
         } else {
             client.client.stream(request, None).await
@@ -466,6 +469,34 @@ pub fn default_model(config: &Config, catalog: &Catalog) -> Option<ModelRef> {
         }
         let model = provider.models.iter().find(|model| model.tools)?;
         return Some(ModelRef { provider: id.to_string(), model: model.id.clone(), variant: None });
+    }
+    None
+}
+
+/// Selects the default model using the registry's credential availability.
+/// Hosts with request-time credential brokers can keep secrets out of the
+/// long-lived config while still selecting providers whose credentials resolve.
+#[must_use]
+pub fn default_model_from_registry(config: &Config, registry: &Registry) -> Option<ModelRef> {
+    if let Some(configured) = &config.model
+        && let Some(resolved) = resolve(registry.catalog(), config, configured)
+    {
+        return Some(resolved);
+    }
+    let preference =
+        ["anthropic", "openai", "google", "openrouter", "groq", "deepseek", "mistral", "xai"];
+    for id in preference {
+        if !registry.client(id).is_some_and(|client| client.has_key) {
+            continue;
+        }
+        let Some(provider) = registry.catalog().provider(id) else { continue };
+        if let Some(model) = provider.models.iter().find(|model| model.tools) {
+            return Some(ModelRef {
+                provider: id.to_string(),
+                model: model.id.clone(),
+                variant: None,
+            });
+        }
     }
     None
 }
@@ -651,5 +682,26 @@ mod tests {
         };
         let _ = registry.stream(&model, &ChatRequest::default()).await;
         assert!(resolved.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn brokered_credentials_can_select_a_default_without_config_secrets() {
+        let mut keyed_config = Config::default();
+        keyed_config.provider.insert(
+            "openai".into(),
+            crate::config::ProviderConfig {
+                api_key: Some("transient-key".into()),
+                ..Default::default()
+            },
+        );
+        let registry = Registry::build_with_credential_resolver(
+            &keyed_config,
+            catalog(),
+            &crate::identity::Identity::anonymous(),
+            Some(Arc::new(|_| Box::pin(async { Ok(ProviderCredentials::default()) }))),
+        );
+        let default = default_model_from_registry(&Config::default(), &registry).unwrap();
+        assert_eq!(default.provider, "openai");
+        assert!(catalog().model("openai", &default.model).is_some_and(|model| model.tools));
     }
 }

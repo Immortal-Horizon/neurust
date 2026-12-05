@@ -529,8 +529,11 @@ impl SessionManager {
             .or_else(|| crate::agent::get(&agents, &agent_id).and_then(|agent| agent.model.clone()))
             .or_else(|| config.model.clone())
             .or_else(|| {
-                crate::provider::registry::default_model(config, configuration.providers.catalog())
-                    .map(|model| model.to_string_ref())
+                crate::provider::registry::default_model_from_registry(
+                    config,
+                    &configuration.providers,
+                )
+                .map(|model| model.to_string_ref())
             });
 
         let now = crate::time::now_ms_i64();
@@ -1429,7 +1432,7 @@ impl SessionRuntime {
                     .and_then(|text| ModelRef::parse(&text))
             })
             .or_else(|| config.model.as_deref().and_then(ModelRef::parse))
-            .or_else(|| crate::provider::registry::default_model(&config, providers.catalog()))
+            .or_else(|| crate::provider::registry::default_model_from_registry(&config, &providers))
             .unwrap_or_else(|| ModelRef {
                 provider: "anthropic".to_string(),
                 model: "claude-sonnet-4-6".to_string(),

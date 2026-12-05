@@ -285,6 +285,14 @@ impl ToolExecutor for InProcessToolExecutor {
         capabilities: ToolExecutionCapabilities,
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
+            if capabilities.system_tool_ceiling.require_strong_sandbox
+                && !tool.runs_in_daemon_for_input(&input)
+            {
+                return Err(crate::error::Error::tool(
+                    tool.name(),
+                    "administrator policy requires a verified OS sandbox, but this execution route is in process",
+                ));
+            }
             reject_unisolated_worker(tool.as_ref(), &input)?;
             tool.execute_with_capabilities(context, input, capabilities).await
         })
@@ -308,7 +316,7 @@ mod tests {
     use crate::tool::{NetworkAccess, ToolContext};
     use serde_json::{Value, json};
 
-    struct WorkerToolFixture(bool, Arc<std::sync::atomic::AtomicBool>);
+    struct WorkerToolFixture(bool, Arc<std::sync::atomic::AtomicBool>, bool);
 
     impl crate::tool::Tool for WorkerToolFixture {
         fn name(&self) -> &'static str {
@@ -324,6 +332,10 @@ mod tests {
                 default_timeout_ms: 5_000,
                 user_agent: "fixture".to_owned(),
             })
+        }
+
+        fn runs_in_daemon(&self) -> bool {
+            self.2
         }
 
         fn schema(&self) -> Value {
@@ -367,7 +379,7 @@ mod tests {
     #[tokio::test]
     async fn worker_contract_cannot_fall_back_to_in_process_execution() {
         let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let tool = Arc::new(WorkerToolFixture(true, Arc::clone(&executed)));
+        let tool = Arc::new(WorkerToolFixture(true, Arc::clone(&executed), false));
         let error = InProcessToolExecutor
             .execute(tool, &context(), Value::Null, ToolExecutionCapabilities::default())
             .await
@@ -379,11 +391,46 @@ mod tests {
     #[tokio::test]
     async fn tools_without_worker_contract_remain_compatible() {
         let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let tool = Arc::new(WorkerToolFixture(false, Arc::clone(&executed)));
+        let tool = Arc::new(WorkerToolFixture(false, Arc::clone(&executed), false));
         InProcessToolExecutor
             .execute(tool, &context(), Value::Null, ToolExecutionCapabilities::default())
             .await
             .unwrap();
+        assert!(executed.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn strong_system_policy_rejects_unisolated_in_process_tools() {
+        let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tool = Arc::new(WorkerToolFixture(false, Arc::clone(&executed), false));
+        let capabilities = ToolExecutionCapabilities {
+            system_tool_ceiling: Arc::new(SystemToolCeiling {
+                require_strong_sandbox: true,
+                ..SystemToolCeiling::default()
+            }),
+            ..ToolExecutionCapabilities::default()
+        };
+        let error = InProcessToolExecutor
+            .execute(tool, &context(), Value::Null, capabilities)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("requires a verified OS sandbox"));
+        assert!(!executed.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn strong_system_policy_allows_declared_daemon_services() {
+        let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tool = Arc::new(WorkerToolFixture(false, Arc::clone(&executed), true));
+        let capabilities = ToolExecutionCapabilities {
+            system_tool_ceiling: Arc::new(SystemToolCeiling {
+                require_strong_sandbox: true,
+                ..SystemToolCeiling::default()
+            }),
+            ..ToolExecutionCapabilities::default()
+        };
+        InProcessToolExecutor.execute(tool, &context(), Value::Null, capabilities).await.unwrap();
         assert!(executed.load(std::sync::atomic::Ordering::Relaxed));
     }
 
@@ -543,7 +590,8 @@ mod tests {
 
     #[test]
     fn worker_request_contains_only_admitted_destinations_and_compiled_caps() {
-        let tool = WorkerToolFixture(true, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let tool =
+            WorkerToolFixture(true, Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::Destinations(vec![NetworkDestination {
                 host: "docs.example.test".into(),

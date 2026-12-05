@@ -84,8 +84,10 @@ pub struct WorkspaceDirEntry {
 
 /// Filesystem operations rooted at a host-admitted workspace capability.
 /// Implementations must not resolve a request outside the granted root;
-/// symlinks need the separate grants supplied by the host. Paths are relative
-/// names only and never carry authority to open a host path.
+/// symlinks need separate host-approved root capabilities. An implementation
+/// may bind an approved symlink to a separately named, rights-scoped root, but
+/// tool requests still name the workspace-relative symlink path. Paths are
+/// relative names only and never carry authority to open a host path.
 pub trait WorkspaceFs: Send + Sync {
     fn metadata(&self, path: &WorkspacePath) -> io::Result<WorkspaceMetadata>;
     fn read_file(&self, path: &WorkspacePath) -> io::Result<Vec<u8>>;

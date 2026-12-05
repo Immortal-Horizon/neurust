@@ -29,3 +29,25 @@ pub use neurust::tool::{
     Attachment, AttachmentKind, CappedBuffer, Tool, ToolContext, ToolOutput, collect_capped,
     display_path, normalize, object_schema, ok, path_resource, required_param, resolve_path,
 };
+
+pub(crate) fn workspace_capability_path(
+    ctx: &ToolContext,
+    path: &std::path::Path,
+    tool: &'static str,
+) -> neurust::error::Result<neurust::tool::WorkspacePath> {
+    let relative = path.strip_prefix(&ctx.workspace_root).map_err(|_| {
+        neurust::error::Error::tool(
+            tool,
+            format!(
+                "{}: path is outside the workspace capability",
+                display_path(&ctx.workspace_root, path)
+            ),
+        )
+    })?;
+    neurust::tool::WorkspacePath::new(relative).map_err(|err| {
+        neurust::error::Error::tool(
+            tool,
+            format!("{}: {err}", display_path(&ctx.workspace_root, path)),
+        )
+    })
+}

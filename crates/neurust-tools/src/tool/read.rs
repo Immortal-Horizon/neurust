@@ -123,7 +123,7 @@ fn render_file(
             // in the metadata: a reader sees the key and assumes it
             // reaches a consumer.
             return Ok(ToolOutput {
-                text: attachment_text(&relative, &kind),
+                text: attachment_text(relative, &kind),
                 attachments: vec![attachment],
                 metadata: json!({"path": relative, "kind": kind.as_str(), "attachment": true}),
             });
@@ -321,64 +321,118 @@ fn list_capability_directory(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tool::ToolContext;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::fs;
     use std::io;
+    use std::sync::Mutex;
 
-    struct MemoryWorkspaceFs(HashMap<PathBuf, Vec<u8>>);
+    pub(crate) struct MemoryWorkspaceFs(Mutex<HashMap<PathBuf, Vec<u8>>>);
+
+    impl MemoryWorkspaceFs {
+        pub(crate) fn with_file(path: impl Into<PathBuf>, bytes: impl Into<Vec<u8>>) -> Self {
+            Self(Mutex::new(HashMap::from([(path.into(), bytes.into())])))
+        }
+
+        fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, HashMap<PathBuf, Vec<u8>>>> {
+            self.0.lock().map_err(|_| io::Error::other("memory workspace lock poisoned"))
+        }
+
+        pub(crate) fn file(&self, path: impl AsRef<Path>) -> Vec<u8> {
+            self.lock()
+                .expect("memory workspace lock")
+                .get(path.as_ref())
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
 
     impl neurust::tool::WorkspaceFs for MemoryWorkspaceFs {
         fn metadata(
             &self,
             path: &neurust::tool::WorkspacePath,
         ) -> io::Result<neurust::tool::WorkspaceMetadata> {
-            let bytes = self.0.get(path.as_path()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "not found in memory workspace")
-            })?;
-            Ok(neurust::tool::WorkspaceMetadata {
-                kind: neurust::tool::WorkspaceEntryKind::File,
-                len: bytes.len() as u64,
-            })
+            let files = self.lock()?;
+            if let Some(bytes) = files.get(path.as_path()) {
+                return Ok(neurust::tool::WorkspaceMetadata {
+                    kind: neurust::tool::WorkspaceEntryKind::File,
+                    len: bytes.len() as u64,
+                });
+            }
+            if path.as_path().as_os_str().is_empty()
+                || files.keys().any(|candidate| candidate.starts_with(path.as_path()))
+            {
+                return Ok(neurust::tool::WorkspaceMetadata {
+                    kind: neurust::tool::WorkspaceEntryKind::Directory,
+                    len: 0,
+                });
+            }
+            Err(io::Error::new(io::ErrorKind::NotFound, "not found in memory workspace"))
         }
 
         fn read_file(&self, path: &neurust::tool::WorkspacePath) -> io::Result<Vec<u8>> {
-            self.0.get(path.as_path()).cloned().ok_or_else(|| {
+            self.lock()?.get(path.as_path()).cloned().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "not found in memory workspace")
             })
         }
 
         fn read_dir(
             &self,
-            _path: &neurust::tool::WorkspacePath,
+            path: &neurust::tool::WorkspacePath,
         ) -> io::Result<Vec<neurust::tool::WorkspaceDirEntry>> {
-            Ok(Vec::new())
+            let files = self.lock()?;
+            let mut entries = BTreeMap::new();
+            for (candidate, bytes) in files.iter() {
+                let Ok(relative) = candidate.strip_prefix(path.as_path()) else { continue };
+                let Some(name) = relative.components().next() else { continue };
+                let name = name.as_os_str().to_os_string();
+                let is_dir = relative.components().count() > 1;
+                entries.entry(name.clone()).or_insert_with(|| neurust::tool::WorkspaceDirEntry {
+                    name,
+                    metadata: neurust::tool::WorkspaceMetadata {
+                        kind: if is_dir {
+                            neurust::tool::WorkspaceEntryKind::Directory
+                        } else {
+                            neurust::tool::WorkspaceEntryKind::File
+                        },
+                        len: if is_dir { 0 } else { bytes.len() as u64 },
+                    },
+                });
+            }
+            Ok(entries.into_values().collect())
         }
 
         fn create_dir_all(&self, _path: &neurust::tool::WorkspacePath) -> io::Result<()> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "read only"))
+            Ok(())
         }
 
         fn write_atomic(
             &self,
-            _path: &neurust::tool::WorkspacePath,
-            _bytes: &[u8],
+            path: &neurust::tool::WorkspacePath,
+            bytes: &[u8],
         ) -> io::Result<()> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "read only"))
+            self.lock()?.insert(path.as_path().to_path_buf(), bytes.to_vec());
+            Ok(())
         }
 
-        fn remove_file(&self, _path: &neurust::tool::WorkspacePath) -> io::Result<()> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "read only"))
+        fn remove_file(&self, path: &neurust::tool::WorkspacePath) -> io::Result<()> {
+            self.lock()?.remove(path.as_path());
+            Ok(())
         }
 
         fn rename(
             &self,
-            _from: &neurust::tool::WorkspacePath,
-            _to: &neurust::tool::WorkspacePath,
+            from: &neurust::tool::WorkspacePath,
+            to: &neurust::tool::WorkspacePath,
         ) -> io::Result<()> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "read only"))
+            let mut files = self.lock()?;
+            let bytes = files.remove(from.as_path()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "not found in memory workspace")
+            })?;
+            files.insert(to.as_path().to_path_buf(), bytes);
+            Ok(())
         }
     }
 
@@ -437,10 +491,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("main.rs"), "host file contents").unwrap();
         let (_, mut context) = ctx(dir.path());
-        context.workspace_fs = Some(std::sync::Arc::new(MemoryWorkspaceFs(HashMap::from([(
-            PathBuf::from("main.rs"),
+        context.workspace_fs = Some(std::sync::Arc::new(MemoryWorkspaceFs::with_file(
+            "main.rs",
             b"capability file contents".to_vec(),
-        )]))));
+        )));
 
         let output = ReadTool.execute(&context, json!({"path": "main.rs"})).await.unwrap();
         assert!(output.text.contains("1: capability file contents"));
@@ -451,7 +505,10 @@ mod tests {
     async fn capability_reads_reject_paths_outside_the_workspace() {
         let dir = tempfile::tempdir().unwrap();
         let (_, mut context) = ctx(dir.path());
-        context.workspace_fs = Some(std::sync::Arc::new(MemoryWorkspaceFs(HashMap::new())));
+        context.workspace_fs = Some(std::sync::Arc::new(MemoryWorkspaceFs::with_file(
+            "inside.txt",
+            b"inside".to_vec(),
+        )));
 
         let error =
             ReadTool.execute(&context, json!({"path": "../outside.txt"})).await.unwrap_err();

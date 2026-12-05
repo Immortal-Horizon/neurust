@@ -1,6 +1,8 @@
 //! `write`: create or overwrite a file.
 
-use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
+use super::{
+    Tool, ToolContext, ToolOutput, object_schema, resolve_path, workspace_capability_path,
+};
 use futures_util::future::BoxFuture;
 use neurust::error::{Error, Result};
 use serde_json::{Value, json};
@@ -87,14 +89,90 @@ impl Tool for WriteTool {
             let path = super::required_param("write", &input, "path")?;
             let content = super::required_param("write", &input, "content")?;
             let resolved = resolve_path(&ctx.cwd, ctx.identity.paths().home(), &path);
-            let existed = resolved.exists();
-            let original = if existed {
-                crate::util::bom::read_or_empty(&resolved)
+            let capability_path = ctx
+                .workspace_fs
+                .as_ref()
+                .map(|_| workspace_capability_path(ctx, &resolved, "write"))
+                .transpose()?;
+            let (existed, original) = if let (Some(workspace_fs), Some(workspace_path)) =
+                (&ctx.workspace_fs, &capability_path)
+            {
+                match workspace_fs.metadata(workspace_path) {
+                    Ok(metadata)
+                        if metadata.kind == neurust::tool::WorkspaceEntryKind::Directory =>
+                    {
+                        return Err(Error::tool(
+                            "write",
+                            format!(
+                                "{}: target is a directory",
+                                super::display_path(&ctx.workspace_root, &resolved)
+                            ),
+                        ));
+                    }
+                    Ok(_) => {
+                        let bytes = workspace_fs.read_file(workspace_path).map_err(|err| {
+                            Error::tool(
+                                "write",
+                                format!(
+                                    "{}: {err}",
+                                    super::display_path(&ctx.workspace_root, &resolved)
+                                ),
+                            )
+                        })?;
+                        let original = String::from_utf8(bytes)
+                            .map(|text| crate::util::bom::split(&text))
+                            .unwrap_or_default();
+                        (true, original)
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        (false, crate::util::bom::Bom::default())
+                    }
+                    Err(err) => {
+                        return Err(Error::tool(
+                            "write",
+                            format!(
+                                "{}: {err}",
+                                super::display_path(&ctx.workspace_root, &resolved)
+                            ),
+                        ));
+                    }
+                }
             } else {
-                crate::util::bom::Bom::default()
+                let existed = resolved.exists();
+                let original = if existed {
+                    crate::util::bom::read_or_empty(&resolved)
+                } else {
+                    crate::util::bom::Bom::default()
+                };
+                (existed, original)
             };
 
-            if let Some(parent) = resolved.parent() {
+            if let (Some(workspace_fs), Some(workspace_path)) =
+                (&ctx.workspace_fs, &capability_path)
+            {
+                if let Some(parent) = workspace_path.as_path().parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let parent = neurust::tool::WorkspacePath::new(parent).map_err(|err| {
+                        Error::tool(
+                            "write",
+                            format!(
+                                "{}: {err}",
+                                super::display_path(&ctx.workspace_root, &resolved)
+                            ),
+                        )
+                    })?;
+                    workspace_fs.create_dir_all(&parent).map_err(|err| {
+                        Error::tool(
+                            "write",
+                            format!(
+                                "{}: {err}",
+                                super::display_path(&ctx.workspace_root, &resolved)
+                            ),
+                        )
+                    })?;
+                }
+            } else if let Some(parent) = resolved.parent() {
                 std::fs::create_dir_all(parent).map_err(|err| {
                     Error::tool(
                         "write",
@@ -112,12 +190,31 @@ impl Tool for WriteTool {
                 incoming.text.clone(),
                 crate::util::bom::keep(Some(&original), &incoming),
             );
-            crate::util::bom::write(&resolved, &marked).map_err(|err| {
-                Error::tool(
-                    "write",
-                    format!("{}: {err}", super::display_path(&ctx.workspace_root, &resolved)),
-                )
-            })?;
+            if let (Some(workspace_fs), Some(workspace_path)) =
+                (&ctx.workspace_fs, &capability_path)
+            {
+                workspace_fs
+                    .write_atomic(
+                        workspace_path,
+                        crate::util::bom::join(&marked.text, marked.bom).as_bytes(),
+                    )
+                    .map_err(|err| {
+                        Error::tool(
+                            "write",
+                            format!(
+                                "{}: {err}",
+                                super::display_path(&ctx.workspace_root, &resolved)
+                            ),
+                        )
+                    })?;
+            } else {
+                crate::util::bom::write(&resolved, &marked).map_err(|err| {
+                    Error::tool(
+                        "write",
+                        format!("{}: {err}", super::display_path(&ctx.workspace_root, &resolved)),
+                    )
+                })?;
+            }
 
             // Format with the project's own formatter, if it has one: a file the
             // agent just wrote in the wrong style fails the project's checks.
@@ -125,12 +222,19 @@ impl Tool for WriteTool {
             // `after` comes back off disk because a formatter that changed
             // nothing and one that rewrote the file both succeed, and the model
             // has to be told which happened.
-            let formatted = super::formatter::format_file(
-                &self.formatter,
-                &resolved,
-                &ctx.workspace_root,
-                marked.bom,
-            );
+            // Formatter execution still uses path-based subprocess arguments.
+            // Keep it out of capability-backed calls until it has its own
+            // sandboxed worker contract.
+            let formatted = if ctx.workspace_fs.is_none() {
+                super::formatter::format_file(
+                    &self.formatter,
+                    &resolved,
+                    &ctx.workspace_root,
+                    marked.bom,
+                )
+            } else {
+                None
+            };
 
             let mut text = format!(
                 "{} {} ({} bytes)",
@@ -138,6 +242,11 @@ impl Tool for WriteTool {
                 super::display_path(&ctx.workspace_root, &resolved),
                 marked.text.len()
             );
+            if ctx.workspace_fs.is_some()
+                && super::formatter::for_path(&self.formatter, &resolved).is_some()
+            {
+                text.push_str("\nConfigured formatter skipped: no capability-safe formatter worker is available.");
+            }
             if let Some(formatted) = &formatted {
                 write!(
                     text,
@@ -222,6 +331,58 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.path().join("src/app/main.rs")).unwrap(), "fn main() {}");
         assert_eq!(output.metadata["added"], 1);
         assert_eq!(output.metadata["removed"], 0);
+    }
+
+    #[tokio::test]
+    async fn writes_through_the_injected_workspace_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = ctx(dir.path());
+        let workspace_fs = std::sync::Arc::new(
+            crate::tool::read::tests::MemoryWorkspaceFs::with_file("src/old.txt", b"old".to_vec()),
+        );
+        context.workspace_fs = Some(workspace_fs.clone());
+
+        let output = WriteTool::new(Default::default())
+            .execute(&context, json!({"path": "src/app/new.txt", "content": "new"}))
+            .await
+            .unwrap();
+        assert!(output.text.contains("Created"));
+        assert_eq!(workspace_fs.file("src/app/new.txt"), b"new");
+        assert!(!dir.path().join("src/app/new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn capability_write_preserves_an_existing_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = ctx(dir.path());
+        let workspace_fs =
+            std::sync::Arc::new(crate::tool::read::tests::MemoryWorkspaceFs::with_file(
+                "marked.txt",
+                b"\xef\xbb\xbfold".to_vec(),
+            ));
+        context.workspace_fs = Some(workspace_fs.clone());
+
+        WriteTool::new(Default::default())
+            .execute(&context, json!({"path": "marked.txt", "content": "new"}))
+            .await
+            .unwrap();
+        assert_eq!(workspace_fs.file("marked.txt"), b"\xef\xbb\xbfnew");
+    }
+
+    #[tokio::test]
+    async fn capability_writes_reject_paths_outside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = ctx(dir.path());
+        context.workspace_fs =
+            Some(std::sync::Arc::new(crate::tool::read::tests::MemoryWorkspaceFs::with_file(
+                "inside.txt",
+                b"inside".to_vec(),
+            )));
+        let error = WriteTool::new(Default::default())
+            .execute(&context, json!({"path": "../outside.txt", "content": "bad"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("outside the workspace capability"));
     }
 
     #[tokio::test]

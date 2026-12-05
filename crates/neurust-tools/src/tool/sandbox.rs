@@ -386,6 +386,48 @@ impl Tool for SandboxTool {
         "sandbox"
     }
 
+    fn boundary_paths(&self, context: &ToolContext, _input: &Value) -> Vec<PathBuf> {
+        const MAX_ENTRIES: usize = 250_000;
+        const MAX_DEPTH: usize = 128;
+
+        let Ok(root) = context.workspace_root.canonicalize() else {
+            return vec![context.workspace_root.clone()];
+        };
+        let mut pending = vec![(root.clone(), 0usize)];
+        let mut boundaries = Vec::new();
+        let mut visited = 0usize;
+        while let Some((directory, depth)) = pending.pop() {
+            if depth > MAX_DEPTH {
+                return vec![directory];
+            }
+            let Ok(entries) = std::fs::read_dir(&directory) else {
+                return vec![directory];
+            };
+            for entry in entries {
+                visited = visited.saturating_add(1);
+                if visited > MAX_ENTRIES {
+                    return vec![directory];
+                }
+                let Ok(entry) = entry else { return vec![directory] };
+                let path = entry.path();
+                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                    return vec![path];
+                };
+                if metadata.file_type().is_symlink() {
+                    match path.canonicalize() {
+                        Ok(target) if !target.starts_with(&root) => boundaries.push(path),
+                        Ok(_) | Err(_) => {}
+                    }
+                } else if metadata.is_dir() {
+                    pending.push((path, depth + 1));
+                }
+            }
+        }
+        boundaries.sort();
+        boundaries.dedup();
+        boundaries
+    }
+
     fn description(&self) -> &'static str {
         "Run code inside a container with no network, a read-only filesystem and resource limits. \
          Refuses to run if no container runtime is available."
@@ -766,6 +808,21 @@ mod tests {
         assert!(approved.iter().all(|target| target.identity.link_count == 2));
         assert_eq!(approved[0].identity.device, approved[1].identity.device);
         assert_eq!(approved[0].identity.inode, approved[1].identity.inode);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_workspace_symlinks_are_reported_for_permission_admission() {
+        let workspace = tempfile::tempdir().expect("workspace exists");
+        let external = tempfile::tempdir().expect("external directory exists");
+        let target = external.path().join("shared.txt");
+        std::fs::write(&target, "external").expect("external target written");
+        let link = workspace.path().join("shared.txt");
+        std::os::unix::fs::symlink(&target, &link).expect("external symlink created");
+        let context = context(workspace.path());
+        let tool = tool();
+
+        assert_eq!(tool.boundary_paths(&context, &Value::Null), vec![link]);
     }
 
     fn arg_of<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

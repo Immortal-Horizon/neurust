@@ -339,6 +339,7 @@ impl Interaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     /// An interaction with a front end attached, which is what every question
     /// test needs. The unattached case has its own test, because it is the
@@ -516,6 +517,48 @@ mod tests {
         assert!(chat.answer("q1", Outcome::Answered(vec!["a".into()])).await);
         assert!(!chat.answer("q1", Outcome::Answered(vec!["b".into()])).await);
         assert_eq!(asker.await.expect("ask task"), Outcome::Answered(vec!["a".into()]));
+    }
+
+    #[tokio::test]
+    async fn concurrent_frontends_have_one_winning_answer() {
+        let chat = chat();
+        let asker = {
+            let chat = chat.clone();
+            tokio::spawn(async move { chat.ask(asked("q1"), None).await })
+        };
+        for _ in 0..50 {
+            if !chat.list().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(chat.list().await.len(), 1, "question should be visible to attached fronts");
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let answers = ["first front", "second front"]
+            .into_iter()
+            .map(|answer| {
+                let chat = chat.clone();
+                let barrier = Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    let accepted =
+                        chat.answer("q1", Outcome::Answered(vec![answer.to_string()])).await;
+                    (answer, accepted)
+                })
+            })
+            .collect::<Vec<_>>();
+        barrier.wait().await;
+
+        let mut winner = None;
+        for answer in answers {
+            let (value, accepted) = answer.await.expect("front answer task");
+            if accepted {
+                assert!(winner.replace(value).is_none(), "only one front can win");
+            }
+        }
+        let winner = winner.expect("one attached front should be accepted");
+        assert_eq!(asker.await.expect("ask task"), Outcome::Answered(vec![winner.to_string()]),);
     }
 
     /// The bus event is what a TUI renders from; a question that never reaches

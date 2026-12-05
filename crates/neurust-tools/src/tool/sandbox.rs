@@ -385,6 +385,13 @@ impl Tool for SandboxTool {
         checks
     }
 
+    fn may_write_workspace(&self, input: &Value) -> bool {
+        input
+            .get("readWriteWorkspace")
+            .and_then(Value::as_bool)
+            .unwrap_or(self.config.limits().read_write)
+    }
+
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolContext,
@@ -641,6 +648,45 @@ mod tests {
 
     fn tool() -> SandboxTool {
         SandboxTool::default()
+    }
+
+    #[test]
+    fn workspace_hardlink_scan_is_enabled_only_for_writable_runs() {
+        let tool = tool();
+        assert!(!tool.may_write_workspace(&json!({"code": "print(1)"})));
+        assert!(tool.may_write_workspace(&json!({"code": "print(1)", "readWriteWorkspace": true})));
+
+        let configured_writable =
+            SandboxTool::new(SandboxConfig { read_write: true, ..SandboxConfig::default() });
+        assert!(configured_writable.may_write_workspace(&json!({"code": "print(1)"})));
+        assert!(
+            !configured_writable
+                .may_write_workspace(&json!({"code": "print(1)", "readWriteWorkspace": false}))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_sandbox_calls_include_whole_workspace_hardlinks() {
+        let workspace = tempfile::tempdir().expect("workspace exists");
+        let target = workspace.path().join("shared.txt");
+        std::fs::write(&target, "shared").expect("target written");
+        let alias = workspace.path().join("alias.txt");
+        std::fs::hard_link(&target, &alias).expect("workspace alias created");
+        let context = context(workspace.path());
+        let tool = tool();
+
+        let read_only = json!({"code": "print(1)"});
+        assert!(
+            neurust::tool::worker::hardlinked_write_targets(&tool, &context, &read_only)
+                .expect("read-only call has no write targets")
+                .is_empty()
+        );
+
+        let writable = json!({"code": "print(1)", "readWriteWorkspace": true});
+        let found = neurust::tool::worker::hardlinked_write_targets(&tool, &context, &writable)
+            .expect("writable call scans the full workspace");
+        assert_eq!(found, vec![alias, target]);
     }
 
     fn arg_of<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

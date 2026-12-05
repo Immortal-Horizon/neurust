@@ -75,7 +75,7 @@ impl Tool for ShellTool {
             && input.get("executable").is_none()
     }
 
-    fn may_write_workspace(&self) -> bool {
+    fn may_write_workspace(&self, _input: &Value) -> bool {
         true
     }
 

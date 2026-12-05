@@ -339,7 +339,7 @@ pub trait Tool: Send + Sync + std::any::Any {
     }
     /// Whether this tool can write an input-dependent path anywhere in the
     /// workspace. Such tools need a bounded workspace scan for hard links.
-    fn may_write_workspace(&self) -> bool {
+    fn may_write_workspace(&self, _input: &Value) -> bool {
         false
     }
 

@@ -251,7 +251,7 @@ pub fn hardlinked_write_targets_with_external_dirs(
     input: &Value,
     external_dirs: &[std::path::PathBuf],
 ) -> std::result::Result<Vec<std::path::PathBuf>, String> {
-    if tool.may_write_workspace() {
+    if tool.may_write_workspace(input) {
         return hardlinked_workspace_files_in_grants(&context.workspace_root, external_dirs);
     }
     let mut hardlinked = Vec::new();

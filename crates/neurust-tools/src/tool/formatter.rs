@@ -158,44 +158,6 @@ pub fn for_path(config: &Config, path: &Path) -> Option<Plan> {
     None
 }
 
-/// Workspace-relative marker/configuration files the selected formatter may
-/// read. Only the nearest directory containing a configured marker is
-/// included; callers can copy these exact files into a formatter sandbox.
-#[must_use]
-pub fn workspace_config_paths(config: &Config, path: &Path, workspace_root: &Path) -> Vec<PathBuf> {
-    let Some(plan) = for_path(config, path) else { return Vec::new() };
-    let Some(builtin) = BUILTINS.iter().find(|builtin| builtin.name == plan.name) else {
-        return Vec::new();
-    };
-    let Some(markers) = builtin.marker else { return Vec::new() };
-    let Ok(root) = workspace_root.canonicalize() else { return Vec::new() };
-    let Ok(path) = path.canonicalize() else { return Vec::new() };
-    if !path.starts_with(&root) {
-        return Vec::new();
-    }
-
-    let mut directory = path.parent();
-    while let Some(current) = directory {
-        if !current.starts_with(&root) {
-            break;
-        }
-        let matches: Vec<_> = markers
-            .iter()
-            .map(|name| current.join(name))
-            .filter(|candidate| candidate.is_file())
-            .filter_map(|candidate| candidate.strip_prefix(&root).ok().map(Path::to_path_buf))
-            .collect();
-        if !matches.is_empty() {
-            return matches;
-        }
-        if current.join(".git").exists() {
-            break;
-        }
-        directory = current.parent();
-    }
-    Vec::new()
-}
-
 /// A formatter to run, resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -392,27 +354,6 @@ mod tests {
         let plan = for_path(&all(), &dir.path().join("main.rs")).expect("rustfmt claims .rs");
         assert_eq!(plan.name, "rustfmt");
         assert!(plan.command.iter().any(|argument| argument == "$FILE"));
-    }
-
-    #[test]
-    fn formatter_workspace_access_names_only_the_nearest_marker_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let root_config = dir.path().join("rustfmt.toml");
-        let nested = dir.path().join("src");
-        std::fs::create_dir(&nested).unwrap();
-        let nested_config = nested.join("rustfmt.toml");
-        std::fs::write(&root_config, "").unwrap();
-        std::fs::write(&nested_config, "").unwrap();
-        let source = nested.join("lib.rs");
-        std::fs::write(&source, "fn main() {}\n").unwrap();
-
-        assert_eq!(
-            workspace_config_paths(&all(), &source, dir.path()),
-            [PathBuf::from("src/rustfmt.toml")]
-        );
-        assert!(
-            workspace_config_paths(&all(), &dir.path().join("README.md"), dir.path()).is_empty()
-        );
     }
 
     /// And without one it is not, `rustfmt` on a `.rs` file in a project with no

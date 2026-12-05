@@ -385,6 +385,50 @@ impl Tool for PatchTool {
     }
 }
 
+/// Reads a file a hunk needs to exist, with any marker split off.
+///
+/// Splitting here rather than at the call site is what keeps the marker out of
+/// every line-anchored comparison downstream, which is the whole failure: the
+/// marker is not whitespace, so a line carrying it never equalled the model's
+/// version of that line no matter how far the matcher was willing to relax.
+fn read_required(action: &str, path: &Path) -> Result<crate::util::bom::Bom> {
+    crate::util::bom::read(path).map_err(|err| {
+        Error::tool(
+            "patch",
+            format!("patch verification failed: Failed to {action} {}: {err}", path.display()),
+        )
+    })
+}
+
+/// What the model is told.
+///
+/// One line per file with the letter for what happened, matching the reference,
+/// a model that has read one patch result can read the other. Then the paths,
+/// because the model has just been told a thing happened and its next move is
+/// almost always to read one of them back.
+fn render(applied: &[(&'static str, String, String)], files: &[Value]) -> String {
+    let mut out = String::from("Success. Updated the following files:");
+    for (kind, path, _) in applied {
+        let letter = match *kind {
+            "add" => 'A',
+            "delete" => 'D',
+            _ => 'M',
+        };
+        write!(out, "\n{letter} {path}").ok();
+    }
+    let reformatted: Vec<&str> =
+        files.iter().filter_map(|file| file.get("formatted").and_then(Value::as_str)).collect();
+    if !reformatted.is_empty() {
+        write!(
+            out,
+            "\nReformatted by {} — the files on disk differ from the patch above.",
+            reformatted.join(", ")
+        )
+        .ok();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,48 +474,4 @@ mod tests {
         assert_eq!(file_target.canonicalize().unwrap(), target.canonicalize().unwrap());
         assert_eq!(single_target.canonicalize().unwrap(), target.canonicalize().unwrap());
     }
-}
-
-/// Reads a file a hunk needs to exist, with any marker split off.
-///
-/// Splitting here rather than at the call site is what keeps the marker out of
-/// every line-anchored comparison downstream, which is the whole failure: the
-/// marker is not whitespace, so a line carrying it never equalled the model's
-/// version of that line no matter how far the matcher was willing to relax.
-fn read_required(action: &str, path: &Path) -> Result<crate::util::bom::Bom> {
-    crate::util::bom::read(path).map_err(|err| {
-        Error::tool(
-            "patch",
-            format!("patch verification failed: Failed to {action} {}: {err}", path.display()),
-        )
-    })
-}
-
-/// What the model is told.
-///
-/// One line per file with the letter for what happened, matching the reference,
-/// a model that has read one patch result can read the other. Then the paths,
-/// because the model has just been told a thing happened and its next move is
-/// almost always to read one of them back.
-fn render(applied: &[(&'static str, String, String)], files: &[Value]) -> String {
-    let mut out = String::from("Success. Updated the following files:");
-    for (kind, path, _) in applied {
-        let letter = match *kind {
-            "add" => 'A',
-            "delete" => 'D',
-            _ => 'M',
-        };
-        write!(out, "\n{letter} {path}").ok();
-    }
-    let reformatted: Vec<&str> =
-        files.iter().filter_map(|file| file.get("formatted").and_then(Value::as_str)).collect();
-    if !reformatted.is_empty() {
-        write!(
-            out,
-            "\nReformatted by {} — the files on disk differ from the patch above.",
-            reformatted.join(", ")
-        )
-        .ok();
-    }
-    out
 }

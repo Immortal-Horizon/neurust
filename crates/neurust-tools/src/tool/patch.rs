@@ -207,6 +207,10 @@ impl Tool for PatchTool {
                     }
                     _ => target.clone(),
                 };
+                if ctx.workspace_fs.is_some() {
+                    super::workspace_capability_path(ctx, &target, "patch")?;
+                    super::workspace_capability_path(ctx, &destination, "patch")?;
+                }
 
                 let (content, before, remove, bom) = match hunk {
                     Hunk::Add { contents, .. } => {
@@ -221,7 +225,7 @@ impl Tool for PatchTool {
                         (Some(content), String::new(), None, incoming.bom)
                     }
                     Hunk::Delete { .. } => {
-                        let original = read_required("delete", &target)?;
+                        let original = read_required(ctx, "delete", &target)?;
                         (None, original.text, None, original.bom)
                     }
                     Hunk::Update { chunks, move_to, .. } => {
@@ -229,7 +233,7 @@ impl Tool for PatchTool {
                             Some((_, content)) => {
                                 crate::util::bom::Bom::new(content.clone(), false)
                             }
-                            None => read_required("update", &target)?,
+                            None => read_required(ctx, "update", &target)?,
                         };
                         // Derived against text with no marker in it. Its matcher
                         // is line-anchored, so a marker on line 1 made every
@@ -295,25 +299,73 @@ impl Tool for PatchTool {
 
                 match &change.content {
                     None => {
-                        landed(std::fs::remove_file(&change.target).map_err(|err| err.to_string()))?
+                        if let Some(workspace_fs) = &ctx.workspace_fs {
+                            let path =
+                                super::workspace_capability_path(ctx, &change.target, "patch")?;
+                            landed(workspace_fs.remove_file(&path).map_err(|err| err.to_string()))?;
+                        } else {
+                            landed(
+                                std::fs::remove_file(&change.target).map_err(|err| err.to_string()),
+                            )?;
+                        }
                     }
                     Some(content) => {
                         // A new file's directory is not there yet, and this is the
                         // same "Completed before failure" report: by this point
                         // earlier hunks are on disk whether or not this one lands.
-                        if let Some(parent) = change.destination.parent() {
-                            landed(std::fs::create_dir_all(parent).map_err(|err| err.to_string()))?;
-                        }
                         let marked = crate::util::bom::Bom::new(content.clone(), change.bom);
-                        landed(
-                            crate::util::bom::write(&change.destination, &marked)
-                                .map_err(|err| err.to_string()),
-                        )?;
+                        if let Some(workspace_fs) = &ctx.workspace_fs {
+                            let destination = super::workspace_capability_path(
+                                ctx,
+                                &change.destination,
+                                "patch",
+                            )?;
+                            if let Some(parent) = destination.as_path().parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                let parent = neurust::tool::WorkspacePath::new(parent)
+                                    .map_err(|err| Error::tool("patch", err.to_string()))?;
+                                landed(
+                                    workspace_fs
+                                        .create_dir_all(&parent)
+                                        .map_err(|err| err.to_string()),
+                                )?;
+                            }
+                            landed(
+                                workspace_fs
+                                    .write_atomic(
+                                        &destination,
+                                        crate::util::bom::join(&marked.text, marked.bom).as_bytes(),
+                                    )
+                                    .map_err(|err| err.to_string()),
+                            )?;
+                        } else {
+                            if let Some(parent) = change.destination.parent() {
+                                landed(
+                                    std::fs::create_dir_all(parent).map_err(|err| err.to_string()),
+                                )?;
+                            }
+                            landed(
+                                crate::util::bom::write(&change.destination, &marked)
+                                    .map_err(|err| err.to_string()),
+                            )?;
+                        }
                         // A move writes the destination *and* removes the source.
                         // Reported distinctly, because the two leave different
                         // states: a duplicate file versus a lost one.
                         if let Some(remove) = &change.remove {
-                            landed(std::fs::remove_file(remove).map_err(|err| {
+                            let remove_result = if let Some(workspace_fs) = &ctx.workspace_fs {
+                                super::workspace_capability_path(ctx, remove, "patch")
+                                    .and_then(|path| {
+                                        workspace_fs
+                                            .remove_file(&path)
+                                            .map_err(|err| Error::tool("patch", err.to_string()))
+                                    })
+                                    .map_err(|err| err.to_string())
+                            } else {
+                                std::fs::remove_file(remove).map_err(|err| err.to_string())
+                            };
+                            landed(remove_result.map_err(|err| {
                                 format!(
                                     "wrote {} but failed to remove {}: {err}",
                                     super::display_path(&ctx.workspace_root, &change.destination),
@@ -342,12 +394,16 @@ impl Tool for PatchTool {
                     }));
                     continue;
                 };
-                let formatted = super::formatter::format_file(
-                    &self.formatter,
-                    &change.destination,
-                    &ctx.workspace_root,
-                    change.bom,
-                );
+                let formatted = if ctx.workspace_fs.is_none() {
+                    super::formatter::format_file(
+                        &self.formatter,
+                        &change.destination,
+                        &ctx.workspace_root,
+                        change.bom,
+                    )
+                } else {
+                    None
+                };
                 files.push(json!({
                     "path": change.path,
                     "absolutePath": change.destination.to_string_lossy(),
@@ -380,7 +436,13 @@ impl Tool for PatchTool {
                 metadata["kind"] = only["kind"].clone();
             }
 
-            Ok(ToolOutput { text: render(&applied, &files), attachments: Vec::new(), metadata })
+            let mut text = render(&applied, &files);
+            if ctx.workspace_fs.is_some() && !self.formatter.is_off() {
+                text.push_str(
+                    "\nConfigured formatter skipped: no capability-safe formatter worker is available.",
+                );
+            }
+            Ok(ToolOutput { text, attachments: Vec::new(), metadata })
         })
     }
 }
@@ -391,8 +453,18 @@ impl Tool for PatchTool {
 /// every line-anchored comparison downstream, which is the whole failure: the
 /// marker is not whitespace, so a line carrying it never equalled the model's
 /// version of that line no matter how far the matcher was willing to relax.
-fn read_required(action: &str, path: &Path) -> Result<crate::util::bom::Bom> {
-    crate::util::bom::read(path).map_err(|err| {
+fn read_required(ctx: &ToolContext, action: &str, path: &Path) -> Result<crate::util::bom::Bom> {
+    let read = if let Some(workspace_fs) = &ctx.workspace_fs {
+        let capability_path = super::workspace_capability_path(ctx, path, "patch")?;
+        workspace_fs.read_file(&capability_path).and_then(|bytes| {
+            String::from_utf8(bytes).map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
+            })
+        })
+    } else {
+        std::fs::read_to_string(path)
+    };
+    read.map(|text| crate::util::bom::split(&text)).map_err(|err| {
         Error::tool(
             "patch",
             format!("patch verification failed: Failed to {action} {}: {err}", path.display()),
@@ -473,5 +545,55 @@ mod tests {
             PathBuf::from(output.metadata["absolutePath"].as_str().expect("single-file target"));
         assert_eq!(file_target.canonicalize().unwrap(), target.canonicalize().unwrap());
         assert_eq!(single_target.canonicalize().unwrap(), target.canonicalize().unwrap());
+    }
+
+    #[tokio::test]
+    async fn patch_reads_and_writes_through_the_workspace_capability() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let workspace_fs =
+            std::sync::Arc::new(crate::tool::read::tests::MemoryWorkspaceFs::with_file(
+                "src/main.rs",
+                b"fn main() {}\n".to_vec(),
+            ));
+        let mut context = context(workspace.path());
+        context.workspace_fs = Some(workspace_fs.clone());
+
+        PatchTool::new(Default::default())
+            .execute(
+                &context,
+                json!({
+                    "patchText": "*** Begin Patch\n*** Update File: src/main.rs\n@@\n-fn main() {}\n+fn main() { println!(\"ok\"); }\n*** End Patch"
+                }),
+            )
+            .await
+            .expect("capability patch applies");
+
+        assert_eq!(workspace_fs.file("src/main.rs"), b"fn main() { println!(\"ok\"); }\n");
+        assert!(!workspace.path().join("src/main.rs").exists());
+    }
+
+    #[tokio::test]
+    async fn capability_patch_rejects_paths_outside_its_root() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let workspace_fs =
+            std::sync::Arc::new(crate::tool::read::tests::MemoryWorkspaceFs::with_file(
+                "main.rs",
+                b"fn main() {}\n".to_vec(),
+            ));
+        let mut context = context(workspace.path());
+        context.workspace_fs = Some(workspace_fs.clone());
+
+        let error = PatchTool::new(Default::default())
+            .execute(
+                &context,
+                json!({
+                    "patchText": "*** Begin Patch\n*** Update File: ../outside.rs\n@@\n-fn main() {}\n+fn main() { println!(\"no\"); }\n*** End Patch"
+                }),
+            )
+            .await
+            .expect_err("capability rejects parent traversal");
+
+        assert!(error.to_string().contains("outside the workspace capability"));
+        assert_eq!(workspace_fs.file("main.rs"), b"fn main() {}\n");
     }
 }

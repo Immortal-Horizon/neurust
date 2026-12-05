@@ -850,18 +850,46 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
         &scratch,
         &scratch,
     );
-    let workspace = match request.capabilities.workspace {
-        WorkspaceAccess::None => scratch.clone(),
+    let (workspace, workspace_fs) = match request.capabilities.workspace {
+        WorkspaceAccess::None => (scratch.clone(), None),
         WorkspaceAccess::ReadOnly | WorkspaceAccess::ReadWrite => {
             let path = std::path::PathBuf::from("/workspace");
             if !path.is_dir() {
                 return Err("the granted workspace is not mounted".into());
             }
-            path
+            let rights = if request.capabilities.workspace == WorkspaceAccess::ReadOnly {
+                super::tool::workspace_fs::Rights::ReadOnly
+            } else {
+                super::tool::workspace_fs::Rights::ReadWrite
+            };
+            let workspace_fs = super::tool::workspace_fs::open(&path, rights)
+                .map_err(|error| format!("cannot open descriptor-backed workspace: {error}"))?;
+            (path, Some(workspace_fs))
+        }
+        WorkspaceAccess::TargetWrite => {
+            let path = std::path::PathBuf::from("/workspace");
+            if !path.is_dir() {
+                return Err("the granted formatter workspace is not mounted".into());
+            }
+            let target = request
+                .input
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "the formatter target is missing".to_owned())?;
+            let target = neurust::tool::WorkspacePath::new(target)
+                .map_err(|error| format!("invalid formatter target capability: {error}"))?;
+            let workspace_fs = super::tool::workspace_fs::open(
+                &path,
+                super::tool::workspace_fs::Rights::TargetWrite(target),
+            )
+            .map_err(|error| {
+                format!("cannot open descriptor-backed formatter workspace: {error}")
+            })?;
+            (path, Some(workspace_fs))
         }
     };
     Ok(ToolContext {
-        workspace_fs: None,
+        workspace_fs,
         session_id: request.session_id.clone(),
         message_id: request.call_id.clone(),
         call_id: request.call_id.clone(),

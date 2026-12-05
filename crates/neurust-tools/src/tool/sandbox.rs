@@ -754,6 +754,18 @@ mod tests {
         let found = neurust::tool::worker::hardlinked_write_targets(&tool, &context, &writable)
             .expect("writable call scans the full workspace");
         assert_eq!(found, vec![alias, target]);
+
+        let approved = neurust::tool::worker::hardlinked_write_approval_snapshot(
+            &tool,
+            &context,
+            &writable,
+            &[],
+        )
+        .expect("writable call captures hard-link identities");
+        assert_eq!(approved.iter().map(|target| target.path.clone()).collect::<Vec<_>>(), found);
+        assert!(approved.iter().all(|target| target.identity.link_count == 2));
+        assert_eq!(approved[0].identity.device, approved[1].identity.device);
+        assert_eq!(approved[0].identity.inode, approved[1].identity.inode);
     }
 
     fn arg_of<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

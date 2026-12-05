@@ -1256,7 +1256,7 @@ async fn run_tool(
     // Inspect existing write targets before a worker receives a read-write
     // workspace mount. A hard link can point outside the workspace even when
     // the target path itself is inside it, so this needs its own approval.
-    let hardlinked = match crate::tool::worker::hardlinked_write_targets_with_external_dirs(
+    let hardlinked = match crate::tool::worker::hardlinked_write_approval_snapshot(
         tool.as_ref(),
         &context,
         &call.input,
@@ -1276,7 +1276,8 @@ async fn run_tool(
         }
     };
     if !hardlinked.is_empty() && !allow_hardlink_writes {
-        let paths = hardlinked.iter().map(|path| path.display().to_string()).collect::<Vec<_>>();
+        let paths =
+            hardlinked.iter().map(|target| target.path.display().to_string()).collect::<Vec<_>>();
         let warning = format!(
             "These write targets have hard links and may also change files outside the workspace: {}",
             paths.join(", ")

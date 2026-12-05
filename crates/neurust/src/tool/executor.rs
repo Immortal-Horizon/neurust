@@ -8,6 +8,7 @@
 use super::{NetworkAccess, NetworkDestination, Tool, ToolContext, ToolOutput};
 use crate::error::Result;
 use crate::permission::{EgressGrant, ToolAccessPolicy};
+use crate::tool::worker::HardlinkWriteApproval;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::sync::Arc;
@@ -40,7 +41,7 @@ pub struct ToolExecutionCapabilities {
     pub allow_hardlink_writes: bool,
     /// Exact hard-linked write targets admitted during permission preflight.
     /// Host-only state for executors to revalidate before starting the tool.
-    pub approved_hardlink_paths: Vec<std::path::PathBuf>,
+    pub approved_hardlink_paths: Vec<HardlinkWriteApproval>,
     /// Host-approved relative secret paths named by this exact read call.
     pub sensitive_read_paths: Vec<std::path::PathBuf>,
     /// Canonical external files explicitly approved by this session. This is
@@ -482,7 +483,14 @@ mod tests {
             session_shell_egress: Vec::new(),
             policy_generation: 3,
             allow_hardlink_writes: false,
-            approved_hardlink_paths: vec![std::path::PathBuf::from("/workspace/private.txt")],
+            approved_hardlink_paths: vec![HardlinkWriteApproval {
+                path: std::path::PathBuf::from("/workspace/private.txt"),
+                identity: crate::tool::worker::HardlinkFileIdentity {
+                    device: 1,
+                    inode: 2,
+                    link_count: 2,
+                },
+            }],
             sensitive_read_paths: Vec::new(),
             approved_external_paths: Vec::new(),
         };

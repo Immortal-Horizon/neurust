@@ -274,6 +274,77 @@ pub fn hardlinked_write_targets_with_external_dirs(
     Ok(hardlinked)
 }
 
+/// A hard-linked write target captured during permission admission.
+///
+/// Executors keep this host-side value and compare it with a fresh scan before
+/// starting a writable worker. The identity catches replacement at the same
+/// path after the user has approved the warning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HardlinkWriteApproval {
+    pub path: std::path::PathBuf,
+    pub identity: HardlinkFileIdentity,
+}
+
+/// Filesystem identity and link count for one admitted hard-linked target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HardlinkFileIdentity {
+    pub device: u64,
+    pub inode: u64,
+    pub link_count: u64,
+}
+
+/// Capture the paths and filesystem identities that a write-capable call may
+/// modify. The returned values remain host-side and must not enter worker IPC.
+pub fn hardlinked_write_approval_snapshot(
+    tool: &dyn super::Tool,
+    context: &super::ToolContext,
+    input: &Value,
+    external_dirs: &[std::path::PathBuf],
+) -> std::result::Result<Vec<HardlinkWriteApproval>, String> {
+    let paths = hardlinked_write_targets_with_external_dirs(tool, context, input, external_dirs)?;
+    paths
+        .into_iter()
+        .map(|path| {
+            let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+                format!("cannot recheck hard-linked write target {}: {error}", path.display())
+            })?;
+            if !metadata.is_file() {
+                return Err(format!(
+                    "hard-linked write target changed during permission admission: {}",
+                    path.display()
+                ));
+            }
+            let identity = hardlink_file_identity(&metadata).ok_or_else(|| {
+                format!("cannot verify hard-linked write target {}", path.display())
+            })?;
+            if identity.link_count <= 1 {
+                return Err(format!(
+                    "hard-linked write target changed during permission admission: {}",
+                    path.display()
+                ));
+            }
+            Ok(HardlinkWriteApproval { path, identity })
+        })
+        .collect()
+}
+
+fn hardlink_file_identity(metadata: &std::fs::Metadata) -> Option<HardlinkFileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(HardlinkFileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            link_count: metadata.nlink(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 fn hardlinked_workspace_files_in_grants(
     workspace_root: &std::path::Path,
     external_dirs: &[std::path::PathBuf],

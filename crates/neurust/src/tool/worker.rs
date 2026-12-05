@@ -357,10 +357,31 @@ fn hardlinked_workspace_files_in_grants(
         let path = external.canonicalize().map_err(|error| {
             format!("cannot resolve admitted external directory {}: {error}", external.display())
         })?;
-        if !path.is_dir() || path.starts_with(&workspace) {
+        if path.starts_with(&workspace) {
             continue;
         }
-        hardlinked.extend(hardlinked_workspace_files(&path)?);
+        if path.is_dir() {
+            hardlinked.extend(hardlinked_workspace_files(&path)?);
+        } else if path.is_file() {
+            let metadata = std::fs::metadata(&path).map_err(|error| {
+                format!("cannot inspect admitted external file {}: {error}", path.display())
+            })?;
+            match filesystem_link_count(&metadata) {
+                Some(count) if count > 1 => hardlinked.push(path),
+                Some(_) => {}
+                None => {
+                    return Err(format!(
+                        "cannot verify hard-link count for admitted external file {}",
+                        path.display()
+                    ));
+                }
+            }
+        } else {
+            return Err(format!(
+                "admitted external target is no longer a regular file or directory: {}",
+                path.display()
+            ));
+        }
     }
     hardlinked.sort();
     hardlinked.dedup();
@@ -2152,6 +2173,23 @@ mod tests {
             &[external.path().to_path_buf()],
         )
         .expect("workspace and approved directory scans succeed");
+        assert_eq!(found, vec![target]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admitted_external_files_are_included_in_shell_hard_link_scan() {
+        let workspace = tempfile::tempdir().expect("workspace exists");
+        let external = tempfile::tempdir().expect("approved external file directory exists");
+        let target = external.path().join("target.txt");
+        let outside = tempfile::tempdir().expect("outside directory exists");
+        std::fs::write(&target, "shared").expect("target written");
+        std::fs::hard_link(&target, outside.path().join("outside.txt"))
+            .expect("external hard link created");
+
+        let found = hardlinked_workspace_files_in_grants(workspace.path(), &[target.clone()])
+            .expect("workspace and approved external file scans succeed");
+
         assert_eq!(found, vec![target]);
     }
 

@@ -874,11 +874,12 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
                 .workspace_origin
                 .as_deref()
                 .ok_or_else(|| "worker request is missing its workspace identity".to_owned())?;
-            let workspace_fs = super::tool::workspace_fs::open(
+            let workspace_fs = super::tool::workspace_fs::open_with_roots(
                 &path,
                 workspace_origin,
                 rights,
                 sensitive_read_paths.clone(),
+                request.capabilities.external_workspace_roots.clone(),
             )
             .map_err(|error| format!("cannot open descriptor-backed workspace: {error}"))?;
             (path, Some(workspace_fs))

@@ -227,6 +227,7 @@ impl ToolExecutionCapabilities {
             capabilities: CapabilityManifest {
                 workspace,
                 workspace_origin: None,
+                external_workspace_roots: Vec::new(),
                 sensitive_read_paths: self.sensitive_read_paths.clone(),
                 allow_hardlink_writes: self.allow_hardlink_writes
                     || self.task_policy.as_ref().is_some_and(|policy| policy.allow_hardlink_writes),

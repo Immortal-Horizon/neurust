@@ -1220,11 +1220,25 @@ async fn run_tool(
                 continue;
             }
             let Some(external) = permissions.external_directory(&path) else { continue };
+            let workspace_access = tool
+                .worker_spec()
+                .map(|spec| spec.workspace_access())
+                .unwrap_or(crate::tool::worker::WorkspaceAccess::None);
+            let access_label = match workspace_access {
+                crate::tool::worker::WorkspaceAccess::ReadWrite => "read and write",
+                crate::tool::worker::WorkspaceAccess::ReadOnly
+                | crate::tool::worker::WorkspaceAccess::TargetWrite => "read-only",
+                crate::tool::worker::WorkspaceAccess::None => "no workspace",
+            };
             if let Err(err) = permissions
-                .check(
+                .check_with_message(
                     crate::permission::ACTION_EXTERNAL_DIRECTORY,
                     std::slice::from_ref(&external),
                     &collector.session_id,
+                    Some(format!(
+                        "This tool will access the approved external root {} with {access_label} rights through its workspace link.",
+                        external
+                    )),
                 )
                 .await
             {

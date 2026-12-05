@@ -37,6 +37,7 @@ mod unix {
         workspace_origin: std::path::PathBuf,
         rights: Rights,
         sensitive_read_paths: Vec<WorkspacePath>,
+        external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
     }
 
     impl DirectoryWorkspaceFs {
@@ -45,6 +46,7 @@ mod unix {
             workspace_origin: &Path,
             rights: Rights,
             sensitive_read_paths: Vec<WorkspacePath>,
+            external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
         ) -> io::Result<Self> {
             use std::os::unix::fs::OpenOptionsExt;
 
@@ -75,6 +77,7 @@ mod unix {
                 workspace_origin: workspace_origin.to_path_buf(),
                 rights,
                 sensitive_read_paths,
+                external_roots,
             })
         }
 
@@ -98,6 +101,10 @@ mod unix {
                 ));
             }
             Ok(())
+        }
+
+        fn is_exact_external_file(&self, path: &WorkspacePath) -> bool {
+            self.external_roots.iter().any(|root| root.exact_file && root.alias == path.as_path())
         }
 
         fn check_write(&self, path: &WorkspacePath) -> io::Result<()> {
@@ -199,23 +206,39 @@ mod unix {
                             "workspace symlink resolution exceeded its limit",
                         ));
                     }
-                    let target = Self::read_symlink_at(&parent, &name)?;
-                    let target = if target.is_absolute() {
-                        let target = Self::normalize_absolute_path(&target)?;
-                        let relative = target
-                            .strip_prefix(&self.workspace_origin)
-                            .or_else(|_| target.strip_prefix(&self.visible_root))
-                            .map_err(|_| {
-                                io::Error::new(
-                                    io::ErrorKind::PermissionDenied,
-                                    "workspace symlink target requires a separate approved root",
-                                )
-                            })?;
-                        resolved.clear();
-                        relative.to_path_buf()
+                    let link_target = Self::read_symlink_at(&parent, &name)?;
+                    let absolute_target = if link_target.is_absolute() {
+                        Self::normalize_absolute_path(&link_target)?
                     } else {
-                        target
+                        Self::normalize_absolute_path(
+                            &self.workspace_origin.join(&resolved).join(link_target),
+                        )?
                     };
+                    let (root, relative) = if let Ok(relative) =
+                        absolute_target.strip_prefix(&self.workspace_origin)
+                    {
+                        (Path::new(""), relative.to_path_buf())
+                    } else if let Ok(relative) = absolute_target.strip_prefix(&self.visible_root) {
+                        (Path::new(""), relative.to_path_buf())
+                    } else if let Some((root, relative)) =
+                        self.external_roots.iter().find_map(|root| {
+                            let relative = absolute_target.strip_prefix(&root.origin).ok()?;
+                            if root.exact_file && !relative.as_os_str().is_empty() {
+                                return None;
+                            }
+                            Some((root.alias.as_path(), relative.to_path_buf()))
+                        })
+                    {
+                        (root, relative)
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "workspace symlink target requires a separate approved root",
+                        ));
+                    };
+                    resolved.clear();
+                    resolved.push(root);
+                    let target = relative;
                     let mut target_components = Vec::new();
                     for target_component in target.components() {
                         match target_component {
@@ -485,6 +508,28 @@ mod unix {
             let resolved = self.resolve_internal_path(path, true)?;
             self.check_not_sensitive_write(&resolved)?;
             let (parent, name) = self.parent_and_name(&resolved)?;
+            if self.is_exact_external_file(&resolved) {
+                let fd = unsafe {
+                    libc::openat(
+                        parent.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                    )
+                };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut file = unsafe { File::from_raw_fd(fd) };
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "external target is not a regular file",
+                    ));
+                }
+                file.set_len(0)?;
+                file.write_all(bytes)?;
+                return file.sync_all();
+            }
             if let Ok(existing) = Self::metadata_at(&parent, &name)
                 && existing.kind != WorkspaceEntryKind::File
             {
@@ -538,6 +583,14 @@ mod unix {
         fn remove_file(&self, path: &WorkspacePath) -> io::Result<()> {
             self.check_write(path)?;
             self.check_not_sensitive_write(path)?;
+            if self.is_exact_external_file(path)
+                || self.is_exact_external_file(&self.resolve_internal_path(path, true)?)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "exact external-file capabilities do not permit unlink",
+                ));
+            }
             let (parent, name) = self.parent_and_name(path)?;
             if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
                 return Err(io::Error::last_os_error());
@@ -550,6 +603,16 @@ mod unix {
             self.check_write(to)?;
             self.check_not_sensitive_write(from)?;
             self.check_not_sensitive_write(to)?;
+            if self.is_exact_external_file(from)
+                || self.is_exact_external_file(to)
+                || self.is_exact_external_file(&self.resolve_internal_path(from, true)?)
+                || self.is_exact_external_file(&self.resolve_internal_path(to, true)?)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "exact external-file capabilities do not permit rename",
+                ));
+            }
             let (source_parent, source_name) = self.parent_and_name(from)?;
             let (target_parent, target_name) = self.parent_and_name(to)?;
             if unsafe {
@@ -597,11 +660,22 @@ mod unix {
         rights: Rights,
         sensitive_read_paths: Vec<WorkspacePath>,
     ) -> io::Result<Arc<dyn WorkspaceFs>> {
+        open_with_roots(root, workspace_origin, rights, sensitive_read_paths, Vec::new())
+    }
+
+    pub(crate) fn open_with_roots(
+        root: &Path,
+        workspace_origin: &Path,
+        rights: Rights,
+        sensitive_read_paths: Vec<WorkspacePath>,
+        external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+    ) -> io::Result<Arc<dyn WorkspaceFs>> {
         Ok(Arc::new(DirectoryWorkspaceFs::open(
             root,
             workspace_origin,
             rights,
             sensitive_read_paths,
+            external_roots,
         )?))
     }
 }
@@ -734,6 +808,84 @@ mod tests {
         }
         assert_eq!(fs.read_file(&path("absolute-file")).unwrap(), b"mounted");
         assert_eq!(fs.read_file(&path("absolute-normalized-file")).unwrap(), b"mounted");
+    }
+
+    #[test]
+    fn approved_external_file_symlink_is_exact_and_inherits_workspace_rights() {
+        let base = tempfile::tempdir().expect("capability base");
+        let workspace_path = base.path().join("workspace");
+        let external_path = base.path().join("external-root");
+        std::fs::create_dir(&workspace_path).expect("workspace");
+        std::fs::create_dir(&external_path).expect("external root");
+        let origin = external_path.join("approved.txt");
+        std::fs::write(&origin, b"before").expect("external file");
+        std::fs::write(workspace_path.join("external-alias.txt"), b"before")
+            .expect("worker-mounted alias");
+        std::fs::write(external_path.join("sibling.txt"), b"sibling").expect("unapproved sibling");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&origin, workspace_path.join("approved-link"))
+            .expect("external absolute symlink");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            "../external-root/approved.txt",
+            workspace_path.join("relative-approved-link"),
+        )
+        .expect("external relative symlink");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            external_path.join("sibling.txt"),
+            workspace_path.join("sibling-link"),
+        )
+        .expect("unapproved sibling symlink");
+
+        let grant = neurust::tool::worker::ExternalWorkspaceRoot {
+            origin: origin.clone(),
+            alias: Path::new("external-alias.txt").to_path_buf(),
+            exact_file: true,
+        };
+        let fs = open_with_roots(
+            &workspace_path,
+            &workspace_path,
+            Rights::ReadWrite,
+            Vec::new(),
+            vec![grant],
+        )
+        .expect("workspace with exact external file root");
+
+        assert_eq!(fs.read_file(&path("approved-link")).unwrap(), b"before");
+        assert_eq!(fs.read_file(&path("relative-approved-link")).unwrap(), b"before");
+        assert_eq!(
+            fs.read_file(&path("sibling-link")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs.write_atomic(&path("approved-link"), b"after")
+            .expect("in-place write with inherited workspace rights");
+        assert_eq!(std::fs::read(&origin).unwrap(), b"after");
+        assert!(fs.read_file(&path("../sibling.txt")).is_err());
+        assert_eq!(
+            fs.remove_file(&path("approved-link")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            fs.rename(&path("approved-link"), &path("renamed.txt")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let read_only = open_with_roots(
+            &workspace_path,
+            &workspace_path,
+            Rights::ReadOnly,
+            Vec::new(),
+            vec![neurust::tool::worker::ExternalWorkspaceRoot {
+                origin,
+                alias: Path::new("external-alias.txt").to_path_buf(),
+                exact_file: true,
+            }],
+        )
+        .expect("read-only external root");
+        assert_eq!(
+            read_only.write_atomic(&path("approved-link"), b"denied").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]

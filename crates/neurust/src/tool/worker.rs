@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 pub const MAX_REQUEST_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 256;
@@ -42,6 +42,10 @@ pub struct CapabilityManifest {
     /// the already-granted workspace root. It is never opened by the worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_origin: Option<std::path::PathBuf>,
+    /// Host-approved external targets mapped onto exact workspace-relative
+    /// aliases by the launcher. Origins are used only to translate link text.
+    #[serde(default)]
+    pub external_workspace_roots: Vec<ExternalWorkspaceRoot>,
     /// Exact workspace-relative sensitive paths admitted by the host. Every
     /// other matching path is hidden by the launcher before worker code runs.
     pub sensitive_read_paths: Vec<std::path::PathBuf>,
@@ -54,6 +58,16 @@ pub struct CapabilityManifest {
     pub memory_bytes: u64,
     pub process_count: u32,
     pub output_bytes: u32,
+}
+
+/// A separately approved external target exposed through one workspace alias.
+/// File roots authorize that exact file; directory roots authorize descendants.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalWorkspaceRoot {
+    pub origin: std::path::PathBuf,
+    pub alias: std::path::PathBuf,
+    pub exact_file: bool,
 }
 
 /// Whether a workspace-relative path commonly holds credentials or private keys.
@@ -1603,6 +1617,38 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
     if request.capabilities.workspace != request.tool.workspace_access() {
         return Err("worker workspace rights do not match the compiled tool".to_owned());
     }
+    if request.capabilities.external_workspace_roots.len() > 32
+        || request.capabilities.external_workspace_roots.iter().any(|root| {
+            !root.origin.is_absolute()
+                || root.origin.components().any(|part| {
+                    !matches!(part, std::path::Component::RootDir | std::path::Component::Normal(_))
+                })
+                || root.alias.as_os_str().is_empty()
+                || root.alias.is_absolute()
+                || root
+                    .alias
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        })
+    {
+        return Err(
+            "external workspace roots must be bounded normalized host paths and workspace aliases"
+                .into(),
+        );
+    }
+    if request.capabilities.workspace == WorkspaceAccess::None
+        && !request.capabilities.external_workspace_roots.is_empty()
+    {
+        return Err("external workspace roots require workspace access".into());
+    }
+    for (index, root) in request.capabilities.external_workspace_roots.iter().enumerate() {
+        if request.capabilities.external_workspace_roots[..index]
+            .iter()
+            .any(|other| other.alias == root.alias)
+        {
+            return Err("external workspace aliases must be unique".into());
+        }
+    }
     if let WorkerTool::Formatter { .. } = &request.tool {
         if !request.capabilities.egress.is_empty() {
             return Err("formatter workers cannot receive network access".to_owned());
@@ -1965,6 +2011,7 @@ mod tests {
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::None,
                 workspace_origin: None,
+                external_workspace_roots: Vec::new(),
                 sensitive_read_paths: Vec::new(),
                 allow_hardlink_writes: false,
                 egress: vec![NetworkDestination { host: "docs.example.test".into(), port: 443 }],

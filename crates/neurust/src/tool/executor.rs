@@ -7,7 +7,7 @@
 
 use super::{NetworkAccess, NetworkDestination, Tool, ToolContext, ToolOutput};
 use crate::error::Result;
-use crate::permission::{EgressGrant, ToolAccessPolicy};
+use crate::permission::{EgressGrant, SystemToolCeiling, ToolAccessPolicy};
 use crate::tool::worker::HardlinkWriteApproval;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -32,6 +32,8 @@ pub struct WorkerCallIdentity {
 pub struct ToolExecutionCapabilities {
     pub network_access: NetworkAccess,
     pub task_policy: Option<Arc<ToolAccessPolicy>>,
+    /// Administrator policy captured when this turn was admitted.
+    pub system_tool_ceiling: Arc<SystemToolCeiling>,
     /// Interactive session egress destinations for shell and container sandbox calls.
     /// Ignored whenever task policy is set.
     pub session_shell_egress: Vec<NetworkDestination>,
@@ -62,33 +64,47 @@ impl ToolExecutionCapabilities {
     /// serialized to the worker; it configures daemon-side broker admission.
     #[must_use]
     pub fn egress_policy(&self, tool: &str) -> ToolAccessPolicy {
-        if let Some(policy) = &self.task_policy {
-            return policy.as_ref().clone();
-        }
-        let egress = match &self.network_access {
-            NetworkAccess::Destinations(destinations) => destinations
-                .iter()
-                .map(|destination: &NetworkDestination| EgressGrant {
-                    tool: tool.to_owned(),
-                    host: destination.host.clone(),
-                    ports: vec![destination.port],
-                })
-                .collect(),
-            NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
-        };
-        let egress = if matches!(tool, "shell" | "sandbox") {
-            self.session_shell_egress
-                .iter()
-                .map(|destination| EgressGrant {
-                    tool: tool.to_owned(),
-                    host: destination.host.clone(),
-                    ports: vec![destination.port],
-                })
-                .collect()
+        let mut policy = if let Some(policy) = &self.task_policy {
+            policy.as_ref().clone()
         } else {
-            egress
+            let egress = match &self.network_access {
+                NetworkAccess::Destinations(destinations) => destinations
+                    .iter()
+                    .map(|destination: &NetworkDestination| EgressGrant {
+                        tool: tool.to_owned(),
+                        host: destination.host.clone(),
+                        ports: vec![destination.port],
+                    })
+                    .collect(),
+                NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
+            };
+            let egress = if matches!(tool, "shell" | "sandbox") {
+                self.session_shell_egress
+                    .iter()
+                    .map(|destination| EgressGrant {
+                        tool: tool.to_owned(),
+                        host: destination.host.clone(),
+                        ports: vec![destination.port],
+                    })
+                    .collect()
+            } else {
+                egress
+            };
+            ToolAccessPolicy { tools: Vec::new(), egress, allow_hardlink_writes: false }
         };
-        ToolAccessPolicy { tools: Vec::new(), egress, allow_hardlink_writes: false }
+        if let Some(ceiling) = &self.system_tool_ceiling.egress {
+            for grant in &mut policy.egress {
+                grant.ports.retain(|port| {
+                    ceiling.iter().any(|allowed| {
+                        allowed.tool == tool
+                            && allowed.host.eq_ignore_ascii_case(&grant.host)
+                            && allowed.ports.contains(port)
+                    })
+                });
+            }
+            policy.egress.retain(|grant| grant.tool == tool && !grant.ports.is_empty());
+        }
+        policy
     }
 
     /// Effective worker ceilings after the call's permissions are admitted.
@@ -108,6 +124,12 @@ impl ToolExecutionCapabilities {
         {
             limits.memory_bytes = grant.memory_bytes;
             limits.process_count = grant.process_count;
+        }
+        if let Some(maximum) = self.system_tool_ceiling.max_memory_bytes {
+            limits.memory_bytes = limits.memory_bytes.min(maximum);
+        }
+        if let Some(maximum) = self.system_tool_ceiling.max_process_count {
+            limits.process_count = limits.process_count.min(maximum);
         }
         limits
     }
@@ -157,7 +179,7 @@ impl ToolExecutionCapabilities {
             .and_then(serde_json::Value::as_u64)
             .map(|timeout| timeout.clamp(1_000, max_timeout_ms))
             .unwrap_or(default_timeout_ms);
-        let egress = if let Some(policy) = &self.task_policy {
+        let egress: Vec<NetworkDestination> = if let Some(policy) = &self.task_policy {
             policy
                 .egress
                 .iter()
@@ -176,6 +198,20 @@ impl ToolExecutionCapabilities {
                 NetworkAccess::Destinations(destinations) => destinations.clone(),
                 NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
             }
+        };
+        let egress = if let Some(ceiling) = &self.system_tool_ceiling.egress {
+            egress
+                .into_iter()
+                .filter(|destination| {
+                    ceiling.iter().any(|grant| {
+                        grant.tool == tool.name()
+                            && grant.host.eq_ignore_ascii_case(&destination.host)
+                            && grant.ports.contains(&destination.port)
+                    })
+                })
+                .collect()
+        } else {
+            egress
         };
         let workspace = spec.workspace_access();
         let request = WorkerRequest {
@@ -359,6 +395,7 @@ mod tests {
                 port: 443,
             }]),
             task_policy: None,
+            system_tool_ceiling: Arc::new(SystemToolCeiling::default()),
             session_shell_egress: Vec::new(),
             policy_generation: 0,
             allow_hardlink_writes: false,
@@ -387,6 +424,7 @@ mod tests {
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::None,
             task_policy: Some(Arc::clone(&policy)),
+            system_tool_ceiling: Arc::new(SystemToolCeiling::default()),
             session_shell_egress: vec![NetworkDestination {
                 host: "ignored.example".into(),
                 port: 443,
@@ -444,6 +482,7 @@ mod tests {
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::None,
             task_policy: Some(policy),
+            system_tool_ceiling: Arc::new(SystemToolCeiling::default()),
             session_shell_egress: Vec::new(),
             policy_generation: 0,
             allow_hardlink_writes: false,
@@ -472,6 +511,37 @@ mod tests {
     }
 
     #[test]
+    fn system_ceiling_intersects_resources_and_per_tool_egress() {
+        let capabilities = ToolExecutionCapabilities {
+            network_access: NetworkAccess::Destinations(vec![
+                NetworkDestination { host: "docs.example.test".into(), port: 443 },
+                NetworkDestination { host: "other.example.test".into(), port: 443 },
+            ]),
+            system_tool_ceiling: Arc::new(SystemToolCeiling {
+                allowed_tools: Some(vec!["webfetch".into()]),
+                egress: Some(vec![EgressGrant {
+                    tool: "webfetch".into(),
+                    host: "DOCS.EXAMPLE.TEST".into(),
+                    ports: vec![443],
+                }]),
+                max_memory_bytes: Some(128 * 1024 * 1024),
+                max_process_count: Some(2),
+                require_strong_sandbox: true,
+            }),
+            ..ToolExecutionCapabilities::default()
+        };
+        let worker = crate::tool::worker::WorkerTool::Browser { default_timeout_ms: 45_000 };
+
+        let limits = capabilities.resource_limits("browser", &worker);
+        let egress = capabilities.egress_policy("webfetch");
+
+        assert_eq!(limits.memory_bytes, 128 * 1024 * 1024);
+        assert_eq!(limits.process_count, 2);
+        assert_eq!(egress.egress.len(), 1);
+        assert_eq!(egress.egress[0].host, "docs.example.test");
+    }
+
+    #[test]
     fn worker_request_contains_only_admitted_destinations_and_compiled_caps() {
         let tool = WorkerToolFixture(true, Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let capabilities = ToolExecutionCapabilities {
@@ -480,6 +550,7 @@ mod tests {
                 port: 443,
             }]),
             task_policy: None,
+            system_tool_ceiling: Arc::new(SystemToolCeiling::default()),
             session_shell_egress: Vec::new(),
             policy_generation: 3,
             allow_hardlink_writes: false,

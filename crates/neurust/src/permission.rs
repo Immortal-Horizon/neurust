@@ -135,6 +135,33 @@ pub struct ToolAccessPolicy {
     pub allow_hardlink_writes: bool,
 }
 
+/// Administrator-owned ceilings captured when a session turn is admitted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemToolCeiling {
+    pub allowed_tools: Option<Vec<String>>,
+    pub egress: Option<Vec<EgressGrant>>,
+    pub max_memory_bytes: Option<u64>,
+    pub max_process_count: Option<u32>,
+    pub require_strong_sandbox: bool,
+}
+
+impl SystemToolCeiling {
+    #[must_use]
+    pub fn allows_tool(&self, tool: &str) -> bool {
+        self.allowed_tools.as_ref().is_none_or(|allowed| allowed.iter().any(|name| name == tool))
+    }
+
+    #[must_use]
+    pub fn allows_egress(&self, tool: &str, host: &str, port: u16) -> bool {
+        let Some(egress) = &self.egress else { return true };
+        egress.iter().any(|grant| {
+            grant.tool == tool
+                && grant.host.eq_ignore_ascii_case(host)
+                && grant.ports.contains(&port)
+        })
+    }
+}
+
 /// How a permission request is answered.
 ///
 /// The mode is the answer to "who is watching" for a session. Hosts may choose
@@ -227,6 +254,7 @@ pub struct Permissions {
     approved: std::sync::RwLock<Arc<[PermissionRule]>>,
     pending: tokio::sync::Mutex<HashMap<String, Pending>>,
     tool_access: Option<Arc<ToolAccessPolicy>>,
+    system_tool_ceiling: std::sync::RwLock<Arc<SystemToolCeiling>>,
     session_tool_access: std::sync::RwLock<HashMap<String, Arc<ToolAccessPolicy>>>,
     session_shell_egress:
         std::sync::RwLock<HashMap<String, Arc<[crate::tool::NetworkDestination]>>>,
@@ -295,9 +323,16 @@ impl Permissions {
             approved: std::sync::RwLock::new(Arc::from(Vec::new())),
             pending: tokio::sync::Mutex::new(HashMap::new()),
             tool_access: tool_access.map(Arc::new),
+            system_tool_ceiling: std::sync::RwLock::new(Arc::new(SystemToolCeiling::default())),
             session_tool_access: std::sync::RwLock::new(HashMap::new()),
             session_shell_egress: std::sync::RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Replaces the administrator ceiling for turns admitted after this call.
+    pub fn set_system_tool_ceiling(&self, ceiling: SystemToolCeiling) {
+        *self.system_tool_ceiling.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Arc::new(ceiling);
     }
 
     /// Installs or clears a host-owned tool boundary for one session.
@@ -352,6 +387,9 @@ impl Permissions {
             mode,
             tool_access: this.tool_access.clone(),
             shell_egress: None,
+            system_tool_ceiling: Arc::clone(
+                &this.system_tool_ceiling.read().unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
         }
     }
 
@@ -382,6 +420,9 @@ impl Permissions {
             mode,
             tool_access: this.tool_access.clone(),
             shell_egress: None,
+            system_tool_ceiling: Arc::clone(
+                &this.system_tool_ceiling.read().unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
         };
         let overrides =
             this.session_tool_access.read().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -531,9 +572,16 @@ pub struct SessionPermissions {
     mode: Mode,
     tool_access: Option<Arc<ToolAccessPolicy>>,
     shell_egress: Option<Arc<[crate::tool::NetworkDestination]>>,
+    system_tool_ceiling: Arc<SystemToolCeiling>,
 }
 
 impl SessionPermissions {
+    /// Administrator ceiling captured for this turn.
+    #[must_use]
+    pub fn system_tool_ceiling(&self) -> Arc<SystemToolCeiling> {
+        Arc::clone(&self.system_tool_ceiling)
+    }
+
     /// Snapshot of the session's interactive shell destinations.
     #[must_use]
     pub fn shell_egress(&self) -> Vec<crate::tool::NetworkDestination> {
@@ -562,6 +610,16 @@ impl SessionPermissions {
     /// This gate is independent from permission mode: even `Bypass` cannot
     /// grant a tool or resource omitted by an unattended task policy.
     pub fn check_tool_access(&self, tool_name: &str, resources: &[String]) -> Result<()> {
+        if !self.system_tool_ceiling.allows_tool(tool_name) {
+            return Err(Error::PermissionDenied {
+                action: format!("system-tool:{tool_name}"),
+                resources: if resources.is_empty() {
+                    vec!["*".to_string()]
+                } else {
+                    resources.to_vec()
+                },
+            });
+        }
         let Some(policy) = &self.tool_access else { return Ok(()) };
         let requested =
             if resources.is_empty() { vec!["*".to_string()] } else { resources.to_vec() };
@@ -637,6 +695,36 @@ impl SessionPermissions {
 
     /// Checks every declared network destination against a task's egress grants.
     pub fn check_egress(&self, tool_name: &str, access: &crate::tool::NetworkAccess) -> Result<()> {
+        if let Some(ceiling) = &self.system_tool_ceiling.egress {
+            let denied = match access {
+                crate::tool::NetworkAccess::None => Vec::new(),
+                crate::tool::NetworkAccess::Destinations(destinations) => destinations
+                    .iter()
+                    .filter(|destination| {
+                        !self.system_tool_ceiling.allows_egress(
+                            tool_name,
+                            &destination.host,
+                            destination.port,
+                        )
+                    })
+                    .map(|destination| format!("{}:{}", destination.host, destination.port))
+                    .collect(),
+                crate::tool::NetworkAccess::Unrestricted
+                    if ceiling.iter().any(|grant| grant.tool == tool_name) =>
+                {
+                    Vec::new()
+                }
+                crate::tool::NetworkAccess::Unrestricted => {
+                    vec!["no system egress destination is configured".to_string()]
+                }
+            };
+            if !denied.is_empty() {
+                return Err(Error::PermissionDenied {
+                    action: format!("system-network:{tool_name}"),
+                    resources: denied,
+                });
+            }
+        }
         if self.tool_access.is_none() && matches!(tool_name, "shell" | "sandbox") {
             return match access {
                 crate::tool::NetworkAccess::None => Ok(()),
@@ -1332,6 +1420,58 @@ mod tests {
         assert!(task.check_tool_access("read", &["secrets.txt".into()]).is_err());
         assert!(user.check_tool_access("read", &["src/main.rs".into()]).is_ok());
         assert!(user.check_tool_access("write", &["src/main.rs".into()]).is_ok());
+    }
+
+    #[test]
+    fn system_tool_and_egress_ceilings_apply_even_without_a_task_policy() {
+        let permissions = Arc::new(Permissions::new(
+            &Config::default(),
+            "prj_t",
+            "/w",
+            Mode::Bypass,
+            Bus::new(8),
+            memory(),
+        ));
+        permissions.set_system_tool_ceiling(SystemToolCeiling {
+            allowed_tools: Some(vec!["read".into()]),
+            egress: Some(vec![EgressGrant {
+                tool: "webfetch".into(),
+                host: "docs.example.com".into(),
+                ports: vec![443],
+            }]),
+            ..Default::default()
+        });
+        let scoped = Permissions::scoped(
+            &permissions,
+            SessionPolicy {
+                agent_id: "build".into(),
+                agent_mode: AgentMode::Primary,
+                rules: Vec::new(),
+                project_id: "prj_t".into(),
+                workspace_root: "/w".into(),
+            },
+        );
+
+        assert!(scoped.check_tool_access("read", &["src/main.rs".into()]).is_ok());
+        assert!(scoped.check_tool_access("shell", &["pwd".into()]).is_err());
+        assert!(scoped
+            .check_egress(
+                "webfetch",
+                &crate::tool::NetworkAccess::Destinations(vec![crate::tool::NetworkDestination {
+                    host: "docs.example.com".into(),
+                    port: 443,
+                }]),
+            )
+            .is_ok());
+        assert!(scoped
+            .check_egress(
+                "webfetch",
+                &crate::tool::NetworkAccess::Destinations(vec![crate::tool::NetworkDestination {
+                    host: "other.example.com".into(),
+                    port: 443,
+                }]),
+            )
+            .is_err());
     }
 
     #[test]

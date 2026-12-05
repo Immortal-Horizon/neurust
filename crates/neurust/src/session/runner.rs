@@ -1319,6 +1319,7 @@ async fn run_tool(
     let execution_capabilities = ToolExecutionCapabilities {
         network_access,
         task_policy,
+        system_tool_ceiling: permissions.system_tool_ceiling(),
         session_shell_egress,
         policy_generation,
         allow_hardlink_writes,

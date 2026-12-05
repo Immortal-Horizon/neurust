@@ -107,6 +107,17 @@ mod unix {
             self.external_roots.iter().any(|root| root.exact_file && root.alias == path.as_path())
         }
 
+        fn resolves_to_exact_external_file(&self, path: &WorkspacePath) -> io::Result<bool> {
+            if self.is_exact_external_file(path) {
+                return Ok(true);
+            }
+            match self.resolve_internal_path(path, true) {
+                Ok(resolved) => Ok(self.is_exact_external_file(&resolved)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+
         fn check_write(&self, path: &WorkspacePath) -> io::Result<()> {
             match &self.rights {
                 Rights::ReadOnly => Err(io::Error::new(
@@ -583,9 +594,7 @@ mod unix {
         fn remove_file(&self, path: &WorkspacePath) -> io::Result<()> {
             self.check_write(path)?;
             self.check_not_sensitive_write(path)?;
-            if self.is_exact_external_file(path)
-                || self.is_exact_external_file(&self.resolve_internal_path(path, true)?)
-            {
+            if self.resolves_to_exact_external_file(path)? {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "exact external-file capabilities do not permit unlink",
@@ -603,10 +612,8 @@ mod unix {
             self.check_write(to)?;
             self.check_not_sensitive_write(from)?;
             self.check_not_sensitive_write(to)?;
-            if self.is_exact_external_file(from)
-                || self.is_exact_external_file(to)
-                || self.is_exact_external_file(&self.resolve_internal_path(from, true)?)
-                || self.is_exact_external_file(&self.resolve_internal_path(to, true)?)
+            if self.resolves_to_exact_external_file(from)?
+                || self.resolves_to_exact_external_file(to)?
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,

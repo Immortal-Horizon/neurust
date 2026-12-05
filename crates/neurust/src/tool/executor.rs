@@ -38,6 +38,9 @@ pub struct ToolExecutionCapabilities {
     pub policy_generation: u64,
     /// Host-approved exception for workspace targets with external hard links.
     pub allow_hardlink_writes: bool,
+    /// Exact hard-linked write targets admitted during permission preflight.
+    /// Host-only state for executors to revalidate before starting the tool.
+    pub approved_hardlink_paths: Vec<std::path::PathBuf>,
     /// Host-approved relative secret paths named by this exact read call.
     pub sensitive_read_paths: Vec<std::path::PathBuf>,
     /// Canonical external files explicitly approved by this session. This is
@@ -358,6 +361,7 @@ mod tests {
             session_shell_egress: Vec::new(),
             policy_generation: 0,
             allow_hardlink_writes: false,
+            approved_hardlink_paths: Vec::new(),
             sensitive_read_paths: Vec::new(),
             approved_external_paths: Vec::new(),
         };
@@ -388,6 +392,7 @@ mod tests {
             }],
             policy_generation: 0,
             allow_hardlink_writes: false,
+            approved_hardlink_paths: Vec::new(),
             sensitive_read_paths: Vec::new(),
             approved_external_paths: Vec::new(),
         };
@@ -441,6 +446,7 @@ mod tests {
             session_shell_egress: Vec::new(),
             policy_generation: 0,
             allow_hardlink_writes: false,
+            approved_hardlink_paths: Vec::new(),
             sensitive_read_paths: Vec::new(),
             approved_external_paths: Vec::new(),
         };
@@ -476,6 +482,7 @@ mod tests {
             session_shell_egress: Vec::new(),
             policy_generation: 3,
             allow_hardlink_writes: false,
+            approved_hardlink_paths: vec![std::path::PathBuf::from("/workspace/private.txt")],
             sensitive_read_paths: Vec::new(),
             approved_external_paths: Vec::new(),
         };
@@ -506,5 +513,7 @@ mod tests {
         );
         assert_eq!(request.capabilities.timeout_ms, 90_000);
         assert_eq!(request.capabilities.memory_bytes, 256 * 1024 * 1024);
+        let serialized = serde_json::to_value(&request).expect("worker request serializes");
+        assert!(!serialized.to_string().contains("private.txt"));
     }
 }

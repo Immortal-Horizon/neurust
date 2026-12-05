@@ -1321,6 +1321,7 @@ async fn run_tool(
         session_shell_egress,
         policy_generation,
         allow_hardlink_writes,
+        approved_hardlink_paths: hardlinked,
         sensitive_read_paths,
         approved_external_paths,
     };

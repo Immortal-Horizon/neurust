@@ -111,7 +111,7 @@ impl SessionManager {
             json!({"fork": fork.id, "messages": prefix.len()}),
         );
 
-        self.start_actor(fork.clone());
+        self.start_actor(fork.clone())?;
         Ok(fork)
     }
 

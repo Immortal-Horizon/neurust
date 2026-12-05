@@ -512,6 +512,7 @@ impl SessionManager {
     ///
     /// Returns [`crate::error::Error::Storage`] if the store rejected the write.
     pub async fn create(&self, options: CreateOptions) -> Result<Session> {
+        self.ensure_accepting_work()?;
         let configuration =
             self.configuration.read().unwrap_or_else(|error| error.into_inner()).clone();
         let config = &configuration.config;
@@ -550,7 +551,7 @@ impl SessionManager {
             cost: 0.0,
         };
         self.storage.transcript().create_session(&session)?;
-        self.start_actor(session.clone());
+        self.start_actor(session.clone())?;
         self.bus.publish(kind::SESSION_CREATED, Some(&session.id), &session);
         Ok(session)
     }
@@ -1057,7 +1058,7 @@ impl SessionManager {
                 continue;
             }
 
-            self.start_actor(session.clone());
+            self.start_actor(session.clone())?;
             self.bus.publish(
                 kind::SESSION_EXECUTION_RECOVERED,
                 Some(&session.id),
@@ -1089,16 +1090,24 @@ impl SessionManager {
     }
 
     async fn actor(&self, session_id: &str) -> Result<SessionHandle> {
+        self.ensure_accepting_work()?;
         if let Some(handle) =
             self.live.lock().unwrap_or_else(|err| err.into_inner()).get(session_id).cloned()
         {
             return Ok(handle);
         }
         let session = self.get(session_id).await?;
-        Ok(self.start_actor(session))
+        self.start_actor(session)
     }
 
-    fn start_actor(&self, session: Session) -> SessionHandle {
+    fn ensure_accepting_work(&self) -> Result<()> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::msg("session manager is shutting down"));
+        }
+        Ok(())
+    }
+
+    fn start_actor(&self, session: Session) -> Result<SessionHandle> {
         let (tx, rx) = mpsc::unbounded_channel();
         let interrupted = Arc::new(AtomicBool::new(false));
 
@@ -1133,10 +1142,14 @@ impl SessionManager {
         let handle =
             SessionHandle { id: session.id.clone(), tx, interrupted: Arc::clone(&interrupted) };
         // A std mutex is fine here: the lock is held only for a hash insert.
-        self.live
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .insert(session.id.clone(), handle.clone());
+        {
+            let mut live = self.live.lock().unwrap_or_else(|err| err.into_inner());
+            self.ensure_accepting_work()?;
+            if let Some(existing) = live.get(&session.id) {
+                return Ok(existing.clone());
+            }
+            live.insert(session.id.clone(), handle.clone());
+        }
 
         let runtime = SessionRuntime {
             services: Arc::new(SessionServices {
@@ -1161,7 +1174,7 @@ impl SessionManager {
             let actor = runtime.actor(session);
             actor.run(rx, interrupted).await;
         });
-        handle
+        Ok(handle)
     }
 }
 
@@ -1808,6 +1821,7 @@ mod tests {
         assert_ne!(before.id, after.id);
         assert_eq!(after.model_ref.as_deref(), Some("example/reloaded-model"));
         manager.shutdown().await;
+        assert!(manager.create(CreateOptions::default()).await.is_err());
     }
 
     #[test]

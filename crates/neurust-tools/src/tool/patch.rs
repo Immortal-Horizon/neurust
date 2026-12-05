@@ -350,6 +350,7 @@ impl Tool for PatchTool {
                 );
                 files.push(json!({
                     "path": change.path,
+                    "absolutePath": change.destination.to_string_lossy(),
                     "kind": change.kind,
                     "bom": change.bom,
                     "before": change.before,
@@ -373,6 +374,7 @@ impl Tool for PatchTool {
             let mut metadata = json!({"files": &files, "count": files.len()});
             if let [only] = files.as_slice() {
                 metadata["path"] = only["path"].clone();
+                metadata["absolutePath"] = only["absolutePath"].clone();
                 metadata["before"] = only["before"].clone();
                 metadata["after"] = only["after"].clone();
                 metadata["kind"] = only["kind"].clone();
@@ -380,6 +382,53 @@ impl Tool for PatchTool {
 
             Ok(ToolOutput { text: render(&applied, &files), attachments: Vec::new(), metadata })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(root: &Path) -> ToolContext {
+        let identity = std::sync::Arc::new(neurust::identity::Identity::anonymous());
+        ToolContext {
+            session_id: "ses_patch".into(),
+            message_id: "msg_patch".into(),
+            call_id: "call_patch".into(),
+            agent: neurust::agent::builtins(&identity).into_iter().next().expect("agent"),
+            cwd: root.to_path_buf(),
+            workspace_root: root.to_path_buf(),
+            workspace_fs: None,
+            bus: neurust::bus::Bus::new(8),
+            permissions: None,
+            subagent: None,
+            interaction: None,
+            interrupt: None,
+            shell: None,
+            identity,
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_metadata_names_the_resolved_write_target() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let output = PatchTool::new(Default::default())
+            .execute(
+                &context(workspace.path()),
+                json!({
+                    "patchText": "*** Begin Patch\n*** Add File: src/main.rs\n+fn main() {}\n*** End Patch"
+                }),
+            )
+            .await
+            .expect("patch applies");
+        let target = workspace.path().join("src/main.rs");
+        let file_target = PathBuf::from(
+            output.metadata["files"][0]["absolutePath"].as_str().expect("file target"),
+        );
+        let single_target =
+            PathBuf::from(output.metadata["absolutePath"].as_str().expect("single-file target"));
+        assert_eq!(file_target.canonicalize().unwrap(), target.canonicalize().unwrap());
+        assert_eq!(single_target.canonicalize().unwrap(), target.canonicalize().unwrap());
     }
 }
 

@@ -68,12 +68,6 @@ impl Tool for GlobTool {
                 Some(path) => resolve_path(&ctx.cwd, ctx.identity.paths().home(), path),
                 None => ctx.cwd.clone(),
             };
-            if !root.exists() {
-                return Err(Error::tool(
-                    "glob",
-                    format!("{} does not exist", super::display_path(&ctx.workspace_root, &root)),
-                ));
-            }
             let limit =
                 input.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000) as usize;
             let options = GlobOptions {
@@ -81,17 +75,66 @@ impl Tool for GlobTool {
                 ..GlobOptions::default()
             };
 
-            let found: Vec<_> = glob_paths(&root, &pattern, limit.saturating_add(128), &options)
-                .into_iter()
-                .filter(|path| {
-                    !neurust::tool::worker::is_sensitive_workspace_file(&ctx.workspace_root, path)
-                })
-                .take(limit)
-                .collect();
+            let found: Vec<(std::path::PathBuf, bool)> = if ctx.workspace_fs.is_some() {
+                let entries = super::workspace_walk::enumerate(ctx, &root, &options, "glob")?;
+                let matcher = crate::util::glob::build_matcher(&pattern);
+                let absolute =
+                    pattern.starts_with('/') || pattern.starts_with('\\') || pattern.contains(':');
+                let mut matches: Vec<_> = entries
+                    .into_iter()
+                    .filter(|entry| {
+                        if entry.path == root {
+                            return false;
+                        }
+                        let candidate = if absolute {
+                            entry.path.as_path()
+                        } else {
+                            entry.path.strip_prefix(&root).unwrap_or(&entry.path)
+                        };
+                        matcher.as_ref().is_some_and(|matcher| {
+                            matcher.is_match(candidate) || matcher.is_match(&entry.path)
+                        })
+                    })
+                    .map(|entry| {
+                        (entry.path, entry.kind == neurust::tool::WorkspaceEntryKind::Directory)
+                    })
+                    .collect();
+                matches.sort_by(|left, right| match (left.1, right.1) {
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    _ => left.0.cmp(&right.0),
+                });
+                matches.truncate(limit);
+                matches
+            } else {
+                if !root.exists() {
+                    return Err(Error::tool(
+                        "glob",
+                        format!(
+                            "{} does not exist",
+                            super::display_path(&ctx.workspace_root, &root)
+                        ),
+                    ));
+                }
+                glob_paths(&root, &pattern, limit.saturating_add(128), &options)
+                    .into_iter()
+                    .filter(|path| {
+                        !neurust::tool::worker::is_sensitive_workspace_file(
+                            &ctx.workspace_root,
+                            path,
+                        )
+                    })
+                    .take(limit)
+                    .map(|path| {
+                        let is_dir = path.is_dir();
+                        (path, is_dir)
+                    })
+                    .collect()
+            };
             let mut out = String::new();
-            for path in &found {
+            for (path, is_dir) in &found {
                 out.push_str(&super::display_path(&root, path));
-                if path.is_dir() {
+                if *is_dir {
                     out.push('/');
                 }
                 out.push('\n');
@@ -104,7 +147,7 @@ impl Tool for GlobTool {
                 attachments: Vec::new(),
                 metadata: json!({
                     "count": found.len(),
-                    "files": found.iter().map(|path| super::display_path(&root, path)).collect::<Vec<_>>(),
+                    "files": found.iter().map(|(path, _)| super::display_path(&root, path)).collect::<Vec<_>>(),
                     "pattern": pattern,
                 }),
             })
@@ -197,5 +240,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let context = ctx(dir.path());
         assert!(GlobTool.execute(&context, json!({"pattern": "*", "path": "nope"})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn traverses_the_workspace_capability_and_respects_ignore_and_secret_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = std::sync::Arc::new(crate::tool::read::tests::MemoryWorkspaceFs::with_files([
+            (".gitignore".into(), b"ignored/\n".to_vec()),
+            ("src/lib.rs".into(), b"fn main() {}".to_vec()),
+            ("ignored/generated.rs".into(), b"generated".to_vec()),
+            (".hidden.rs".into(), b"hidden".to_vec()),
+            (".env".into(), b"secret".to_vec()),
+        ]));
+        let mut context = ctx(dir.path());
+        context.workspace_fs = Some(files);
+
+        let output = GlobTool.execute(&context, json!({"pattern": "**/*.rs"})).await.unwrap();
+
+        assert_eq!(output.metadata["count"], 1);
+        assert!(output.text.contains("src/lib.rs"));
+        assert!(!output.text.contains("generated.rs"));
+        assert!(!output.text.contains(".hidden.rs"));
+        assert!(!output.text.contains(".env"));
     }
 }

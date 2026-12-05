@@ -23,6 +23,7 @@ pub mod skill;
 pub mod task;
 pub mod webfetch;
 pub mod websearch;
+mod workspace_walk;
 pub mod write;
 
 pub use neurust::tool::{

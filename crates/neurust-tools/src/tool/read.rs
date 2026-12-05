@@ -336,6 +336,10 @@ pub(crate) mod tests {
             Self(Mutex::new(HashMap::from([(path.into(), bytes.into())])))
         }
 
+        pub(crate) fn with_files(files: impl IntoIterator<Item = (PathBuf, Vec<u8>)>) -> Self {
+            Self(Mutex::new(files.into_iter().collect()))
+        }
+
         fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, HashMap<PathBuf, Vec<u8>>>> {
             self.0.lock().map_err(|_| io::Error::other("memory workspace lock poisoned"))
         }

@@ -73,7 +73,7 @@ impl Tool for GrepTool {
                 Some(path) => resolve_path(&ctx.cwd, ctx.identity.paths().home(), path),
                 None => ctx.cwd.clone(),
             };
-            if !root.exists() {
+            if ctx.workspace_fs.is_none() && !root.exists() {
                 return Err(Error::tool(
                     "grep",
                     format!("{} does not exist", super::display_path(&ctx.workspace_root, &root)),
@@ -113,7 +113,24 @@ impl Tool for GrepTool {
             let mut matches = Vec::new();
             let mut truncated = false;
 
-            let files: Vec<std::path::PathBuf> = if root.is_file() {
+            let files: Vec<std::path::PathBuf> = if ctx.workspace_fs.is_some() {
+                let mut files: Vec<_> =
+                    super::workspace_walk::enumerate(ctx, &root, &options, "grep")?
+                        .into_iter()
+                        .filter(|entry| entry.kind == neurust::tool::WorkspaceEntryKind::File)
+                        .filter(|path| {
+                            include_regex
+                                .as_ref()
+                                .map(|matcher| {
+                                    matcher.is_match(super::display_path(&root, &path.path))
+                                })
+                                .unwrap_or(true)
+                        })
+                        .map(|entry| entry.path)
+                        .collect();
+                files.sort();
+                files
+            } else if root.is_file() {
                 if neurust::tool::worker::is_sensitive_workspace_file(&ctx.workspace_root, &root) {
                     Vec::new()
                 } else {
@@ -152,7 +169,18 @@ impl Tool for GrepTool {
             };
 
             'outer: for path in files {
-                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let text = if let Some(workspace_fs) = &ctx.workspace_fs {
+                    let Ok(relative) = super::workspace_capability_path(ctx, &path, "grep") else {
+                        continue;
+                    };
+                    workspace_fs
+                        .read_file(&relative)
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                } else {
+                    std::fs::read_to_string(&path).ok()
+                };
+                let Some(text) = text else { continue };
                 let display = super::display_path(&root, &path);
                 for (index, line) in text.lines().enumerate() {
                     if let Some(found) = regex.find(line) {
@@ -299,5 +327,32 @@ mod tests {
         let output = GrepTool.execute(&context, json!({"pattern": "needle"})).await.unwrap();
         assert_eq!(output.metadata["count"], 1);
         assert!(output.text.contains("keep.txt"));
+    }
+
+    #[tokio::test]
+    async fn searches_only_files_admitted_by_the_workspace_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = std::sync::Arc::new(crate::tool::read::tests::MemoryWorkspaceFs::with_files([
+            (".gitignore".into(), b"ignored/\n*.log\n".to_vec()),
+            ("src/.gitignore".into(), b"!keep.log\n".to_vec()),
+            ("src/lib.rs".into(), b"needle=visible\n".to_vec()),
+            ("src/ignored.log".into(), b"needle=ignored\n".to_vec()),
+            ("src/keep.log".into(), b"needle=kept\n".to_vec()),
+            ("ignored/generated.rs".into(), b"needle=ignored\n".to_vec()),
+            (".env".into(), b"needle=secret\n".to_vec()),
+        ]));
+        let mut context = ctx(dir.path());
+        context.workspace_fs = Some(files);
+
+        let output = GrepTool.execute(&context, json!({"pattern": "needle"})).await.unwrap();
+
+        assert_eq!(output.metadata["count"], 2);
+        assert!(output.text.contains("src/lib.rs:1:needle=visible"));
+        assert!(output.text.contains("src/keep.log:1:needle=kept"));
+        assert!(!output.text.contains("ignored"));
+        assert!(!output.text.contains("secret"));
+        let direct_secret =
+            GrepTool.execute(&context, json!({"pattern": "needle", "path": ".env"})).await.unwrap();
+        assert_eq!(direct_secret.metadata["count"], 0);
     }
 }

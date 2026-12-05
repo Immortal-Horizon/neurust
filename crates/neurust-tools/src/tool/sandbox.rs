@@ -158,6 +158,61 @@ impl SandboxTool {
         &self.config
     }
 
+    /// Resolves a model input into a closed request that the host can validate
+    /// and execute through its own sandbox service.
+    pub fn run_request(&self, input: &Value) -> Result<neurust::tool::ContainerRunRequest> {
+        let code = super::required_param("sandbox", input, "code")?;
+        if code.trim().is_empty() {
+            return Err(Error::tool("sandbox", "`code` is empty; nothing to run"));
+        }
+        let language = input
+            .get("language")
+            .and_then(Value::as_str)
+            .unwrap_or(&self.config.language)
+            .to_string();
+        let mut argv = interpreter(&language)?;
+        argv.push(code);
+
+        let configured = self.config.limits();
+        let network = input.get("network").and_then(Value::as_bool).unwrap_or(configured.network);
+        let read_write_workspace = input
+            .get("readWriteWorkspace")
+            .and_then(Value::as_bool)
+            .unwrap_or(configured.read_write);
+        let memory_mb = input
+            .get("memoryMb")
+            .and_then(Value::as_u64)
+            .unwrap_or(configured.memory_mb)
+            .clamp(64, 65_536);
+        let cpu_cores = input
+            .get("cpus")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .unwrap_or(configured.cpus)
+            .clamp(0.1, 64.0);
+        let process_count =
+            input.get("pids").and_then(Value::as_u64).unwrap_or(configured.pids).clamp(8, 65_536)
+                as u32;
+        let timeout_ms = input
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .unwrap_or(self.config.timeout_ms)
+            .clamp(1_000, 600_000);
+
+        Ok(neurust::tool::ContainerRunRequest {
+            runtime: self.config.runtime.clone(),
+            image: self.config.image.clone(),
+            language,
+            argv,
+            network,
+            read_write_workspace,
+            memory_mb,
+            cpu_cores,
+            process_count,
+            timeout_ms,
+        })
+    }
+
     /// Checks the runtime can actually start containers, not just that the
     /// binary exists. Docker installed with the daemon stopped is the common
     /// case, and "cannot connect to the Docker daemon" is not an isolation
@@ -392,66 +447,39 @@ impl Tool for SandboxTool {
             .unwrap_or(self.config.limits().read_write)
     }
 
+    fn network_access(&self, _ctx: &ToolContext, input: &Value) -> neurust::tool::NetworkAccess {
+        match self.run_request(input) {
+            Ok(request) if request.network => neurust::tool::NetworkAccess::Unrestricted,
+            Ok(_) => neurust::tool::NetworkAccess::None,
+            Err(_) => neurust::tool::NetworkAccess::Unrestricted,
+        }
+    }
+
+    fn container_run_request(
+        &self,
+        input: &Value,
+    ) -> Option<std::result::Result<neurust::tool::ContainerRunRequest, String>> {
+        Some(self.run_request(input).map_err(|error| error.to_string()))
+    }
+
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolContext,
         input: Value,
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
-            let code = super::required_param("sandbox", &input, "code")?;
-            if code.trim().is_empty() {
-                return Err(Error::tool("sandbox", "`code` is empty; nothing to run"));
-            }
-            let language = input
-                .get("language")
-                .and_then(Value::as_str)
-                .unwrap_or(&self.config.language)
-                .to_string();
-            let mut argv = interpreter(&language)?;
-            argv.push(code);
-
-            // The model may ask for any of these per call; each falls back to the
-            // user's configured default, and the configured default is clamped
-            // here rather than trusted. The model's own value is clamped to the
-            // same bounds, so config cannot loosen what a call may ask for
-            // beyond the ceiling the tool already enforced.
-            let configured = self.config.limits();
+            let request = self.run_request(&input)?;
             let limits = Limits {
-                network: input
-                    .get("network")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(configured.network),
-                read_write: input
-                    .get("readWriteWorkspace")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(configured.read_write),
-                memory_mb: input
-                    .get("memoryMb")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(configured.memory_mb)
-                    .clamp(64, 65_536),
-                cpus: input
-                    .get("cpus")
-                    .and_then(Value::as_f64)
-                    .filter(|value| value.is_finite())
-                    .unwrap_or(configured.cpus)
-                    .clamp(0.1, 64.0),
-                pids: input
-                    .get("pids")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(configured.pids)
-                    .clamp(8, 65_536),
+                network: request.network,
+                read_write: request.read_write_workspace,
+                memory_mb: request.memory_mb,
+                cpus: request.cpu_cores,
+                pids: u64::from(request.process_count),
             };
-            let timeout_ms = input
-                .get("timeout")
-                .and_then(Value::as_u64)
-                .unwrap_or(self.config.timeout_ms)
-                .clamp(1_000, 600_000);
 
-            let (runtime, path) =
-                find_runtime(self.config.runtime.as_deref(), &ctx.identity).await?;
+            let (runtime, path) = find_runtime(request.runtime.as_deref(), &ctx.identity).await?;
             SandboxTool::check_runtime(&runtime, &path).await?;
-            let pulled = SandboxTool::ensure_image(&path, &self.config.image).await?;
+            let pulled = SandboxTool::ensure_image(&path, &request.image).await?;
 
             let workspace = ctx.workspace_root.to_string_lossy().to_string();
             // Named so a timeout can reach the container itself. `docker run`
@@ -460,9 +488,9 @@ impl Tool for SandboxTool {
             let container = format!("{}-{}", ctx.identity.name(), neurust::id::shell());
             let args = self.build_run(
                 &runtime,
-                &self.config.image,
+                &request.image,
                 &workspace,
-                &argv,
+                &request.argv,
                 &limits,
                 &container,
                 &ctx.identity,
@@ -508,7 +536,7 @@ impl Tool for SandboxTool {
             let mut cleanup: Option<String> = None;
             let (stdout_buf, stderr_buf) = tokio::select! {
                 result = read => result,
-                _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
+                _ = tokio::time::sleep(Duration::from_millis(request.timeout_ms)) => {
                     let _ = child.kill().await;
                     // Killing the client does not stop the container. `docker run`
                     // only tears it down when the client asks, so a timed-out run
@@ -553,7 +581,7 @@ impl Tool for SandboxTool {
             // The containment, stated where the model will read it.
             let containment = json!({
                 "runtime": runtime,
-                "image": self.config.image,
+                "image": request.image,
                 "network": limits.network,
                 "workspace": if limits.read_write { "read-write" } else { "read-only" },
                 "rootfs": "read-only",
@@ -589,7 +617,7 @@ impl Tool for SandboxTool {
             };
 
             let mut metadata = json!({
-                "language": language,
+                "language": request.language,
                 "exitCode": exit_code,
                 "durationMs": elapsed,
                 "truncated": spilled.path.is_some(),
@@ -662,6 +690,45 @@ mod tests {
         assert!(
             !configured_writable
                 .may_write_workspace(&json!({"code": "print(1)", "readWriteWorkspace": false}))
+        );
+    }
+
+    #[test]
+    fn sandbox_request_is_closed_data_for_the_host_executor() {
+        let tool = SandboxTool::new(SandboxConfig {
+            runtime: Some("podman".into()),
+            image: "example.test/runner:stable".into(),
+            memory_mb: 2048,
+            cpus: 2.5,
+            pids: 32,
+            ..SandboxConfig::default()
+        });
+        let request = tool
+            .run_request(&json!({"code": "print(2)", "language": "python", "timeout": 9000}))
+            .expect("valid sandbox invocation");
+        assert_eq!(request.runtime.as_deref(), Some("podman"));
+        assert_eq!(request.image, "example.test/runner:stable");
+        assert_eq!(request.language, "python");
+        assert_eq!(request.argv, ["python3", "-c", "print(2)"]);
+        assert!(!request.network);
+        assert!(!request.read_write_workspace);
+        assert_eq!(request.memory_mb, 2048);
+        assert_eq!(request.cpu_cores, 2.5);
+        assert_eq!(request.process_count, 32);
+        assert_eq!(request.timeout_ms, 9000);
+        assert!(matches!(tool.container_run_request(&json!({"code": "print(2)"})), Some(Ok(_))));
+        assert!(matches!(
+            tool.container_run_request(&json!({"code": "print(2)", "language": "perl"})),
+            Some(Err(_))
+        ));
+        let context = context(std::path::Path::new("."));
+        assert_eq!(
+            tool.network_access(&context, &json!({"code": "print(2)"})),
+            neurust::tool::NetworkAccess::None
+        );
+        assert_eq!(
+            tool.network_access(&context, &json!({"code": "print(2)", "network": true})),
+            neurust::tool::NetworkAccess::Unrestricted
         );
     }
 

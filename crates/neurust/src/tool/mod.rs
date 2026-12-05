@@ -107,6 +107,23 @@ pub enum NetworkAccess {
     Unrestricted,
 }
 
+/// A container-backed code execution request for a host that owns the runtime.
+/// The tool implementation describes the request but does not confer runtime,
+/// filesystem, or network authority on the caller.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContainerRunRequest {
+    pub runtime: Option<String>,
+    pub image: String,
+    pub language: String,
+    pub argv: Vec<String>,
+    pub network: bool,
+    pub read_write_workspace: bool,
+    pub memory_mb: u64,
+    pub cpu_cores: f64,
+    pub process_count: u32,
+    pub timeout_ms: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentKind {
@@ -214,6 +231,16 @@ pub trait Tool: Send + Sync + std::any::Any {
     /// A closed, nonsecret worker description when this tool has a worker
     /// entry point. `None` keeps the tool in the compatibility executor.
     fn worker_spec(&self) -> Option<worker::WorkerTool> {
+        None
+    }
+    /// Describes a container-backed execution that the host may route through
+    /// its own verified runtime service. Returning a request does not authorize
+    /// it; the host must enforce the session's workspace, egress, and resource
+    /// policy before launching anything.
+    fn container_run_request(
+        &self,
+        _input: &Value,
+    ) -> Option<std::result::Result<ContainerRunRequest, String>> {
         None
     }
     /// Performs a daemon-side interaction required before an isolated worker

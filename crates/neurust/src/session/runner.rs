@@ -1096,11 +1096,12 @@ async fn run_tool(
         return Ok(());
     }
     let task_policy = permissions.tool_access_policy();
-    let session_shell_egress = if task_policy.is_none() && tool.name() == "shell" {
-        permissions.shell_egress()
-    } else {
-        Vec::new()
-    };
+    let session_shell_egress =
+        if task_policy.is_none() && matches!(tool.name(), "shell" | "sandbox") {
+            permissions.shell_egress()
+        } else {
+            Vec::new()
+        };
     let mut allow_hardlink_writes =
         task_policy.as_ref().is_some_and(|policy| policy.allow_hardlink_writes);
     let mut sensitive_read_paths = Vec::new();

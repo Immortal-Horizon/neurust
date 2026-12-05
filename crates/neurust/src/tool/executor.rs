@@ -31,7 +31,8 @@ pub struct WorkerCallIdentity {
 pub struct ToolExecutionCapabilities {
     pub network_access: NetworkAccess,
     pub task_policy: Option<Arc<ToolAccessPolicy>>,
-    /// Interactive session shell destinations. Ignored whenever task policy is set.
+    /// Interactive session egress destinations for shell and container sandbox calls.
+    /// Ignored whenever task policy is set.
     pub session_shell_egress: Vec<NetworkDestination>,
     /// Durable session policy version captured when this turn was admitted.
     pub policy_generation: u64,
@@ -71,7 +72,7 @@ impl ToolExecutionCapabilities {
                 .collect(),
             NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
         };
-        let egress = if tool == "shell" {
+        let egress = if matches!(tool, "shell" | "sandbox") {
             self.session_shell_egress
                 .iter()
                 .map(|destination| EgressGrant {
@@ -164,7 +165,7 @@ impl ToolExecutionCapabilities {
                         .map(|port| NetworkDestination { host: grant.host.clone(), port: *port })
                 })
                 .collect()
-        } else if tool.name() == "shell" {
+        } else if matches!(tool.name(), "shell" | "sandbox") {
             self.session_shell_egress.clone()
         } else {
             match &self.network_access {
@@ -401,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_shell_egress_comes_only_from_its_session_snapshot() {
+    fn interactive_session_egress_applies_to_shell_and_container_sandbox() {
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::Unrestricted,
             session_shell_egress: vec![NetworkDestination {
@@ -414,6 +415,10 @@ mod tests {
         assert_eq!(policy.egress.len(), 1);
         assert_eq!(policy.egress[0].host, "build.example.test");
         assert_eq!(policy.egress[0].ports, [443]);
+        let sandbox_policy = capabilities.egress_policy("sandbox");
+        assert_eq!(sandbox_policy.egress.len(), 1);
+        assert_eq!(sandbox_policy.egress[0].tool, "sandbox");
+        assert_eq!(sandbox_policy.egress[0].host, "build.example.test");
     }
 
     #[test]

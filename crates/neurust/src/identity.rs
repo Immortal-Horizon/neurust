@@ -109,7 +109,7 @@ impl Identity {
     pub fn new(name: impl Into<String>, version: impl Into<String>, paths: Paths) -> Self {
         let name = name.into();
         Identity {
-            config_files: vec![format!("{name}.json"), format!("{name}.jsonc")],
+            config_files: vec![format!("{name}.toml")],
             config_dirs: Vec::new(),
             name,
             version: version.into(),

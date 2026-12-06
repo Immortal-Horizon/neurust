@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 
 /// Frontmatter fields a skill may set.
 ///
-/// `rename_all = "camelCase"` because the JSON config uses that shape and skill
+/// `rename_all = "camelCase"` because the TOML config uses that shape and skill
 /// authors should not have to remember a second convention.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

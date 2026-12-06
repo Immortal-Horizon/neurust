@@ -1244,7 +1244,7 @@ pub fn discover_skills(
     identity: &crate::identity::Identity,
 ) -> Vec<crate::skill::Skill> {
     let mut roots = vec![cwd.to_path_buf(), workspace_root.to_path_buf()];
-    // Their parents, so `.opencode/skills` next to the project still applies.
+    // Their parents, so a skills directory next to the project still applies.
     if let Some(parent) = cwd.parent() {
         roots.push(parent.to_path_buf());
     }
@@ -1274,13 +1274,7 @@ fn skill_directories(
     root: &std::path::Path,
     identity: &crate::identity::Identity,
 ) -> Vec<std::path::PathBuf> {
-    [
-        root.join("skills"),
-        root.join(identity.project_dir()).join("skills"),
-        root.join(".opencode/skills"),
-    ]
-    .into_iter()
-    .collect()
+    [root.join("skills"), root.join(identity.project_dir()).join("skills")].into_iter().collect()
 }
 
 /// Finds user-defined commands for a workspace.

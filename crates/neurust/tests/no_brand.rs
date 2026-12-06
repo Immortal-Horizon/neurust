@@ -231,7 +231,7 @@ fn the_engine_does_not_name_a_product() {
 /// The engine must not read a product's file layout either.
 ///
 /// The names of the configuration files and of the directories they live in
-/// are the host's. A literal in the engine that says `picogent.json` is the
+/// are the host's. A literal in the engine that says `picogent.toml` is the
 /// same mistake as a literal that says `picogent`, and the test above catches
 /// it. This one says so explicitly, so the failure names the reason.
 #[test]

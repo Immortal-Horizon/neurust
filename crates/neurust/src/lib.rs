@@ -85,7 +85,6 @@ pub mod id;
 pub mod identity;
 pub mod instructions;
 pub mod interaction;
-pub mod jsonc;
 pub mod log;
 pub mod mcp;
 pub mod memory;

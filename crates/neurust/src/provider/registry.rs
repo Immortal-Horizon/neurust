@@ -54,32 +54,19 @@ const SPECS: &[(&str, Dialect, &str)] = &[
 ];
 
 fn spec_for(id: &str, config: &Config, catalog: &Catalog) -> (Dialect, Option<String>) {
-    if let Some(configured) = config.provider(id) {
-        if let Some(api) = &configured.api {
-            let dialect = match api.as_str() {
-                "anthropic" => Dialect::Anthropic,
-                "openai" => Dialect::OpenAi,
-                "responses" => Dialect::Responses,
-                "openai-compatible" => Dialect::OpenAiCompatible,
-                "google" => Dialect::Google,
-                _ => Dialect::OpenAiCompatible,
-            };
-            let base = configured.base();
-            return (dialect, base);
-        }
-        if let Some(npm) = &configured.npm {
-            // Every npm package maps to the compatible dialect, never to
-            // `Dialect::OpenAi`: the distinction that matters upstream is
-            // reasoning-family handling, and an npm package is not one of ours.
-            let dialect = if npm.contains("anthropic") {
-                Dialect::Anthropic
-            } else if npm.contains("google") {
-                Dialect::Google
-            } else {
-                Dialect::OpenAiCompatible
-            };
-            return (dialect, configured.base());
-        }
+    if let Some(configured) = config.provider(id)
+        && let Some(api) = &configured.api
+    {
+        let dialect = match api.as_str() {
+            "anthropic" => Dialect::Anthropic,
+            "openai" => Dialect::OpenAi,
+            "responses" => Dialect::Responses,
+            "openai-compatible" => Dialect::OpenAiCompatible,
+            "google" => Dialect::Google,
+            _ => Dialect::OpenAiCompatible,
+        };
+        let base = configured.base();
+        return (dialect, base);
     }
 
     if let Some((_, dialect, base)) = SPECS.iter().find(|(spec_id, _, _)| *spec_id == id) {

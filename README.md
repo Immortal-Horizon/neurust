@@ -512,8 +512,8 @@ be fixed without restarting the process.
 ### Skills
 
 A skill is a directory containing `SKILL.md` with frontmatter and a body. The
-engine discovers skills in the workspace and its ancestors, under `skills/`,
-the host's dot-directory, and `.opencode/skills/`.
+engine discovers skills in the workspace and its ancestors, under `skills/`
+and the host's dot-directory.
 
 Skills are presented as a catalog. A skill's instructions are loaded only when
 the model requests it or the user names it with `@name`. Ten skills are

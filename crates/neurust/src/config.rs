@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_AGENT: &str = "build";
+const MAX_CONFIG_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A formatter the configuration can turn on, off, or replace.
 ///
@@ -282,15 +283,9 @@ pub struct ProviderConfig {
     pub name: Option<String>,
     /// Provider API dialect. When absent it is inferred from the provider id.
     pub api: Option<String>,
-    /// Accepted for OpenCode config compatibility; used to infer `api`.
-    pub npm: Option<String>,
-    #[serde(alias = "apiKey")]
     pub api_key: Option<String>,
-    #[serde(alias = "baseURL")]
     pub base_url: Option<String>,
     pub headers: HashMap<String, String>,
-    /// Extra provider settings, following the OpenCode `options` shape.
-    pub options: HashMap<String, Value>,
     pub models: HashMap<String, ModelOverride>,
     pub disabled: bool,
     /// Wall-clock limit on a request to this provider, in milliseconds.
@@ -320,12 +315,10 @@ impl ProviderConfig {
 #[serde(default, rename_all = "camelCase")]
 pub struct ModelOverride {
     pub name: Option<String>,
-    #[serde(alias = "modelID")]
     pub model_id: Option<String>,
     pub family: Option<String>,
     pub limit: Option<LimitOverride>,
     pub cost: Option<Value>,
-    pub options: HashMap<String, Value>,
     pub disabled: bool,
 }
 
@@ -338,47 +331,18 @@ pub struct LimitOverride {
 }
 
 impl ProviderConfig {
-    #[must_use]
-    pub fn option(&self, key: &str) -> Option<&Value> {
-        self.options.get(key)
-    }
-
-    /// API key from either the flat field or the OpenCode `options` shape.
+    /// API key configured for this provider.
     pub fn key(&self) -> Option<String> {
-        if let Some(key) = &self.api_key {
-            return Some(key.clone());
-        }
-        for name in ["apiKey", "api_key", "key", "token"] {
-            if let Some(value) = self.options.get(name).and_then(Value::as_str) {
-                return Some(value.to_string());
-            }
-        }
-        None
+        self.api_key.clone()
     }
 
     pub fn base(&self) -> Option<String> {
-        if let Some(url) = &self.base_url {
-            return Some(url.clone());
-        }
-        for name in ["baseURL", "base_url", "endpoint", "baseUrl"] {
-            if let Some(value) = self.options.get(name).and_then(Value::as_str) {
-                return Some(value.to_string());
-            }
-        }
-        None
+        self.base_url.clone()
     }
 
     #[must_use]
     pub fn headers(&self) -> HashMap<String, String> {
-        let mut headers = self.headers.clone();
-        if let Some(Value::Object(map)) = self.option("headers") {
-            for (key, value) in map {
-                if let Some(value) = value.as_str() {
-                    headers.insert(key.clone(), value.to_string());
-                }
-            }
-        }
-        headers
+        self.headers.clone()
     }
 }
 
@@ -1007,8 +971,8 @@ impl Config {
     ///
     /// std::fs::create_dir_all(&identity.paths().config_dir)?;
     /// std::fs::write(
-    ///     identity.paths().config_dir.join("host.json"),
-    ///     r#"{"model": "anthropic/claude-sonnet-4-6"}"#,
+    ///     identity.paths().config_dir.join("host.toml"),
+    ///     "model = 'anthropic/claude-sonnet-4-6'",
     /// )?;
     ///
     /// let config = Config::load(&identity, std::path::Path::new("/w"))?;
@@ -1021,8 +985,7 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::Error::Json`] if a document is not valid
-    /// JSON, and [`crate::error::Error::Io`] if one could not be read.
+    /// Returns an error if a document is not valid TOML or could not be read.
     pub fn load(identity: &crate::identity::Identity, cwd: &Path) -> Result<Self, String> {
         Self::load_with_global(identity, cwd)
     }
@@ -1032,8 +995,7 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::Error::Json`] if a document is not
-    /// valid JSON, and [`crate::error::Error::Io`] if one could not be read.
+    /// Returns an error if a document is not valid TOML or could not be read.
     pub fn load_with_global(
         identity: &crate::identity::Identity,
         cwd: &Path,
@@ -1250,14 +1212,57 @@ fn read_document(path: &Path) -> Result<Option<Value>, String> {
     if !path.is_file() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(path)
+    use std::io::Read;
+    let file = std::fs::File::open(path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    let value = crate::jsonc::from_str::<Value>(&text)
-        .map_err(|err| format!("{}: {err}", path.display()))?;
-    if !value.is_object() {
-        return Err(format!("{}: configuration must be a JSON object", path.display()));
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_DOCUMENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    if bytes.len() as u64 > MAX_CONFIG_DOCUMENT_BYTES {
+        return Err(format!(
+            "{}: configuration exceeds the {MAX_CONFIG_DOCUMENT_BYTES} byte limit",
+            path.display()
+        ));
     }
+    let text = String::from_utf8(bytes)
+        .map_err(|err| format!("{}: configuration is not UTF-8: {err}", path.display()))?;
+    let value =
+        toml::from_str::<toml::Value>(&text).map_err(|err| format!("{}: {err}", path.display()))?;
+    let toml::Value::Table(_) = value else {
+        return Err(format!("{}: configuration must be a TOML table", path.display()));
+    };
+    reject_legacy_provider_fields(&value)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let value = serde_json::to_value(value)
+        .map_err(|err| format!("{}: cannot represent TOML values: {err}", path.display()))?;
     Ok(Some(value))
+}
+
+fn reject_legacy_provider_fields(document: &toml::Value) -> Result<(), String> {
+    let Some(providers) = document.get("provider").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for (provider, value) in providers {
+        let Some(fields) = value.as_table() else { continue };
+        for field in ["options", "npm"] {
+            if fields.contains_key(field) {
+                return Err(format!(
+                    "provider.{provider}.{field} is an unsupported legacy provider field"
+                ));
+            }
+        }
+        if let Some(models) = fields.get("models").and_then(toml::Value::as_table) {
+            for (model, value) in models {
+                if value.as_table().is_some_and(|fields| fields.contains_key("options")) {
+                    return Err(format!(
+                        "provider.{provider}.models.{model}.options is an unsupported legacy provider field"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn merge_into(base: &mut Map<String, Value>, overlay: Value) {
@@ -1474,32 +1479,44 @@ mod tests {
         assert_eq!(Config::default().unrecognised_keys(), Vec::<String>::new());
     }
 
-    /// A section that is not an object is serde's error to report, not ours.
-    ///
-    /// `{"tui": "dark"}` fails to deserialize with a message naming the field
-    /// and the type, which is more useful than anything this pass could add.
+    /// A section that is not a table is serde's error to report, not ours.
+    /// `tui = "dark"` fails to deserialize with a message naming the field.
     #[test]
     fn a_non_object_section_is_rejected_by_serde_not_reported_here() {
-        let err = serde_json::from_str::<Config>(r#"{"tui": "dark"}"#).expect_err("must not parse");
+        let err = toml::from_str::<Config>(r#"tui = "dark""#).expect_err("must not parse");
         assert!(err.to_string().contains("TuiConfig"), "the error should name the type: {err}");
     }
 
     use tempfile::tempdir;
 
     fn config_from(text: &str) -> Config {
-        serde_json::from_str(text).unwrap()
+        toml::from_str(text).unwrap()
     }
 
     #[test]
     fn parses_the_documented_shape() {
         let config = config_from(
-            r#"{
-                "model": "anthropic/claude-sonnet-4-6",
-                "default_agent": "plan",
-                "permissions": { "edit": "ask", "shell": { "*": "ask", "git *": "allow" } },
-                "provider": { "anthropic": { "apiKey": "test-key", "headers": { "X-Test": "1" } } },
-                "agent": { "review": { "model": "openai/gpt-5", "mode": "subagent" } }
-            }"#,
+            r#"
+model = "anthropic/claude-sonnet-4-6"
+defaultAgent = "plan"
+
+[permissions]
+edit = "ask"
+
+[permissions.shell]
+"*" = "ask"
+"git *" = "allow"
+
+[provider.anthropic]
+apiKey = "test-key"
+
+[provider.anthropic.headers]
+"X-Test" = "1"
+
+[agent.review]
+model = "openai/gpt-5"
+mode = "subagent"
+"#,
         );
         assert_eq!(config.model.as_deref(), Some("anthropic/claude-sonnet-4-6"));
         assert_eq!(config.provider("anthropic").unwrap().key().as_deref(), Some("test-key"));
@@ -1513,9 +1530,13 @@ mod tests {
     }
 
     #[test]
-    fn accepts_opencode_style_nested_options() {
+    fn reads_provider_credentials_and_endpoint_from_toml_fields() {
         let config = config_from(
-            r#"{"provider": {"openrouter": {"options": {"apiKey": "sk-or", "baseURL": "https://x/v1"}}}}"#,
+            r#"
+[provider.openrouter]
+apiKey = "sk-or"
+baseUrl = "https://x/v1"
+"#,
         );
         let provider = config.provider("openrouter").unwrap();
         assert_eq!(provider.key().as_deref(), Some("sk-or"));
@@ -1525,7 +1546,7 @@ mod tests {
     #[test]
     fn parses_explicit_permission_lists() {
         let config = config_from(
-            r#"{"permissions": [{"action": "edit", "resource": "*.env", "effect": "deny"}]}"#,
+            r#"permissions = [{ action = "edit", resource = "*.env", effect = "deny" }]"#,
         );
         assert_eq!(
             config.permissions.rules(),
@@ -1559,17 +1580,17 @@ mod tests {
         let identity = crate::identity::Identity::under("host", "0.0.0", dir.path(), dir.path())
             .with_config_dirs([".compat"]);
         let global_file = identity.config_files()[0].clone();
-        let project_file = identity.config_files()[1].clone();
+        let project_file = identity.config_files()[0].clone();
         let compat = identity.config_dirs()[0].clone();
         std::fs::create_dir_all(identity.paths().config_dir.join(&compat)).unwrap();
         std::fs::create_dir_all(project.join(&compat)).unwrap();
 
         std::fs::write(
             identity.paths().config_dir.join(&global_file),
-            r#"{"model": "a/b", "theme": "nord"}"#,
+            "model = 'a/b'\ntheme = 'nord'",
         )
         .unwrap();
-        std::fs::write(project.join(&compat).join(&project_file), r#"{"model": "c/d"} // comment"#)
+        std::fs::write(project.join(&compat).join(&project_file), "model = 'c/d' # comment")
             .unwrap();
 
         let config = Config::load_with_global(&identity, &project).unwrap();
@@ -1590,10 +1611,10 @@ mod tests {
 
         let identity = crate::identity::Identity::under("host", "0.0.0", &user, dir.path());
         let name = &identity.config_files()[0];
-        std::fs::write(system.join(name), r#"{"model":"system/model","theme":"system-theme"}"#)
+        std::fs::write(system.join(name), "model = 'system/model'\ntheme = 'system-theme'")
             .unwrap();
-        std::fs::write(user.join("config").join(name), r#"{"theme":"user-theme"}"#).unwrap();
-        std::fs::write(project.join(name), r#"{"model":"project/model"}"#).unwrap();
+        std::fs::write(user.join("config").join(name), "theme = 'user-theme'").unwrap();
+        std::fs::write(project.join(name), "model = 'project/model'").unwrap();
 
         let config = Config::load_with_system_dir(&identity, &project, &system).unwrap();
 
@@ -1624,13 +1645,29 @@ mod tests {
     }
 
     #[test]
-    fn reports_invalid_json() {
+    fn reports_invalid_toml() {
         let dir = tempdir().unwrap();
         let identity = crate::identity::Identity::under("host", "0.0.0", dir.path(), dir.path());
         let name = identity.config_files()[0].clone();
         std::fs::create_dir_all(&identity.paths().config_dir).unwrap();
-        std::fs::write(identity.paths().config_dir.join(&name), "{ not json ").unwrap();
+        std::fs::write(identity.paths().config_dir.join(&name), "model = [").unwrap();
         let err = Config::load_with_global(&identity, dir.path()).unwrap_err();
         assert!(err.contains(&name), "the message names the file that is wrong: {err}");
+    }
+
+    #[test]
+    fn rejects_removed_opencode_provider_fields() {
+        let dir = tempdir().unwrap();
+        let identity = crate::identity::Identity::under("host", "0.0.0", dir.path(), dir.path());
+        let name = identity.config_files()[0].clone();
+        std::fs::create_dir_all(&identity.paths().config_dir).unwrap();
+        std::fs::write(
+            identity.paths().config_dir.join(&name),
+            "[provider.example.options]\napiKey = 'legacy-secret'",
+        )
+        .unwrap();
+        let err = Config::load_with_global(&identity, dir.path()).unwrap_err();
+        assert!(err.contains("provider.example.options"), "{err}");
+        assert!(err.contains("legacy provider field"), "{err}");
     }
 }

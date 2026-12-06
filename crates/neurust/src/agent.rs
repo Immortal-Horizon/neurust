@@ -68,7 +68,7 @@ impl Agent {
 }
 
 /// Collects every agent that applies, in increasing precedence order:
-/// built-ins, JSON configuration, then markdown files.
+/// built-ins, TOML configuration, then markdown files.
 #[must_use]
 pub fn load(config: &Config, identity: &crate::identity::Identity) -> Vec<Agent> {
     let mut agents: Vec<Agent> = builtins(identity);
@@ -359,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn json_config_overrides_builtins() {
+    fn config_overrides_builtins() {
         let mut config = Config::default();
         config.agent.insert(
             BUILD.to_string(),

@@ -111,6 +111,10 @@ pub struct SandboxLaunchSpec {
     pub executable: PathBuf,
     pub arguments: Vec<String>,
     pub environment: Vec<(String, String)>,
+    /// Additional host-pinned executable files visible to the worker, such as
+    /// a tool-specific formatter or shell program. The backend must validate
+    /// and mount only these exact files.
+    pub executable_paths: Vec<PathBuf>,
     pub working_directory: Option<PathBuf>,
 }
 
@@ -532,6 +536,7 @@ mod tests {
             executable: PathBuf::from("/trusted/worker"),
             arguments: vec![],
             environment: vec![],
+            executable_paths: vec![],
             working_directory: None,
         }
     }

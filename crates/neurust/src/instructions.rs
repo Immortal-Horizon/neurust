@@ -94,30 +94,39 @@ pub fn discover_in(dirs: &[PathBuf], identity: &crate::identity::Identity) -> Ve
 }
 
 /// Extra instruction files configured through `instructions: [...]`, which may
-/// be plain paths or glob patterns.
+/// be plain paths or glob patterns. Relative paths are resolved from the most
+/// specific configured directory toward the global asset directories.
 #[must_use]
 pub fn from_config(config: &Config) -> Vec<Instruction> {
     let mut found = Vec::new();
     for entry in &config.instructions {
         let path = Path::new(entry);
-        if !path.is_absolute() {
-            // Relative entries resolve against the first configured project dir.
-            let base = config.dirs.last().cloned().unwrap_or_else(|| PathBuf::from("."));
-            let joined = base.join(entry);
-            if let Some(instruction) = read(&joined) {
+        let wildcard = entry.contains('*') || entry.contains('?') || entry.contains('[');
+        if path.is_absolute() && !wildcard {
+            if let Some(instruction) = read(path) {
                 found.push(instruction);
-                continue;
             }
-        }
-        if let Some(instruction) = read(path) {
-            found.push(instruction);
             continue;
         }
-        if entry.contains('*') {
-            for path in crate::util::glob_files(PathBuf::from("."), entry, 200) {
-                if let Some(instruction) = read(&path) {
-                    found.push(instruction);
+
+        for base in config.dirs.iter().rev() {
+            let (root, pattern) = if path.is_absolute() {
+                let Ok(relative) = path.strip_prefix(base) else { continue };
+                (base.as_path(), relative.to_string_lossy().into_owned())
+            } else {
+                (base.as_path(), entry.clone())
+            };
+            if wildcard {
+                let matches = crate::util::glob_files(root, &pattern, 200);
+                if matches.is_empty() {
+                    continue;
                 }
+                found.extend(matches.iter().filter_map(|path| read(path)));
+                break;
+            }
+            if let Some(instruction) = read(&base.join(entry)) {
+                found.push(instruction);
+                break;
             }
         }
     }
@@ -357,6 +366,27 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].content, "app rules");
         assert_eq!(found[0].path, nested.join("AGENTS.md"));
+    }
+
+    #[test]
+    fn configured_relative_instructions_resolve_from_materialized_asset_dirs() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("workspace");
+        let assets = directory.path().join("config-assets");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir_all(assets.join("guidance")).unwrap();
+        std::fs::write(assets.join("guidance/guide.md"), "snapshotted guide").unwrap();
+        let config = Config {
+            instructions: vec!["guidance/guide.md".to_string()],
+            dirs: vec![project, assets.clone()],
+            ..Config::default()
+        };
+
+        let found = from_config(&config);
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, assets.join("guidance/guide.md"));
+        assert_eq!(found[0].content, "snapshotted guide");
     }
 
     #[cfg(unix)]

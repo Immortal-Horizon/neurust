@@ -930,6 +930,12 @@ pub trait State: Send + Sync {
     /// Returns an error if the rule could not be deleted.
     fn delete_saved_permission(&self, id: &str) -> Result<()>;
 
+    /// Exact external instruction files approved for one durable session.
+    fn session_instruction_grants(&self, session_id: &str) -> Result<Vec<String>>;
+
+    /// Records an exact external instruction file approval for one session.
+    fn grant_session_instruction_file(&self, session_id: &str, path: &str) -> Result<()>;
+
     /// What the engine knows about which instruction blobs it has sent.
     ///
     /// # Errors

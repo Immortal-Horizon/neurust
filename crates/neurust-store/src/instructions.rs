@@ -36,6 +36,32 @@ fn join_ids(ids: &[String]) -> String {
 }
 
 impl Store {
+    /// Exact external instruction files approved for one session.
+    pub fn session_instruction_grants(&self, session_id: &str) -> Result<Vec<String>> {
+        let session_id = session_id.to_owned();
+        self.exec(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT path FROM session_instruction_grant WHERE session_id = ?1 ORDER BY path",
+            )?;
+            let rows = statement.query_map([session_id], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+    }
+
+    /// Persists an exact instruction file approval without widening it to a directory.
+    pub fn grant_session_instruction_file(&self, session_id: &str, path: &str) -> Result<()> {
+        let session_id = session_id.to_owned();
+        let path = path.to_owned();
+        self.exec(move |connection| {
+            connection.execute(
+                "INSERT INTO session_instruction_grant (session_id, path, created_at)
+                 VALUES (?1, ?2, ?3) ON CONFLICT(session_id, path) DO NOTHING",
+                rusqlite::params![session_id, path, now_ms()],
+            )?;
+            Ok(())
+        })
+    }
+
     /// The session's instruction state, if it has one.
     ///
     /// # Errors
@@ -189,6 +215,16 @@ mod tests {
             })
             .unwrap();
         store
+    }
+
+    #[test]
+    fn external_instruction_grants_are_durable_and_session_scoped() {
+        let store = store();
+        store.grant_session_instruction_file("ses_1", "/private/style.md").unwrap();
+        store.grant_session_instruction_file("ses_1", "/private/style.md").unwrap();
+
+        assert_eq!(store.session_instruction_grants("ses_1").unwrap(), vec!["/private/style.md"]);
+        assert!(store.session_instruction_grants("ses_2").unwrap().is_empty());
     }
 
     /// Stores one blob and returns its id and content hash, which are the pair a

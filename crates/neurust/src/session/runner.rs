@@ -572,7 +572,8 @@ impl SessionActor<'_> {
             // history the summary replaced, undoing compaction on any transient
             // provider error.
             let attempt_history = self.request_history(&session_id)?;
-            let request = self.build_request(&agent, &attempt_history, force_no_tools).await?;
+            let request =
+                self.build_request(&agent, &attempt_history, force_no_tools, &permissions).await?;
 
             match self.stream_step(&request, &mut collector).await {
                 Ok((streamed, streamed_finish)) => {
@@ -702,14 +703,37 @@ impl SessionActor<'_> {
         agent: &Agent,
         history: &[crate::model::MessageWithParts],
         force_no_tools: bool,
+        permissions: &SessionPermissions,
     ) -> Result<ChatRequest> {
-        // Configured extras first, then what the tree says. `instructions: [...]` had
-        // a dedicated implementation in `instructions::from_config` and zero
-        // callers, so the setting validated, serialised and did nothing,
-        // someone adding `"instructions": ["docs/HOUSE_STYLE.md"]` got no error
-        // and no effect. Explicit beats discovered, so the configured files
-        // lead the system prompt.
-        let mut instructions = instructions::from_config(&self.runtime.config());
+        // Configured extras first, then what the tree says. Paths beneath the
+        // workspace or client-supplied asset roots are ordinary instruction
+        // inputs. An absolute path outside those roots needs exact-file session
+        // approval before its contents can enter the model request.
+        let config = self.runtime.config();
+        let mut roots = config.dirs.clone();
+        roots.push(self.runtime.workspace_root.clone());
+        let mut instructions = instructions::from_config_with_roots(&config, &roots);
+        // Scheduled runs install their separately granted live instruction
+        // files as session overrides. They must not inherit arbitrary external
+        // paths from the interactive config snapshot.
+        if permissions.tool_access_policy().is_none() {
+            for path in instructions::external_config_paths(&config, &roots) {
+                match permissions.approve_external_instruction(&path, &self.session.id).await {
+                    Ok(()) => {
+                        if let Some(instruction) = instructions::read(&path) {
+                            instructions.push(instruction);
+                        }
+                    }
+                    Err(crate::error::Error::PermissionDenied { .. }) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            "external instruction {} was skipped: {error}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
         instructions.extend(self.runtime.project_instructions());
         instructions.extend(self.runtime.session_instruction_overrides(&self.session.id));
         // Phase 1: durable instruction delta

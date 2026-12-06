@@ -27,6 +27,7 @@ pub const ACTION_SHELL: &str = "shell";
 /// I edit this file", and a user who allows edits under `src/**` has not
 /// thereby agreed to edits under `/etc`.
 pub const ACTION_EXTERNAL_DIRECTORY: &str = "external_directory";
+pub const ACTION_EXTERNAL_INSTRUCTION: &str = "external_instruction";
 
 /// The separate approval required before writing through a workspace hard link.
 pub const ACTION_HARDLINK_WRITE: &str = "workspace_hardlink_write";
@@ -576,6 +577,51 @@ pub struct SessionPermissions {
 }
 
 impl SessionPermissions {
+    /// Requests and records access to one exact external instruction file.
+    ///
+    /// This grant is session-scoped and persisted with the session. It always
+    /// asks an attached UI, regardless of the turn's general permission mode.
+    pub async fn approve_external_instruction(
+        &self,
+        path: &std::path::Path,
+        session_id: &str,
+    ) -> Result<()> {
+        let canonical = path.canonicalize().map_err(|error| {
+            Error::tool("instructions", format!("cannot resolve instruction file: {error}"))
+        })?;
+        if !canonical.is_file() {
+            return Err(Error::tool("instructions", "external instruction is not a file"));
+        }
+        let resource = canonical.to_string_lossy().replace('\\', "/");
+        let granted = self.inner.state.session_instruction_grants(session_id)?;
+        if granted.iter().any(|grant| grant == &resource) {
+            return Ok(());
+        }
+
+        let request = Request {
+            id: id::permission(),
+            session_id: session_id.to_owned(),
+            action: ACTION_EXTERNAL_INSTRUCTION.to_string(),
+            resources: vec![resource.clone()],
+            save: Vec::new(),
+            message: Some(format!(
+                "This session wants to read the instruction file {resource}, which is outside its workspace and configured asset roots. Approve this exact file for this session?"
+            )),
+            source: Some(serde_json::json!({"type": "instruction"})),
+            metadata: None,
+        };
+        match self.inner.ask(request, Mode::Prompt).await?.as_str() {
+            REPLY_ONCE | REPLY_ALWAYS => {
+                self.inner.state.grant_session_instruction_file(session_id, &resource)?;
+                Ok(())
+            }
+            _ => Err(Error::PermissionDenied {
+                action: ACTION_EXTERNAL_INSTRUCTION.to_string(),
+                resources: vec![resource],
+            }),
+        }
+    }
+
     /// Administrator ceiling captured for this turn.
     #[must_use]
     pub fn system_tool_ceiling(&self) -> Arc<SystemToolCeiling> {
@@ -1782,6 +1828,72 @@ mod tests {
             },
         );
         (permissions, scoped)
+    }
+
+    #[tokio::test]
+    async fn external_instruction_approval_is_exact_and_session_scoped() {
+        let memory = Arc::new(Memory::new());
+        let state = crate::memory::storage(&memory).state().clone();
+        let permissions = Arc::new(Permissions::new(
+            &Config::default(),
+            "prj_t",
+            "/workspace",
+            Mode::Bypass,
+            Bus::new(64),
+            state,
+        ));
+        let scoped = Permissions::scoped(
+            &permissions,
+            SessionPolicy {
+                agent_id: "build".into(),
+                agent_mode: AgentMode::Primary,
+                rules: Vec::new(),
+                project_id: "prj_t".into(),
+                workspace_root: "/workspace".into(),
+            },
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("guidance.md");
+        std::fs::write(&path, "approved guidance").unwrap();
+
+        let request_permissions = Arc::clone(&permissions);
+        let request_path = path.clone();
+        let scoped_again = scoped.clone();
+        let request = tokio::spawn(async move {
+            scoped.approve_external_instruction(&request_path, "ses_1").await
+        });
+        let pending = wait_for_request(&request_permissions, "ses_1").await;
+        assert_eq!(pending.action, ACTION_EXTERNAL_INSTRUCTION);
+        let canonical = path.canonicalize().unwrap().to_string_lossy().replace('\\', "/");
+        assert_eq!(pending.resources, vec![canonical]);
+        assert!(pending.message.as_deref().unwrap().contains("exact file"));
+        request_permissions.reply(&pending.id, REPLY_ALWAYS.to_string()).await.unwrap();
+        request.await.unwrap().unwrap();
+
+        let grants = request_permissions.state.session_instruction_grants("ses_1").unwrap();
+        assert_eq!(grants.len(), 1);
+        assert!(request_permissions.state.saved_permissions("prj_t").unwrap().is_empty());
+        scoped_again.approve_external_instruction(&path, "ses_1").await.unwrap();
+        assert!(permissions.requests("ses_1").await.is_empty());
+
+        let (other_permissions, other_scoped) = prompting(Arc::new(Memory::new()));
+        let other_path = path.clone();
+        let second = tokio::spawn(async move {
+            other_scoped.approve_external_instruction(&other_path, "ses_2").await
+        });
+        let second_prompt = wait_for_request(&other_permissions, "ses_2").await;
+        other_permissions.reply(&second_prompt.id, REPLY_REJECT.to_string()).await.unwrap();
+        assert!(second.await.unwrap().is_err());
+    }
+
+    async fn wait_for_request(permissions: &Permissions, session_id: &str) -> Request {
+        for _ in 0..200 {
+            if let Some(request) = permissions.requests(session_id).await.into_iter().next() {
+                return request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("permission prompt was not published");
     }
 
     /// "Always" has to actually persist. The request must be captured before the

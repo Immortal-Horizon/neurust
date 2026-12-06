@@ -100,7 +100,17 @@ CREATE TABLE session_shell_egress (
 );
 "##;
 
-pub const VERSION: u32 = 11;
+/// Exact external instruction file approvals belong to one durable session.
+const MIGRATIONS_V12: &str = r##"
+CREATE TABLE session_instruction_grant (
+    session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, path)
+);
+"##;
+
+pub const VERSION: u32 = 12;
 
 /// The initial schema. Frozen at version 1: never edit this again.
 const BASE: &str = r#"
@@ -311,6 +321,7 @@ const STEPS: &[&str] = &[
     MIGRATIONS_V9,
     MIGRATIONS_V10,
     MIGRATIONS_V11,
+    MIGRATIONS_V12,
 ];
 
 /// Applies every migration that has not run yet, in order, each in its own
@@ -383,6 +394,7 @@ mod tests {
             "scheduled_task",
             "scheduled_task_run",
             "session_shell_egress",
+            "session_instruction_grant",
         ] {
             let exists: i64 = connection
                 .query_row(

@@ -56,6 +56,7 @@ pub struct Memory {
     inbox: Mutex<Vec<(String, InboxItem)>>,
     kv: Mutex<HashMap<String, Value>>,
     saved: Mutex<Vec<SavedPermission>>,
+    instruction_grants: Mutex<HashMap<String, Vec<String>>>,
     instructions: Mutex<HashMap<String, InstructionState>>,
     sessions: Mutex<Vec<Session>>,
     projects: Mutex<Vec<Project>>,
@@ -627,6 +628,19 @@ impl State for Memory {
 
     fn delete_saved_permission(&self, id: &str) -> Result<()> {
         lock(&self.saved).retain(|rule| rule.id != id);
+        Ok(())
+    }
+
+    fn session_instruction_grants(&self, session_id: &str) -> Result<Vec<String>> {
+        Ok(lock(&self.instruction_grants).get(session_id).cloned().unwrap_or_default())
+    }
+
+    fn grant_session_instruction_file(&self, session_id: &str, path: &str) -> Result<()> {
+        let mut grants = lock(&self.instruction_grants);
+        let paths = grants.entry(session_id.to_owned()).or_default();
+        if !paths.iter().any(|existing| existing == path) {
+            paths.push(path.to_owned());
+        }
         Ok(())
     }
 

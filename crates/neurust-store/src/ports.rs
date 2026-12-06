@@ -432,6 +432,14 @@ impl State for Store {
         self.delete_saved_permission(id).map_err(engine_error)
     }
 
+    fn session_instruction_grants(&self, session_id: &str) -> neurust::Result<Vec<String>> {
+        self.session_instruction_grants(session_id).map_err(engine_error)
+    }
+
+    fn grant_session_instruction_file(&self, session_id: &str, path: &str) -> neurust::Result<()> {
+        self.grant_session_instruction_file(session_id, path).map_err(engine_error)
+    }
+
     fn instruction_state(
         &self,
         session_id: &str,

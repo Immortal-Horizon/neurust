@@ -98,12 +98,18 @@ pub fn discover_in(dirs: &[PathBuf], identity: &crate::identity::Identity) -> Ve
 /// specific configured directory toward the global asset directories.
 #[must_use]
 pub fn from_config(config: &Config) -> Vec<Instruction> {
+    from_config_with_roots(config, &config.dirs)
+}
+
+/// Loads configured instructions from the supplied workspace and asset roots.
+#[must_use]
+pub fn from_config_with_roots(config: &Config, roots: &[PathBuf]) -> Vec<Instruction> {
     let mut found = Vec::new();
     for entry in &config.instructions {
         let path = Path::new(entry);
         let wildcard = entry.contains('*') || entry.contains('?') || entry.contains('[');
         if path.is_absolute() && !wildcard {
-            for base in config.dirs.iter().rev() {
+            for base in roots.iter().rev() {
                 if let Some(instruction) = read_within(base, path) {
                     found.push(instruction);
                     break;
@@ -124,7 +130,7 @@ pub fn from_config(config: &Config) -> Vec<Instruction> {
             continue;
         }
 
-        for base in config.dirs.iter().rev() {
+        for base in roots.iter().rev() {
             let (root, pattern) = if path.is_absolute() {
                 let Ok(relative) = path.strip_prefix(base) else { continue };
                 (base.as_path(), relative.to_string_lossy().into_owned())
@@ -146,6 +152,34 @@ pub fn from_config(config: &Config) -> Vec<Instruction> {
         }
     }
     found
+}
+
+/// Exact absolute instruction paths outside configured roots.
+///
+/// Globs and relative paths never grant access outside an approved root. The
+/// returned paths are canonical so consent is bound to the resolved file.
+#[must_use]
+pub fn external_config_paths(config: &Config, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let canonical_roots: Vec<_> =
+        roots.iter().filter_map(|root| root.canonicalize().ok()).collect();
+    let mut paths = Vec::new();
+    for entry in &config.instructions {
+        if entry.contains('*') || entry.contains('?') || entry.contains('[') {
+            continue;
+        }
+        let candidate = Path::new(entry);
+        if !candidate.is_absolute() {
+            continue;
+        }
+        let Ok(path) = candidate.canonicalize() else { continue };
+        if !path.is_file() || canonical_roots.iter().any(|root| path.starts_with(root)) {
+            continue;
+        }
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
 }
 
 fn read_within(root: &Path, path: &Path) -> Option<Instruction> {
@@ -447,6 +481,34 @@ mod tests {
         };
 
         assert!(from_config(&config).is_empty());
+    }
+
+    #[test]
+    fn external_config_discovery_returns_only_exact_absolute_files_outside_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let internal = workspace.join("guide.md");
+        let external = outside.join("guide.md");
+        std::fs::write(&internal, "internal").unwrap();
+        std::fs::write(&external, "external").unwrap();
+        let config = Config {
+            instructions: vec![
+                internal.to_string_lossy().into_owned(),
+                external.to_string_lossy().into_owned(),
+                outside.join("*.md").to_string_lossy().into_owned(),
+                "../outside/guide.md".to_string(),
+            ],
+            dirs: vec![workspace.clone()],
+            ..Config::default()
+        };
+
+        assert_eq!(
+            external_config_paths(&config, &[workspace]),
+            vec![external.canonicalize().unwrap()]
+        );
     }
 
     #[cfg(unix)]

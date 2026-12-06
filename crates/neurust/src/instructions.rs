@@ -108,6 +108,18 @@ pub fn from_config(config: &Config) -> Vec<Instruction> {
             }
             continue;
         }
+        if !path.is_absolute()
+            && path.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            continue;
+        }
 
         for base in config.dirs.iter().rev() {
             let (root, pattern) = if path.is_absolute() {
@@ -121,16 +133,25 @@ pub fn from_config(config: &Config) -> Vec<Instruction> {
                 if matches.is_empty() {
                     continue;
                 }
-                found.extend(matches.iter().filter_map(|path| read(path)));
+                found.extend(matches.iter().filter_map(|path| read_within(root, path)));
                 break;
             }
-            if let Some(instruction) = read(&base.join(entry)) {
+            if let Some(instruction) = read_within(root, &base.join(entry)) {
                 found.push(instruction);
                 break;
             }
         }
     }
     found
+}
+
+fn read_within(root: &Path, path: &Path) -> Option<Instruction> {
+    let root = root.canonicalize().ok()?;
+    let path = path.canonicalize().ok()?;
+    if !path.starts_with(&root) {
+        return None;
+    }
+    read(&path)
 }
 
 #[must_use]
@@ -385,8 +406,46 @@ mod tests {
         let found = from_config(&config);
 
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].path, assets.join("guidance/guide.md"));
+        assert_eq!(found[0].path, assets.join("guidance/guide.md").canonicalize().unwrap());
         assert_eq!(found[0].content, "snapshotted guide");
+    }
+
+    #[test]
+    fn configured_relative_instruction_parent_traversal_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.md"), "outside content").unwrap();
+
+        let config = Config {
+            instructions: vec!["../outside/secret.md".to_string()],
+            dirs: vec![workspace],
+            ..Config::default()
+        };
+
+        assert!(from_config(&config).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_relative_instruction_symlinks_cannot_escape_their_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.md"), "outside content").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), workspace.join("external.md"))
+            .unwrap();
+        let config = Config {
+            instructions: vec!["external.md".to_string()],
+            dirs: vec![workspace],
+            ..Config::default()
+        };
+
+        assert!(from_config(&config).is_empty());
     }
 
     #[cfg(unix)]

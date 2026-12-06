@@ -204,6 +204,61 @@ pub trait SandboxedWorker: Send + Sync {
     fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>>;
 }
 
+/// SDK-verified handle returned to callers after a backend launches a worker.
+///
+/// Construction verifies the lease attestation. Each call is checked against
+/// the launch-time identity and capability ceiling before control reaches the
+/// backend, then its call attestation is checked before the caller verifier.
+pub struct SandboxWorkerLease {
+    requirements: SandboxLeaseRequirements,
+    attestation: SandboxAttestation,
+    worker: Box<dyn SandboxedWorker>,
+}
+
+impl SandboxWorkerLease {
+    /// Verify a backend's launched worker before exposing it to the host.
+    pub fn establish(
+        spec: &SandboxLaunchSpec,
+        backend_id: &str,
+        worker: Box<dyn SandboxedWorker>,
+    ) -> Result<Self, String> {
+        let attestation = worker.attestation().clone();
+        if attestation.backend_id != backend_id {
+            return Err("sandbox worker attests a different backend".to_owned());
+        }
+        SandboxRequirements::from(&spec.capabilities).verify(&attestation)?;
+        Ok(Self { requirements: SandboxLeaseRequirements::from(spec), attestation, worker })
+    }
+
+    /// Lifetime controls established by the verified backend.
+    #[must_use]
+    pub fn attestation(&self) -> &SandboxAttestation {
+        &self.attestation
+    }
+
+    /// Execute only after lease and call attestations both pass verification.
+    pub fn execute<'a>(
+        &'a mut self,
+        request: &'a WorkerRequest,
+        verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
+    ) -> BoxFuture<'a, Result<WorkerResponse, String>> {
+        Box::pin(async move {
+            self.requirements.verify_call(request)?;
+            let call_requirements = SandboxCallRequirements::for_worker(request);
+            let verify = |attestation: &SandboxCallAttestation| {
+                call_requirements.verify(attestation)?;
+                verify_call(attestation)
+            };
+            self.worker.execute(request, &verify).await
+        })
+    }
+
+    /// Stop and reap the backend worker lease.
+    pub fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
+        self.worker.stop()
+    }
+}
+
 /// Platform backend that verifies controls and owns worker process lifecycle.
 pub trait SandboxBackend: Send + Sync {
     /// Stable identifier reported in each launch attestation.
@@ -221,7 +276,7 @@ pub trait SandboxBackend: Send + Sync {
     fn launch<'a>(
         &'a self,
         spec: SandboxLaunchSpec,
-    ) -> BoxFuture<'a, Result<Box<dyn SandboxedWorker>, String>>;
+    ) -> BoxFuture<'a, Result<SandboxWorkerLease, String>>;
 }
 
 impl SandboxRequirements {
@@ -481,6 +536,37 @@ mod tests {
         }
     }
 
+    struct MockSandboxedWorker {
+        attestation: SandboxAttestation,
+        executed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SandboxedWorker for MockSandboxedWorker {
+        fn attestation(&self) -> &SandboxAttestation {
+            &self.attestation
+        }
+
+        fn execute<'a>(
+            &'a mut self,
+            _request: &'a WorkerRequest,
+            _verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
+        ) -> BoxFuture<'a, Result<WorkerResponse, String>> {
+            self.executed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err("mock worker should not receive this call".to_owned()) })
+        }
+
+        fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn mock_worker(
+        attestation: SandboxAttestation,
+    ) -> (Box<dyn SandboxedWorker>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let executed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (Box::new(MockSandboxedWorker { attestation, executed: executed.clone() }), executed)
+    }
+
     #[test]
     fn requirements_follow_workspace_network_and_write_policy() {
         let read =
@@ -589,5 +675,32 @@ mod tests {
         call = admitted.clone();
         call.capabilities.allow_hardlink_writes = true;
         assert!(lease.verify_call(&call).unwrap_err().contains("lease capabilities"));
+    }
+
+    #[tokio::test]
+    async fn verified_lease_checks_before_dispatching_to_backend() {
+        let request = request(WorkspaceAccess::ReadWrite, false, false);
+        let spec = launch_spec(&request);
+        let requirements = SandboxRequirements::from(&spec.capabilities);
+        let valid_attestation = attestation(&requirements);
+
+        let (worker, _) = mock_worker(valid_attestation.clone());
+        let error = match SandboxWorkerLease::establish(&spec, "another.backend", worker) {
+            Ok(_) => panic!("backend identity mismatch should be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("different backend"));
+
+        let (worker, executed) = mock_worker(valid_attestation);
+        let mut lease = SandboxWorkerLease::establish(&spec, "test.backend", worker).unwrap();
+        assert_eq!(lease.attestation().backend_id, "test.backend");
+        let mut invalid_call = request;
+        invalid_call.session_id = "other-session".into();
+        let verify = |_attestation: &SandboxCallAttestation| Ok(());
+        let error = lease.execute(&invalid_call, &verify).await.unwrap_err();
+        assert!(error.contains("lease identity"));
+        assert!(!executed.load(std::sync::atomic::Ordering::SeqCst));
+
+        lease.stop().await.unwrap();
     }
 }

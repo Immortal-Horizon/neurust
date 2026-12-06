@@ -114,6 +114,73 @@ pub struct SandboxLaunchSpec {
     pub working_directory: Option<PathBuf>,
 }
 
+/// Immutable upper bound captured when a sandboxed worker lease is launched.
+/// Every request sent through that lease must be checked against this value,
+/// even if the worker accepts dynamically changing per-call grants.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SandboxLeaseRequirements {
+    pub session_id: String,
+    pub worker: WorkerSpec,
+    pub capabilities: CapabilityManifest,
+}
+
+impl From<&SandboxLaunchSpec> for SandboxLeaseRequirements {
+    fn from(spec: &SandboxLaunchSpec) -> Self {
+        Self {
+            session_id: spec.session_id.clone(),
+            worker: spec.worker.clone(),
+            capabilities: spec.capabilities.clone(),
+        }
+    }
+}
+
+impl SandboxLeaseRequirements {
+    /// Reject a call that changes the lease identity or requests wider rights.
+    pub fn verify_call(&self, request: &WorkerRequest) -> Result<(), String> {
+        if request.session_id != self.session_id || request.tool != self.worker {
+            return Err("sandbox call does not match the worker lease identity".to_owned());
+        }
+        let maximum = &self.capabilities;
+        let requested = &request.capabilities;
+        if !workspace_covers(maximum.workspace, requested.workspace)
+            || requested.memory_bytes > maximum.memory_bytes
+            || requested.process_count > maximum.process_count
+            || requested.timeout_ms > maximum.timeout_ms
+            || requested.output_bytes > maximum.output_bytes
+            || requested.allow_hardlink_writes && !maximum.allow_hardlink_writes
+            || requested
+                .sensitive_read_paths
+                .iter()
+                .any(|path| !maximum.sensitive_read_paths.contains(path))
+            || requested
+                .external_workspace_roots
+                .iter()
+                .any(|root| !maximum.external_workspace_roots.contains(root))
+            || requested.workspace_origin != maximum.workspace_origin
+        {
+            return Err("sandbox call exceeds the worker lease capabilities".to_owned());
+        }
+        // Egress is an independently fenced per-call capability. Persistent
+        // workers may receive different destinations on later calls; the
+        // call attestation and host broker verify each active grant.
+        Ok(())
+    }
+}
+
+fn workspace_covers(maximum: WorkspaceAccess, requested: WorkspaceAccess) -> bool {
+    match maximum {
+        WorkspaceAccess::None => requested == WorkspaceAccess::None,
+        WorkspaceAccess::ReadOnly => {
+            matches!(requested, WorkspaceAccess::None | WorkspaceAccess::ReadOnly)
+        }
+        WorkspaceAccess::TargetWrite => matches!(
+            requested,
+            WorkspaceAccess::None | WorkspaceAccess::ReadOnly | WorkspaceAccess::TargetWrite
+        ),
+        WorkspaceAccess::ReadWrite => true,
+    }
+}
+
 /// A worker process whose lifetime sandbox has been verified before dispatch.
 ///
 /// Implementations may serve repeated calls. Before sending a call, they must
@@ -402,6 +469,18 @@ mod tests {
         }
     }
 
+    fn launch_spec(request: &WorkerRequest) -> SandboxLaunchSpec {
+        SandboxLaunchSpec {
+            session_id: request.session_id.clone(),
+            worker: request.tool.clone(),
+            capabilities: request.capabilities.clone(),
+            executable: PathBuf::from("/trusted/worker"),
+            arguments: vec![],
+            environment: vec![],
+            working_directory: None,
+        }
+    }
+
     #[test]
     fn requirements_follow_workspace_network_and_write_policy() {
         let read =
@@ -462,5 +541,53 @@ mod tests {
         verified = call_attestation(&request);
         verified.controls.remove(&SandboxControl::NoDirectNetwork);
         assert!(requirements.verify(&verified).unwrap_err().contains("required controls"));
+    }
+
+    #[test]
+    fn lease_requirements_bind_identity_and_capability_ceiling() {
+        let admitted = request(WorkspaceAccess::ReadWrite, true, false);
+        let lease = SandboxLeaseRequirements::from(&launch_spec(&admitted));
+        assert!(lease.verify_call(&admitted).is_ok());
+
+        let mut call = admitted.clone();
+        call.capabilities.memory_bytes /= 2;
+        call.capabilities.process_count -= 1;
+        call.capabilities.timeout_ms /= 2;
+        call.capabilities.output_bytes /= 2;
+        call.capabilities.workspace = WorkspaceAccess::ReadOnly;
+        assert!(lease.verify_call(&call).is_ok());
+
+        call = admitted.clone();
+        call.session_id = "another-session".into();
+        assert!(lease.verify_call(&call).unwrap_err().contains("lease identity"));
+
+        call = admitted.clone();
+        call.tool.config = serde_json::json!({"changed": true});
+        assert!(lease.verify_call(&call).unwrap_err().contains("lease identity"));
+
+        call = request(WorkspaceAccess::ReadOnly, true, false);
+        let read_only_lease = SandboxLeaseRequirements::from(&launch_spec(&request(
+            WorkspaceAccess::ReadOnly,
+            true,
+            false,
+        )));
+        assert!(read_only_lease.verify_call(&call).is_ok());
+        call.capabilities.workspace = WorkspaceAccess::ReadWrite;
+        assert!(read_only_lease.verify_call(&call).unwrap_err().contains("lease capabilities"));
+
+        call = admitted.clone();
+        call.capabilities
+            .egress
+            .push(NetworkDestination { host: "another.example.test".into(), port: 443 });
+        // Per-call egress can change across a persistent lease; the host's
+        // active broker grant is checked separately by call attestation.
+        assert!(lease.verify_call(&call).is_ok());
+
+        call.capabilities.memory_bytes += 1;
+        assert!(lease.verify_call(&call).unwrap_err().contains("lease capabilities"));
+
+        call = admitted.clone();
+        call.capabilities.allow_hardlink_writes = true;
+        assert!(lease.verify_call(&call).unwrap_err().contains("lease capabilities"));
     }
 }

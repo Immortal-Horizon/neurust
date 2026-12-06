@@ -8,9 +8,10 @@
 pub mod markdown;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use toml::{Table, Value as TomlValue};
 
 pub const DEFAULT_AGENT: &str = "build";
 const MAX_CONFIG_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
@@ -870,10 +871,10 @@ pub struct Config {
     pub permissions: PermissionSpec,
     pub mcp: HashMap<String, McpServerConfig>,
     pub tui: TuiConfig,
-    pub experimental: HashMap<String, Value>,
+    pub experimental: HashMap<String, TomlValue>,
 
     #[serde(skip)]
-    pub document: Value,
+    pub document: TomlValue,
     #[serde(skip)]
     pub sources: Vec<PathBuf>,
     /// Directories searched for markdown agents, commands, skills and themes.
@@ -905,7 +906,7 @@ impl Default for Config {
             mcp: HashMap::new(),
             tui: TuiConfig::default(),
             experimental: HashMap::new(),
-            document: Value::Object(Map::new()),
+            document: TomlValue::Table(Table::new()),
             sources: Vec::new(),
             dirs: Vec::new(),
         }
@@ -1025,7 +1026,7 @@ impl Config {
         system_dir: Option<&Path>,
     ) -> Result<Self, String> {
         let global_dir = identity.paths().config_dir.as_path();
-        let mut document = Map::new();
+        let mut document = Table::new();
         let mut sources = Vec::new();
         let mut dirs = Vec::new();
 
@@ -1033,7 +1034,7 @@ impl Config {
             dirs.push(system_dir.to_path_buf());
             for file in global_candidates(system_dir, identity) {
                 if let Some(value) = read_document(&file)? {
-                    merge_into(&mut document, value);
+                    merge_toml_into(&mut document, value);
                     sources.push(file);
                     break;
                 }
@@ -1044,7 +1045,7 @@ impl Config {
 
         for file in global_candidates(global_dir, identity) {
             if let Some(value) = read_document(&file)? {
-                merge_into(&mut document, value);
+                merge_toml_into(&mut document, value);
                 sources.push(file);
                 break;
             }
@@ -1054,7 +1055,7 @@ impl Config {
         for dir in &project_dirs {
             for candidate in project_candidates(dir, identity) {
                 if let Some(value) = read_document(&candidate)? {
-                    merge_into(&mut document, value);
+                    merge_toml_into(&mut document, value);
                     sources.push(candidate);
                     break;
                 }
@@ -1065,9 +1066,10 @@ impl Config {
             dirs.push(nested.unwrap_or_else(|| dir.clone()));
         }
 
-        let mut config: Config = serde_json::from_value(Value::Object(document.clone()))
-            .map_err(|err| format!("invalid configuration: {err}"))?;
-        config.document = Value::Object(document);
+        let document = TomlValue::Table(document);
+        let mut config: Config =
+            document.clone().try_into().map_err(|err| format!("invalid configuration: {err}"))?;
+        config.document = document;
         config.sources = sources;
         // The directories agents and instruction files are searched in. This
         // was built and then dropped, so `config.dirs` was always empty, which
@@ -1101,7 +1103,7 @@ impl Config {
     /// if one disappears.
     #[must_use]
     pub fn unrecognised_keys(&self) -> Vec<String> {
-        let Some(document) = self.document.as_object() else { return Vec::new() };
+        let Some(document) = self.document.as_table() else { return Vec::new() };
         let mut problems = Vec::new();
 
         for key in document.keys() {
@@ -1116,7 +1118,7 @@ impl Config {
         }
 
         for (section, known) in STABLE_NESTED_KEYS {
-            let Some(Value::Object(fields)) = document.get(*section) else { continue };
+            let Some(TomlValue::Table(fields)) = document.get(*section) else { continue };
             for key in fields.keys() {
                 if !known.contains(&key.as_str()) {
                     problems.push(format!(
@@ -1208,7 +1210,7 @@ pub fn project_dirs(cwd: &Path) -> Vec<PathBuf> {
     ancestors[start.min(ancestors.len() - 1)..].to_vec()
 }
 
-fn read_document(path: &Path) -> Result<Option<Value>, String> {
+fn read_document(path: &Path) -> Result<Option<TomlValue>, String> {
     if !path.is_file() {
         return Ok(None);
     }
@@ -1229,18 +1231,16 @@ fn read_document(path: &Path) -> Result<Option<Value>, String> {
         .map_err(|err| format!("{}: configuration is not UTF-8: {err}", path.display()))?;
     let value =
         toml::from_str::<toml::Value>(&text).map_err(|err| format!("{}: {err}", path.display()))?;
-    let toml::Value::Table(_) = value else {
+    let TomlValue::Table(_) = value else {
         return Err(format!("{}: configuration must be a TOML table", path.display()));
     };
     reject_legacy_provider_fields(&value)
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    let value = serde_json::to_value(value)
-        .map_err(|err| format!("{}: cannot represent TOML values: {err}", path.display()))?;
     Ok(Some(value))
 }
 
-fn reject_legacy_provider_fields(document: &toml::Value) -> Result<(), String> {
-    let Some(providers) = document.get("provider").and_then(toml::Value::as_table) else {
+fn reject_legacy_provider_fields(document: &TomlValue) -> Result<(), String> {
+    let Some(providers) = document.get("provider").and_then(TomlValue::as_table) else {
         return Ok(());
     };
     for (provider, value) in providers {
@@ -1252,7 +1252,7 @@ fn reject_legacy_provider_fields(document: &toml::Value) -> Result<(), String> {
                 ));
             }
         }
-        if let Some(models) = fields.get("models").and_then(toml::Value::as_table) {
+        if let Some(models) = fields.get("models").and_then(TomlValue::as_table) {
             for (model, value) in models {
                 if value.as_table().is_some_and(|fields| fields.contains_key("options")) {
                     return Err(format!(
@@ -1265,14 +1265,38 @@ fn reject_legacy_provider_fields(document: &toml::Value) -> Result<(), String> {
     Ok(())
 }
 
-pub fn merge_into(base: &mut Map<String, Value>, overlay: Value) {
-    let Value::Object(overlay) = overlay else { return };
+/// Merge two TOML configuration layers, replacing arrays and scalar values.
+pub fn merge_toml_into(base: &mut Table, overlay: TomlValue) {
+    let TomlValue::Table(overlay) = overlay else { return };
     for (key, value) in overlay {
         match (base.get_mut(&key), value) {
-            (Some(Value::Object(target)), Value::Object(source)) => {
-                merge_into(target, Value::Object(source))
+            (Some(TomlValue::Table(target)), TomlValue::Table(source)) => {
+                merge_toml_into(target, TomlValue::Table(source))
             }
-            (Some(Value::Array(target)), Value::Array(source)) => *target = source,
+            (Some(TomlValue::Array(target)), TomlValue::Array(source)) => *target = source,
+            (Some(slot), value) => *slot = value,
+            (None, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+/// Merge two JSON config snapshots at the IPC boundary, replacing arrays and
+/// scalar values. On-disk configuration is parsed and merged as TOML.
+pub fn merge_into(
+    base: &mut serde_json::Map<String, serde_json::Value>,
+    overlay: serde_json::Value,
+) {
+    let serde_json::Value::Object(overlay) = overlay else { return };
+    for (key, value) in overlay {
+        match (base.get_mut(&key), value) {
+            (Some(serde_json::Value::Object(target)), serde_json::Value::Object(source)) => {
+                merge_into(target, serde_json::Value::Object(source))
+            }
+            (Some(serde_json::Value::Array(target)), serde_json::Value::Array(source)) => {
+                *target = source
+            }
             (Some(slot), value) => *slot = value,
             (None, value) => {
                 base.insert(key, value);
@@ -1287,13 +1311,15 @@ mod tests {
 
     #[test]
     fn mcp_egress_is_keyed_by_remote_tool_name() {
-        let config: McpServerConfig = serde_json::from_value(serde_json::json!({
-            "toolEgress": {
-                "search": [{ "host": "api.example.test", "port": 443 }]
-            },
-            "memoryBytes": 268435456,
-            "processCount": 8
-        }))
+        let config: McpServerConfig = toml::from_str(
+            r#"
+memoryBytes = 268435456
+processCount = 8
+
+[toolEgress]
+search = [{ host = "api.example.test", port = 443 }]
+"#,
+        )
         .expect("MCP tool egress config");
 
         assert_eq!(
@@ -1396,8 +1422,8 @@ mod tests {
 
     #[test]
     fn the_two_new_sections_parse() {
-        let config: Config = serde_json::from_str(
-            r#"{"limits":{"maxSteps":300,"compactionThreshold":0.7},"retry":{"maxAttempts":5}}"#,
+        let config: Config = toml::from_str(
+            "[limits]\nmaxSteps = 300\ncompactionThreshold = 0.7\n[retry]\nmaxAttempts = 5",
         )
         .expect("valid");
         assert_eq!(config.limits.resolved().max_steps, 300);
@@ -1405,9 +1431,9 @@ mod tests {
         assert_eq!(config.retry.resolved().max_attempts, 5);
     }
 
-    fn with_document(json: &str) -> Config {
-        let mut config: Config = serde_json::from_str(json).expect("valid config");
-        config.document = serde_json::from_str(json).expect("valid document");
+    fn with_document(toml: &str) -> Config {
+        let mut config: Config = toml::from_str(toml).expect("valid config");
+        config.document = toml::from_str::<TomlValue>(toml).expect("valid document");
         config
     }
 
@@ -1418,7 +1444,7 @@ mod tests {
     /// that from one who typed it correctly.
     #[test]
     fn a_typo_is_reported_rather_than_ignored() {
-        let config = with_document(r#"{"model":"a/b","tui":{"showThiniking":false}}"#);
+        let config = with_document("model = 'a/b'\n[tui]\nshowThiniking = false");
         let problems = config.unrecognised_keys();
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("tui.showThiniking"), "{problems:?}");
@@ -1430,7 +1456,7 @@ mod tests {
     /// real answer is that they have a setting from an older version.
     #[test]
     fn a_removed_key_says_it_was_removed() {
-        let config = with_document(r#"{"autoupdate":true,"share":true}"#);
+        let config = with_document("autoupdate = true\nshare = true");
         let problems = config.unrecognised_keys();
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(
@@ -1450,26 +1476,43 @@ mod tests {
     #[test]
     fn every_supported_key_is_silent() {
         let config = with_document(
-            r#"{
-                "$schema": "x",
-                "model": "a/b",
-                "smallModel": "a/c",
-                "defaultAgent": "build",
-                "theme": "dark",
-                "username": "sam",
-                "instructions": ["docs/STYLE.md"],
-                "disabledProviders": ["x"],
-                "shell": {"path": "bash", "args": ["-c"]},
-                "formatter": true,
-                "websearch": {"consent": true},
-                "sandbox": {"image": "alpine", "language": "sh", "runtime": "docker"},
-                "provider": {"a": {}},
-                "agent": {"build": {}},
-                "permissions": [],
-                "mcp": {},
-                "tui": {"theme":"light","themeMode":"auto","mouse":true,"sidebar":"auto","diffView":"auto","showThinking":true,"animations":true,"sessions":5},
-                "experimental": {}
-            }"#,
+            r#"
+                "$schema" = "x"
+                model = "a/b"
+                smallModel = "a/c"
+                defaultAgent = "build"
+                theme = "dark"
+                username = "sam"
+                instructions = ["docs/STYLE.md"]
+                disabledProviders = ["x"]
+                formatter = true
+
+                [shell]
+                path = "bash"
+                args = ["-c"]
+
+                [websearch]
+                consent = true
+
+                [sandbox]
+                image = "alpine"
+                language = "sh"
+                runtime = "docker"
+
+                [provider.a]
+                [agent.build]
+                [tui]
+                theme = "light"
+                themeMode = "auto"
+                mouse = true
+                sidebar = "auto"
+                diffView = "auto"
+                showThinking = true
+                animations = true
+                sessions = 5
+
+                [experimental]
+            "#,
         );
         assert_eq!(config.unrecognised_keys(), Vec::<String>::new());
     }
@@ -1560,12 +1603,12 @@ baseUrl = "https://x/v1"
 
     #[test]
     fn deep_merges_objects_and_replaces_arrays() {
-        let mut base =
-            serde_json::from_str::<Map<String, Value>>(r#"{"a": {"x": 1, "y": 2}, "l": [1, 2]}"#)
-                .unwrap();
-        merge_into(&mut base, serde_json::from_str(r#"{"a": {"y": 3}, "l": [9]}"#).unwrap());
-        assert_eq!(base["a"], serde_json::json!({"x": 1, "y": 3}));
-        assert_eq!(base["l"], serde_json::json!([9]));
+        let mut base = toml::from_str::<Table>("[a]\nx = 1\ny = 2\nl = [1, 2]").unwrap();
+        let overlay = toml::from_str::<TomlValue>("[a]\ny = 3\nl = [9]").unwrap();
+        merge_toml_into(&mut base, overlay);
+        assert_eq!(base["a"]["x"].as_integer(), Some(1));
+        assert_eq!(base["a"]["y"].as_integer(), Some(3));
+        assert_eq!(base["a"]["l"].as_array().unwrap().len(), 1);
     }
 
     #[test]

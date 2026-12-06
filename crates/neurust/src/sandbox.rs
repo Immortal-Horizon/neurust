@@ -4,7 +4,9 @@
 //! attestation. A host supplies the operating-system launcher and must report
 //! only controls it established and verified for the execution.
 
-use crate::tool::worker::{CapabilityManifest, WorkerRequest, WorkerResponse, WorkspaceAccess};
+use crate::tool::worker::{
+    CapabilityManifest, WorkerRequest, WorkerResponse, WorkerSpec, WorkspaceAccess,
+};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -62,29 +64,45 @@ pub struct SandboxAttestation {
     pub output_bytes: u32,
 }
 
-/// Host-selected executable and launch settings for a compiled Neurust worker.
+/// Host-selected executable and launch settings for a compiled Neurust worker
+/// lease. A lease may serve one call or persist across calls for a session.
 ///
 /// The host must construct this value from its worker registry and validated
 /// configuration. Model input must never select the executable, arguments,
 /// environment, or working directory.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct SandboxLaunchSpec {
-    pub request: WorkerRequest,
+    pub session_id: String,
+    pub worker: WorkerSpec,
+    /// Maximum capabilities available during this lease. Each individual call
+    /// still requires its own grant and call attestation.
+    pub capabilities: CapabilityManifest,
     pub executable: PathBuf,
     pub arguments: Vec<String>,
     pub environment: Vec<(String, String)>,
     pub working_directory: Option<PathBuf>,
 }
 
-/// A worker process whose sandbox setup has been verified before dispatch.
+/// A worker process whose lifetime sandbox has been verified before dispatch.
+///
+/// Implementations may serve repeated calls. Before sending a call, they must
+/// establish its current grants, produce a call attestation, invoke the
+/// supplied verifier, and send no request bytes unless verification succeeds.
+/// The call's grants must be revoked before this method returns, including on
+/// protocol errors and cancellation.
 pub trait SandboxedWorker: Send + Sync {
-    /// Facts established for this process before its first request was sent.
+    /// Facts established for this worker lease before its first request.
     fn attestation(&self) -> &SandboxAttestation;
 
-    /// Exchange one request with the worker using the bounded worker protocol.
-    fn exchange(&mut self) -> BoxFuture<'_, Result<WorkerResponse, String>>;
+    /// Exchange one call using the bounded worker protocol after the backend
+    /// has activated and verified that call's grant.
+    fn execute<'a>(
+        &'a mut self,
+        request: &'a WorkerRequest,
+        verify_call: &'a (dyn Fn(&SandboxAttestation) -> Result<(), String> + Send + Sync),
+    ) -> BoxFuture<'a, Result<WorkerResponse, String>>;
 
-    /// Stop and reap the worker and all descendants it owns.
+    /// Stop and reap this worker lease and all descendants it owns.
     fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>>;
 }
 
@@ -99,8 +117,9 @@ pub trait SandboxBackend: Send + Sync {
         requirements: &'a SandboxRequirements,
     ) -> BoxFuture<'a, Result<(), String>>;
 
-    /// Launch a worker and return only after its sandbox is established and
-    /// attested. The caller must verify that attestation before `exchange`.
+    /// Launch a worker lease and return only after its lifetime sandbox is
+    /// established and attested. The host verifies that attestation before
+    /// using the lease; per-call attestations are verified before dispatch.
     fn launch<'a>(
         &'a self,
         spec: SandboxLaunchSpec,

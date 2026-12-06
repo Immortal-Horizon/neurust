@@ -103,8 +103,11 @@ pub fn from_config(config: &Config) -> Vec<Instruction> {
         let path = Path::new(entry);
         let wildcard = entry.contains('*') || entry.contains('?') || entry.contains('[');
         if path.is_absolute() && !wildcard {
-            if let Some(instruction) = read(path) {
-                found.push(instruction);
+            for base in config.dirs.iter().rev() {
+                if let Some(instruction) = read_within(base, path) {
+                    found.push(instruction);
+                    break;
+                }
             }
             continue;
         }
@@ -421,6 +424,24 @@ mod tests {
 
         let config = Config {
             instructions: vec!["../outside/secret.md".to_string()],
+            dirs: vec![workspace],
+            ..Config::default()
+        };
+
+        assert!(from_config(&config).is_empty());
+    }
+
+    #[test]
+    fn configured_absolute_instruction_paths_outside_config_dirs_are_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let secret = outside.join("secret.md");
+        std::fs::write(&secret, "outside content").unwrap();
+        let config = Config {
+            instructions: vec![secret.to_string_lossy().into_owned()],
             dirs: vec![workspace],
             ..Config::default()
         };

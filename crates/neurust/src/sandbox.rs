@@ -196,8 +196,10 @@ fn workspace_covers(maximum: WorkspaceAccess, requested: WorkspaceAccess) -> boo
 /// A worker process whose lifetime sandbox has been verified before dispatch.
 ///
 /// Implementations may serve repeated calls. Before sending a call, they must
-/// establish its current grants, produce a call attestation, invoke the
-/// supplied verifier, and send no request bytes unless verification succeeds.
+/// establish grants from `SandboxCallRequirements`, produce a call
+/// attestation, invoke the supplied verifier, and send no request bytes unless
+/// verification succeeds. The request carries the tool operation; it does not
+/// establish authorization by itself.
 /// The call's grants must be revoked before this method returns, including on
 /// protocol errors and cancellation.
 pub trait SandboxedWorker: Send + Sync {
@@ -209,6 +211,7 @@ pub trait SandboxedWorker: Send + Sync {
     fn execute<'a>(
         &'a mut self,
         request: &'a WorkerRequest,
+        requirements: &'a SandboxCallRequirements,
         verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
     ) -> BoxFuture<'a, Result<WorkerResponse, String>>;
 
@@ -254,20 +257,21 @@ impl SandboxWorkerLease {
         &self.attestation
     }
 
-    /// Execute only after lease and call attestations both pass verification.
+    /// Execute only after lease capabilities and host-admitted call grants pass verification.
     pub fn execute<'a>(
         &'a mut self,
         request: &'a WorkerRequest,
+        call_requirements: &'a SandboxCallRequirements,
         verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
     ) -> BoxFuture<'a, Result<WorkerResponse, String>> {
         Box::pin(async move {
             self.requirements.verify_call(request)?;
-            let call_requirements = SandboxCallRequirements::for_worker(request);
+            call_requirements.verify_request(request)?;
             let verify = |attestation: &SandboxCallAttestation| {
                 call_requirements.verify(attestation)?;
                 verify_call(attestation)
             };
-            self.worker.execute(request, &verify).await
+            self.worker.execute(request, call_requirements, &verify).await
         })
     }
 
@@ -402,16 +406,19 @@ impl SandboxRequirements {
 }
 
 impl SandboxCallRequirements {
-    /// Derive the per-call grant and limits from an admitted worker request.
+    /// Bind a host-admitted egress grant and request limits to one worker call.
+    ///
+    /// The egress list must come from host policy after permission admission;
+    /// it must not be copied from model-controlled input.
     #[must_use]
-    pub fn for_worker(request: &WorkerRequest) -> Self {
+    pub fn for_worker(request: &WorkerRequest, egress: Vec<NetworkDestination>) -> Self {
         let capabilities = &request.capabilities;
         let mut controls = BTreeSet::from([
             SandboxControl::NoDirectNetwork,
             SandboxControl::Timeout,
             SandboxControl::OutputLimit,
         ]);
-        if !capabilities.egress.is_empty() {
+        if !egress.is_empty() {
             controls.insert(SandboxControl::BrokeredEgress);
         }
         Self {
@@ -419,10 +426,39 @@ impl SandboxCallRequirements {
             fence_generation: request.fence_generation,
             call_id: request.call_id.clone(),
             controls,
-            egress: capabilities.egress.clone(),
+            egress,
             timeout_ms: capabilities.timeout_ms,
             output_bytes: capabilities.output_bytes,
         }
+    }
+
+    /// Ensure the host-admitted call grant matches the request identity and
+    /// stays within its declared destinations and execution limits.
+    pub fn verify_request(&self, request: &WorkerRequest) -> Result<(), String> {
+        if self.execution_id != request.execution_id
+            || self.fence_generation != request.fence_generation
+            || self.call_id != request.call_id
+        {
+            return Err("sandbox call requirements do not match the active call".to_owned());
+        }
+        if !self.controls.contains(&SandboxControl::NoDirectNetwork)
+            || !self.controls.contains(&SandboxControl::Timeout)
+            || !self.controls.contains(&SandboxControl::OutputLimit)
+            || (!self.egress.is_empty() && !self.controls.contains(&SandboxControl::BrokeredEgress))
+        {
+            return Err("sandbox call requirements omit required controls".to_owned());
+        }
+        if self.egress.iter().any(|grant| !request.capabilities.egress.contains(grant)) {
+            return Err("host-admitted egress exceeds the worker call capability".to_owned());
+        }
+        if self.timeout_ms == 0
+            || self.output_bytes == 0
+            || self.timeout_ms > request.capabilities.timeout_ms
+            || self.output_bytes > request.capabilities.output_bytes
+        {
+            return Err("host-admitted call limits exceed the worker call capability".to_owned());
+        }
+        Ok(())
     }
 
     /// Require an attestation for this exact call and reject wider grants.
@@ -553,13 +589,15 @@ mod tests {
     }
 
     fn call_attestation(request: &WorkerRequest) -> SandboxCallAttestation {
+        let requirements =
+            SandboxCallRequirements::for_worker(request, request.capabilities.egress.clone());
         SandboxCallAttestation {
             backend_id: "test.backend".into(),
             execution_id: request.execution_id.clone(),
             fence_generation: request.fence_generation,
             call_id: request.call_id.clone(),
-            controls: SandboxCallRequirements::for_worker(request).controls,
-            egress: request.capabilities.egress.clone(),
+            controls: requirements.controls,
+            egress: requirements.egress,
             timeout_ms: request.capabilities.timeout_ms,
             output_bytes: request.capabilities.output_bytes,
         }
@@ -592,6 +630,7 @@ mod tests {
         fn execute<'a>(
             &'a mut self,
             _request: &'a WorkerRequest,
+            _requirements: &'a SandboxCallRequirements,
             _verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
         ) -> BoxFuture<'a, Result<WorkerResponse, String>> {
             self.executed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -701,8 +740,10 @@ mod tests {
     #[test]
     fn call_attestation_is_bound_to_call_fence_and_egress() {
         let request = request(WorkspaceAccess::ReadOnly, true, false);
-        let requirements = SandboxCallRequirements::for_worker(&request);
+        let requirements =
+            SandboxCallRequirements::for_worker(&request, request.capabilities.egress.clone());
         let mut verified = call_attestation(&request);
+        assert!(requirements.verify_request(&request).is_ok());
         assert!(requirements.verify(&verified).is_ok());
 
         verified.fence_generation += 1;
@@ -715,6 +756,26 @@ mod tests {
         verified = call_attestation(&request);
         verified.controls.remove(&SandboxControl::NoDirectNetwork);
         assert!(requirements.verify(&verified).unwrap_err().contains("required controls"));
+    }
+
+    #[test]
+    fn call_requirements_take_egress_from_host_admission() {
+        let request = request(WorkspaceAccess::ReadOnly, true, false);
+        let admitted = request.capabilities.egress.clone();
+        let requirements = SandboxCallRequirements::for_worker(&request, admitted.clone());
+        assert_eq!(requirements.egress, admitted);
+        assert!(requirements.verify_request(&request).is_ok());
+
+        let no_egress = SandboxCallRequirements::for_worker(&request, vec![]);
+        assert!(no_egress.egress.is_empty());
+        assert!(!no_egress.controls.contains(&SandboxControl::BrokeredEgress));
+        assert!(no_egress.verify_request(&request).is_ok());
+
+        let too_wide = SandboxCallRequirements::for_worker(
+            &request,
+            vec![NetworkDestination { host: "other.example.test".into(), port: 443 }],
+        );
+        assert!(too_wide.verify_request(&request).unwrap_err().contains("egress"));
     }
 
     #[test]
@@ -783,10 +844,12 @@ mod tests {
         let (worker, executed, stopped) = mock_worker(valid_attestation);
         let mut lease = SandboxWorkerLease::establish(&spec, "test.backend", worker).await.unwrap();
         assert_eq!(lease.attestation().backend_id, "test.backend");
+        let call_requirements =
+            SandboxCallRequirements::for_worker(&request, request.capabilities.egress.clone());
         let mut invalid_call = request;
         invalid_call.session_id = "other-session".into();
         let verify = |_attestation: &SandboxCallAttestation| Ok(());
-        let error = lease.execute(&invalid_call, &verify).await.unwrap_err();
+        let error = lease.execute(&invalid_call, &call_requirements, &verify).await.unwrap_err();
         assert!(error.contains("lease identity"));
         assert!(!executed.load(std::sync::atomic::Ordering::SeqCst));
 

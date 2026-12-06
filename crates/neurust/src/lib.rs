@@ -95,6 +95,7 @@ pub mod prompt;
 pub mod provider;
 pub mod registry;
 pub mod retry;
+pub mod sandbox;
 pub mod session;
 pub mod shell;
 pub mod skill;

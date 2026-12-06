@@ -1,0 +1,282 @@
+//! Host-neutral sandbox requirements and backend verification.
+//!
+//! Neurust defines the controls a worker requires and checks a backend's
+//! attestation. A host supplies the operating-system launcher and must report
+//! only controls it established and verified for the execution.
+
+use crate::tool::worker::{CapabilityManifest, WorkerRequest, WorkspaceAccess};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Independently verifiable properties a sandbox backend can enforce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxControl {
+    /// The worker cannot access paths outside its declared workspace roots.
+    WorkspaceBoundary,
+    /// Common secret paths are hidden unless the request grants an exact read.
+    SecretMasking,
+    /// The worker and its descendants cannot open direct network connections.
+    NoDirectNetwork,
+    /// Network connections can be opened only through the host's egress broker.
+    BrokeredEgress,
+    /// Memory use is capped for the complete worker process tree.
+    MemoryLimit,
+    /// Process creation is capped for the complete worker process tree.
+    ProcessLimit,
+    /// The worker is stopped after its admitted wall-clock deadline.
+    Timeout,
+    /// The host can stop and reap every descendant before releasing the call.
+    ProcessTreeTermination,
+    /// Worker output is limited before it is retained by the host.
+    OutputLimit,
+    /// Hard-linked writes are rejected unless the request explicitly approves them.
+    HardlinkWriteGuard,
+}
+
+/// Requested effective rights and limits for one sandboxed worker.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxRequirements {
+    pub controls: BTreeSet<SandboxControl>,
+    pub workspace: WorkspaceAccess,
+    pub memory_bytes: u64,
+    pub process_count: u32,
+    pub timeout_ms: u64,
+    pub output_bytes: u32,
+}
+
+/// Backend-established facts for one execution. A backend must construct this
+/// only after setting up and checking the OS controls, never from request data.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxAttestation {
+    pub backend_id: String,
+    pub controls: BTreeSet<SandboxControl>,
+    pub workspace: WorkspaceAccess,
+    pub memory_bytes: u64,
+    pub process_count: u32,
+    pub timeout_ms: u64,
+    pub output_bytes: u32,
+}
+
+impl SandboxRequirements {
+    /// Derive the minimum controls from a validated worker request.
+    #[must_use]
+    pub fn for_worker(request: &WorkerRequest) -> Self {
+        Self::from(&request.capabilities)
+    }
+
+    /// Derive the minimum controls from an admitted capability manifest.
+    #[must_use]
+    pub fn for_capabilities(capabilities: &CapabilityManifest) -> Self {
+        let mut controls = BTreeSet::from([
+            SandboxControl::WorkspaceBoundary,
+            SandboxControl::NoDirectNetwork,
+            SandboxControl::MemoryLimit,
+            SandboxControl::ProcessLimit,
+            SandboxControl::Timeout,
+            SandboxControl::ProcessTreeTermination,
+            SandboxControl::OutputLimit,
+        ]);
+        if capabilities.workspace != WorkspaceAccess::None {
+            controls.insert(SandboxControl::SecretMasking);
+        }
+        if !capabilities.egress.is_empty() {
+            controls.insert(SandboxControl::BrokeredEgress);
+        }
+        if matches!(
+            capabilities.workspace,
+            WorkspaceAccess::ReadWrite | WorkspaceAccess::TargetWrite
+        ) && !capabilities.allow_hardlink_writes
+        {
+            controls.insert(SandboxControl::HardlinkWriteGuard);
+        }
+        Self {
+            controls,
+            workspace: capabilities.workspace,
+            memory_bytes: capabilities.memory_bytes,
+            process_count: capabilities.process_count,
+            timeout_ms: capabilities.timeout_ms,
+            output_bytes: capabilities.output_bytes,
+        }
+    }
+
+    /// Check that the backend's attestation provides every required control
+    /// and no wider workspace or resource grant than the request permits.
+    pub fn verify(&self, attestation: &SandboxAttestation) -> Result<(), String> {
+        if attestation.backend_id.is_empty()
+            || attestation.backend_id.len() > 128
+            || attestation.backend_id.chars().any(char::is_control)
+        {
+            return Err("sandbox backend identifier is invalid".to_owned());
+        }
+        if !self.controls.is_subset(&attestation.controls) {
+            let missing: Vec<_> = self
+                .controls
+                .difference(&attestation.controls)
+                .map(|control| format!("{control:?}"))
+                .collect();
+            return Err(format!(
+                "sandbox backend is missing required controls: {}",
+                missing.join(", ")
+            ));
+        }
+        if self.workspace != attestation.workspace {
+            return Err(
+                "sandbox backend workspace rights do not match the admitted request".to_owned()
+            );
+        }
+        if attestation.memory_bytes == 0
+            || attestation.process_count == 0
+            || attestation.timeout_ms == 0
+            || attestation.output_bytes == 0
+        {
+            return Err("sandbox backend reported an invalid zero resource limit".to_owned());
+        }
+        if exceeds(attestation.memory_bytes, self.memory_bytes)
+            || exceeds(attestation.process_count, self.process_count)
+            || exceeds(attestation.timeout_ms, self.timeout_ms)
+            || exceeds(attestation.output_bytes, self.output_bytes)
+        {
+            return Err("sandbox backend resource limits exceed the admitted request".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn exceeds<T: PartialOrd>(actual: T, maximum: T) -> bool {
+    actual > maximum
+}
+
+impl From<&CapabilityManifest> for SandboxRequirements {
+    fn from(capabilities: &CapabilityManifest) -> Self {
+        Self::for_capabilities(capabilities)
+    }
+}
+
+/// Construct an attestation after the backend has verified OS enforcement.
+/// Kept as a small convenience for backends implementing the same controls.
+impl SandboxAttestation {
+    #[must_use]
+    pub fn new(
+        backend_id: impl Into<String>,
+        controls: impl IntoIterator<Item = SandboxControl>,
+        workspace: WorkspaceAccess,
+        memory_bytes: u64,
+        process_count: u32,
+        timeout_ms: u64,
+        output_bytes: u32,
+    ) -> Self {
+        Self {
+            backend_id: backend_id.into(),
+            controls: controls.into_iter().collect(),
+            workspace,
+            memory_bytes,
+            process_count,
+            timeout_ms,
+            output_bytes,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool::worker::{DefaultResourceLimits, WorkerSpec};
+
+    fn request(workspace: WorkspaceAccess, egress: bool, allow_hardlinks: bool) -> WorkerRequest {
+        WorkerRequest {
+            protocol: crate::tool::worker::PROTOCOL_VERSION,
+            execution_id: "execution".into(),
+            fence_generation: 1,
+            session_id: "session".into(),
+            call_id: "call".into(),
+            tool: WorkerSpec::new(
+                "example.worker",
+                serde_json::Value::Null,
+                workspace,
+                DefaultResourceLimits {
+                    memory_bytes: 256 * 1024 * 1024,
+                    process_count: 4,
+                    output_bytes: 64 * 1024,
+                },
+                30_000,
+                60_000,
+            ),
+            input: serde_json::Value::Null,
+            policy_generation: 1,
+            capabilities: CapabilityManifest {
+                workspace,
+                workspace_origin: None,
+                external_workspace_roots: vec![],
+                sensitive_read_paths: vec![],
+                allow_hardlink_writes: allow_hardlinks,
+                egress: if egress {
+                    vec![crate::tool::NetworkDestination { host: "example.test".into(), port: 443 }]
+                } else {
+                    vec![]
+                },
+                timeout_ms: 30_000,
+                memory_bytes: 256 * 1024 * 1024,
+                process_count: 4,
+                output_bytes: 64 * 1024,
+            },
+        }
+    }
+
+    fn attestation(requirements: &SandboxRequirements) -> SandboxAttestation {
+        SandboxAttestation::new(
+            "test.backend",
+            requirements.controls.iter().copied(),
+            requirements.workspace,
+            requirements.memory_bytes,
+            requirements.process_count,
+            requirements.timeout_ms,
+            requirements.output_bytes,
+        )
+    }
+
+    #[test]
+    fn requirements_follow_workspace_network_and_write_policy() {
+        let read =
+            SandboxRequirements::for_worker(&request(WorkspaceAccess::ReadOnly, true, false));
+        assert!(read.controls.contains(&SandboxControl::WorkspaceBoundary));
+        assert!(read.controls.contains(&SandboxControl::SecretMasking));
+        assert!(read.controls.contains(&SandboxControl::NoDirectNetwork));
+        assert!(read.controls.contains(&SandboxControl::BrokeredEgress));
+        assert!(!read.controls.contains(&SandboxControl::HardlinkWriteGuard));
+
+        let write =
+            SandboxRequirements::for_worker(&request(WorkspaceAccess::ReadWrite, false, false));
+        assert!(write.controls.contains(&SandboxControl::HardlinkWriteGuard));
+        let override_write =
+            SandboxRequirements::for_worker(&request(WorkspaceAccess::ReadWrite, false, true));
+        assert!(!override_write.controls.contains(&SandboxControl::HardlinkWriteGuard));
+    }
+
+    #[test]
+    fn attestation_accepts_tighter_limits_and_rejects_missing_or_wider_controls() {
+        let requirements =
+            SandboxRequirements::for_worker(&request(WorkspaceAccess::ReadOnly, false, false));
+        let mut verified = attestation(&requirements);
+        verified.memory_bytes /= 2;
+        verified.process_count -= 1;
+        assert!(requirements.verify(&verified).is_ok());
+
+        verified.controls.remove(&SandboxControl::NoDirectNetwork);
+        assert!(requirements.verify(&verified).unwrap_err().contains("missing required controls"));
+
+        verified = attestation(&requirements);
+        verified.workspace = WorkspaceAccess::ReadWrite;
+        assert!(requirements.verify(&verified).unwrap_err().contains("workspace rights"));
+
+        verified = attestation(&requirements);
+        verified.memory_bytes *= 2;
+        assert!(requirements.verify(&verified).unwrap_err().contains("resource limits"));
+
+        verified = attestation(&requirements);
+        verified.output_bytes = 0;
+        assert!(requirements.verify(&verified).unwrap_err().contains("zero resource limit"));
+    }
+}

@@ -931,10 +931,21 @@ pub trait State: Send + Sync {
     fn delete_saved_permission(&self, id: &str) -> Result<()>;
 
     /// Exact external instruction files approved for one durable session.
-    fn session_instruction_grants(&self, session_id: &str) -> Result<Vec<String>>;
+    ///
+    /// The default supports existing hosts that do not persist this feature:
+    /// they see no prior grant, and the write method below fails closed.
+    fn session_instruction_grants(&self, _session_id: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 
     /// Records an exact external instruction file approval for one session.
-    fn grant_session_instruction_file(&self, session_id: &str, path: &str) -> Result<()>;
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this state backend does not persist session grants.
+    fn grant_session_instruction_file(&self, _session_id: &str, _path: &str) -> Result<()> {
+        Err(crate::error::Error::msg("state backend does not support session instruction grants"))
+    }
 
     /// What the engine knows about which instruction blobs it has sent.
     ///

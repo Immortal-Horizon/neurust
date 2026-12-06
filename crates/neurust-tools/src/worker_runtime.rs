@@ -161,17 +161,15 @@ async fn process_mcp_request(
 ) -> McpRequestResult {
     use tokio::io::AsyncWriteExt;
 
-    let scope = request.call.as_ref();
-    let timeout_ms = scope
-        .map(|scope| scope.timeout_ms)
-        .unwrap_or(service.spec.timeout_ms)
-        .min(service.spec.timeout_ms);
+    let scope = &request.call;
+    let timeout_ms = scope.timeout_ms.min(service.spec.timeout_ms);
+    let response_limit = (scope.output_bytes as usize).min(4 * 1024 * 1024);
     let apply_scope = async {
         service
             .proxy
             .set_scope(
-                scope.map(|scope| scope.execution_id.clone()),
-                scope.map_or(0, |s| s.fence_generation),
+                (!scope.egress.is_empty()).then(|| scope.execution_id.clone()),
+                if scope.egress.is_empty() { 0 } else { scope.fence_generation },
             )
             .await
     };
@@ -198,7 +196,7 @@ async fn process_mcp_request(
             return Ok(serde_json::Value::Null);
         }
         loop {
-            let line = read_mcp_line(&mut service.output, 8 * 1024 * 1024)
+            let line = read_mcp_line(&mut service.output, response_limit)
                 .await
                 .map_err(|error| error.to_string())?;
             let Some(line) = line else {

@@ -6,7 +6,8 @@
 
 use crate::tool::NetworkDestination;
 use crate::tool::worker::{
-    CapabilityManifest, WorkerRequest, WorkerResponse, WorkerSpec, WorkspaceAccess,
+    CapabilityManifest, McpServerSpec, McpWorkerRequest, McpWorkerResponse, WorkerRequest,
+    WorkerResponse, WorkerSpec, WorkspaceAccess,
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -82,9 +83,11 @@ pub struct SandboxAttestation {
 #[serde(deny_unknown_fields)]
 pub struct SandboxCallAttestation {
     pub backend_id: String,
+    pub session_id: String,
     pub execution_id: String,
     pub fence_generation: u64,
     pub call_id: String,
+    pub tool: String,
     pub controls: BTreeSet<SandboxControl>,
     pub egress: Vec<NetworkDestination>,
     pub timeout_ms: u64,
@@ -94,9 +97,11 @@ pub struct SandboxCallAttestation {
 /// Call-scoped controls checked independently from the persistent lease.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxCallRequirements {
+    pub session_id: String,
     pub execution_id: String,
     pub fence_generation: u64,
     pub call_id: String,
+    pub tool: String,
     pub controls: BTreeSet<SandboxControl>,
     pub egress: Vec<NetworkDestination>,
     pub timeout_ms: u64,
@@ -111,8 +116,7 @@ pub struct SandboxCallRequirements {
 /// environment, or working directory.
 #[derive(Clone, Debug)]
 pub struct SandboxLaunchSpec {
-    pub session_id: String,
-    pub worker: WorkerSpec,
+    pub kind: SandboxWorkerKind,
     /// Maximum capabilities available during this lease. Each individual call
     /// still requires its own grant and call attestation.
     pub capabilities: CapabilityManifest,
@@ -126,31 +130,68 @@ pub struct SandboxLaunchSpec {
     pub working_directory: Option<PathBuf>,
 }
 
+/// Protocol and durable identity selected by the host when creating a lease.
+///
+/// Each variant has a matching typed call method. A lease cannot switch
+/// protocols or change its selected worker/server configuration mid-run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SandboxWorkerKind {
+    Tool { session_id: String, worker: WorkerSpec },
+    McpServer { server: McpServerSpec },
+}
+
 /// Immutable upper bound captured when a sandboxed worker lease is launched.
 /// Every request sent through that lease must be checked against this value,
 /// even if the worker accepts dynamically changing per-call grants.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SandboxLeaseRequirements {
-    pub session_id: String,
-    pub worker: WorkerSpec,
+    pub kind: SandboxWorkerKind,
     pub capabilities: CapabilityManifest,
 }
 
 impl From<&SandboxLaunchSpec> for SandboxLeaseRequirements {
     fn from(spec: &SandboxLaunchSpec) -> Self {
-        Self {
-            session_id: spec.session_id.clone(),
-            worker: spec.worker.clone(),
-            capabilities: spec.capabilities.clone(),
-        }
+        Self { kind: spec.kind.clone(), capabilities: spec.capabilities.clone() }
     }
 }
 
 impl SandboxLeaseRequirements {
+    fn verify_launch(&self) -> Result<(), String> {
+        match &self.kind {
+            SandboxWorkerKind::Tool { session_id, worker }
+                if !session_id.is_empty() && !worker.id.is_empty() =>
+            {
+                Ok(())
+            }
+            SandboxWorkerKind::Tool { .. } => {
+                Err("sandbox worker lease identity is empty".to_owned())
+            }
+            SandboxWorkerKind::McpServer { server }
+                if !server.server_id.is_empty()
+                    && server.workspace == self.capabilities.workspace
+                    && server.memory_bytes <= self.capabilities.memory_bytes
+                    && server.process_count <= self.capabilities.process_count
+                    && server.timeout_ms <= self.capabilities.timeout_ms =>
+            {
+                crate::tool::worker::validate_mcp_server_spec(server)
+            }
+            SandboxWorkerKind::McpServer { .. } => {
+                Err("MCP server identity or limits do not match the worker lease".to_owned())
+            }
+        }
+    }
+
     /// Reject a call that changes the lease identity or requests wider rights.
     pub fn verify_call(&self, request: &WorkerRequest) -> Result<(), String> {
-        if request.session_id != self.session_id || request.tool != self.worker {
-            return Err("sandbox call does not match the worker lease identity".to_owned());
+        match &self.kind {
+            SandboxWorkerKind::Tool { session_id, worker }
+                if request.session_id == *session_id && request.tool == *worker => {}
+            SandboxWorkerKind::Tool { .. } => {
+                return Err("sandbox call does not match the worker lease identity".to_owned());
+            }
+            SandboxWorkerKind::McpServer { .. } => {
+                return Err("sandbox lease requires a typed MCP call".to_owned());
+            }
         }
         let maximum = &self.capabilities;
         let requested = &request.capabilities;
@@ -175,6 +216,27 @@ impl SandboxLeaseRequirements {
         // Egress is an independently fenced per-call capability. Persistent
         // workers may receive different destinations on later calls; the
         // call attestation and host broker verify each active grant.
+        Ok(())
+    }
+
+    /// Reject an MCP request that changes the persistent server identity or
+    /// exceeds the workspace and resource ceilings captured by the lease.
+    pub fn verify_mcp_call(&self, request: &McpWorkerRequest) -> Result<(), String> {
+        let SandboxWorkerKind::McpServer { server } = &self.kind else {
+            return Err("sandbox lease requires a typed tool call".to_owned());
+        };
+        if &request.server != server {
+            return Err("MCP call does not match the server lease identity".to_owned());
+        }
+        if server.workspace != self.capabilities.workspace
+            || server.memory_bytes > self.capabilities.memory_bytes
+            || server.process_count > self.capabilities.process_count
+            || server.timeout_ms > self.capabilities.timeout_ms
+            || request.call.timeout_ms > server.timeout_ms
+            || request.call.output_bytes > self.capabilities.output_bytes
+        {
+            return Err("MCP server exceeds the worker lease capabilities".to_owned());
+        }
         Ok(())
     }
 }
@@ -215,6 +277,17 @@ pub trait SandboxedWorker: Send + Sync {
         verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
     ) -> BoxFuture<'a, Result<WorkerResponse, String>>;
 
+    /// Exchange one typed MCP request under its admitted call scope.
+    /// Implementations that do not host MCP workers fail closed by default.
+    fn execute_mcp<'a>(
+        &'a mut self,
+        _request: &'a McpWorkerRequest,
+        _requirements: &'a SandboxCallRequirements,
+        _verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
+    ) -> BoxFuture<'a, Result<McpWorkerResponse, String>> {
+        Box::pin(async { Err("sandbox backend does not support MCP worker calls".to_owned()) })
+    }
+
     /// Stop and reap this worker lease and all descendants it owns.
     fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>>;
 }
@@ -238,6 +311,9 @@ impl SandboxWorkerLease {
         worker: Box<dyn SandboxedWorker>,
     ) -> Result<Self, String> {
         let attestation = worker.attestation().clone();
+        if let Err(error) = SandboxLeaseRequirements::from(spec).verify_launch() {
+            return Err(reject_worker(worker, error).await);
+        }
         if attestation.backend_id != backend_id {
             return Err(reject_worker(
                 worker,
@@ -272,6 +348,26 @@ impl SandboxWorkerLease {
                 verify_call(attestation)
             };
             self.worker.execute(request, call_requirements, &verify).await
+        })
+    }
+
+    /// Execute a typed MCP request only after lease identity, per-call scope,
+    /// and backend attestation have all been verified.
+    pub fn execute_mcp<'a>(
+        &'a mut self,
+        request: &'a McpWorkerRequest,
+        call_requirements: &'a SandboxCallRequirements,
+        verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
+    ) -> BoxFuture<'a, Result<McpWorkerResponse, String>> {
+        Box::pin(async move {
+            crate::tool::worker::encode_mcp_request(request)?;
+            self.requirements.verify_mcp_call(request)?;
+            call_requirements.verify_mcp_request(request)?;
+            let verify = |attestation: &SandboxCallAttestation| {
+                call_requirements.verify(attestation)?;
+                verify_call(attestation)
+            };
+            self.worker.execute_mcp(request, call_requirements, &verify).await
         })
     }
 
@@ -422,9 +518,11 @@ impl SandboxCallRequirements {
             controls.insert(SandboxControl::BrokeredEgress);
         }
         Self {
+            session_id: request.session_id.clone(),
             execution_id: request.execution_id.clone(),
             fence_generation: request.fence_generation,
             call_id: request.call_id.clone(),
+            tool: request.tool.id.clone(),
             controls,
             egress,
             timeout_ms: capabilities.timeout_ms,
@@ -432,12 +530,39 @@ impl SandboxCallRequirements {
         }
     }
 
+    /// Bind a host-admitted egress grant and request limits to one MCP RPC.
+    #[must_use]
+    pub fn for_mcp(request: &McpWorkerRequest, egress: Vec<NetworkDestination>) -> Self {
+        let call = &request.call;
+        let mut controls = BTreeSet::from([
+            SandboxControl::NoDirectNetwork,
+            SandboxControl::Timeout,
+            SandboxControl::OutputLimit,
+        ]);
+        if !egress.is_empty() {
+            controls.insert(SandboxControl::BrokeredEgress);
+        }
+        Self {
+            session_id: call.session_id.clone(),
+            execution_id: call.execution_id.clone(),
+            fence_generation: call.fence_generation,
+            call_id: call.call_id.clone(),
+            tool: call.tool.clone(),
+            controls,
+            egress,
+            timeout_ms: call.timeout_ms,
+            output_bytes: call.output_bytes,
+        }
+    }
+
     /// Ensure the host-admitted call grant matches the request identity and
     /// stays within its declared destinations and execution limits.
     pub fn verify_request(&self, request: &WorkerRequest) -> Result<(), String> {
-        if self.execution_id != request.execution_id
+        if self.session_id != request.session_id
+            || self.execution_id != request.execution_id
             || self.fence_generation != request.fence_generation
             || self.call_id != request.call_id
+            || self.tool != request.tool.id
         {
             return Err("sandbox call requirements do not match the active call".to_owned());
         }
@@ -461,6 +586,37 @@ impl SandboxCallRequirements {
         Ok(())
     }
 
+    /// Ensure the admitted authority exactly matches the MCP request scope.
+    pub fn verify_mcp_request(&self, request: &McpWorkerRequest) -> Result<(), String> {
+        let call = &request.call;
+        if self.session_id != call.session_id
+            || self.execution_id != call.execution_id
+            || self.fence_generation != call.fence_generation
+            || self.call_id != call.call_id
+            || self.tool != call.tool
+        {
+            return Err("sandbox MCP requirements do not match the active call".to_owned());
+        }
+        if !self.controls.contains(&SandboxControl::NoDirectNetwork)
+            || !self.controls.contains(&SandboxControl::Timeout)
+            || !self.controls.contains(&SandboxControl::OutputLimit)
+            || (!self.egress.is_empty() && !self.controls.contains(&SandboxControl::BrokeredEgress))
+        {
+            return Err("sandbox MCP requirements omit required controls".to_owned());
+        }
+        if call.egress != self.egress {
+            return Err("sandbox MCP request egress does not match the admitted grant".to_owned());
+        }
+        if self.timeout_ms == 0
+            || self.output_bytes == 0
+            || self.timeout_ms > call.timeout_ms
+            || self.output_bytes > call.output_bytes
+        {
+            return Err("sandbox MCP call limits exceed the admitted request".to_owned());
+        }
+        Ok(())
+    }
+
     /// Require an attestation for this exact call and reject wider grants.
     pub fn verify(&self, attestation: &SandboxCallAttestation) -> Result<(), String> {
         if attestation.backend_id.is_empty()
@@ -470,8 +626,10 @@ impl SandboxCallRequirements {
             return Err("sandbox backend identifier is invalid".to_owned());
         }
         if attestation.execution_id != self.execution_id
+            || attestation.session_id != self.session_id
             || attestation.fence_generation != self.fence_generation
             || attestation.call_id != self.call_id
+            || attestation.tool != self.tool
         {
             return Err("sandbox call attestation does not match the active call fence".to_owned());
         }
@@ -534,7 +692,10 @@ impl SandboxAttestation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::worker::{DefaultResourceLimits, WorkerSpec};
+    use crate::tool::worker::{
+        DefaultResourceLimits, McpCallScope, McpWorkerOutcome, McpWorkerRequest, McpWorkerResponse,
+        WorkerSpec,
+    };
 
     fn request(workspace: WorkspaceAccess, egress: bool, allow_hardlinks: bool) -> WorkerRequest {
         WorkerRequest {
@@ -593,9 +754,11 @@ mod tests {
             SandboxCallRequirements::for_worker(request, request.capabilities.egress.clone());
         SandboxCallAttestation {
             backend_id: "test.backend".into(),
+            session_id: request.session_id.clone(),
             execution_id: request.execution_id.clone(),
             fence_generation: request.fence_generation,
             call_id: request.call_id.clone(),
+            tool: request.tool.id.clone(),
             controls: requirements.controls,
             egress: requirements.egress,
             timeout_ms: request.capabilities.timeout_ms,
@@ -605,14 +768,49 @@ mod tests {
 
     fn launch_spec(request: &WorkerRequest) -> SandboxLaunchSpec {
         SandboxLaunchSpec {
-            session_id: request.session_id.clone(),
-            worker: request.tool.clone(),
+            kind: SandboxWorkerKind::Tool {
+                session_id: request.session_id.clone(),
+                worker: request.tool.clone(),
+            },
             capabilities: request.capabilities.clone(),
             executable: PathBuf::from("/trusted/worker"),
             arguments: vec![],
             environment: vec![],
             executable_paths: vec![],
             working_directory: None,
+        }
+    }
+
+    fn mcp_server() -> McpServerSpec {
+        McpServerSpec {
+            server_id: "docs_server".into(),
+            command: vec!["/run/agent/executables/0".into()],
+            cwd: Some("/workspace".into()),
+            environment: std::collections::HashMap::new(),
+            workspace: WorkspaceAccess::ReadWrite,
+            memory_bytes: 128 * 1024 * 1024,
+            process_count: 2,
+            timeout_ms: 20_000,
+        }
+    }
+
+    fn mcp_request(server: McpServerSpec) -> McpWorkerRequest {
+        McpWorkerRequest {
+            protocol: crate::tool::worker::PROTOCOL_VERSION,
+            request_id: 1,
+            method: "tools/call".into(),
+            params: Some(serde_json::json!({"name": "search", "arguments": {}})),
+            server,
+            call: McpCallScope {
+                session_id: "session_1".into(),
+                execution_id: "execution_mcp".into(),
+                fence_generation: 1,
+                call_id: "call_mcp".into(),
+                tool: "mcp.docs.search".into(),
+                egress: vec![NetworkDestination { host: "docs.example.test".into(), port: 443 }],
+                timeout_ms: 10_000,
+                output_bytes: 64 * 1024,
+            },
         }
     }
 
@@ -635,6 +833,36 @@ mod tests {
         ) -> BoxFuture<'a, Result<WorkerResponse, String>> {
             self.executed.store(true, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async { Err("mock worker should not receive this call".to_owned()) })
+        }
+
+        fn execute_mcp<'a>(
+            &'a mut self,
+            request: &'a McpWorkerRequest,
+            requirements: &'a SandboxCallRequirements,
+            verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
+        ) -> BoxFuture<'a, Result<McpWorkerResponse, String>> {
+            self.executed.store(true, std::sync::atomic::Ordering::SeqCst);
+            let attestation = SandboxCallAttestation {
+                backend_id: "test.backend".into(),
+                session_id: requirements.session_id.clone(),
+                execution_id: requirements.execution_id.clone(),
+                fence_generation: requirements.fence_generation,
+                call_id: requirements.call_id.clone(),
+                tool: requirements.tool.clone(),
+                controls: requirements.controls.clone(),
+                egress: requirements.egress.clone(),
+                timeout_ms: requirements.timeout_ms,
+                output_bytes: requirements.output_bytes,
+            };
+            let request_id = request.request_id;
+            Box::pin(async move {
+                verify_call(&attestation)?;
+                Ok(McpWorkerResponse {
+                    protocol: crate::tool::worker::PROTOCOL_VERSION,
+                    request_id,
+                    outcome: McpWorkerOutcome::Completed { result: serde_json::Value::Null },
+                })
+            })
         }
 
         fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
@@ -750,6 +978,10 @@ mod tests {
         assert!(requirements.verify(&verified).unwrap_err().contains("call fence"));
 
         verified = call_attestation(&request);
+        verified.tool = "other.tool".into();
+        assert!(requirements.verify(&verified).unwrap_err().contains("call fence"));
+
+        verified = call_attestation(&request);
         verified.egress.push(NetworkDestination { host: "other.example.test".into(), port: 443 });
         assert!(requirements.verify(&verified).unwrap_err().contains("egress"));
 
@@ -855,5 +1087,44 @@ mod tests {
 
         lease.stop().await.unwrap();
         assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn verified_lease_checks_typed_mcp_identity_and_call_scope() {
+        let request = mcp_request(mcp_server());
+        let mut capabilities = self::request(WorkspaceAccess::ReadWrite, true, false).capabilities;
+        capabilities.memory_bytes = 256 * 1024 * 1024;
+        capabilities.process_count = 4;
+        let spec = SandboxLaunchSpec {
+            kind: SandboxWorkerKind::McpServer { server: request.server.clone() },
+            capabilities: capabilities.clone(),
+            executable: PathBuf::from("/trusted/worker"),
+            arguments: vec!["__mcp_worker".into()],
+            environment: vec![],
+            executable_paths: vec![PathBuf::from("/trusted/mcp-server")],
+            working_directory: None,
+        };
+        let requirements = SandboxRequirements::from(&spec.capabilities);
+        let (worker, executed, _) = mock_worker(attestation(&requirements));
+        let mut lease = SandboxWorkerLease::establish(&spec, "test.backend", worker).await.unwrap();
+        let call_requirements =
+            SandboxCallRequirements::for_mcp(&request, request.call.egress.clone());
+        assert!(call_requirements.verify_mcp_request(&request).is_ok());
+
+        let verify = |attestation: &SandboxCallAttestation| {
+            if attestation.backend_id == "test.backend" {
+                Ok(())
+            } else {
+                Err("unexpected backend".into())
+            }
+        };
+        let response = lease.execute_mcp(&request, &call_requirements, &verify).await.unwrap();
+        assert_eq!(response.request_id, request.request_id);
+        assert!(executed.load(std::sync::atomic::Ordering::SeqCst));
+
+        let mut changed = request.clone();
+        changed.server.server_id = "other_server".into();
+        let error = lease.execute_mcp(&changed, &call_requirements, &verify).await.unwrap_err();
+        assert!(error.contains("server lease identity"));
     }
 }

@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 pub const MAX_REQUEST_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 256;
@@ -500,9 +500,14 @@ pub struct McpServerSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpCallScope {
+    pub session_id: String,
     pub execution_id: String,
     pub fence_generation: u64,
+    pub call_id: String,
+    pub tool: String,
+    pub egress: Vec<NetworkDestination>,
     pub timeout_ms: u64,
+    pub output_bytes: u32,
 }
 
 /// One MCP JSON-RPC request sent to a persistent sandbox service worker.
@@ -514,7 +519,7 @@ pub struct McpWorkerRequest {
     pub method: String,
     pub params: Option<Value>,
     pub server: McpServerSpec,
-    pub call: Option<McpCallScope>,
+    pub call: McpCallScope,
 }
 
 /// Result of one request sent to a persistent MCP service worker.
@@ -1644,21 +1649,27 @@ fn validate_mcp_request(request: &McpWorkerRequest) -> Result<(), String> {
     }
     validate_identifier("MCP method", &request.method)?;
     validate_mcp_server_spec(&request.server)?;
-    match (request.method.as_str(), request.call.as_ref()) {
-        ("tools/call", Some(call)) => {
-            validate_identifier("execution id", &call.execution_id)?;
-            if call.fence_generation == 0 || !(1_000..=86_400_000).contains(&call.timeout_ms) {
-                return Err("MCP call scope has an invalid fence or timeout".to_owned());
-            }
-        }
-        ("tools/call", None) => return Err("MCP tools/call requires a fenced scope".to_owned()),
-        (_, Some(_)) => return Err("only MCP tools/call may carry an execution scope".to_owned()),
-        (_, None) => {}
+    let call = &request.call;
+    validate_identifier("session id", &call.session_id)?;
+    validate_identifier("execution id", &call.execution_id)?;
+    validate_identifier("call id", &call.call_id)?;
+    validate_identifier("tool id", &call.tool)?;
+    if call.fence_generation == 0
+        || !(1_000..=86_400_000).contains(&call.timeout_ms)
+        || call.output_bytes == 0
+    {
+        return Err("MCP call scope has an invalid fence or resource limit".to_owned());
+    }
+    for destination in &call.egress {
+        validate_destination(destination)?;
+    }
+    if request.method != "tools/call" && !call.egress.is_empty() {
+        return Err("only MCP tools/call may carry egress authority".to_owned());
     }
     Ok(())
 }
 
-fn validate_mcp_server_spec(server: &McpServerSpec) -> Result<(), String> {
+pub fn validate_mcp_server_spec(server: &McpServerSpec) -> Result<(), String> {
     validate_identifier("MCP server id", &server.server_id)?;
     let Some(program) = server.command.first() else {
         return Err("MCP server command must contain an executable".to_owned());
@@ -1716,14 +1727,14 @@ fn validate_mcp_server_spec(server: &McpServerSpec) -> Result<(), String> {
         }
     }
     if let Some(cwd) = &server.cwd {
-        let path = std::path::Path::new(cwd);
-        if !path.is_absolute()
-            || path.components().any(|component| {
-                !matches!(
-                    component,
-                    std::path::Component::RootDir | std::path::Component::Normal(_)
-                )
-            })
+        let normalized_worker_path = cwd.starts_with('/')
+            && !cwd.contains('\\')
+            && !cwd.chars().any(char::is_control)
+            && cwd
+                .split('/')
+                .skip(1)
+                .all(|component| !component.is_empty() && component != "." && component != "..");
+        if !normalized_worker_path
             || (server.workspace == WorkspaceAccess::None && cwd != "/tmp")
             || (server.workspace != WorkspaceAccess::None
                 && cwd != "/workspace"
@@ -1906,11 +1917,16 @@ mod tests {
                 process_count: 16,
                 timeout_ms: 30_000,
             },
-            call: Some(McpCallScope {
+            call: McpCallScope {
+                session_id: "session_1".into(),
                 execution_id: "exec_1".into(),
                 fence_generation: 3,
+                call_id: "call_1".into(),
+                tool: "mcp.docs.search".into(),
+                egress: vec![NetworkDestination { host: "docs.example.test".into(), port: 443 }],
                 timeout_ms: 10_000,
-            }),
+                output_bytes: 256 * 1024,
+            },
         }
     }
 
@@ -1921,7 +1937,7 @@ mod tests {
         assert_eq!(decode_mcp_request(&encoded).expect("decode request"), request);
 
         let mut invalid = request;
-        invalid.call = None;
+        invalid.call.fence_generation = 0;
         assert!(encode_mcp_request(&invalid).is_err());
     }
 

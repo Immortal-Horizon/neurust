@@ -711,6 +711,7 @@ impl SessionActor<'_> {
         // lead the system prompt.
         let mut instructions = instructions::from_config(&self.runtime.config());
         instructions.extend(self.runtime.project_instructions());
+        instructions.extend(self.runtime.session_instruction_overrides(&self.session.id));
         // Phase 1: durable instruction delta
         match instructions::persist_delta(
             &self.session.id,

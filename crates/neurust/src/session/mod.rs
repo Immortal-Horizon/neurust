@@ -248,6 +248,8 @@ pub struct SessionManager {
     /// launch policy into the session engine.
     repo_state_provider: Arc<dyn crate::vcs::RepoStateProvider>,
     instruction_workspace_fs: Option<Arc<dyn crate::tool::WorkspaceFs>>,
+    session_instruction_overrides:
+        Arc<std::sync::RwLock<HashMap<String, Vec<crate::instructions::Instruction>>>>,
     pub permissions: Arc<Permissions>,
     /// Where the user can be asked something. Built from the bus rather than
     /// passed in, because it is the bus that carries questions to whichever
@@ -418,6 +420,7 @@ impl SessionManager {
             tool_executor: Arc::new(InProcessToolExecutor),
             repo_state_provider: Arc::new(crate::vcs::ProcessRepoStateProvider),
             instruction_workspace_fs: None,
+            session_instruction_overrides: Arc::new(std::sync::RwLock::new(HashMap::new())),
             permissions,
             interaction,
             shell,
@@ -449,6 +452,7 @@ impl SessionManager {
             tool_executor: Arc::clone(&self.tool_executor),
             repo_state_provider: Arc::clone(&self.repo_state_provider),
             instruction_workspace_fs: self.instruction_workspace_fs.clone(),
+            session_instruction_overrides: Arc::clone(&self.session_instruction_overrides),
             permissions: Arc::clone(&self.permissions),
             interaction: Arc::clone(&self.interaction),
             shell: Arc::clone(&self.shell),
@@ -596,6 +600,21 @@ impl SessionManager {
     ) -> Result<()> {
         self.get(session_id).await?;
         self.permissions.set_session_tool_access_policy(session_id, policy);
+        Ok(())
+    }
+
+    /// Installs host-snapshotted instruction files for one session. Neurust
+    /// uses their content directly and never opens the supplied paths.
+    pub async fn set_session_instruction_overrides(
+        &self,
+        session_id: &str,
+        instructions: Vec<crate::instructions::Instruction>,
+    ) -> Result<()> {
+        self.get(session_id).await?;
+        self.session_instruction_overrides
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(session_id.to_owned(), instructions);
         Ok(())
     }
 
@@ -1177,6 +1196,7 @@ impl SessionManager {
                 tool_executor: Arc::clone(&self.tool_executor),
                 repo_state_provider: Arc::clone(&self.repo_state_provider),
                 instruction_workspace_fs: self.instruction_workspace_fs.clone(),
+                session_instruction_overrides: Arc::clone(&self.session_instruction_overrides),
                 permissions: Arc::clone(&self.permissions),
                 interaction: Arc::clone(&self.interaction),
                 shell: Arc::clone(&self.shell),
@@ -1318,6 +1338,9 @@ pub struct SessionServices {
     /// Descriptor-backed workspace capability for bounded project instruction
     /// discovery. Shared with child sessions.
     instruction_workspace_fs: Option<Arc<dyn crate::tool::WorkspaceFs>>,
+    /// Host-snapshotted instruction files scoped to one durable session.
+    session_instruction_overrides:
+        Arc<std::sync::RwLock<HashMap<String, Vec<crate::instructions::Instruction>>>>,
     pub permissions: Arc<Permissions>,
     /// Where the user can be asked something.
     ///
@@ -1369,6 +1392,20 @@ impl SessionServices {
             ),
             None => crate::instructions::discover(&self.cwd, &self.identity),
         }
+    }
+
+    /// Returns host-snapshotted instructions scoped to one durable session.
+    #[must_use]
+    pub fn session_instruction_overrides(
+        &self,
+        session_id: &str,
+    ) -> Vec<crate::instructions::Instruction> {
+        self.session_instruction_overrides
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -1810,6 +1847,56 @@ mod tests {
         assert_eq!(admitted.permission_mode, Some(crate::permission::Mode::DenyAll));
         assert_eq!(admitted.policy_generation, Some(0));
         assert!(!bus.is_durable(), "the bus still says it is not durable");
+    }
+
+    #[tokio::test]
+    async fn host_instruction_overrides_are_scoped_to_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::new(16);
+        let identity = Arc::new(crate::identity::Identity::anonymous());
+        let manager = SessionManager::new(
+            Arc::new(config.clone()),
+            Arc::clone(&storage),
+            bus.clone(),
+            Arc::new(crate::provider::registry::Registry::build(
+                &config,
+                crate::catalog::Catalog::bundled(),
+                &identity,
+            )),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            Arc::new(crate::permission::Permissions::new(
+                &config,
+                "prj",
+                &dir.path().to_string_lossy(),
+                crate::permission::Mode::DenyAll,
+                bus,
+                storage.state().clone(),
+            )),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            identity,
+        );
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        let instruction = crate::instructions::Instruction {
+            path: PathBuf::from("/approved/policy.md"),
+            content: "Use the approved policy.".to_owned(),
+            name: "policy.md".to_owned(),
+        };
+
+        manager
+            .set_session_instruction_overrides(&session.id, vec![instruction.clone()])
+            .await
+            .unwrap();
+
+        let services = manager.services_snapshot();
+        let installed = services.session_instruction_overrides(&session.id);
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].path, instruction.path);
+        assert_eq!(installed[0].content, instruction.content);
+        assert!(services.session_instruction_overrides("ses_other").is_empty());
     }
 
     #[tokio::test]

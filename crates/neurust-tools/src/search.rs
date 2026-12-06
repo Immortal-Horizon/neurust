@@ -417,7 +417,7 @@ pub struct Registry {
     /// places is a limit that will be updated in one of them.
     max_results: usize,
     cooldowns: std::sync::Mutex<HashMap<String, Cooldown>>,
-    worker_config: Option<neurust::tool::worker::WebSearchWorkerConfig>,
+    worker_config: Option<crate::worker::WebSearchWorkerConfig>,
 }
 
 impl Registry {
@@ -455,11 +455,11 @@ impl Registry {
     /// Nonsecret settings needed to rebuild this configured registry inside an
     /// isolated worker. Manually assembled test registries have no such config.
     #[must_use]
-    pub fn worker_config(&self) -> Option<&neurust::tool::worker::WebSearchWorkerConfig> {
+    pub fn worker_config(&self) -> Option<&crate::worker::WebSearchWorkerConfig> {
         self.worker_config.as_ref()
     }
 
-    pub fn set_worker_config(&mut self, config: neurust::tool::worker::WebSearchWorkerConfig) {
+    pub fn set_worker_config(&mut self, config: crate::worker::WebSearchWorkerConfig) {
         self.worker_config = Some(config);
     }
 
@@ -669,7 +669,7 @@ pub fn from_config(config: &neurust::config::WebSearchConfig, user_agent: &str) 
         Some(WebSearchSelection::Provider(id)) => Selection::Provider(id.trim().to_string()),
     };
     let mut registry = searxng::build(Some(selection), &config.providers, user_agent);
-    registry.set_worker_config(neurust::tool::worker::WebSearchWorkerConfig {
+    registry.set_worker_config(crate::worker::WebSearchWorkerConfig {
         provider: config.provider.clone(),
         providers: config.providers.clone(),
         user_agent: user_agent.to_owned(),
@@ -679,10 +679,7 @@ pub fn from_config(config: &neurust::config::WebSearchConfig, user_agent: &str) 
 
 /// Rebuilds only the nonsecret configured search providers inside a worker,
 /// with their requests forced through its daemon-issued proxy.
-pub fn from_worker_config(
-    config: &neurust::tool::worker::WebSearchWorkerConfig,
-    proxy: &str,
-) -> Registry {
+pub fn from_worker_config(config: &crate::worker::WebSearchWorkerConfig, proxy: &str) -> Registry {
     use neurust::config::WebSearchSelection;
     let selection = match config.provider.as_ref() {
         None => Selection::Any,

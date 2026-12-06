@@ -58,10 +58,17 @@ impl Tool for WebSearchTool {
         "websearch"
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
-        Some(neurust::tool::worker::WorkerTool::WebSearch {
-            config: self.registry.worker_config()?.clone(),
-        })
+    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+        Some(crate::worker::spec(
+            crate::worker::WEBSEARCH,
+            serde_json::to_value(self.registry.worker_config()?).ok()?,
+            neurust::tool::worker::WorkspaceAccess::None,
+            256 * 1024 * 1024,
+            1,
+            512 * 1024,
+            30_000,
+            120_000,
+        ))
     }
 
     fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
@@ -490,10 +497,11 @@ mod tests {
             consent: false,
         };
         let tool = WebSearchTool::new(crate::search::from_config(&config, "agent-test/1"));
-        let Some(neurust::tool::worker::WorkerTool::WebSearch { config }) = tool.worker_spec()
-        else {
+        let Some(spec) = tool.worker_spec() else {
             panic!("configured websearch must use its verified worker");
         };
+        let config: crate::worker::WebSearchWorkerConfig =
+            serde_json::from_value(spec.config).expect("websearch config round trips");
         assert_eq!(config.user_agent, "agent-test/1");
         assert_eq!(
             config.providers["docs"].url.as_deref(),

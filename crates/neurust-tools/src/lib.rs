@@ -45,6 +45,7 @@ pub mod search;
 pub mod tool;
 pub mod toolbox;
 pub mod util;
+pub mod worker;
 #[cfg(unix)]
 pub mod worker_runtime;
 

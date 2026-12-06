@@ -765,10 +765,17 @@ impl Tool for BrowserTool {
         "browser"
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
-        Some(neurust::tool::worker::WorkerTool::Browser {
-            default_timeout_ms: self.default_timeout_ms(),
-        })
+    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+        Some(crate::worker::spec(
+            crate::worker::BROWSER,
+            serde_json::json!({"default_timeout_ms": self.default_timeout_ms()}),
+            neurust::tool::worker::WorkspaceAccess::None,
+            1024 * 1024 * 1024,
+            64,
+            1024 * 1024,
+            self.default_timeout_ms(),
+            120_000,
+        ))
     }
 
     fn network_access(&self, _ctx: &ToolContext, input: &Value) -> neurust::tool::NetworkAccess {
@@ -879,7 +886,16 @@ mod tests {
     fn browser_declares_its_worker_contract() {
         assert_eq!(
             BrowserTool::new(9_000).worker_spec(),
-            Some(neurust::tool::worker::WorkerTool::Browser { default_timeout_ms: 9_000 })
+            Some(crate::worker::spec(
+                crate::worker::BROWSER,
+                serde_json::json!({"default_timeout_ms": 9_000}),
+                neurust::tool::worker::WorkspaceAccess::None,
+                1024 * 1024 * 1024,
+                64,
+                1024 * 1024,
+                9_000,
+                120_000,
+            ))
         );
     }
 

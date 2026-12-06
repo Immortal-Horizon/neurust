@@ -7,7 +7,6 @@
 use super::{Tool, ToolContext, ToolOutput, object_schema};
 use futures_util::future::BoxFuture;
 use neurust::error::{Error, Result};
-use neurust::tool::worker::WorkerTool;
 use serde_json::{Value, json};
 
 pub mod html;
@@ -189,11 +188,20 @@ impl Tool for WebFetchTool {
         declared_destination(input)
     }
 
-    fn worker_spec(&self) -> Option<WorkerTool> {
-        Some(WorkerTool::WebFetch {
-            default_timeout_ms: self.default_timeout_ms(),
-            user_agent: self.user_agent.clone(),
-        })
+    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+        Some(crate::worker::spec(
+            crate::worker::WEBFETCH,
+            serde_json::json!({
+                "default_timeout_ms": self.default_timeout_ms(),
+                "user_agent": self.user_agent,
+            }),
+            neurust::tool::worker::WorkspaceAccess::None,
+            256 * 1024 * 1024,
+            1,
+            256 * 1024,
+            self.default_timeout_ms(),
+            120_000,
+        ))
     }
 
     fn description(&self) -> &'static str {
@@ -429,10 +437,21 @@ mod tests {
 
         assert_eq!(
             tool.worker_spec(),
-            Some(WorkerTool::WebFetch {
-                default_timeout_ms: DEFAULT_TIMEOUT_MS,
-                user_agent: "test-agent/1".into(),
-            })
+            Some(neurust::tool::worker::WorkerSpec::new(
+                crate::worker::WEBFETCH,
+                serde_json::json!({
+                    "default_timeout_ms": DEFAULT_TIMEOUT_MS,
+                    "user_agent": "test-agent/1",
+                }),
+                neurust::tool::worker::WorkspaceAccess::None,
+                neurust::tool::worker::DefaultResourceLimits {
+                    memory_bytes: 256 * 1024 * 1024,
+                    process_count: 1,
+                    output_bytes: 256 * 1024,
+                },
+                DEFAULT_TIMEOUT_MS,
+                120_000,
+            ))
         );
     }
 

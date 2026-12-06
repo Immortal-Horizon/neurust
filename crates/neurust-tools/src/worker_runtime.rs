@@ -269,20 +269,22 @@ pub async fn run_shell_job_stdio() -> Result<i32, String> {
 
     let mut input = stdin();
     let request = neurust::tool::worker::read_request(&mut input).await?;
-    let neurust::tool::worker::WorkerTool::Shell { config } = &request.tool else {
+    validate_builtin_worker_request(&request)?;
+    if request.tool.id != crate::worker::SHELL {
         return Err("shell job launcher received a non-shell request".into());
-    };
+    }
+    let config = parse_worker_config::<crate::worker::WrappedShellConfig>(&request)?;
     if !request.input.get("background").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         return Err("shell job launcher requires background=true".into());
     }
-    if request.capabilities.workspace != request.tool.workspace_access() {
+    if request.capabilities.workspace != request.tool.workspace {
         return Err("shell job workspace rights do not match the worker contract".into());
     }
     #[cfg(target_os = "linux")]
     bring_loopback_up()?;
     let proxy = start_egress_proxy(&request).await?;
     let context = worker_context(&request)?;
-    let shell_tool: Arc<dyn Tool> = Arc::new(ShellTool::new(config.clone()));
+    let shell_tool: Arc<dyn Tool> = Arc::new(ShellTool::new(config.config.clone()));
     let hardlinked = neurust::tool::worker::hardlinked_write_targets(
         shell_tool.as_ref(),
         &context,
@@ -327,8 +329,8 @@ pub async fn run_shell_job_stdio() -> Result<i32, String> {
             .get("command")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| "background shell request has no command".to_owned())?;
-        let mut command = Command::new(neurust_tools_shell_program(config));
-        command.args(neurust_tools_shell_args(config, text));
+        let mut command = Command::new(neurust_tools_shell_program(&config.config));
+        command.args(neurust_tools_shell_args(&config.config, text));
         command
     };
     let mut child = command
@@ -426,7 +428,12 @@ where
                 setup_failure(&request, "worker channel cannot change its host-assigned session")
             } else {
                 session_id.get_or_insert_with(|| request.session_id.clone());
-                if matches!(&request.tool, neurust::tool::worker::WorkerTool::Browser { .. }) {
+                if let Err(error) = validate_builtin_worker_request(&request) {
+                    let response = setup_failure(&request, &error);
+                    write_response(&mut *output, &request, &response).await?;
+                    continue;
+                }
+                if request.tool.id == crate::worker::BROWSER {
                     if browser_proxy.is_none() {
                         browser_proxy = match start_scoped_socks5_proxy(|| async {
                             UnixStream::connect(BROKER_SOCKET).await.map_err(|error| {
@@ -448,14 +455,11 @@ where
                     let tool = browser_tool
                         .get_or_insert_with(|| {
                             Arc::new(
-                                BrowserTool::new(match &request.tool {
-                                    neurust::tool::worker::WorkerTool::Browser {
-                                        default_timeout_ms,
-                                    } => *default_timeout_ms,
-                                    _ => unreachable!(
-                                        "browser tool only initialized for browser requests"
-                                    ),
-                                })
+                                BrowserTool::new(
+                                    parse_worker_config::<crate::worker::BrowserConfig>(&request)
+                                        .expect("validated browser worker config")
+                                        .default_timeout_ms,
+                                )
                                 .with_worker_proxy(
                                     proxy_url.replacen("socks5h://", "socks5://", 1),
                                 ),
@@ -524,19 +528,16 @@ async fn run_request_with_proxy(
         outcome,
     };
 
-    if request.capabilities.workspace != request.tool.workspace_access() {
-        return response(WorkerOutcome::Failed {
-            kind: WorkerFailureKind::Setup,
-            message: "workspace rights do not match the compiled worker tool".into(),
-        });
+    if let Err(error) = validate_builtin_worker_request(&request) {
+        return response(WorkerOutcome::Failed { kind: WorkerFailureKind::Setup, message: error });
     }
 
     let network_tool = matches!(
-        &request.tool,
-        neurust::tool::worker::WorkerTool::WebFetch { .. }
-            | neurust::tool::worker::WorkerTool::WebSearch { .. }
-            | neurust::tool::worker::WorkerTool::Browser { .. }
-            | neurust::tool::worker::WorkerTool::Shell { .. }
+        request.tool.id.as_str(),
+        crate::worker::WEBFETCH
+            | crate::worker::WEBSEARCH
+            | crate::worker::BROWSER
+            | crate::worker::SHELL
     );
     #[cfg(target_os = "linux")]
     if network_tool && let Err(error) = bring_loopback_up() {
@@ -553,7 +554,13 @@ async fn run_request_with_proxy(
         }
     };
 
-    if let neurust::tool::worker::WorkerTool::Formatter { config } = &request.tool {
+    if request.tool.id == crate::worker::FORMATTER {
+        let Ok(settings) = parse_worker_config::<crate::worker::FormatterConfig>(&request) else {
+            return response(WorkerOutcome::Failed {
+                kind: WorkerFailureKind::Setup,
+                message: "formatter worker config is invalid".into(),
+            });
+        };
         let relative = request
             .input
             .get("path")
@@ -565,8 +572,12 @@ async fn run_request_with_proxy(
             .get("bom")
             .and_then(serde_json::Value::as_bool)
             .expect("validated formatter marker state");
-        let formatted =
-            crate::tool::formatter::format_file(config, &path, &context.workspace_root, bom);
+        let formatted = crate::tool::formatter::format_file(
+            &settings.config,
+            &path,
+            &context.workspace_root,
+            bom,
+        );
         let output = match formatted {
             Some(formatted) => ToolOutput {
                 text: format!("Reformatted by {}.", formatted.name),
@@ -608,53 +619,121 @@ async fn run_request_with_proxy(
         None
     };
 
-    let tool: Arc<dyn Tool> = match &request.tool {
-        neurust::tool::worker::WorkerTool::Read => Arc::new(ReadTool),
-        neurust::tool::worker::WorkerTool::Glob => Arc::new(GlobTool),
-        neurust::tool::worker::WorkerTool::Grep => Arc::new(GrepTool),
-        neurust::tool::worker::WorkerTool::Write { formatter } => {
-            Arc::new(WriteTool::new(formatter.clone()))
+    let tool: Arc<dyn Tool> = match request.tool.id.as_str() {
+        crate::worker::READ if request.tool.config.is_null() => Arc::new(ReadTool),
+        crate::worker::GLOB if request.tool.config.is_null() => Arc::new(GlobTool),
+        crate::worker::GREP if request.tool.config.is_null() => Arc::new(GrepTool),
+        crate::worker::WRITE => {
+            match parse_worker_config::<crate::worker::WrappedFormatterConfig>(&request) {
+                Ok(config) => Arc::new(WriteTool::new(config.formatter)),
+                Err(error) => {
+                    return response(WorkerOutcome::Failed {
+                        kind: WorkerFailureKind::Setup,
+                        message: error,
+                    });
+                }
+            }
         }
-        neurust::tool::worker::WorkerTool::Edit { formatter } => {
-            Arc::new(EditTool::new(formatter.clone()))
+        crate::worker::EDIT => {
+            match parse_worker_config::<crate::worker::WrappedFormatterConfig>(&request) {
+                Ok(config) => Arc::new(EditTool::new(config.formatter)),
+                Err(error) => {
+                    return response(WorkerOutcome::Failed {
+                        kind: WorkerFailureKind::Setup,
+                        message: error,
+                    });
+                }
+            }
         }
-        neurust::tool::worker::WorkerTool::Patch { formatter } => {
-            Arc::new(PatchTool::new(formatter.clone()))
+        crate::worker::PATCH => {
+            match parse_worker_config::<crate::worker::WrappedFormatterConfig>(&request) {
+                Ok(config) => Arc::new(PatchTool::new(config.formatter)),
+                Err(error) => {
+                    return response(WorkerOutcome::Failed {
+                        kind: WorkerFailureKind::Setup,
+                        message: error,
+                    });
+                }
+            }
         }
-        neurust::tool::worker::WorkerTool::Formatter { .. } => unreachable!(
-            "formatter worker requests return before constructing an agent-facing tool"
-        ),
-        neurust::tool::worker::WorkerTool::Shell { config } => {
-            let tool = ShellTool::new(config.clone());
-            Arc::new(match proxy_url {
-                Some(proxy) => tool.with_worker_proxy(proxy),
-                None => tool,
-            })
+        crate::worker::SHELL => {
+            match parse_worker_config::<crate::worker::WrappedShellConfig>(&request) {
+                Ok(config) => {
+                    let tool = ShellTool::new(config.config);
+                    Arc::new(match proxy_url {
+                        Some(proxy) => tool.with_worker_proxy(proxy),
+                        None => tool,
+                    })
+                }
+                Err(error) => {
+                    return response(WorkerOutcome::Failed {
+                        kind: WorkerFailureKind::Setup,
+                        message: error,
+                    });
+                }
+            }
         }
-        neurust::tool::worker::WorkerTool::WebFetch { default_timeout_ms, user_agent } => Arc::new(
-            WebFetchTool::new(*default_timeout_ms, user_agent.clone())
-                .with_worker_proxy(proxy_url.as_ref().expect("network tool proxy").clone()),
-        ),
-        neurust::tool::worker::WorkerTool::WebSearch { config } => {
-            let registry = crate::search::from_worker_config(
-                config,
-                proxy_url.as_deref().expect("network tool proxy"),
-            );
-            Arc::new(WebSearchTool::new(registry))
+        crate::worker::WEBFETCH => {
+            match parse_worker_config::<crate::worker::WebFetchConfig>(&request) {
+                Ok(config) => Arc::new(
+                    WebFetchTool::new(config.default_timeout_ms, config.user_agent)
+                        .with_worker_proxy(proxy_url.as_ref().expect("network tool proxy").clone()),
+                ),
+                Err(error) => {
+                    return response(WorkerOutcome::Failed {
+                        kind: WorkerFailureKind::Setup,
+                        message: error,
+                    });
+                }
+            }
         }
-        neurust::tool::worker::WorkerTool::Browser { default_timeout_ms } => {
-            persistent_browser_tool.unwrap_or_else(|| {
-                Arc::new(BrowserTool::new(*default_timeout_ms).with_worker_proxy(
-                    proxy_url.as_ref().expect("network tool proxy").replacen(
-                        "socks5h://",
-                        "socks5://",
-                        1,
-                    ),
-                ))
-            })
+        crate::worker::WEBSEARCH => {
+            match parse_worker_config::<crate::worker::WebSearchWorkerConfig>(&request) {
+                Ok(config) => {
+                    let registry = crate::search::from_worker_config(
+                        &config,
+                        proxy_url.as_deref().expect("network tool proxy"),
+                    );
+                    Arc::new(WebSearchTool::new(registry))
+                }
+                Err(error) => {
+                    return response(WorkerOutcome::Failed {
+                        kind: WorkerFailureKind::Setup,
+                        message: error,
+                    });
+                }
+            }
+        }
+        crate::worker::BROWSER => {
+            match parse_worker_config::<crate::worker::BrowserConfig>(&request) {
+                Ok(config) => persistent_browser_tool.unwrap_or_else(|| {
+                    Arc::new(BrowserTool::new(config.default_timeout_ms).with_worker_proxy(
+                        proxy_url.as_ref().expect("network tool proxy").replacen(
+                            "socks5h://",
+                            "socks5://",
+                            1,
+                        ),
+                    ))
+                }),
+                Err(error) => {
+                    return response(WorkerOutcome::Failed {
+                        kind: WorkerFailureKind::Setup,
+                        message: error,
+                    });
+                }
+            }
+        }
+        _ => {
+            return response(WorkerOutcome::Failed {
+                kind: WorkerFailureKind::Setup,
+                message: format!(
+                    "worker id `{}` is not registered by this runtime",
+                    request.tool.id
+                ),
+            });
         }
     };
-    if matches!(&request.tool, neurust::tool::worker::WorkerTool::Read)
+    if request.tool.id == crate::worker::READ
         && let Some(path) = request.input.get("path").and_then(serde_json::Value::as_str)
     {
         let resolved =
@@ -726,6 +805,17 @@ async fn run_request_with_proxy(
             message: bounded_error(error.to_string()),
         }),
     }
+}
+
+fn parse_worker_config<T: serde::de::DeserializeOwned>(
+    request: &WorkerRequest,
+) -> Result<T, String> {
+    serde_json::from_value(request.tool.config.clone())
+        .map_err(|error| format!("worker `{}` config is invalid: {error}", request.tool.id))
+}
+
+fn validate_builtin_worker_request(request: &WorkerRequest) -> Result<(), String> {
+    crate::worker::validate_request(request)
 }
 
 fn setup_failure(request: &WorkerRequest, message: &str) -> WorkerResponse {
@@ -944,7 +1034,9 @@ fn bounded_error(mut message: String) -> String {
 mod tests {
     use super::*;
     use neurust::tool::NetworkDestination;
-    use neurust::tool::worker::{CapabilityManifest, WorkerTool, read_response, write_request};
+    use neurust::tool::worker::{
+        CapabilityManifest, DefaultResourceLimits, WorkerSpec, read_response, write_request,
+    };
 
     fn request(workspace: WorkspaceAccess) -> WorkerRequest {
         WorkerRequest {
@@ -953,10 +1045,21 @@ mod tests {
             fence_generation: 4,
             session_id: "ses_test".into(),
             call_id: "call_test".into(),
-            tool: WorkerTool::WebFetch {
-                default_timeout_ms: 30_000,
-                user_agent: "test-agent/1".into(),
-            },
+            tool: WorkerSpec::new(
+                crate::worker::WEBFETCH,
+                serde_json::json!({
+                    "default_timeout_ms": 30_000,
+                    "user_agent": "test-agent/1",
+                }),
+                workspace,
+                DefaultResourceLimits {
+                    memory_bytes: 256 * 1024 * 1024,
+                    process_count: 1,
+                    output_bytes: 256 * 1024,
+                },
+                30_000,
+                120_000,
+            ),
             input: serde_json::json!({"url": "https://example.test/"}),
             policy_generation: 2,
             capabilities: CapabilityManifest {
@@ -978,7 +1081,18 @@ mod tests {
         let mut request = request(WorkspaceAccess::None);
         request.execution_id = execution_id.to_owned();
         request.call_id = call_id.to_owned();
-        request.tool = WorkerTool::Browser { default_timeout_ms: 5_000 };
+        request.tool = WorkerSpec::new(
+            crate::worker::BROWSER,
+            serde_json::json!({"default_timeout_ms": 5_000}),
+            WorkspaceAccess::None,
+            DefaultResourceLimits {
+                memory_bytes: 1024 * 1024 * 1024,
+                process_count: 64,
+                output_bytes: 1024 * 1024,
+            },
+            5_000,
+            120_000,
+        );
         request.input = serde_json::json!({"url": "file:///private"});
         request.capabilities.egress.clear();
         request.capabilities.memory_bytes = 1024 * 1024 * 1024;

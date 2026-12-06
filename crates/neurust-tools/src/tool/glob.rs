@@ -13,8 +13,17 @@ impl Tool for GlobTool {
         "glob"
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
-        Some(neurust::tool::worker::WorkerTool::Glob)
+    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+        Some(crate::worker::spec(
+            crate::worker::GLOB,
+            Value::Null,
+            neurust::tool::worker::WorkspaceAccess::ReadOnly,
+            512 * 1024 * 1024,
+            1,
+            2 * 1024 * 1024,
+            30_000,
+            120_000,
+        ))
     }
 
     fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {

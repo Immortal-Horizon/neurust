@@ -306,9 +306,11 @@ pub enum AttachmentKind {
 pub trait Tool: Send + Sync + std::any::Any {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
-    /// A closed, nonsecret worker description when this tool has a worker
-    /// entry point. `None` keeps the tool in the compatibility executor.
-    fn worker_spec(&self) -> Option<worker::WorkerTool> {
+    /// A bounded worker id, nonsecret config, and capability declaration when
+    /// this tool has a worker entry point. Worker ids select only code already
+    /// compiled into the selected worker executable. `None` keeps the tool in
+    /// the compatibility executor.
+    fn worker_spec(&self) -> Option<worker::WorkerSpec> {
         None
     }
     /// Describes a container-backed execution that the host may route through

@@ -114,9 +114,9 @@ impl ToolExecutionCapabilities {
     pub fn resource_limits(
         &self,
         tool: &str,
-        worker: &super::worker::WorkerTool,
+        worker: &super::worker::WorkerSpec,
     ) -> super::worker::DefaultResourceLimits {
-        let mut limits = worker.default_resource_limits();
+        let mut limits = worker.default_resources;
         if let Some(grant) = self
             .task_policy
             .as_ref()
@@ -157,29 +157,11 @@ impl ToolExecutionCapabilities {
             .worker_spec()
             .ok_or_else(|| format!("tool `{}` has no worker contract", tool.name()))?;
         let defaults = self.resource_limits(tool.name(), &spec);
-        let default_timeout_ms = match &spec {
-            super::worker::WorkerTool::WebFetch { default_timeout_ms, .. }
-            | super::worker::WorkerTool::Browser { default_timeout_ms } => *default_timeout_ms,
-            super::worker::WorkerTool::Shell { config } => config.timeout_ms,
-            super::worker::WorkerTool::Read
-            | super::worker::WorkerTool::Glob
-            | super::worker::WorkerTool::Grep
-            | super::worker::WorkerTool::Write { .. }
-            | super::worker::WorkerTool::Edit { .. }
-            | super::worker::WorkerTool::Patch { .. }
-            | super::worker::WorkerTool::Formatter { .. }
-            | super::worker::WorkerTool::WebSearch { .. } => 30_000,
-        };
-        let max_timeout_ms = if matches!(&spec, super::worker::WorkerTool::Shell { .. }) {
-            600_000
-        } else {
-            120_000
-        };
         let timeout_ms = input
             .get("timeout")
             .and_then(serde_json::Value::as_u64)
-            .map(|timeout| timeout.clamp(1_000, max_timeout_ms))
-            .unwrap_or(default_timeout_ms);
+            .map(|timeout| timeout.clamp(1_000, spec.max_timeout_ms))
+            .unwrap_or(spec.default_timeout_ms);
         let egress: Vec<NetworkDestination> = if let Some(policy) = &self.task_policy {
             policy
                 .egress
@@ -214,7 +196,7 @@ impl ToolExecutionCapabilities {
         } else {
             egress
         };
-        let workspace = spec.workspace_access();
+        let workspace = spec.workspace;
         let request = WorkerRequest {
             protocol: PROTOCOL_VERSION,
             execution_id,
@@ -315,7 +297,7 @@ fn reject_unisolated_worker(tool: &dyn super::Tool, input: &Value) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::worker::WorkerTool;
+    use crate::tool::worker::{DefaultResourceLimits, WorkerSpec, WorkspaceAccess};
     use crate::tool::{NetworkAccess, ToolContext};
     use serde_json::{Value, json};
 
@@ -330,10 +312,20 @@ mod tests {
             "fixture"
         }
 
-        fn worker_spec(&self) -> Option<WorkerTool> {
-            self.0.then_some(WorkerTool::WebFetch {
-                default_timeout_ms: 5_000,
-                user_agent: "fixture".to_owned(),
+        fn worker_spec(&self) -> Option<WorkerSpec> {
+            self.0.then(|| {
+                WorkerSpec::new(
+                    "fixture.fetch",
+                    json!({"user_agent": "fixture"}),
+                    WorkspaceAccess::None,
+                    DefaultResourceLimits {
+                        memory_bytes: 256 * 1024 * 1024,
+                        process_count: 1,
+                        output_bytes: 256 * 1024,
+                    },
+                    5_000,
+                    120_000,
+                )
             })
         }
 
@@ -378,6 +370,17 @@ mod tests {
             bus: crate::bus::Bus::new(8),
             permissions: None,
         }
+    }
+
+    fn browser_worker(memory_bytes: u64, process_count: u32) -> WorkerSpec {
+        WorkerSpec::new(
+            "fixture.browser",
+            Value::Null,
+            WorkspaceAccess::None,
+            DefaultResourceLimits { memory_bytes, process_count, output_bytes: 1024 * 1024 },
+            45_000,
+            120_000,
+        )
     }
 
     #[tokio::test]
@@ -541,7 +544,7 @@ mod tests {
             sensitive_read_paths: Vec::new(),
             approved_external_paths: Vec::new(),
         };
-        let worker = crate::tool::worker::WorkerTool::Browser { default_timeout_ms: 45_000 };
+        let worker = browser_worker(1024 * 1024 * 1024, 64);
 
         let limits = capabilities.resource_limits("browser", &worker);
 
@@ -553,7 +556,7 @@ mod tests {
     #[test]
     fn interactive_browser_uses_compiled_process_tree_limits() {
         let capabilities = ToolExecutionCapabilities::default();
-        let worker = crate::tool::worker::WorkerTool::Browser { default_timeout_ms: 45_000 };
+        let worker = browser_worker(1024 * 1024 * 1024, 64);
 
         let limits = capabilities.resource_limits("browser", &worker);
 
@@ -581,7 +584,7 @@ mod tests {
             }),
             ..ToolExecutionCapabilities::default()
         };
-        let worker = crate::tool::worker::WorkerTool::Browser { default_timeout_ms: 45_000 };
+        let worker = browser_worker(1024 * 1024 * 1024, 64);
 
         let limits = capabilities.resource_limits("browser", &worker);
         let egress = capabilities.egress_policy("webfetch");

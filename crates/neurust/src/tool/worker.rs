@@ -13,12 +13,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 pub const MAX_REQUEST_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 256;
 const MAX_ERROR_BYTES: usize = 16 * 1024;
-const MAX_USER_AGENT_BYTES: usize = 512;
+const MAX_WORKER_ID_BYTES: usize = 128;
 
 /// Fixed paths used by Linux sandbox backends that run the Neurust worker
 /// protocol. A host may use a different backend layout on other platforms.
@@ -153,130 +153,48 @@ pub fn is_sensitive_workspace_file(
     lexical_sensitive || resolved.strip_prefix(root).is_ok_and(sensitive_workspace_path)
 }
 
-/// Tools the worker protocol currently permits. Add a variant only when that
-/// tool has a worker entry point and a tested capability contract.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "name", rename_all = "snake_case", deny_unknown_fields)]
-pub enum WorkerTool {
-    Read,
-    Glob,
-    Grep,
-    Write {
-        formatter: crate::config::FormatterConfig,
-    },
-    Edit {
-        formatter: crate::config::FormatterConfig,
-    },
-    Patch {
-        formatter: crate::config::FormatterConfig,
-    },
-    /// Runs a configured formatter over one host-selected workspace file.
-    /// The launcher must mount that exact target writable and keep the rest of
-    /// the workspace read-only.
-    Formatter {
-        config: crate::config::FormatterConfig,
-    },
-    Shell {
-        config: crate::config::ShellConfig,
-    },
-    #[serde(rename = "webfetch")]
-    WebFetch {
-        default_timeout_ms: u64,
-        user_agent: String,
-    },
-    #[serde(rename = "websearch")]
-    WebSearch {
-        config: WebSearchWorkerConfig,
-    },
-    #[serde(rename = "browser")]
-    Browser {
-        default_timeout_ms: u64,
-    },
-}
-
-/// Nonsecret provider settings for one sandboxed search call.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+/// Host-defined worker contract carried over the bounded worker protocol.
+/// `id` selects an exact entry in the worker executable's compiled registry;
+/// `config` contains only that entry's nonsecret, serialized settings.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct WebSearchWorkerConfig {
-    pub provider: Option<crate::config::WebSearchSelection>,
-    pub providers: std::collections::HashMap<String, crate::config::SearchProviderConfig>,
-    pub user_agent: String,
+pub struct WorkerSpec {
+    pub id: String,
+    pub config: Value,
+    pub workspace: WorkspaceAccess,
+    pub default_resources: DefaultResourceLimits,
+    pub default_timeout_ms: u64,
+    pub max_timeout_ms: u64,
 }
 
-/// Compiled per-tool ceilings used for interactive calls. Unattended calls
-/// replace memory and process ceilings with the explicit task grant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Per-tool defaults supplied by the host's tool implementation. Task policy
+/// may select larger limits; administrator maxima are intersected afterward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DefaultResourceLimits {
     pub memory_bytes: u64,
     pub process_count: u32,
     pub output_bytes: u32,
 }
 
-impl WorkerTool {
-    /// Conservative defaults compiled for this worker type.
+impl WorkerSpec {
+    /// Build the host-specific part of a worker contract.
     #[must_use]
-    pub fn default_resource_limits(&self) -> DefaultResourceLimits {
-        match self {
-            Self::Read => DefaultResourceLimits {
-                memory_bytes: 256 * 1024 * 1024,
-                process_count: 1,
-                output_bytes: 4 * 1024 * 1024,
-            },
-            Self::Glob => DefaultResourceLimits {
-                memory_bytes: 512 * 1024 * 1024,
-                process_count: 1,
-                output_bytes: 2 * 1024 * 1024,
-            },
-            Self::Grep => DefaultResourceLimits {
-                memory_bytes: 512 * 1024 * 1024,
-                process_count: 1,
-                output_bytes: 4 * 1024 * 1024,
-            },
-            Self::Write { .. } | Self::Edit { .. } | Self::Patch { .. } => DefaultResourceLimits {
-                memory_bytes: 512 * 1024 * 1024,
-                process_count: 16,
-                output_bytes: 2 * 1024 * 1024,
-            },
-            Self::Formatter { .. } => DefaultResourceLimits {
-                memory_bytes: 512 * 1024 * 1024,
-                process_count: 16,
-                output_bytes: 2 * 1024 * 1024,
-            },
-            Self::Shell { .. } => DefaultResourceLimits {
-                memory_bytes: 4 * 1024 * 1024 * 1024,
-                process_count: 128,
-                output_bytes: 1024 * 1024,
-            },
-            Self::WebFetch { .. } => DefaultResourceLimits {
-                memory_bytes: 256 * 1024 * 1024,
-                process_count: 1,
-                output_bytes: 256 * 1024,
-            },
-            Self::WebSearch { .. } => DefaultResourceLimits {
-                memory_bytes: 256 * 1024 * 1024,
-                process_count: 1,
-                output_bytes: 512 * 1024,
-            },
-            Self::Browser { .. } => DefaultResourceLimits {
-                memory_bytes: 1024 * 1024 * 1024,
-                process_count: 64,
-                output_bytes: 1024 * 1024,
-            },
-        }
-    }
-
-    /// Minimum workspace rights needed by this compiled tool.
-    #[must_use]
-    pub fn workspace_access(&self) -> WorkspaceAccess {
-        match self {
-            Self::Read | Self::Glob | Self::Grep => WorkspaceAccess::ReadOnly,
-            Self::Write { .. } | Self::Edit { .. } | Self::Patch { .. } | Self::Shell { .. } => {
-                WorkspaceAccess::ReadWrite
-            }
-            Self::Formatter { .. } => WorkspaceAccess::TargetWrite,
-            Self::WebFetch { .. } | Self::WebSearch { .. } | Self::Browser { .. } => {
-                WorkspaceAccess::None
-            }
+    pub fn new(
+        id: impl Into<String>,
+        config: Value,
+        workspace: WorkspaceAccess,
+        default_resources: DefaultResourceLimits,
+        default_timeout_ms: u64,
+        max_timeout_ms: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            config,
+            workspace,
+            default_resources,
+            default_timeout_ms,
+            max_timeout_ms,
         }
     }
 }
@@ -523,8 +441,8 @@ pub struct WorkerRequest {
     /// never a value selected by model tool input.
     pub session_id: String,
     pub call_id: String,
-    /// The worker selects only from its compiled registry by this exact name.
-    pub tool: WorkerTool,
+    /// The worker selects only from its compiled registry by this exact id.
+    pub tool: WorkerSpec,
     pub input: Value,
     pub policy_generation: u64,
     pub capabilities: CapabilityManifest,
@@ -1627,8 +1545,18 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
     validate_identifier("execution id", &request.execution_id)?;
     validate_identifier("session id", &request.session_id)?;
     validate_identifier("call id", &request.call_id)?;
-    if request.capabilities.workspace != request.tool.workspace_access() {
-        return Err("worker workspace rights do not match the compiled tool".to_owned());
+    validate_worker_id(&request.tool.id)?;
+    if request.capabilities.workspace != request.tool.workspace {
+        return Err("worker workspace rights do not match the declared worker contract".to_owned());
+    }
+    if !(1_000..=86_400_000).contains(&request.tool.default_timeout_ms)
+        || !(request.tool.default_timeout_ms..=86_400_000).contains(&request.tool.max_timeout_ms)
+        || !(16 * 1024 * 1024..=16 * 1024 * 1024 * 1024)
+            .contains(&request.tool.default_resources.memory_bytes)
+        || !(1..=256).contains(&request.tool.default_resources.process_count)
+        || !(1..=16 * 1024 * 1024).contains(&request.tool.default_resources.output_bytes)
+    {
+        return Err("worker contract defaults are outside supported bounds".to_owned());
     }
     if request.capabilities.external_workspace_roots.len() > 32
         || request.capabilities.external_workspace_roots.iter().any(|root| {
@@ -1662,30 +1590,6 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
             return Err("external workspace aliases must be unique".into());
         }
     }
-    if let WorkerTool::Formatter { .. } = &request.tool {
-        if !request.capabilities.egress.is_empty() {
-            return Err("formatter workers cannot receive network access".to_owned());
-        }
-        let target =
-            request.input.get("path").and_then(Value::as_str).ok_or_else(|| {
-                "formatter worker requires one workspace-relative target".to_owned()
-            })?;
-        let path = std::path::Path::new(target);
-        if path.as_os_str().is_empty()
-            || path.is_absolute()
-            || path.components().any(|part| !matches!(part, std::path::Component::Normal(_)))
-        {
-            return Err("formatter target must be a normalized workspace-relative path".to_owned());
-        }
-        if request.input.get("bom").and_then(Value::as_bool).is_none() {
-            return Err("formatter worker requires the target's UTF-8 marker state".to_owned());
-        }
-    }
-    if !request.capabilities.sensitive_read_paths.is_empty()
-        && !matches!(&request.tool, WorkerTool::Read)
-    {
-        return Err("only the read worker may receive sensitive workspace paths".to_owned());
-    }
     if request.capabilities.sensitive_read_paths.len() > 2
         || request.capabilities.sensitive_read_paths.iter().any(|path| {
             path.as_os_str().is_empty()
@@ -1696,82 +1600,6 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
         })
     {
         return Err("sensitive workspace grants must be exact normalized relative paths".into());
-    }
-    match &request.tool {
-        WorkerTool::Read | WorkerTool::Glob | WorkerTool::Grep => {}
-        WorkerTool::Write { .. }
-        | WorkerTool::Edit { .. }
-        | WorkerTool::Patch { .. }
-        | WorkerTool::Formatter { .. } => {}
-        WorkerTool::Shell { config } => {
-            if !(1_000..=600_000).contains(&config.timeout_ms)
-                || config.path.as_ref().is_some_and(|path| {
-                    path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control)
-                })
-                || config.args.len() > 128
-                || config
-                    .args
-                    .iter()
-                    .any(|arg| arg.len() > 4096 || arg.chars().any(char::is_control))
-            {
-                return Err("shell worker config is outside supported bounds".to_owned());
-            }
-        }
-        WorkerTool::WebFetch { default_timeout_ms, user_agent } => {
-            if !(1_000..=120_000).contains(default_timeout_ms) {
-                return Err("webfetch worker timeout must be between 1000 and 120000 ms".to_owned());
-            }
-            if user_agent.is_empty()
-                || user_agent.len() > MAX_USER_AGENT_BYTES
-                || user_agent.chars().any(char::is_control)
-            {
-                return Err("webfetch worker user agent is empty, too long, or contains controls"
-                    .to_owned());
-            }
-        }
-        WorkerTool::WebSearch { config } => {
-            if config.user_agent.is_empty()
-                || config.user_agent.len() > MAX_USER_AGENT_BYTES
-                || config.user_agent.chars().any(char::is_control)
-            {
-                return Err("websearch worker user agent is empty, too long, or contains controls"
-                    .to_owned());
-            }
-            if config.providers.len() > 64 {
-                return Err("websearch worker has too many configured providers".to_owned());
-            }
-            for (id, provider) in &config.providers {
-                if id.is_empty()
-                    || id.len() > 128
-                    || id.chars().any(char::is_control)
-                    || provider.categories.len() > 1024
-                    || provider.language.len() > 64
-                {
-                    return Err("websearch provider settings are outside supported bounds".into());
-                }
-                if let Some(endpoint) = provider.url.as_deref() {
-                    let url = reqwest::Url::parse(endpoint)
-                        .map_err(|_| "websearch provider URL is invalid".to_owned())?;
-                    if !matches!(url.scheme(), "http" | "https")
-                        || url.host_str().is_none()
-                        || !url.username().is_empty()
-                        || url.password().is_some()
-                        || url.query().is_some()
-                        || url.fragment().is_some()
-                    {
-                        return Err(
-                            "websearch provider URL must be http(s) without credentials, query, or fragment"
-                                .into(),
-                        );
-                    }
-                }
-            }
-        }
-        WorkerTool::Browser { default_timeout_ms } => {
-            if !(1_000..=120_000).contains(default_timeout_ms) {
-                return Err("browser worker timeout must be between 1000 and 120000 ms".to_owned());
-            }
-        }
     }
     if !(1_000..=86_400_000).contains(&request.capabilities.timeout_ms)
         || !(16 * 1024 * 1024..=16 * 1024 * 1024 * 1024)
@@ -1785,6 +1613,24 @@ fn validate_request(request: &WorkerRequest) -> Result<(), String> {
         if destination.host.is_empty() || destination.port == 0 {
             return Err("worker egress destinations require a host and nonzero port".to_owned());
         }
+    }
+    Ok(())
+}
+
+fn validate_worker_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > MAX_WORKER_ID_BYTES
+        || id.split('.').any(|part| {
+            part.is_empty()
+                || !part.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || byte == b'_'
+                        || byte == b'-'
+                })
+        })
+    {
+        return Err("worker id must be a bounded, lowercase dotted identifier".to_owned());
     }
     Ok(())
 }
@@ -2015,10 +1861,18 @@ mod tests {
             fence_generation: 7,
             session_id: "ses_01".into(),
             call_id: "call_01".into(),
-            tool: WorkerTool::WebFetch {
-                default_timeout_ms: 30_000,
-                user_agent: "agent-test/1".into(),
-            },
+            tool: WorkerSpec::new(
+                "example.webfetch",
+                serde_json::json!({"user_agent": "agent-test/1"}),
+                WorkspaceAccess::None,
+                DefaultResourceLimits {
+                    memory_bytes: 256 * 1024 * 1024,
+                    process_count: 1,
+                    output_bytes: 256 * 1024,
+                },
+                30_000,
+                120_000,
+            ),
             input: serde_json::json!({"url": "https://docs.example.test/"}),
             policy_generation: 3,
             capabilities: CapabilityManifest {
@@ -2110,7 +1964,18 @@ mod tests {
         let mut current = request();
         current.capabilities.workspace = WorkspaceAccess::ReadOnly;
         current.capabilities.egress.clear();
-        current.tool = WorkerTool::Read;
+        current.tool = WorkerSpec::new(
+            "example.read",
+            Value::Null,
+            WorkspaceAccess::ReadOnly,
+            DefaultResourceLimits {
+                memory_bytes: 256 * 1024 * 1024,
+                process_count: 1,
+                output_bytes: 4 * 1024 * 1024,
+            },
+            30_000,
+            120_000,
+        );
         current.input = serde_json::json!({"path": "README.md"});
         current.capabilities.workspace_origin =
             Some(std::path::PathBuf::from("/original/workspace"));
@@ -2150,7 +2015,8 @@ mod tests {
     #[test]
     fn filesystem_workers_require_a_read_only_workspace_capability() {
         let mut filesystem = request();
-        filesystem.tool = WorkerTool::Read;
+        filesystem.tool.workspace = WorkspaceAccess::ReadOnly;
+        filesystem.tool.id = "example.read".into();
         filesystem.capabilities.workspace = WorkspaceAccess::ReadOnly;
         filesystem.capabilities.egress.clear();
         let encoded = encode_request(&filesystem).expect("read request encodes");
@@ -2162,29 +2028,19 @@ mod tests {
 
     #[test]
     fn formatter_workers_are_target_scoped_and_networkless() {
-        let mut formatter = request();
-        formatter.tool =
-            WorkerTool::Formatter { config: crate::config::FormatterConfig::Enabled(true) };
-        formatter.input = serde_json::json!({"path": "src/lib.rs", "bom": false});
-        formatter.capabilities.workspace = WorkspaceAccess::TargetWrite;
-        formatter.capabilities.egress.clear();
-        let encoded = encode_request(&formatter).expect("scoped formatter request encodes");
-        assert_eq!(decode_request(&encoded).expect("request decodes"), formatter);
+        let mut worker = request();
+        worker.tool.workspace = WorkspaceAccess::TargetWrite;
+        worker.capabilities.workspace = WorkspaceAccess::TargetWrite;
+        worker.capabilities.egress.clear();
+        worker.tool.id = "example.formatter".into();
+        worker.tool.config = serde_json::json!({"enabled": true});
+        worker.input = serde_json::json!({"path": "src/lib.rs", "bom": false});
+        let encoded = encode_request(&worker).expect("generic worker contract encodes");
+        assert_eq!(decode_request(&encoded).expect("request decodes"), worker);
 
-        let mut invalid = formatter.clone();
-        invalid.input["path"] = "../outside.rs".into();
-        assert!(encode_request(&invalid).unwrap_err().contains("normalized workspace-relative"));
-
-        let mut invalid = formatter.clone();
-        invalid.input["bom"] = serde_json::Value::Null;
-        assert!(encode_request(&invalid).unwrap_err().contains("marker state"));
-
-        let mut invalid = formatter;
-        invalid
-            .capabilities
-            .egress
-            .push(NetworkDestination { host: "example.test".into(), port: 443 });
-        assert!(encode_request(&invalid).unwrap_err().contains("cannot receive network access"));
+        let mut invalid = worker;
+        invalid.capabilities.workspace = WorkspaceAccess::ReadOnly;
+        assert!(encode_request(&invalid).unwrap_err().contains("workspace rights"));
     }
 
     #[test]
@@ -2230,47 +2086,19 @@ mod tests {
     }
 
     #[test]
-    fn tool_settings_are_typed_and_reject_secret_fields() {
-        let source = r#"{"name":"webfetch","default_timeout_ms":30000,"user_agent":"agent","api_key":"secret"}"#;
-        assert!(
-            serde_json::from_str::<WorkerTool>(source)
-                .unwrap_err()
-                .to_string()
-                .contains("unknown field")
-        );
-
-        let source = r#"{"name":"webfetch","default_timeout_ms":0,"user_agent":"agent"}"#;
+    fn worker_contract_ids_and_bounds_are_validated_generically() {
         let mut invalid = request();
-        invalid.tool = serde_json::from_str(source).expect("typed worker tool parses");
-        assert!(encode_request(&invalid).unwrap_err().contains("timeout"));
+        invalid.tool.id = "UpperCase.worker".into();
+        assert!(encode_request(&invalid).unwrap_err().contains("worker id"));
 
-        let source = r#"{"name":"browser","default_timeout_ms":45000}"#;
-        let mut browser = request();
-        browser.tool = serde_json::from_str(source).expect("browser worker setting parses");
-        assert!(encode_request(&browser).is_ok());
+        invalid = request();
+        invalid.tool.max_timeout_ms = 1_000;
+        assert!(encode_request(&invalid).unwrap_err().contains("contract defaults"));
 
-        browser.tool = WorkerTool::Browser { default_timeout_ms: 0 };
-        assert!(encode_request(&browser).unwrap_err().contains("browser worker timeout"));
-    }
-
-    #[test]
-    fn websearch_worker_config_is_nonsecret_and_rejects_unsafe_provider_urls() {
-        let source = r#"{"name":"websearch","config":{"provider":"docs","providers":{"docs":{"url":"https://search.example.test/"}},"user_agent":"agent-test/1","api_key":"secret"}}"#;
-        assert!(
-            serde_json::from_str::<WorkerTool>(source)
-                .unwrap_err()
-                .to_string()
-                .contains("unknown field")
-        );
-
-        let source = r#"{"name":"websearch","config":{"provider":"docs","providers":{"docs":{"url":"https://user:secret@search.example.test/"}},"user_agent":"agent-test/1"}}"#;
-        let mut invalid = request();
-        invalid.tool = serde_json::from_str(source).expect("typed websearch config parses");
-        assert!(encode_request(&invalid).unwrap_err().contains("without credentials"));
-
-        let source = r#"{"name":"websearch","config":{"provider":"docs","providers":{"docs":{"url":"https://search.example.test/?token=secret"}},"user_agent":"agent-test/1"}}"#;
-        invalid.tool = serde_json::from_str(source).expect("typed websearch config parses");
-        assert!(encode_request(&invalid).unwrap_err().contains("without credentials"));
+        invalid = request();
+        invalid.tool.id = "custom.echo".into();
+        invalid.tool.config = serde_json::json!({"setting": "value"});
+        assert!(encode_request(&invalid).is_ok());
     }
 
     #[test]

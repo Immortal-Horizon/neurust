@@ -65,8 +65,17 @@ impl Tool for ShellTool {
          result."
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
-        Some(neurust::tool::worker::WorkerTool::Shell { config: self.config.clone() })
+    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+        Some(crate::worker::spec(
+            crate::worker::SHELL,
+            serde_json::json!({"config": self.config}),
+            neurust::tool::worker::WorkspaceAccess::ReadWrite,
+            4 * 1024 * 1024 * 1024,
+            128,
+            1024 * 1024,
+            self.config.timeout_ms,
+            600_000,
+        ))
     }
 
     fn runs_in_daemon_for_input(&self, input: &Value) -> bool {

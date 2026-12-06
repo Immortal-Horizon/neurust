@@ -25,8 +25,17 @@ impl Tool for EditTool {
         "edit"
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
-        Some(neurust::tool::worker::WorkerTool::Edit { formatter: self.formatter.clone() })
+    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+        Some(crate::worker::spec(
+            crate::worker::EDIT,
+            serde_json::json!({"formatter": self.formatter}),
+            neurust::tool::worker::WorkspaceAccess::ReadWrite,
+            512 * 1024 * 1024,
+            16,
+            2 * 1024 * 1024,
+            30_000,
+            120_000,
+        ))
     }
 
     fn workspace_write_paths(&self, ctx: &ToolContext, input: &Value) -> Vec<PathBuf> {

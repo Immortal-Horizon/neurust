@@ -18,8 +18,17 @@ impl Tool for ReadTool {
         "read"
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
-        Some(neurust::tool::worker::WorkerTool::Read)
+    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+        Some(crate::worker::spec(
+            crate::worker::READ,
+            Value::Null,
+            neurust::tool::worker::WorkspaceAccess::ReadOnly,
+            256 * 1024 * 1024,
+            1,
+            4 * 1024 * 1024,
+            30_000,
+            120_000,
+        ))
     }
 
     fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {

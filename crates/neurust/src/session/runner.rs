@@ -1247,7 +1247,7 @@ async fn run_tool(
             let Some(external) = permissions.external_directory(&path) else { continue };
             let workspace_access = tool
                 .worker_spec()
-                .map(|spec| spec.workspace_access())
+                .map(|spec| spec.workspace)
                 .unwrap_or(crate::tool::worker::WorkspaceAccess::None);
             let access_label = match workspace_access {
                 crate::tool::worker::WorkspaceAccess::ReadWrite => "read and write",

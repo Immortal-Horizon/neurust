@@ -97,7 +97,7 @@ pub fn load(config: &Config, identity: &crate::identity::Identity) -> Vec<Agent>
             files.sort();
             for file in files {
                 let Ok(text) = std::fs::read_to_string(&file) else { continue };
-                let parsed = crate::config::markdown::parse(&text);
+                let parsed = crate::config::markdown::parse_toml(&text);
                 let Some(item) = decode(&parsed.data, &file) else { continue };
                 let id = file
                     .file_stem()
@@ -376,7 +376,7 @@ mod tests {
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(
             agent_dir.join("reviewer.md"),
-            "---\nmodel: anthropic/claude-sonnet-4-6\nmode: subagent\n---\nYou review code.\n",
+            "+++\nmodel = 'anthropic/claude-sonnet-4-6'\nmode = 'subagent'\n+++\nYou review code.\n",
         )
         .unwrap();
         let config = Config { dirs: vec![dir.path().to_path_buf()], ..Config::default() };

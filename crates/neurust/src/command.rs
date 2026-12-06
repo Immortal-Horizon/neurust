@@ -13,9 +13,9 @@
 //! (`.<name>/commands/`):
 //!
 //! ```markdown
-//! ---
-//! description: Review the current diff
-//! ---
+//! +++
+//! description = "Review the current diff"
+//! +++
 //!
 //! Review the changes since HEAD. Run `!`git diff --stat`` first so you know
 //! what you are looking at, then report anything that looks wrong.
@@ -160,7 +160,7 @@ fn relative_name(base: &Path, path: &Path) -> Option<String> {
 #[must_use]
 pub fn load_one(name: &str, path: &Path) -> Option<Command> {
     let text = std::fs::read_to_string(path).ok()?;
-    let parsed = markdown::parse(&text);
+    let parsed = markdown::parse_toml(&text);
     if !parsed.data.is_object() {
         // Frontmatter that is not an object is unusable, and a command that
         // loads with the wrong shape is a command that silently does nothing.
@@ -603,7 +603,7 @@ mod tests {
         write(
             dir.path(),
             "commands/release.md",
-            "---\ndescription: Cut a release\n---\n\nBump and tag.\n",
+            "+++\ndescription = 'Cut a release'\n+++\n\nBump and tag.\n",
         );
         write(dir.path(), "commands/deploy/prod.md", "Ship it.\n");
 
@@ -618,7 +618,7 @@ mod tests {
     #[test]
     fn an_empty_command_is_not_loaded() {
         let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "commands/blank.md", "---\ndescription: Nothing\n---\n\n");
+        write(dir.path(), "commands/blank.md", "+++\ndescription = 'Nothing'\n+++\n\n");
         assert!(load(dir.path(), &crate::identity::Identity::anonymous()).is_empty());
     }
 

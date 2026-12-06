@@ -228,7 +228,7 @@ pub fn load_one(directory: &Path) -> Option<Skill> {
     }
     let entry = entry?;
     let text = std::fs::read_to_string(&entry).ok()?;
-    let parsed = markdown::parse(&text);
+    let parsed = markdown::parse_skill(&text);
     let meta: Value = parsed.data;
     if !meta.is_object() {
         // Frontmatter that is not an object is unusable, and loading a skill

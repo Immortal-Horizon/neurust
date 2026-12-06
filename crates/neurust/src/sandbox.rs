@@ -1,12 +1,14 @@
-//! Host-neutral sandbox requirements and backend verification.
+//! Host-neutral sandbox launch contracts and backend verification.
 //!
 //! Neurust defines the controls a worker requires and checks a backend's
 //! attestation. A host supplies the operating-system launcher and must report
 //! only controls it established and verified for the execution.
 
-use crate::tool::worker::{CapabilityManifest, WorkerRequest, WorkspaceAccess};
+use crate::tool::worker::{CapabilityManifest, WorkerRequest, WorkerResponse, WorkspaceAccess};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 /// Independently verifiable properties a sandbox backend can enforce.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -58,6 +60,51 @@ pub struct SandboxAttestation {
     pub process_count: u32,
     pub timeout_ms: u64,
     pub output_bytes: u32,
+}
+
+/// Host-selected executable and launch settings for a compiled Neurust worker.
+///
+/// The host must construct this value from its worker registry and validated
+/// configuration. Model input must never select the executable, arguments,
+/// environment, or working directory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SandboxLaunchSpec {
+    pub request: WorkerRequest,
+    pub executable: PathBuf,
+    pub arguments: Vec<String>,
+    pub environment: Vec<(String, String)>,
+    pub working_directory: Option<PathBuf>,
+}
+
+/// A worker process whose sandbox setup has been verified before dispatch.
+pub trait SandboxedWorker: Send + Sync {
+    /// Facts established for this process before its first request was sent.
+    fn attestation(&self) -> &SandboxAttestation;
+
+    /// Exchange one request with the worker using the bounded worker protocol.
+    fn exchange(&mut self) -> BoxFuture<'_, Result<WorkerResponse, String>>;
+
+    /// Stop and reap the worker and all descendants it owns.
+    fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>>;
+}
+
+/// Platform backend that verifies controls and owns worker process lifecycle.
+pub trait SandboxBackend: Send + Sync {
+    /// Stable identifier reported in each launch attestation.
+    fn backend_id(&self) -> &'static str;
+
+    /// Verify that this host can enforce the controls required for a worker.
+    fn verify_backend<'a>(
+        &'a self,
+        requirements: &'a SandboxRequirements,
+    ) -> BoxFuture<'a, Result<(), String>>;
+
+    /// Launch a worker and return only after its sandbox is established and
+    /// attested. The caller must verify that attestation before `exchange`.
+    fn launch<'a>(
+        &'a self,
+        spec: SandboxLaunchSpec,
+    ) -> BoxFuture<'a, Result<Box<dyn SandboxedWorker>, String>>;
 }
 
 impl SandboxRequirements {

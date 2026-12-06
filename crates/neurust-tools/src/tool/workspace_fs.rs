@@ -687,6 +687,24 @@ mod unix {
     }
 }
 
+/// Opens a read-only filesystem capability for project instruction discovery.
+///
+/// Only workspace-relative reads are available. Symlinks inside the workspace
+/// are resolved by the descriptor-backed implementation; external targets are
+/// denied because this capability carries no separately approved roots.
+#[cfg(unix)]
+pub fn open_read_only_workspace_fs(root: &Path) -> io::Result<Arc<dyn WorkspaceFs>> {
+    let origin = root.canonicalize()?;
+    let filesystem = unix::DirectoryWorkspaceFs::open(
+        &origin,
+        &origin,
+        Rights::ReadOnly,
+        Vec::new(),
+        Vec::new(),
+    )?;
+    Ok(Arc::new(filesystem))
+}
+
 #[cfg(unix)]
 pub(crate) use unix::open;
 
@@ -696,6 +714,34 @@ mod tests {
 
     fn path(path: &str) -> WorkspacePath {
         WorkspacePath::new(path).expect("normalized workspace path")
+    }
+
+    #[test]
+    fn instruction_discovery_uses_only_the_workspace_capability() {
+        let parent = tempfile::tempdir().expect("parent");
+        let workspace = parent.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        std::fs::create_dir(workspace.join("docs")).expect("docs");
+        std::fs::write(parent.path().join("AGENTS.md"), "parent rules")
+            .expect("parent instructions");
+        std::fs::write(workspace.join("docs/AGENTS.md"), "workspace rules")
+            .expect("workspace instructions");
+        std::os::unix::fs::symlink("docs/AGENTS.md", workspace.join("AGENTS.md"))
+            .expect("internal instruction link");
+        let fs = open_read_only_workspace_fs(&workspace).expect("workspace capability");
+        let identity = neurust::identity::Identity::anonymous();
+
+        let found =
+            neurust::instructions::discover_in_workspace(fs.as_ref(), &workspace, &identity);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].content, "workspace rules");
+
+        std::fs::remove_file(workspace.join("AGENTS.md")).expect("remove internal link");
+        std::os::unix::fs::symlink("../AGENTS.md", workspace.join("AGENTS.md"))
+            .expect("external instruction link");
+        let found =
+            neurust::instructions::discover_in_workspace(fs.as_ref(), &workspace, &identity);
+        assert!(found.is_empty(), "parent instructions are outside the workspace capability");
     }
 
     #[test]

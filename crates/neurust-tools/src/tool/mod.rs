@@ -27,6 +27,15 @@ mod workspace_fs;
 mod workspace_walk;
 pub mod write;
 
+/// Creates the descriptor-backed, read-only workspace capability used when
+/// loading project instructions into a session prompt.
+#[cfg(unix)]
+pub fn open_read_only_workspace_fs(
+    root: &std::path::Path,
+) -> std::io::Result<std::sync::Arc<dyn neurust::tool::WorkspaceFs>> {
+    workspace_fs::open_read_only_workspace_fs(root)
+}
+
 pub use neurust::tool::{
     Attachment, AttachmentKind, CappedBuffer, Tool, ToolContext, ToolOutput, collect_capped,
     display_path, normalize, object_schema, ok, path_resource, required_param, resolve_path,

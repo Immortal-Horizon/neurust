@@ -710,7 +710,7 @@ impl SessionActor<'_> {
         // and no effect. Explicit beats discovered, so the configured files
         // lead the system prompt.
         let mut instructions = instructions::from_config(&self.runtime.config());
-        instructions.extend(instructions::discover(&self.runtime.cwd, &self.runtime.identity));
+        instructions.extend(self.runtime.project_instructions());
         // Phase 1: durable instruction delta
         match instructions::persist_delta(
             &self.session.id,

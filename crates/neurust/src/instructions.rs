@@ -1,5 +1,4 @@
-//! Instruction files (`AGENTS.md`, configured references) discovered for a
-//! working directory, ordered from the outermost directory inward.
+//! Workspace-root and configured instruction files used to build session prompts.
 
 use crate::config::Config;
 use serde::Serialize;
@@ -29,14 +28,42 @@ pub struct Instruction {
 }
 
 pub fn discover(cwd: &Path, identity: &crate::identity::Identity) -> Vec<Instruction> {
-    let mut dirs = Vec::new();
-    let mut current = Some(cwd.to_path_buf());
-    while let Some(dir) = current {
-        dirs.push(dir.clone());
-        current = dir.parent().map(Path::to_path_buf);
+    let mut found = Vec::new();
+    for name in file_names(identity) {
+        let path = cwd.join(&name);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else { continue };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        let Some(instruction) = read(&path) else { continue };
+        found.push(instruction);
+        break;
     }
-    dirs.reverse();
-    discover_in(&dirs, identity)
+    found
+}
+
+/// Discovers convention-based instructions through the session's workspace
+/// capability. Only files at the workspace root participate in automatic
+/// discovery; ancestors are outside the session's file boundary.
+#[must_use]
+pub fn discover_in_workspace(
+    workspace_fs: &dyn crate::tool::WorkspaceFs,
+    workspace_root: &Path,
+    identity: &crate::identity::Identity,
+) -> Vec<Instruction> {
+    let mut found = Vec::new();
+    for name in file_names(identity) {
+        let Ok(relative) = crate::tool::WorkspacePath::new(&name) else { continue };
+        let Ok(bytes) = workspace_fs.read_file(&relative) else { continue };
+        let Ok(text) = String::from_utf8(bytes) else { continue };
+        let content = crate::util::bom::split(text.trim()).text;
+        if content.is_empty() {
+            continue;
+        }
+        found.push(Instruction { path: workspace_root.join(&name), content, name });
+        break;
+    }
+    found
 }
 
 #[must_use]
@@ -255,8 +282,69 @@ mod tests {
     use super::*;
     use crate::memory::Memory;
 
+    struct InstructionWorkspaceFs(std::collections::HashMap<PathBuf, Vec<u8>>);
+
+    impl crate::tool::WorkspaceFs for InstructionWorkspaceFs {
+        fn metadata(
+            &self,
+            _path: &crate::tool::WorkspacePath,
+        ) -> std::io::Result<crate::tool::WorkspaceMetadata> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+
+        fn read_file(&self, path: &crate::tool::WorkspacePath) -> std::io::Result<Vec<u8>> {
+            self.0.get(path.as_path()).cloned().ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+
+        fn read_dir(
+            &self,
+            _path: &crate::tool::WorkspacePath,
+        ) -> std::io::Result<Vec<crate::tool::WorkspaceDirEntry>> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+
+        fn create_dir_all(&self, _path: &crate::tool::WorkspacePath) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+
+        fn write_atomic(
+            &self,
+            _path: &crate::tool::WorkspacePath,
+            _bytes: &[u8],
+        ) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+
+        fn remove_file(&self, _path: &crate::tool::WorkspacePath) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+
+        fn rename(
+            &self,
+            _from: &crate::tool::WorkspacePath,
+            _to: &crate::tool::WorkspacePath,
+        ) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
     #[test]
-    fn discovers_one_file_per_directory() {
+    fn workspace_discovery_uses_only_workspace_relative_instruction_names() {
+        let fs = InstructionWorkspaceFs(std::collections::HashMap::from([(
+            PathBuf::from("AGENTS.md"),
+            b"\xef\xbb\xbfworkspace rules".to_vec(),
+        )]));
+        let root = Path::new("/session/workspace");
+
+        let found = discover_in_workspace(&fs, root, &crate::identity::Identity::anonymous());
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, root.join("AGENTS.md"));
+        assert_eq!(found[0].content, "workspace rules");
+    }
+
+    #[test]
+    fn automatic_discovery_stays_inside_the_workspace_root() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let nested = root.join("packages").join("app");
@@ -266,10 +354,24 @@ mod tests {
         std::fs::write(nested.join("CLAUDE.md"), "ignored").unwrap();
 
         let found = discover(&nested, &crate::identity::Identity::anonymous());
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[0].content, "root rules");
-        assert_eq!(found[1].content, "app rules");
-        assert_eq!(found[1].path, nested.join("AGENTS.md"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].content, "app rules");
+        assert_eq!(found[0].path, nested.join("AGENTS.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_discovery_does_not_follow_a_link_outside_the_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path();
+        let workspace = parent.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(parent.join("AGENTS.md"), "parent rules").unwrap();
+        std::os::unix::fs::symlink("../AGENTS.md", workspace.join("AGENTS.md")).unwrap();
+
+        let found = discover(&workspace, &crate::identity::Identity::anonymous());
+
+        assert!(found.is_empty());
     }
 
     /// A memory with one real session in it.

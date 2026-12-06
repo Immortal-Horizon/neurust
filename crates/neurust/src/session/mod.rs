@@ -247,6 +247,7 @@ pub struct SessionManager {
     /// Supplies per-turn repository context without baking a host process
     /// launch policy into the session engine.
     repo_state_provider: Arc<dyn crate::vcs::RepoStateProvider>,
+    instruction_workspace_fs: Option<Arc<dyn crate::tool::WorkspaceFs>>,
     pub permissions: Arc<Permissions>,
     /// Where the user can be asked something. Built from the bus rather than
     /// passed in, because it is the bus that carries questions to whichever
@@ -416,6 +417,7 @@ impl SessionManager {
             tools,
             tool_executor: Arc::new(InProcessToolExecutor),
             repo_state_provider: Arc::new(crate::vcs::ProcessRepoStateProvider),
+            instruction_workspace_fs: None,
             permissions,
             interaction,
             shell,
@@ -446,6 +448,7 @@ impl SessionManager {
             tools: Arc::clone(&self.tools),
             tool_executor: Arc::clone(&self.tool_executor),
             repo_state_provider: Arc::clone(&self.repo_state_provider),
+            instruction_workspace_fs: self.instruction_workspace_fs.clone(),
             permissions: Arc::clone(&self.permissions),
             interaction: Arc::clone(&self.interaction),
             shell: Arc::clone(&self.shell),
@@ -475,6 +478,17 @@ impl SessionManager {
         provider: Arc<dyn crate::vcs::RepoStateProvider>,
     ) -> Self {
         self.repo_state_provider = provider;
+        self
+    }
+
+    /// Installs the descriptor-backed workspace capability used for
+    /// project instruction discovery. Child sessions inherit the capability.
+    #[must_use]
+    pub fn with_instruction_workspace_fs(
+        mut self,
+        workspace_fs: Arc<dyn crate::tool::WorkspaceFs>,
+    ) -> Self {
+        self.instruction_workspace_fs = Some(workspace_fs);
         self
     }
 
@@ -1162,6 +1176,7 @@ impl SessionManager {
                 tools: Arc::clone(&self.tools),
                 tool_executor: Arc::clone(&self.tool_executor),
                 repo_state_provider: Arc::clone(&self.repo_state_provider),
+                instruction_workspace_fs: self.instruction_workspace_fs.clone(),
                 permissions: Arc::clone(&self.permissions),
                 interaction: Arc::clone(&self.interaction),
                 shell: Arc::clone(&self.shell),
@@ -1300,6 +1315,9 @@ pub struct SessionServices {
     pub tool_executor: Arc<dyn ToolExecutor>,
     /// Host-selected source for the repository summary attached to each turn.
     pub repo_state_provider: Arc<dyn crate::vcs::RepoStateProvider>,
+    /// Descriptor-backed workspace capability for bounded project instruction
+    /// discovery. Shared with child sessions.
+    instruction_workspace_fs: Option<Arc<dyn crate::tool::WorkspaceFs>>,
     pub permissions: Arc<Permissions>,
     /// Where the user can be asked something.
     ///
@@ -1337,6 +1355,20 @@ impl SessionServices {
     #[must_use]
     pub fn providers_snapshot(&self) -> Arc<crate::provider::registry::Registry> {
         Arc::clone(&self.configuration.read().unwrap_or_else(|error| error.into_inner()).providers)
+    }
+
+    /// Discovers project instructions through the host's bounded workspace
+    /// capability when one is installed.
+    #[must_use]
+    pub fn project_instructions(&self) -> Vec<crate::instructions::Instruction> {
+        match &self.instruction_workspace_fs {
+            Some(workspace_fs) => crate::instructions::discover_in_workspace(
+                workspace_fs.as_ref(),
+                &self.workspace_root,
+                &self.identity,
+            ),
+            None => crate::instructions::discover(&self.cwd, &self.identity),
+        }
     }
 }
 

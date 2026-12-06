@@ -54,6 +54,24 @@ mod unix {
                 OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
                 Mode::empty(),
             )?);
+            Self::from_open_root(
+                root,
+                visible_root,
+                workspace_origin,
+                rights,
+                sensitive_read_paths,
+                external_roots,
+            )
+        }
+
+        pub(crate) fn from_open_root(
+            root: File,
+            visible_root: std::path::PathBuf,
+            workspace_origin: &Path,
+            rights: Rights,
+            sensitive_read_paths: Vec<WorkspacePath>,
+            external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+        ) -> io::Result<Self> {
             if !root.metadata()?.is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -577,6 +595,23 @@ mod unix {
             external_roots,
         )?))
     }
+
+    pub(crate) fn from_open_root(
+        root: std::fs::File,
+        visible_root: &Path,
+        workspace_origin: &Path,
+        rights: Rights,
+        sensitive_read_paths: Vec<WorkspacePath>,
+    ) -> io::Result<Arc<dyn WorkspaceFs>> {
+        Ok(Arc::new(DirectoryWorkspaceFs::from_open_root(
+            root,
+            visible_root.to_path_buf(),
+            workspace_origin,
+            rights,
+            sensitive_read_paths,
+            Vec::new(),
+        )?))
+    }
 }
 
 /// Opens a read-only filesystem capability for project instruction discovery.
@@ -598,7 +633,7 @@ pub fn open_read_only_workspace_fs(root: &Path) -> io::Result<Arc<dyn WorkspaceF
 }
 
 #[cfg(unix)]
-pub(crate) use unix::{open, open_with_roots};
+pub(crate) use unix::{from_open_root, open, open_with_roots};
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -663,6 +698,35 @@ mod tests {
             .expect("outside symlink");
         assert!(fs.read_file(&path("escape/secret.txt")).is_err());
         assert_eq!(fs.metadata(&path("escape")).unwrap().kind, WorkspaceEntryKind::Symlink);
+    }
+
+    #[test]
+    fn preopened_root_remains_authoritative_after_its_path_moves() {
+        let parent = tempfile::tempdir().expect("parent");
+        let original = parent.path().join("workspace");
+        let moved = parent.path().join("workspace-moved");
+        std::fs::create_dir(&original).expect("workspace");
+        std::fs::write(original.join("file.txt"), b"pinned root").expect("workspace file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(original.join("file.txt"), original.join("absolute-link"))
+            .expect("absolute internal symlink");
+
+        let root = std::fs::File::open(&original).expect("open root descriptor");
+        std::fs::rename(&original, &moved).expect("move root path");
+        let fs = crate::tool::workspace_fs_from_open_root(
+            root,
+            &original,
+            &original,
+            neurust::tool::worker::WorkspaceAccess::ReadOnly,
+            None,
+            Vec::new(),
+        )
+        .expect("construct capability from descriptor");
+
+        assert_eq!(fs.read_file(&path("file.txt")).unwrap(), b"pinned root");
+        #[cfg(unix)]
+        assert_eq!(fs.read_file(&path("absolute-link")).unwrap(), b"pinned root");
+        assert!(fs.write_atomic(&path("file.txt"), b"changed").is_err());
     }
 
     #[test]

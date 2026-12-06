@@ -36,6 +36,54 @@ pub fn open_read_only_workspace_fs(
     workspace_fs::open_read_only_workspace_fs(root)
 }
 
+/// Builds a workspace filesystem capability from a directory descriptor that
+/// a trusted sandbox launcher opened before restricting the worker.
+///
+/// The descriptor is the authority for filesystem operations; `visible_root`
+/// and `workspace_origin` are used only to interpret absolute symlinks and
+/// diagnostics. This API grants no external roots, so symlinks that resolve
+/// outside the workspace remain denied. A `None` access level must be
+/// represented by omitting the filesystem capability entirely.
+#[cfg(unix)]
+pub fn workspace_fs_from_open_root(
+    root: std::fs::File,
+    visible_root: &std::path::Path,
+    workspace_origin: &std::path::Path,
+    access: neurust::tool::worker::WorkspaceAccess,
+    target: Option<neurust::tool::WorkspacePath>,
+    sensitive_read_paths: Vec<neurust::tool::WorkspacePath>,
+) -> std::io::Result<std::sync::Arc<dyn neurust::tool::WorkspaceFs>> {
+    let rights = match (access, target) {
+        (neurust::tool::worker::WorkspaceAccess::None, _) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "workspace access is disabled",
+            ));
+        }
+        (neurust::tool::worker::WorkspaceAccess::ReadOnly, None) => workspace_fs::Rights::ReadOnly,
+        (neurust::tool::worker::WorkspaceAccess::ReadWrite, None) => {
+            workspace_fs::Rights::ReadWrite
+        }
+        (neurust::tool::worker::WorkspaceAccess::TargetWrite, Some(target)) => {
+            workspace_fs::Rights::TargetWrite(target)
+        }
+        (neurust::tool::worker::WorkspaceAccess::TargetWrite, None) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "target-write access requires a target path",
+            ));
+        }
+        (_, Some(_)) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a target path is valid only for target-write access",
+            ));
+        }
+    };
+
+    workspace_fs::from_open_root(root, visible_root, workspace_origin, rights, sensitive_read_paths)
+}
+
 pub use neurust::tool::{
     Attachment, AttachmentKind, CappedBuffer, Tool, ToolContext, ToolOutput, collect_capped,
     display_path, normalize, object_schema, ok, path_resource, required_param, resolve_path,

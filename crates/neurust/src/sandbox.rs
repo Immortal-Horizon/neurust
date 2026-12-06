@@ -221,16 +221,22 @@ pub struct SandboxWorkerLease {
 
 impl SandboxWorkerLease {
     /// Verify a backend's launched worker before exposing it to the host.
-    pub fn establish(
+    pub async fn establish(
         spec: &SandboxLaunchSpec,
         backend_id: &str,
         worker: Box<dyn SandboxedWorker>,
     ) -> Result<Self, String> {
         let attestation = worker.attestation().clone();
         if attestation.backend_id != backend_id {
-            return Err("sandbox worker attests a different backend".to_owned());
+            return Err(reject_worker(
+                worker,
+                "sandbox worker attests a different backend".to_owned(),
+            )
+            .await);
         }
-        SandboxRequirements::from(&spec.capabilities).verify(&attestation)?;
+        if let Err(error) = SandboxRequirements::from(&spec.capabilities).verify(&attestation) {
+            return Err(reject_worker(worker, error).await);
+        }
         Ok(Self { requirements: SandboxLeaseRequirements::from(spec), attestation, worker })
     }
 
@@ -260,6 +266,13 @@ impl SandboxWorkerLease {
     /// Stop and reap the backend worker lease.
     pub fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
         self.worker.stop()
+    }
+}
+
+async fn reject_worker(mut worker: Box<dyn SandboxedWorker>, error: String) -> String {
+    match worker.stop().await {
+        Ok(()) => error,
+        Err(cleanup) => format!("{error}; rejected worker cleanup failed: {cleanup}"),
     }
 }
 
@@ -544,6 +557,7 @@ mod tests {
     struct MockSandboxedWorker {
         attestation: SandboxAttestation,
         executed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl SandboxedWorker for MockSandboxedWorker {
@@ -561,15 +575,29 @@ mod tests {
         }
 
         fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
+            self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async { Ok(()) })
         }
     }
 
     fn mock_worker(
         attestation: SandboxAttestation,
-    ) -> (Box<dyn SandboxedWorker>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    ) -> (
+        Box<dyn SandboxedWorker>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
         let executed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        (Box::new(MockSandboxedWorker { attestation, executed: executed.clone() }), executed)
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (
+            Box::new(MockSandboxedWorker {
+                attestation,
+                executed: executed.clone(),
+                stopped: stopped.clone(),
+            }),
+            executed,
+            stopped,
+        )
     }
 
     #[test]
@@ -689,15 +717,16 @@ mod tests {
         let requirements = SandboxRequirements::from(&spec.capabilities);
         let valid_attestation = attestation(&requirements);
 
-        let (worker, _) = mock_worker(valid_attestation.clone());
-        let error = match SandboxWorkerLease::establish(&spec, "another.backend", worker) {
+        let (worker, _, stopped) = mock_worker(valid_attestation.clone());
+        let error = match SandboxWorkerLease::establish(&spec, "another.backend", worker).await {
             Ok(_) => panic!("backend identity mismatch should be rejected"),
             Err(error) => error,
         };
         assert!(error.contains("different backend"));
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
 
-        let (worker, executed) = mock_worker(valid_attestation);
-        let mut lease = SandboxWorkerLease::establish(&spec, "test.backend", worker).unwrap();
+        let (worker, executed, stopped) = mock_worker(valid_attestation);
+        let mut lease = SandboxWorkerLease::establish(&spec, "test.backend", worker).await.unwrap();
         assert_eq!(lease.attestation().backend_id, "test.backend");
         let mut invalid_call = request;
         invalid_call.session_id = "other-session".into();
@@ -707,5 +736,6 @@ mod tests {
         assert!(!executed.load(std::sync::atomic::Ordering::SeqCst));
 
         lease.stop().await.unwrap();
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

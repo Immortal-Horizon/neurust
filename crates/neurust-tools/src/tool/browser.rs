@@ -29,7 +29,7 @@ const MAX_DOM_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const CDP_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
-const CDP_CONTROLLER_ORIGIN: &str = "http://picogent.invalid";
+const CDP_CONTROLLER_ORIGIN: &str = "http://agent.invalid";
 
 fn worker_output_prefix(rendered: &str) -> (String, bool) {
     let limit = MAX_TEXT_BYTES - 16 * 1024;
@@ -725,7 +725,7 @@ fn required_tab_id(input: &Value) -> Result<&str> {
 
 fn create_profile_directory(session_id: &str) -> Result<PathBuf> {
     let path = std::env::temp_dir().join(format!(
-        "picogent-browser-{}-{}",
+        "agent-browser-{}-{}",
         profile_name(session_id),
         neurust::id::ascending(),
     ));
@@ -924,7 +924,7 @@ mod tests {
         assert!(joined.contains("--no-startup-window"));
         assert!(joined.contains("--remote-debugging-address=127.0.0.1"));
         assert!(joined.contains("--remote-debugging-port=0"));
-        assert!(joined.contains("--remote-allow-origins=http://picogent.invalid"));
+        assert!(joined.contains("--remote-allow-origins=http://agent.invalid"));
         assert!(!joined.contains("--dump-dom"));
     }
 

@@ -1,4 +1,4 @@
-//! Restricted entry point for tools that run in Picogent's OS sandbox.
+//! Restricted entry point for tools that run in a host-provided OS sandbox.
 //!
 //! This runtime deliberately builds a tiny context and a closed tool registry.
 //! It has no provider, store, permission manager, shell, workspace, or daemon
@@ -21,7 +21,7 @@ use neurust::tool::worker::{
 use std::sync::Arc;
 use tokio::net::{TcpListener, UnixStream};
 
-const BROKER_SOCKET: &str = "/run/picogent/broker.sock";
+const BROKER_SOCKET: &str = neurust::tool::worker::linux_runtime::EGRESS_BROKER_SOCKET;
 
 /// Run bounded requests until the host closes a persistent worker channel.
 pub async fn run_stdio() -> Result<(), String> {
@@ -846,11 +846,11 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
     let scratch = std::env::var_os("TMPDIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
-        .join("picogent-worker");
+        .join("neurust-worker");
     std::fs::create_dir_all(&scratch)
         .map_err(|error| format!("cannot create private worker scratch directory: {error}"))?;
     let identity = neurust::identity::Identity::under(
-        "picogent-worker",
+        "neurust-worker",
         env!("CARGO_PKG_VERSION"),
         &scratch,
         &scratch,
@@ -955,7 +955,7 @@ mod tests {
             call_id: "call_test".into(),
             tool: WorkerTool::WebFetch {
                 default_timeout_ms: 30_000,
-                user_agent: "picogent-test/1".into(),
+                user_agent: "test-agent/1".into(),
             },
             input: serde_json::json!({"url": "https://example.test/"}),
             policy_generation: 2,

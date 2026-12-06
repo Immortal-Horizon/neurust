@@ -20,6 +20,19 @@ const MAX_ID_BYTES: usize = 256;
 const MAX_ERROR_BYTES: usize = 16 * 1024;
 const MAX_USER_AGENT_BYTES: usize = 512;
 
+/// Fixed paths used by Linux sandbox backends that run the Neurust worker
+/// protocol. A host may use a different backend layout on other platforms.
+pub mod linux_runtime {
+    /// Private runtime directory inside the worker mount namespace.
+    pub const DIRECTORY: &str = "/run/agent";
+    /// Read-only mount for the host-selected worker executable.
+    pub const WORKER_EXECUTABLE: &str = "/run/agent/worker";
+    /// Private daemon broker socket mounted only for calls with egress.
+    pub const EGRESS_BROKER_SOCKET: &str = "/run/agent/broker.sock";
+    /// Directory containing pinned host-selected executables.
+    pub const EXECUTABLES_DIRECTORY: &str = "/run/agent/executables";
+}
+
 /// Rights that the launcher established for this one worker call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

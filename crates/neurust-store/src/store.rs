@@ -84,7 +84,7 @@ impl Store {
             .execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
             .map_err(|source| Error::OpenDatabase { path: path.clone(), source })?;
         std::thread::Builder::new()
-            .name("picogent-db".to_string())
+            .name("neurust-store-db".to_string())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
                     job(&mut worker);
@@ -581,7 +581,7 @@ mod tests {
     #[test]
     fn opens_files_on_disk() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("picogent.db");
+        let path = dir.path().join("neurust.db");
         let store = Store::open(&path).unwrap();
         assert!(path.exists());
         drop(store);

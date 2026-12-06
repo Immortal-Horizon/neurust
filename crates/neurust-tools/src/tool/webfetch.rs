@@ -425,13 +425,13 @@ mod tests {
 
     #[test]
     fn worker_spec_contains_only_bounded_nonsecret_settings() {
-        let tool = WebFetchTool::new(0, "picogent-test/1");
+        let tool = WebFetchTool::new(0, "test-agent/1");
 
         assert_eq!(
             tool.worker_spec(),
             Some(WorkerTool::WebFetch {
                 default_timeout_ms: DEFAULT_TIMEOUT_MS,
-                user_agent: "picogent-test/1".into(),
+                user_agent: "test-agent/1".into(),
             })
         );
     }

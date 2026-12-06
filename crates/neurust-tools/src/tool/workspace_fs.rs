@@ -484,9 +484,8 @@ mod unix {
                 ));
             }
             let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let temporary =
-                CString::new(format!(".picogent-tmp-{}-{sequence}", std::process::id()))
-                    .expect("generated temporary name contains no nul byte");
+            let temporary = CString::new(format!(".neurust-tmp-{}-{sequence}", std::process::id()))
+                .expect("generated temporary name contains no nul byte");
             let mut file = File::from(fs::openat(
                 &parent,
                 &temporary,

@@ -337,8 +337,8 @@ pub trait Tool: Send + Sync + std::any::Any {
     /// Daemon services may coordinate sessions or UI prompts, or perform a
     /// bounded operation over daemon-owned in-memory state. They must not
     /// spawn an external process, open arbitrary paths, or make unbrokered
-    /// network requests. Other calls require an isolated worker in Picogent's
-    /// strong profile.
+    /// network requests. Other calls require the host's configured isolation
+    /// profile when that profile requires sandboxed workers.
     fn runs_in_daemon(&self) -> bool {
         false
     }

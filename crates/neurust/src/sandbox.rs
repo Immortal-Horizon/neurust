@@ -45,6 +45,10 @@ pub enum SandboxControl {
 pub struct SandboxRequirements {
     pub controls: BTreeSet<SandboxControl>,
     pub workspace: WorkspaceAccess,
+    pub workspace_origin: Option<PathBuf>,
+    pub external_workspace_roots: Vec<crate::tool::worker::ExternalWorkspaceRoot>,
+    pub sensitive_read_paths: Vec<PathBuf>,
+    pub allow_hardlink_writes: bool,
     pub memory_bytes: u64,
     pub process_count: u32,
     pub timeout_ms: u64,
@@ -59,6 +63,10 @@ pub struct SandboxAttestation {
     pub backend_id: String,
     pub controls: BTreeSet<SandboxControl>,
     pub workspace: WorkspaceAccess,
+    pub workspace_origin: Option<PathBuf>,
+    pub external_workspace_roots: Vec<crate::tool::worker::ExternalWorkspaceRoot>,
+    pub sensitive_read_paths: Vec<PathBuf>,
+    pub allow_hardlink_writes: bool,
     pub memory_bytes: u64,
     pub process_count: u32,
     pub timeout_ms: u64,
@@ -331,6 +339,10 @@ impl SandboxRequirements {
         Self {
             controls,
             workspace: capabilities.workspace,
+            workspace_origin: capabilities.workspace_origin.clone(),
+            external_workspace_roots: capabilities.external_workspace_roots.clone(),
+            sensitive_read_paths: capabilities.sensitive_read_paths.clone(),
+            allow_hardlink_writes: capabilities.allow_hardlink_writes,
             memory_bytes: capabilities.memory_bytes,
             process_count: capabilities.process_count,
             timeout_ms: capabilities.timeout_ms,
@@ -362,6 +374,14 @@ impl SandboxRequirements {
             return Err(
                 "sandbox backend workspace rights do not match the admitted request".to_owned()
             );
+        }
+        if self.workspace_origin != attestation.workspace_origin
+            || self.external_workspace_roots != attestation.external_workspace_roots
+            || self.sensitive_read_paths != attestation.sensitive_read_paths
+            || self.allow_hardlink_writes != attestation.allow_hardlink_writes
+        {
+            return Err("sandbox backend workspace capabilities do not match the admitted request"
+                .to_owned());
         }
         if attestation.memory_bytes == 0
             || attestation.process_count == 0
@@ -453,7 +473,7 @@ impl SandboxAttestation {
     pub fn new(
         backend_id: impl Into<String>,
         controls: impl IntoIterator<Item = SandboxControl>,
-        workspace: WorkspaceAccess,
+        requirements: &SandboxRequirements,
         memory_bytes: u64,
         process_count: u32,
         timeout_ms: u64,
@@ -462,7 +482,11 @@ impl SandboxAttestation {
         Self {
             backend_id: backend_id.into(),
             controls: controls.into_iter().collect(),
-            workspace,
+            workspace: requirements.workspace,
+            workspace_origin: requirements.workspace_origin.clone(),
+            external_workspace_roots: requirements.external_workspace_roots.clone(),
+            sensitive_read_paths: requirements.sensitive_read_paths.clone(),
+            allow_hardlink_writes: requirements.allow_hardlink_writes,
             memory_bytes,
             process_count,
             timeout_ms,
@@ -520,7 +544,7 @@ mod tests {
         SandboxAttestation::new(
             "test.backend",
             requirements.controls.iter().copied(),
-            requirements.workspace,
+            requirements,
             requirements.memory_bytes,
             requirements.process_count,
             requirements.timeout_ms,
@@ -641,6 +665,37 @@ mod tests {
         verified = attestation(&requirements);
         verified.output_bytes = 0;
         assert!(requirements.verify(&verified).unwrap_err().contains("zero resource limit"));
+    }
+
+    #[test]
+    fn lifetime_attestation_binds_workspace_roots_and_secret_grants() {
+        let mut request = request(WorkspaceAccess::ReadWrite, false, false);
+        request.capabilities.workspace_origin = Some(PathBuf::from("/work/project"));
+        request.capabilities.external_workspace_roots =
+            vec![crate::tool::worker::ExternalWorkspaceRoot {
+                origin: PathBuf::from("/home/user/.secrets/token"),
+                alias: PathBuf::from("approved/token"),
+                exact_file: true,
+            }];
+        request.capabilities.sensitive_read_paths = vec![PathBuf::from(".env.example")];
+        let requirements = SandboxRequirements::for_worker(&request);
+        let mut verified = attestation(&requirements);
+        assert!(requirements.verify(&verified).is_ok());
+
+        verified.external_workspace_roots.clear();
+        assert!(requirements.verify(&verified).unwrap_err().contains("workspace capabilities"));
+
+        verified = attestation(&requirements);
+        verified.sensitive_read_paths.push(PathBuf::from(".env"));
+        assert!(requirements.verify(&verified).unwrap_err().contains("workspace capabilities"));
+
+        verified = attestation(&requirements);
+        verified.workspace_origin = Some(PathBuf::from("/work/other"));
+        assert!(requirements.verify(&verified).unwrap_err().contains("workspace capabilities"));
+
+        verified = attestation(&requirements);
+        verified.allow_hardlink_writes = true;
+        assert!(requirements.verify(&verified).unwrap_err().contains("workspace capabilities"));
     }
 
     #[test]

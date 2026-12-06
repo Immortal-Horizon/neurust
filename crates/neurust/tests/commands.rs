@@ -87,7 +87,7 @@ fn a_command_can_ask_for_a_different_agent_and_model() {
     write(
         dir.path(),
         "commands/review.md",
-        "---\ndescription: Review\nagent: reviewer\nmodel: anthropic/claude-opus-4-1\n---\n\nReview.\n",
+        "+++\ndescription = \"Review\"\nagent = \"reviewer\"\nmodel = \"anthropic/claude-opus-4-1\"\n+++\n\nReview.\n",
     );
 
     let expansion = command::resolve(

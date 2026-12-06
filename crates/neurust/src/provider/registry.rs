@@ -22,7 +22,6 @@ const SPECS: &[(&str, Dialect, &str)] = &[
     ("google", Dialect::Google, gemini::BASE_URL),
     ("google-vertex", Dialect::Google, "https://aiplatform.googleapis.com/v1beta1"),
     ("openrouter", Dialect::OpenAiCompatible, "https://openrouter.ai/api/v1"),
-    ("opencode", Dialect::OpenAiCompatible, "https://opencode.ai/zen/v1"),
     ("github-copilot", Dialect::OpenAiCompatible, "https://api.githubcopilot.com"),
     ("groq", Dialect::OpenAiCompatible, "https://api.groq.com/openai/v1"),
     ("cerebras", Dialect::OpenAiCompatible, "https://api.cerebras.ai/v1"),
@@ -606,6 +605,7 @@ mod tests {
         for id in ["anthropic", "openai", "google", "openrouter"] {
             assert!(SPECS.iter().any(|(spec, _, _)| *spec == id), "{id} missing");
         }
+        assert!(!SPECS.iter().any(|(spec, _, _)| *spec == "opencode"));
     }
 
     #[test]

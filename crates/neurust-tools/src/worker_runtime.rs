@@ -747,8 +747,6 @@ fn setup_failure(request: &WorkerRequest, message: &str) -> WorkerResponse {
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn bring_loopback_up() -> Result<(), String> {
-    use std::ffi::CStr;
-
     // SAFETY: socket is called with a supported address family and datagram type;
     // the returned descriptor is checked before use and closed on every path.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
@@ -759,7 +757,7 @@ fn bring_loopback_up() -> Result<(), String> {
         // SAFETY: an all-zero `ifreq` is a valid starting value before the
         // interface name is copied into its fixed-size name field.
         let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-        let interface = CStr::from_bytes_with_nul(b"lo\0").expect("static interface name");
+        let interface = c"lo";
         // SAFETY: `ifr_name` is a fixed-size array larger than this static
         // NUL-terminated interface name, and the ranges do not overlap.
         unsafe {
@@ -842,7 +840,7 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
         .capabilities
         .sensitive_read_paths
         .iter()
-        .map(|path| neurust::tool::WorkspacePath::new(path))
+        .map(neurust::tool::WorkspacePath::new)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("invalid sensitive workspace capability: {error}"))?;
     let scratch = std::env::var_os("TMPDIR")
@@ -965,6 +963,7 @@ mod tests {
                 workspace,
                 workspace_origin: None,
                 sensitive_read_paths: Vec::new(),
+                external_workspace_roots: Vec::new(),
                 allow_hardlink_writes: false,
                 egress: vec![NetworkDestination { host: "example.test".into(), port: 443 }],
                 timeout_ms: 30_000,

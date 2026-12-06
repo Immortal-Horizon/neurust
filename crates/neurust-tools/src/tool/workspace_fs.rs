@@ -20,14 +20,14 @@ pub(crate) enum Rights {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use std::ffi::{CStr, CString, OsStr};
+    use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
+    use std::collections::VecDeque;
+    use std::ffi::{CString, OsStr, OsString};
     use std::fs::File;
     use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::Component;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::{collections::VecDeque, ffi::OsString};
 
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -48,13 +48,12 @@ mod unix {
             sensitive_read_paths: Vec<WorkspacePath>,
             external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
         ) -> io::Result<Self> {
-            use std::os::unix::fs::OpenOptionsExt;
-
             let visible_root = root.to_path_buf();
-            let root = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(root)?;
+            let root = File::from(fs::open(
+                root,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )?);
             if !root.metadata()?.is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -134,18 +133,12 @@ mod unix {
         }
 
         fn open_directory_physical(&self, path: &WorkspacePath) -> io::Result<File> {
-            let dot = c_name(OsStr::new("."))?;
-            let root_fd = unsafe {
-                libc::openat(
-                    self.root.as_raw_fd(),
-                    dot.as_ptr(),
-                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-                )
-            };
-            if root_fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut current = unsafe { File::from_raw_fd(root_fd) };
+            let mut current = File::from(fs::openat(
+                &self.root,
+                ".",
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )?);
             for component in path.as_path().components() {
                 let Component::Normal(name) = component else {
                     return Err(io::Error::new(
@@ -154,17 +147,12 @@ mod unix {
                     ));
                 };
                 let name = c_name(name)?;
-                let fd = unsafe {
-                    libc::openat(
-                        current.as_raw_fd(),
-                        name.as_ptr(),
-                        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-                    )
-                };
-                if fd < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                current = unsafe { File::from_raw_fd(fd) };
+                current = File::from(fs::openat(
+                    &current,
+                    &name,
+                    OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                )?);
             }
             Ok(current)
         }
@@ -295,51 +283,20 @@ mod unix {
             Ok((self.open_directory_physical(&resolved_parent)?, c_name(name)?))
         }
 
-        fn metadata_at(parent: &File, name: &CStr) -> io::Result<WorkspaceMetadata> {
-            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-            let result = unsafe {
-                libc::fstatat(
-                    parent.as_raw_fd(),
-                    name.as_ptr(),
-                    stat.as_mut_ptr(),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            };
-            if result != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            metadata(unsafe { stat.assume_init() })
+        fn metadata_at(parent: &File, name: &CString) -> io::Result<WorkspaceMetadata> {
+            metadata(fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?)
         }
 
-        fn read_symlink_at(parent: &File, name: &CStr) -> io::Result<std::path::PathBuf> {
+        fn read_symlink_at(parent: &File, name: &CString) -> io::Result<std::path::PathBuf> {
             const MAX_LINK_BYTES: usize = 64 * 1024;
-            let mut capacity = 256;
-            loop {
-                let mut buffer = vec![0_u8; capacity];
-                let length = unsafe {
-                    libc::readlinkat(
-                        parent.as_raw_fd(),
-                        name.as_ptr(),
-                        buffer.as_mut_ptr().cast(),
-                        buffer.len(),
-                    )
-                };
-                if length < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let length = length as usize;
-                if length < buffer.len() {
-                    buffer.truncate(length);
-                    return Ok(std::path::PathBuf::from(OsString::from_vec(buffer)));
-                }
-                if capacity >= MAX_LINK_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "workspace symlink target exceeds the supported size",
-                    ));
-                }
-                capacity = (capacity * 2).min(MAX_LINK_BYTES);
+            let target = fs::readlinkat(parent, name, Vec::new())?;
+            if target.as_bytes().len() > MAX_LINK_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "workspace symlink target exceeds the supported size",
+                ));
             }
+            Ok(std::path::PathBuf::from(std::ffi::OsString::from_vec(target.into_bytes())))
         }
 
         fn normalize_absolute_path(path: &Path) -> io::Result<std::path::PathBuf> {
@@ -370,17 +327,12 @@ mod unix {
         fn open_file(&self, path: &WorkspacePath) -> io::Result<File> {
             let resolved = self.resolve_internal_path(path, true)?;
             let (parent, name) = self.parent_and_name(&resolved)?;
-            let fd = unsafe {
-                libc::openat(
-                    parent.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-                )
-            };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let file = unsafe { File::from_raw_fd(fd) };
+            let file = File::from(fs::openat(
+                &parent,
+                &name,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            )?);
             if !file.metadata()?.is_file() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -390,33 +342,29 @@ mod unix {
             Ok(file)
         }
 
-        fn create_directory(parent: &File, name: &CStr) -> io::Result<()> {
-            let result = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
-            if result == 0 {
-                Ok(())
-            } else {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(error) }
+        fn create_directory(parent: &File, name: &CString) -> io::Result<()> {
+            match fs::mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(error) => Err(error.into()),
             }
         }
 
-        fn open_or_create_directory(parent: &File, name: &CStr) -> io::Result<File> {
-            let open = || unsafe {
-                libc::openat(
-                    parent.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        fn open_or_create_directory(parent: &File, name: &CString) -> io::Result<File> {
+            let open = || {
+                fs::openat(
+                    parent,
+                    name,
+                    OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                    Mode::empty(),
                 )
             };
             let mut fd = open();
-            if fd < 0 && io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
+            if fd.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
                 Self::create_directory(parent, name)?;
                 fd = open();
             }
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(unsafe { File::from_raw_fd(fd) })
+            Ok(File::from(fd?))
         }
     }
 
@@ -426,11 +374,7 @@ mod unix {
             let resolved = self.resolve_internal_path(path, false)?;
             self.check_read(&resolved)?;
             if path.as_path().as_os_str().is_empty() {
-                let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-                if unsafe { libc::fstat(self.root.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                return metadata(unsafe { stat.assume_init() });
+                return metadata(fs::fstat(&self.root)?);
             }
             let (parent, name) = self.parent_and_name(&resolved)?;
             Self::metadata_at(&parent, &name)
@@ -451,24 +395,11 @@ mod unix {
             let resolved = self.resolve_internal_path(path, true)?;
             self.check_read(&resolved)?;
             let directory = self.open_directory_physical(&resolved)?;
-            let fd = unsafe { libc::dup(directory.as_raw_fd()) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let stream = unsafe { libc::fdopendir(fd) };
-            if stream.is_null() {
-                let error = io::Error::last_os_error();
-                unsafe { libc::close(fd) };
-                return Err(error);
-            }
-            let guard = DirectoryStream(stream);
+            let mut stream = Dir::read_from(&directory)?;
             let mut entries = Vec::new();
-            loop {
-                let entry = unsafe { libc::readdir(guard.0) };
-                if entry.is_null() {
-                    break;
-                }
-                let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            for entry in &mut stream {
+                let entry = entry?;
+                let name = entry.file_name();
                 if name.to_bytes() == b"." || name.to_bytes() == b".." {
                     continue;
                 }
@@ -477,7 +408,15 @@ mod unix {
                 if neurust::tool::worker::sensitive_workspace_path(child_path.as_path()) {
                     continue;
                 }
-                let metadata = Self::metadata_at(&directory, name)?;
+                let metadata = Self::metadata_at(
+                    &directory,
+                    &CString::new(name.to_bytes()).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "directory entry contains nul byte",
+                        )
+                    })?,
+                )?;
                 entries.push(WorkspaceDirEntry { name: os_name, metadata });
             }
             Ok(entries)
@@ -520,17 +459,12 @@ mod unix {
             self.check_not_sensitive_write(&resolved)?;
             let (parent, name) = self.parent_and_name(&resolved)?;
             if self.is_exact_external_file(&resolved) {
-                let fd = unsafe {
-                    libc::openat(
-                        parent.as_raw_fd(),
-                        name.as_ptr(),
-                        libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                    )
-                };
-                if fd < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let mut file = unsafe { File::from_raw_fd(fd) };
+                let mut file = File::from(fs::openat(
+                    &parent,
+                    &name,
+                    OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                )?);
                 if !file.metadata()?.is_file() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -553,40 +487,21 @@ mod unix {
             let temporary =
                 CString::new(format!(".picogent-tmp-{}-{sequence}", std::process::id()))
                     .expect("generated temporary name contains no nul byte");
-            let fd = unsafe {
-                libc::openat(
-                    parent.as_raw_fd(),
-                    temporary.as_ptr(),
-                    libc::O_WRONLY
-                        | libc::O_CREAT
-                        | libc::O_EXCL
-                        | libc::O_CLOEXEC
-                        | libc::O_NOFOLLOW,
-                    0o600,
-                )
-            };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut file = unsafe { File::from_raw_fd(fd) };
+            let mut file = File::from(fs::openat(
+                &parent,
+                &temporary,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::from_raw_mode(0o600),
+            )?);
             let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
             drop(file);
             if let Err(error) = write_result {
-                unsafe { libc::unlinkat(parent.as_raw_fd(), temporary.as_ptr(), 0) };
+                let _ = fs::unlinkat(&parent, &temporary, AtFlags::empty());
                 return Err(error);
             }
-            if unsafe {
-                libc::renameat(
-                    parent.as_raw_fd(),
-                    temporary.as_ptr(),
-                    parent.as_raw_fd(),
-                    name.as_ptr(),
-                )
-            } != 0
-            {
-                let error = io::Error::last_os_error();
-                unsafe { libc::unlinkat(parent.as_raw_fd(), temporary.as_ptr(), 0) };
-                return Err(error);
+            if let Err(error) = fs::renameat(&parent, &temporary, &parent, &name) {
+                let _ = fs::unlinkat(&parent, &temporary, AtFlags::empty());
+                return Err(error.into());
             }
             Ok(())
         }
@@ -601,10 +516,7 @@ mod unix {
                 ));
             }
             let (parent, name) = self.parent_and_name(path)?;
-            if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+            Ok(fs::unlinkat(&parent, &name, AtFlags::empty())?)
         }
 
         fn rename(&self, from: &WorkspacePath, to: &WorkspacePath) -> io::Result<()> {
@@ -622,26 +534,7 @@ mod unix {
             }
             let (source_parent, source_name) = self.parent_and_name(from)?;
             let (target_parent, target_name) = self.parent_and_name(to)?;
-            if unsafe {
-                libc::renameat(
-                    source_parent.as_raw_fd(),
-                    source_name.as_ptr(),
-                    target_parent.as_raw_fd(),
-                    target_name.as_ptr(),
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        }
-    }
-
-    struct DirectoryStream(*mut libc::DIR);
-
-    impl Drop for DirectoryStream {
-        fn drop(&mut self) {
-            unsafe { libc::closedir(self.0) };
+            Ok(fs::renameat(&source_parent, &source_name, &target_parent, &target_name)?)
         }
     }
 
@@ -651,11 +544,11 @@ mod unix {
         })
     }
 
-    fn metadata(stat: libc::stat) -> io::Result<WorkspaceMetadata> {
-        let kind = match stat.st_mode as libc::mode_t & libc::S_IFMT {
-            libc::S_IFREG => WorkspaceEntryKind::File,
-            libc::S_IFDIR => WorkspaceEntryKind::Directory,
-            libc::S_IFLNK => WorkspaceEntryKind::Symlink,
+    fn metadata(stat: fs::Stat) -> io::Result<WorkspaceMetadata> {
+        let kind = match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile => WorkspaceEntryKind::File,
+            FileType::Directory => WorkspaceEntryKind::Directory,
+            FileType::Symlink => WorkspaceEntryKind::Symlink,
             _ => WorkspaceEntryKind::Other,
         };
         Ok(WorkspaceMetadata { kind, len: stat.st_size.max(0) as u64 })
@@ -706,7 +599,7 @@ pub fn open_read_only_workspace_fs(root: &Path) -> io::Result<Arc<dyn WorkspaceF
 }
 
 #[cfg(unix)]
-pub(crate) use unix::open;
+pub(crate) use unix::{open, open_with_roots};
 
 #[cfg(all(test, unix))]
 mod tests {

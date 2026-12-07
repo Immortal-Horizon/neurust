@@ -12,10 +12,14 @@ use crate::tool::{
 };
 use neurust::tool::ToolContext;
 use neurust::tool::ToolOutput;
+#[cfg(target_os = "linux")]
 use neurust::tool::worker::{
-    McpWorkerOutcome, McpWorkerRequest, McpWorkerResponse, PROTOCOL_VERSION, ScopedSocks5Proxy,
-    WorkerFailureKind, WorkerOutcome, WorkerRequest, WorkerResponse, WorkspaceAccess,
-    read_mcp_request_or_eof, read_request_or_eof, start_scoped_socks5_proxy, write_mcp_response,
+    McpWorkerOutcome, McpWorkerRequest, McpWorkerResponse, read_mcp_request_or_eof,
+    write_mcp_response,
+};
+use neurust::tool::worker::{
+    PROTOCOL_VERSION, ScopedSocks5Proxy, WorkerFailureKind, WorkerOutcome, WorkerRequest,
+    WorkerResponse, WorkspaceAccess, read_request_or_eof, start_scoped_socks5_proxy,
     write_response,
 };
 use std::sync::Arc;

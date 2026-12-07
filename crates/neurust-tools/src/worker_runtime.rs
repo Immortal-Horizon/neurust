@@ -954,12 +954,14 @@ fn worker_context_with_preopened_roots(
         .map(neurust::tool::WorkspacePath::new)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("invalid sensitive workspace capability: {error}"))?;
-    let capability_mode =
-        std::env::var_os("NEURUST_CAPABILITY_MODE").is_some_and(|mode| mode == "capsicum");
-    let scratch = if capability_mode {
-        // Capsicum workers receive no ambient writable filesystem path. The
-        // workspace path is presentation-only; tools use the injected
-        // descriptor-backed WorkspaceFs for all project access.
+    let filesystem_confined = worker_filesystem_is_confined(
+        std::env::var_os("NEURUST_WORKER_NO_AMBIENT_FILESYSTEM").as_deref(),
+    ) || std::env::var_os("NEURUST_CAPABILITY_MODE")
+        .is_some_and(|mode| mode == "capsicum");
+    let scratch = if filesystem_confined {
+        // The host has confined the worker's ambient filesystem. The workspace
+        // path is presentation-only; tools use the injected descriptor-backed
+        // WorkspaceFs for all project access.
         std::path::PathBuf::from("/workspace")
     } else {
         std::env::var_os("TMPDIR")
@@ -967,7 +969,7 @@ fn worker_context_with_preopened_roots(
             .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
             .join("neurust-worker")
     };
-    if !capability_mode {
+    if !filesystem_confined {
         std::fs::create_dir_all(&scratch)
             .map_err(|error| format!("cannot create private worker scratch directory: {error}"))?;
     }
@@ -1075,6 +1077,10 @@ fn worker_context_with_preopened_roots(
     })
 }
 
+fn worker_filesystem_is_confined(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
 fn bounded_error(mut message: String) -> String {
     const LIMIT: usize = 12 * 1024;
     if message.len() > LIMIT {
@@ -1094,6 +1100,14 @@ mod tests {
     use neurust::tool::worker::{
         CapabilityManifest, DefaultResourceLimits, WorkerSpec, read_response, write_request,
     };
+
+    #[test]
+    fn host_filesystem_confinement_flag_is_exact() {
+        assert!(worker_filesystem_is_confined(Some(std::ffi::OsStr::new("1"))));
+        assert!(!worker_filesystem_is_confined(None));
+        assert!(!worker_filesystem_is_confined(Some(std::ffi::OsStr::new("true"))));
+        assert!(!worker_filesystem_is_confined(Some(std::ffi::OsStr::new("0"))));
+    }
 
     fn request(workspace: WorkspaceAccess) -> WorkerRequest {
         WorkerRequest {

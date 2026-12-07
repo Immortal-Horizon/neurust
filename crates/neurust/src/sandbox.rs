@@ -365,7 +365,7 @@ impl SandboxWorkerLease {
             self.requirements.verify_call(request)?;
             call_requirements.verify_request(request)?;
             let verify = |attestation: &SandboxCallAttestation| {
-                call_requirements.verify(attestation)?;
+                call_requirements.verify_backend_call(&self.attestation.backend_id, attestation)?;
                 verify_call(attestation)
             };
             self.worker.execute(request, call_requirements, &verify).await
@@ -385,7 +385,7 @@ impl SandboxWorkerLease {
             self.requirements.verify_mcp_call(request)?;
             call_requirements.verify_mcp_request(request)?;
             let verify = |attestation: &SandboxCallAttestation| {
-                call_requirements.verify(attestation)?;
+                call_requirements.verify_backend_call(&self.attestation.backend_id, attestation)?;
                 verify_call(attestation)
             };
             self.worker.execute_mcp(request, call_requirements, &verify).await
@@ -536,6 +536,17 @@ impl SandboxRequirements {
 }
 
 impl SandboxCallRequirements {
+    fn verify_backend_call(
+        &self,
+        backend_id: &str,
+        attestation: &SandboxCallAttestation,
+    ) -> Result<(), String> {
+        if attestation.backend_id != backend_id {
+            return Err("sandbox call attests a different backend than its lease".into());
+        }
+        self.verify(attestation)
+    }
+
     /// Bind a host-admitted egress grant and request limits to one worker call.
     ///
     /// The egress list must come from host policy after permission admission;
@@ -1230,6 +1241,17 @@ mod tests {
         let response = lease.execute_mcp(&request, &call_requirements, &verify).await.unwrap();
         assert_eq!(response.request_id, request.request_id);
         assert!(executed.load(std::sync::atomic::Ordering::SeqCst));
+
+        let mut other_backend = attestation(&requirements);
+        other_backend.backend_id = "another.backend".into();
+        let (worker, _, _) = mock_worker(other_backend);
+        let mut other_lease =
+            SandboxWorkerLease::establish(&spec, "another.backend", worker).await.unwrap();
+        let error = other_lease
+            .execute_mcp(&request, &call_requirements, &|_| panic!("host verifier reached"))
+            .await
+            .unwrap_err();
+        assert!(error.contains("different backend than its lease"));
 
         let mut changed = request.clone();
         changed.server.server_id = "other_server".into();

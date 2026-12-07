@@ -173,9 +173,9 @@ impl std::str::FromStr for Effect {
 
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
         match value.to_ascii_lowercase().as_str() {
-            "allow" | "always" => Ok(Effect::Allow),
-            "deny" | "reject" => Ok(Effect::Deny),
-            "ask" | "prompt" => Ok(Effect::Ask),
+            "allow" => Ok(Effect::Allow),
+            "deny" => Ok(Effect::Deny),
+            "ask" => Ok(Effect::Ask),
             _ => Err(()),
         }
     }
@@ -1632,6 +1632,13 @@ baseUrl = "https://x/v1"
 
     #[test]
     fn permission_rules_reject_unknown_effects_and_malformed_shapes() {
+        for legacy_effect in ["always", "reject", "prompt"] {
+            assert!(
+                legacy_effect.parse::<Effect>().is_err(),
+                "legacy permission effect must be rejected: {legacy_effect}"
+            );
+        }
+
         for source in [
             r#"permissions = { shell = "always" }"#,
             r#"permissions = { shell = { "*" = "sometimes" } }"#,

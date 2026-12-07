@@ -1229,14 +1229,31 @@ fn read_document(path: &Path) -> Result<Option<TomlValue>, String> {
     }
     let text = String::from_utf8(bytes)
         .map_err(|err| format!("{}: configuration is not UTF-8: {err}", path.display()))?;
-    let value =
-        toml::from_str::<toml::Value>(&text).map_err(|err| format!("{}: {err}", path.display()))?;
-    let TomlValue::Table(_) = value else {
-        return Err(format!("{}: configuration must be a TOML table", path.display()));
-    };
+    let value = parse_document(&text).map_err(|error| format!("{}: {error}", path.display()))?;
     reject_legacy_provider_fields(&value)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(Some(value))
+}
+
+/// Parse configuration without including potentially secret source text in diagnostics.
+pub fn parse_document(text: &str) -> Result<TomlValue, String> {
+    if text.len() as u64 > MAX_CONFIG_DOCUMENT_BYTES {
+        return Err(format!("configuration exceeds the {MAX_CONFIG_DOCUMENT_BYTES} byte limit"));
+    }
+    let value = toml::from_str::<TomlValue>(text).map_err(|error| {
+        match error.span().and_then(|span| text.get(..span.start)) {
+            Some(prefix) => {
+                let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+                let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                format!("invalid TOML at line {line}, column {column}")
+            }
+            None => "invalid TOML configuration".into(),
+        }
+    })?;
+    let TomlValue::Table(_) = value else {
+        return Err("configuration must be a TOML table".into());
+    };
+    Ok(value)
 }
 
 fn reject_legacy_provider_fields(document: &TomlValue) -> Result<(), String> {
@@ -1696,6 +1713,13 @@ baseUrl = "https://x/v1"
         std::fs::write(identity.paths().config_dir.join(&name), "model = [").unwrap();
         let err = Config::load_with_global(&identity, dir.path()).unwrap_err();
         assert!(err.contains(&name), "the message names the file that is wrong: {err}");
+    }
+
+    #[test]
+    fn syntax_errors_report_location_without_echoing_credentials() {
+        let error = super::parse_document("[provider.test]\napi_key = 'private-value' !")
+            .expect_err("trailing token");
+        assert_eq!(error, "invalid TOML at line 2, column 27");
     }
 
     #[test]

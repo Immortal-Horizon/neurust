@@ -1631,6 +1631,21 @@ baseUrl = "https://x/v1"
     }
 
     #[test]
+    fn permission_rules_reject_unknown_effects_and_malformed_shapes() {
+        for source in [
+            r#"permissions = { shell = "always" }"#,
+            r#"permissions = { shell = { "*" = "sometimes" } }"#,
+            r#"permissions = [{ action = "shell", effect = "allow", typo = true }]"#,
+            r#"permissions = { shell = ["allow"] }"#,
+        ] {
+            assert!(
+                toml::from_str::<Config>(source).is_err(),
+                "invalid permission config must be rejected: {source}"
+            );
+        }
+    }
+
+    #[test]
     fn deep_merges_objects_and_replaces_arrays() {
         let mut base = toml::from_str::<Table>("[a]\nx = 1\ny = 2\nl = [1, 2]").unwrap();
         let overlay = toml::from_str::<TomlValue>("[a]\ny = 3\nl = [9]").unwrap();

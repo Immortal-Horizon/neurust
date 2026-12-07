@@ -9,7 +9,7 @@ pub mod markdown;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use toml::{Table, Value as TomlValue};
 
@@ -188,8 +188,8 @@ pub struct PermissionRule {
     pub effect: Effect,
 }
 
-/// Accepts both the compact map form (`{"edit": "ask", "shell": {"*": "allow"}}`)
-/// and the explicit list form (`[{"action": "edit", "resource": "*", "effect": "deny"}]`).
+/// Accepts the compact TOML table form (`edit = "ask"` and nested resource
+/// tables) and an explicit array of inline rule tables.
 #[derive(Clone, Debug, Default)]
 pub struct PermissionSpec(pub Vec<PermissionRule>);
 
@@ -204,51 +204,63 @@ impl<'de> Deserialize<'de> for PermissionSpec {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        let mut rules = Vec::new();
-        match value {
-            Value::Array(items) => {
-                for item in items {
-                    let action =
-                        item.get("action").and_then(Value::as_str).unwrap_or("*").to_string();
-                    let resource =
-                        item.get("resource").and_then(Value::as_str).unwrap_or("*").to_string();
-                    let effect = item
-                        .get("effect")
-                        .and_then(Value::as_str)
-                        .and_then(|text| text.parse().ok())
-                        .unwrap_or_default();
-                    rules.push(PermissionRule { action, resource, effect });
-                }
-            }
-            Value::Object(map) => {
-                for (action, value) in map {
+        let document = PermissionSpecDocument::deserialize(deserializer)?;
+        let rules = match document {
+            PermissionSpecDocument::Rules(rules) => rules
+                .into_iter()
+                .map(|rule| PermissionRule {
+                    action: rule.action,
+                    resource: rule.resource,
+                    effect: rule.effect,
+                })
+                .collect(),
+            PermissionSpecDocument::Actions(actions) => {
+                let mut rules = Vec::new();
+                for (action, value) in actions {
                     match value {
-                        Value::String(text) => rules.push(PermissionRule {
-                            action,
-                            resource: "*".to_string(),
-                            effect: text.parse().unwrap_or_default(),
-                        }),
-                        Value::Object(resources) => {
-                            for (resource, effect) in resources {
-                                rules.push(PermissionRule {
-                                    action: action.clone(),
-                                    resource,
-                                    effect: effect
-                                        .as_str()
-                                        .and_then(|text| text.parse().ok())
-                                        .unwrap_or_default(),
-                                });
-                            }
+                        PermissionAction::Effect(effect) => {
+                            rules.push(PermissionRule { action, resource: "*".to_owned(), effect })
                         }
-                        _ => {}
+                        PermissionAction::Resources(resources) => {
+                            rules.extend(resources.into_iter().map(|(resource, effect)| {
+                                PermissionRule { action: action.clone(), resource, effect }
+                            }));
+                        }
                     }
                 }
+                rules
             }
-            _ => {}
-        }
+        };
         Ok(PermissionSpec(rules))
     }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PermissionSpecDocument {
+    Rules(Vec<PermissionRuleDocument>),
+    Actions(BTreeMap<String, PermissionAction>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PermissionRuleDocument {
+    #[serde(default = "wildcard_permission")]
+    action: String,
+    #[serde(default = "wildcard_permission")]
+    resource: String,
+    effect: Effect,
+}
+
+fn wildcard_permission() -> String {
+    "*".to_owned()
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PermissionAction {
+    Effect(Effect),
+    Resources(BTreeMap<String, Effect>),
 }
 
 impl Serialize for PermissionSpec {

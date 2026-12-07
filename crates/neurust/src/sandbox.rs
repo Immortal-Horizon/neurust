@@ -1216,6 +1216,17 @@ mod tests {
                 Err("unexpected backend".into())
             }
         };
+
+        let mut widened_call = request.clone();
+        widened_call
+            .call
+            .egress
+            .push(NetworkDestination { host: "other.example.test".into(), port: 443 });
+        let error =
+            lease.execute_mcp(&widened_call, &call_requirements, &verify).await.unwrap_err();
+        assert!(error.contains("egress does not match the admitted grant"));
+        assert!(!executed.load(std::sync::atomic::Ordering::SeqCst));
+
         let response = lease.execute_mcp(&request, &call_requirements, &verify).await.unwrap();
         assert_eq!(response.request_id, request.request_id);
         assert!(executed.load(std::sync::atomic::Ordering::SeqCst));

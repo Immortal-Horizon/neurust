@@ -23,17 +23,45 @@ pub mod skill;
 pub mod task;
 pub mod webfetch;
 pub mod websearch;
+#[cfg(unix)]
+pub(crate) mod workspace_fs;
+#[cfg(windows)]
+#[path = "workspace_fs_windows.rs"]
 pub(crate) mod workspace_fs;
 mod workspace_walk;
 pub mod write;
 
 /// Creates the descriptor-backed, read-only workspace capability used when
 /// loading project instructions into a session prompt.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn open_read_only_workspace_fs(
     root: &std::path::Path,
 ) -> std::io::Result<std::sync::Arc<dyn neurust::tool::WorkspaceFs>> {
     workspace_fs::open_read_only_workspace_fs(root)
+}
+
+/// Creates a workspace filesystem capability rooted at a directory already
+/// restricted by the Windows AppContainer. The path checks here enforce tool
+/// rights inside that root; the AppContainer ACLs must enforce OS confinement.
+#[cfg(windows)]
+pub fn open_workspace_fs(
+    root: &std::path::Path,
+    workspace_origin: &std::path::Path,
+    access: neurust::tool::worker::WorkspaceAccess,
+    target: Option<neurust::tool::WorkspacePath>,
+    sensitive_read_paths: Vec<neurust::tool::WorkspacePath>,
+    external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+    allow_hardlink_writes: bool,
+) -> std::io::Result<std::sync::Arc<dyn neurust::tool::WorkspaceFs>> {
+    workspace_fs::open_workspace_fs(
+        root,
+        workspace_origin,
+        access,
+        target,
+        sensitive_read_paths,
+        external_roots,
+        allow_hardlink_writes,
+    )
 }
 
 /// A separately admitted filesystem root supplied as an already-opened

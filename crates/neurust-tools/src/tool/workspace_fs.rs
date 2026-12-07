@@ -37,7 +37,64 @@ mod unix {
         workspace_origin: std::path::PathBuf,
         rights: Rights,
         sensitive_read_paths: Vec<WorkspacePath>,
-        external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+        external_roots: Vec<ExternalRootHandle>,
+    }
+
+    struct ExternalRootHandle {
+        root: neurust::tool::worker::ExternalWorkspaceRoot,
+        descriptor: Option<File>,
+    }
+
+    fn validate_external_roots(roots: &mut [ExternalRootHandle]) -> io::Result<()> {
+        if roots.len() > 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workspace capability has too many external roots",
+            ));
+        }
+        for (index, root) in roots.iter().enumerate() {
+            let spec = &root.root;
+            if !spec.origin.is_absolute()
+                || spec.origin.components().any(|component| {
+                    !matches!(component, Component::RootDir | Component::Normal(_))
+                })
+                || spec.alias.as_os_str().is_empty()
+                || WorkspacePath::new(&spec.alias).is_err()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "external workspace roots require normalized origins and aliases",
+                ));
+            }
+            if roots[..index].iter().any(|other| {
+                other.root.alias == spec.alias
+                    || other.root.alias.starts_with(&spec.alias)
+                    || spec.alias.starts_with(&other.root.alias)
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "external workspace aliases must not overlap",
+                ));
+            }
+            if let Some(descriptor) = &root.descriptor {
+                let metadata = descriptor.metadata()?;
+                if (spec.exact_file && !metadata.is_file())
+                    || (!spec.exact_file && !metadata.is_dir())
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "external workspace descriptor type does not match its grant",
+                    ));
+                }
+            }
+        }
+        roots.sort_by_key(|root| {
+            std::cmp::Reverse((
+                root.root.origin.components().count(),
+                root.root.alias.components().count(),
+            ))
+        });
+        Ok(())
     }
 
     impl DirectoryWorkspaceFs {
@@ -60,17 +117,20 @@ mod unix {
                 workspace_origin,
                 rights,
                 sensitive_read_paths,
-                external_roots,
+                external_roots
+                    .into_iter()
+                    .map(|root| ExternalRootHandle { root, descriptor: None })
+                    .collect(),
             )
         }
 
-        pub(crate) fn from_open_root(
+        fn from_open_root(
             root: File,
             visible_root: std::path::PathBuf,
             workspace_origin: &Path,
             rights: Rights,
             sensitive_read_paths: Vec<WorkspacePath>,
-            external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+            mut external_roots: Vec<ExternalRootHandle>,
         ) -> io::Result<Self> {
             if !root.metadata()?.is_dir() {
                 return Err(io::Error::new(
@@ -88,6 +148,7 @@ mod unix {
                     "workspace origin must be an absolute normalized path",
                 ));
             }
+            validate_external_roots(&mut external_roots)?;
             Ok(Self {
                 root,
                 visible_root,
@@ -99,9 +160,10 @@ mod unix {
         }
 
         fn check_read(&self, path: &WorkspacePath) -> io::Result<()> {
-            if neurust::tool::worker::sensitive_workspace_path(path.as_path())
-                && !self.sensitive_read_paths.iter().any(|approved| approved == path)
-            {
+            let sensitive = self
+                .origin_for_path(path)
+                .is_some_and(|origin| neurust::tool::worker::sensitive_workspace_path(&origin));
+            if sensitive && !self.sensitive_read_paths.iter().any(|approved| approved == path) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "workspace capability hides common secret files",
@@ -111,7 +173,10 @@ mod unix {
         }
 
         fn check_not_sensitive_write(&self, path: &WorkspacePath) -> io::Result<()> {
-            if neurust::tool::worker::sensitive_workspace_path(path.as_path()) {
+            if self
+                .origin_for_path(path)
+                .is_some_and(|origin| neurust::tool::worker::sensitive_workspace_path(&origin))
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "workspace capability does not permit writes to common secret files",
@@ -121,7 +186,85 @@ mod unix {
         }
 
         fn is_exact_external_file(&self, path: &WorkspacePath) -> bool {
-            self.external_roots.iter().any(|root| root.exact_file && root.alias == path.as_path())
+            self.external_roots
+                .iter()
+                .any(|root| root.root.exact_file && root.root.alias == path.as_path())
+        }
+
+        fn origin_for_path(&self, path: &WorkspacePath) -> Option<std::path::PathBuf> {
+            if let Some((root, relative)) = self.external_root_for_path(path) {
+                if root.root.exact_file {
+                    return Some(root.root.origin.clone());
+                }
+                return Some(root.root.origin.join(relative));
+            }
+            Some(self.workspace_origin.join(path.as_path()))
+        }
+
+        fn external_root_for_path(
+            &self,
+            path: &WorkspacePath,
+        ) -> Option<(&ExternalRootHandle, std::path::PathBuf)> {
+            self.external_roots
+                .iter()
+                .filter_map(|root| {
+                    let relative = path.as_path().strip_prefix(&root.root.alias).ok()?;
+                    if root.root.exact_file && !relative.as_os_str().is_empty() {
+                        return None;
+                    }
+                    Some((root, relative.to_path_buf()))
+                })
+                .max_by_key(|(root, _)| root.root.alias.components().count())
+        }
+
+        fn is_virtual_alias_directory(&self, path: &WorkspacePath) -> bool {
+            !path.as_path().as_os_str().is_empty()
+                && self.external_roots.iter().any(|root| {
+                    root.descriptor.is_some()
+                        && root.root.alias != path.as_path()
+                        && root.root.alias.starts_with(path.as_path())
+                })
+        }
+
+        fn alias_child_metadata(
+            &self,
+            path: &WorkspacePath,
+        ) -> Option<io::Result<WorkspaceMetadata>> {
+            if let Some(root) = self
+                .external_roots
+                .iter()
+                .find(|root| root.descriptor.is_some() && root.root.alias == path.as_path())
+            {
+                return Some(root.descriptor.as_ref().expect("descriptor root").metadata().map(
+                    |metadata| {
+                        let kind = if metadata.is_dir() {
+                            WorkspaceEntryKind::Directory
+                        } else if metadata.is_file() {
+                            WorkspaceEntryKind::File
+                        } else {
+                            WorkspaceEntryKind::Other
+                        };
+                        WorkspaceMetadata { kind, len: metadata.len() }
+                    },
+                ));
+            }
+            self.is_virtual_alias_directory(path)
+                .then_some(Ok(WorkspaceMetadata { kind: WorkspaceEntryKind::Directory, len: 0 }))
+        }
+
+        fn descriptor_root_for_path(
+            &self,
+            path: &WorkspacePath,
+        ) -> Option<(&ExternalRootHandle, std::path::PathBuf)> {
+            self.external_root_for_path(path).filter(|(root, _)| root.descriptor.is_some())
+        }
+
+        fn exact_descriptor_root(&self, path: &WorkspacePath) -> Option<&ExternalRootHandle> {
+            self.external_roots.iter().find(|root| {
+                root.descriptor.is_some()
+                    && root.root.exact_file
+                    && root.root.alias == path.as_path()
+            })
         }
 
         fn resolves_to_exact_external_file(&self, path: &WorkspacePath) -> io::Result<bool> {
@@ -151,13 +294,56 @@ mod unix {
         }
 
         fn open_directory_physical(&self, path: &WorkspacePath) -> io::Result<File> {
-            let mut current = File::from(fs::openat(
-                &self.root,
-                ".",
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
-                Mode::empty(),
-            )?);
-            for component in path.as_path().components() {
+            let (root, relative) = match self.descriptor_root_for_path(path) {
+                Some((external, _)) if external.root.exact_file => {
+                    return Err(io::Error::from(io::ErrorKind::NotADirectory));
+                }
+                Some((external, relative)) => {
+                    let descriptor =
+                        external.descriptor.as_ref().expect("descriptor root was selected");
+                    let root = File::from(fs::openat(
+                        descriptor,
+                        ".",
+                        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                        Mode::empty(),
+                    )?);
+                    (root, relative)
+                }
+                None if self.is_virtual_alias_directory(path) => {
+                    let mut current = File::from(fs::openat(
+                        &self.root,
+                        ".",
+                        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                        Mode::empty(),
+                    )?);
+                    for component in path.as_path().components() {
+                        let Component::Normal(name) = component else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "invalid virtual workspace path component",
+                            ));
+                        };
+                        current = File::from(fs::openat(
+                            &current,
+                            c_name(name)?,
+                            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                            Mode::empty(),
+                        )?);
+                    }
+                    (current, Path::new("").to_path_buf())
+                }
+                None => (
+                    File::from(fs::openat(
+                        &self.root,
+                        ".",
+                        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                        Mode::empty(),
+                    )?),
+                    path.as_path().to_path_buf(),
+                ),
+            };
+            let mut current = root;
+            for component in relative.components() {
                 let Component::Normal(name) = component else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -209,10 +395,26 @@ mod unix {
                     continue;
                 }
 
-                let parent_path = WorkspacePath::new(&resolved)?;
-                let parent = self.open_directory_physical(&parent_path)?;
-                let name = c_name(&component)?;
-                let entry = Self::metadata_at(&parent, &name)?;
+                let candidate = WorkspacePath::new(resolved.join(&component))?;
+                let entry = if let Some(metadata) = self.alias_child_metadata(&candidate) {
+                    metadata
+                } else {
+                    let parent_path = WorkspacePath::new(&resolved)?;
+                    let parent = self.open_directory_physical(&parent_path)?;
+                    Self::metadata_at(&parent, &c_name(&component)?)
+                };
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error)
+                        if follow_final
+                            && pending.is_empty()
+                            && error.kind() == io::ErrorKind::NotFound =>
+                    {
+                        resolved.push(component);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if entry.kind == WorkspaceEntryKind::Symlink
                     && (follow_final || !pending.is_empty())
                 {
@@ -223,12 +425,23 @@ mod unix {
                             "workspace symlink resolution exceeded its limit",
                         ));
                     }
+                    let parent_path = WorkspacePath::new(&resolved)?;
+                    let parent = self.open_directory_physical(&parent_path)?;
+                    let name = c_name(&component)?;
                     let link_target = Self::read_symlink_at(&parent, &name)?;
+                    let link_origin = self
+                        .origin_for_path(&WorkspacePath::new(resolved.join(&component))?)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "workspace symlink has no admitted origin",
+                            )
+                        })?;
                     let absolute_target = if link_target.is_absolute() {
                         Self::normalize_absolute_path(&link_target)?
                     } else {
                         Self::normalize_absolute_path(
-                            &self.workspace_origin.join(&resolved).join(link_target),
+                            &link_origin.parent().unwrap_or(Path::new("/")).join(link_target),
                         )?
                     };
                     let (root, relative) = if let Ok(relative) =
@@ -239,11 +452,11 @@ mod unix {
                         (Path::new(""), relative.to_path_buf())
                     } else if let Some((root, relative)) =
                         self.external_roots.iter().find_map(|root| {
-                            let relative = absolute_target.strip_prefix(&root.origin).ok()?;
-                            if root.exact_file && !relative.as_os_str().is_empty() {
+                            let relative = absolute_target.strip_prefix(&root.root.origin).ok()?;
+                            if root.root.exact_file && !relative.as_os_str().is_empty() {
                                 return None;
                             }
-                            Some((root.alias.as_path(), relative.to_path_buf()))
+                            Some((root.root.alias.as_path(), relative.to_path_buf()))
                         })
                     {
                         (root, relative)
@@ -343,8 +556,7 @@ mod unix {
         }
 
         fn open_file(&self, path: &WorkspacePath) -> io::Result<File> {
-            let resolved = self.resolve_internal_path(path, true)?;
-            let (parent, name) = self.parent_and_name(&resolved)?;
+            let (parent, name) = self.parent_and_name(path)?;
             let file = File::from(fs::openat(
                 &parent,
                 &name,
@@ -384,6 +596,47 @@ mod unix {
             }
             Ok(File::from(fd?))
         }
+
+        fn create_workspace_directory_path(&self, path: &WorkspacePath) -> io::Result<()> {
+            let mut current = File::from(fs::openat(
+                &self.root,
+                ".",
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )?);
+            for component in path.as_path().components() {
+                let Component::Normal(name) = component else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid workspace path component",
+                    ));
+                };
+                current = Self::open_or_create_directory(&current, &c_name(name)?)?;
+            }
+            Ok(())
+        }
+
+        fn create_directory_path_component(&self, path: &WorkspacePath) -> io::Result<()> {
+            let parent_path = path
+                .as_path()
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let name = path.as_path().file_name().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "workspace operation requires a directory path",
+                )
+            })?;
+            let parent_path = WorkspacePath::new(parent_path)?;
+            let resolved_parent = self.resolve_internal_path(&parent_path, true)?;
+            if self.is_virtual_alias_directory(&resolved_parent) {
+                self.create_workspace_directory_path(&resolved_parent)?;
+            }
+            let parent = self.open_directory_physical(&resolved_parent)?;
+            Self::open_or_create_directory(&parent, &c_name(name)?)?;
+            Ok(())
+        }
     }
 
     impl WorkspaceFs for DirectoryWorkspaceFs {
@@ -391,6 +644,9 @@ mod unix {
             self.check_read(path)?;
             let resolved = self.resolve_internal_path(path, false)?;
             self.check_read(&resolved)?;
+            if let Some(metadata) = self.alias_child_metadata(&resolved) {
+                return metadata;
+            }
             if path.as_path().as_os_str().is_empty() {
                 return metadata(fs::fstat(&self.root)?);
             }
@@ -402,6 +658,30 @@ mod unix {
             self.check_read(path)?;
             let resolved = self.resolve_internal_path(path, true)?;
             self.check_read(&resolved)?;
+            if let Some(root) = self.exact_descriptor_root(&resolved) {
+                use std::os::unix::fs::FileExt;
+
+                let file = root.descriptor.as_ref().expect("exact descriptor root");
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "external target is not a regular file",
+                    ));
+                }
+                let mut bytes = Vec::new();
+                let mut offset = 0_u64;
+                let mut buffer = [0_u8; 8192];
+                loop {
+                    let count = file.read_at(&mut buffer, offset)?;
+                    if count == 0 {
+                        return Ok(bytes);
+                    }
+                    offset = offset.checked_add(count as u64).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "external file is too large")
+                    })?;
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+            }
             let mut file = self.open_file(&resolved)?;
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
@@ -412,31 +692,83 @@ mod unix {
             self.check_read(path)?;
             let resolved = self.resolve_internal_path(path, true)?;
             self.check_read(&resolved)?;
-            let directory = self.open_directory_physical(&resolved)?;
-            let mut stream = Dir::read_from(&directory)?;
             let mut entries = Vec::new();
-            for entry in &mut stream {
-                let entry = entry?;
-                let name = entry.file_name();
-                if name.to_bytes() == b"." || name.to_bytes() == b".." {
-                    continue;
+            match self.open_directory_physical(&resolved) {
+                Ok(directory) => {
+                    let mut stream = Dir::read_from(&directory)?;
+                    for entry in &mut stream {
+                        let entry = entry?;
+                        let name = entry.file_name();
+                        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                            continue;
+                        }
+                        let os_name = std::ffi::OsString::from_vec(name.to_bytes().to_vec());
+                        let child_path = WorkspacePath::new(resolved.as_path().join(&os_name))?;
+                        if self.origin_for_path(&child_path).is_some_and(|origin| {
+                            neurust::tool::worker::sensitive_workspace_path(&origin)
+                        }) {
+                            continue;
+                        }
+                        let metadata =
+                            if let Some(metadata) = self.alias_child_metadata(&child_path) {
+                                metadata?
+                            } else {
+                                Self::metadata_at(
+                                    &directory,
+                                    &CString::new(name.to_bytes()).map_err(|_| {
+                                        io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "directory entry contains nul byte",
+                                        )
+                                    })?,
+                                )?
+                            };
+                        entries.push(WorkspaceDirEntry { name: os_name, metadata });
+                    }
                 }
-                let os_name = std::ffi::OsString::from_vec(name.to_bytes().to_vec());
-                let child_path = WorkspacePath::new(resolved.as_path().join(&os_name))?;
-                if neurust::tool::worker::sensitive_workspace_path(child_path.as_path()) {
-                    continue;
-                }
-                let metadata = Self::metadata_at(
-                    &directory,
-                    &CString::new(name.to_bytes()).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "directory entry contains nul byte",
-                        )
-                    })?,
-                )?;
-                entries.push(WorkspaceDirEntry { name: os_name, metadata });
+                Err(error)
+                    if self.is_virtual_alias_directory(&resolved)
+                        && error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
+            for root in &self.external_roots {
+                let Some(descriptor) = root.descriptor.as_ref() else { continue };
+                let Some(relative_alias) = root.root.alias.strip_prefix(resolved.as_path()).ok()
+                else {
+                    continue;
+                };
+                let mut components = relative_alias.components();
+                let Some(Component::Normal(name)) = components.next() else { continue };
+                let name = name.to_os_string();
+                let child = WorkspacePath::new(resolved.as_path().join(&name))?;
+                if self
+                    .origin_for_path(&child)
+                    .is_some_and(|origin| neurust::tool::worker::sensitive_workspace_path(&origin))
+                {
+                    continue;
+                }
+                let metadata = if components.next().is_some() {
+                    WorkspaceMetadata { kind: WorkspaceEntryKind::Directory, len: 0 }
+                } else {
+                    let metadata = descriptor.metadata()?;
+                    WorkspaceMetadata {
+                        kind: if metadata.is_dir() {
+                            WorkspaceEntryKind::Directory
+                        } else if metadata.is_file() {
+                            WorkspaceEntryKind::File
+                        } else {
+                            WorkspaceEntryKind::Other
+                        },
+                        len: metadata.len(),
+                    }
+                };
+                if let Some(existing) = entries.iter_mut().find(|entry| entry.name == name) {
+                    existing.metadata = metadata;
+                } else {
+                    entries.push(WorkspaceDirEntry { name, metadata });
+                }
+            }
+            entries.sort_by(|left, right| left.name.cmp(&right.name));
             Ok(entries)
         }
 
@@ -453,16 +785,22 @@ mod unix {
                 };
                 prefix.push(name);
                 let prefix_path = WorkspacePath::new(&prefix)?;
+                self.check_not_sensitive_write(&prefix_path)?;
                 match self.resolve_internal_path(&prefix_path, true) {
                     Ok(resolved) => {
-                        self.open_directory_physical(&resolved)?;
+                        if self.is_virtual_alias_directory(&resolved) {
+                            continue;
+                        }
+                        match self.open_directory_physical(&resolved) {
+                            Ok(_) => {}
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                                self.create_directory_path_component(&prefix_path)?;
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        let parent_path =
-                            WorkspacePath::new(prefix.parent().unwrap_or_else(|| Path::new(".")))?;
-                        let resolved_parent = self.resolve_internal_path(&parent_path, true)?;
-                        let parent = self.open_directory_physical(&resolved_parent)?;
-                        Self::open_or_create_directory(&parent, &c_name(name)?)?;
+                        self.create_directory_path_component(&prefix_path)?;
                     }
                     Err(error) => return Err(error),
                 }
@@ -475,6 +813,35 @@ mod unix {
             self.check_not_sensitive_write(path)?;
             let resolved = self.resolve_internal_path(path, true)?;
             self.check_not_sensitive_write(&resolved)?;
+            if let Some(root) = self.exact_descriptor_root(&resolved) {
+                use std::os::unix::fs::FileExt;
+
+                let file = root.descriptor.as_ref().expect("exact descriptor root");
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "external target is not a regular file",
+                    ));
+                }
+                file.set_len(0)?;
+                let mut offset = 0_u64;
+                while offset < bytes.len() as u64 {
+                    let start = usize::try_from(offset).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "external file is too large")
+                    })?;
+                    let count = file.write_at(&bytes[start..], offset)?;
+                    if count == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "failed to write external file",
+                        ));
+                    }
+                    offset = offset.checked_add(count as u64).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "external file is too large")
+                    })?;
+                }
+                return file.sync_all();
+            }
             let (parent, name) = self.parent_and_name(&resolved)?;
             if self.is_exact_external_file(&resolved) {
                 let mut file = File::from(fs::openat(
@@ -597,12 +964,13 @@ mod unix {
         )?))
     }
 
-    pub(crate) fn from_open_root(
+    pub(crate) fn from_open_roots(
         root: std::fs::File,
         visible_root: &Path,
         workspace_origin: &Path,
         rights: Rights,
         sensitive_read_paths: Vec<WorkspacePath>,
+        external_roots: Vec<crate::tool::OpenedWorkspaceRoot>,
     ) -> io::Result<Arc<dyn WorkspaceFs>> {
         Ok(Arc::new(DirectoryWorkspaceFs::from_open_root(
             root,
@@ -610,7 +978,13 @@ mod unix {
             workspace_origin,
             rights,
             sensitive_read_paths,
-            Vec::new(),
+            external_roots
+                .into_iter()
+                .map(|root| ExternalRootHandle {
+                    root: root.root,
+                    descriptor: Some(root.descriptor),
+                })
+                .collect(),
         )?))
     }
 }
@@ -634,7 +1008,7 @@ pub fn open_read_only_workspace_fs(root: &Path) -> io::Result<Arc<dyn WorkspaceF
 }
 
 #[cfg(unix)]
-pub(crate) use unix::{from_open_root, open_with_roots};
+pub(crate) use unix::{from_open_roots, open_with_roots};
 
 #[cfg(all(test, unix))]
 pub(crate) use unix::open;
@@ -731,6 +1105,112 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(fs.read_file(&path("absolute-link")).unwrap(), b"pinned root");
         assert!(fs.write_atomic(&path("file.txt"), b"changed").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preopened_exact_file_root_supports_reads_and_only_in_place_writes() {
+        let parent = tempfile::tempdir().expect("parent");
+        let workspace = parent.path().join("workspace");
+        let external = parent.path().join("external");
+        std::fs::create_dir(&workspace).expect("workspace");
+        std::fs::create_dir(&external).expect("external root");
+        let origin = external.join("approved.txt");
+        let sibling = external.join("sibling.txt");
+        std::fs::write(&origin, b"before").expect("approved file");
+        std::fs::write(&sibling, b"sibling").expect("unapproved sibling");
+        std::os::unix::fs::symlink(&origin, workspace.join("approved-link"))
+            .expect("external link");
+        std::os::unix::fs::symlink(&sibling, workspace.join("sibling-link"))
+            .expect("unapproved link");
+
+        let fs = crate::tool::workspace_fs_from_open_roots(
+            std::fs::File::open(&workspace).expect("workspace descriptor"),
+            &workspace,
+            &workspace,
+            neurust::tool::worker::WorkspaceAccess::ReadWrite,
+            None,
+            Vec::new(),
+            vec![crate::tool::OpenedWorkspaceRoot {
+                descriptor: std::fs::File::open(&origin).expect("external file descriptor"),
+                root: neurust::tool::worker::ExternalWorkspaceRoot {
+                    origin: origin.clone(),
+                    alias: Path::new(".external/approved.txt").to_path_buf(),
+                    exact_file: true,
+                },
+            }],
+        )
+        .expect("separately opened exact-file capability");
+        let alias = path(".external/approved.txt");
+
+        assert_eq!(fs.read_file(&alias).unwrap(), b"before");
+        assert_eq!(fs.read_file(&alias).unwrap(), b"before");
+        assert_eq!(fs.read_file(&path("approved-link")).unwrap(), b"before");
+        assert_eq!(fs.metadata(&alias).unwrap().kind, WorkspaceEntryKind::File);
+        assert_eq!(fs.read_dir(&path(".external")).unwrap()[0].name, "approved.txt");
+        assert_eq!(
+            fs.read_file(&path("sibling-link")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        fs.write_atomic(&alias, b"after").expect("write exact file in place");
+        assert_eq!(std::fs::read(&origin).unwrap(), b"after");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"sibling");
+        assert_eq!(fs.remove_file(&alias).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            fs.rename(&alias, &path("moved.txt")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preopened_directory_root_resolves_descendants_through_its_descriptor() {
+        let parent = tempfile::tempdir().expect("parent");
+        let workspace = parent.path().join("workspace");
+        let external = parent.path().join("external");
+        std::fs::create_dir(&workspace).expect("workspace");
+        std::fs::create_dir(&external).expect("external root");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir(&outside).expect("unapproved directory");
+        std::fs::write(external.join("readme.txt"), b"external content").expect("external file");
+        std::fs::write(outside.join("secret.txt"), b"outside capability").expect("outside file");
+        std::os::unix::fs::symlink(&outside, external.join("escape"))
+            .expect("external root escape link");
+        std::os::unix::fs::symlink(external.join("readme.txt"), workspace.join("external-link"))
+            .expect("external link");
+
+        let fs = crate::tool::workspace_fs_from_open_roots(
+            std::fs::File::open(&workspace).expect("workspace descriptor"),
+            &workspace,
+            &workspace,
+            neurust::tool::worker::WorkspaceAccess::ReadWrite,
+            None,
+            Vec::new(),
+            vec![crate::tool::OpenedWorkspaceRoot {
+                descriptor: std::fs::File::open(&external).expect("external directory descriptor"),
+                root: neurust::tool::worker::ExternalWorkspaceRoot {
+                    origin: external.clone(),
+                    alias: Path::new(".external/docs").to_path_buf(),
+                    exact_file: false,
+                },
+            }],
+        )
+        .expect("separately opened directory capability");
+
+        assert_eq!(fs.metadata(&path(".external")).unwrap().kind, WorkspaceEntryKind::Directory);
+        assert_eq!(fs.read_file(&path(".external/docs/readme.txt")).unwrap(), b"external content");
+        assert_eq!(fs.read_file(&path("external-link")).unwrap(), b"external content");
+        assert_eq!(fs.read_dir(&path(".external")).unwrap()[0].name, "docs");
+        assert_eq!(fs.read_dir(&path(".external/docs")).unwrap().len(), 2);
+        assert_eq!(fs.read_dir(&path(".external/docs")).unwrap().len(), 2);
+        assert_eq!(
+            fs.read_file(&path(".external/docs/escape/secret.txt")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs.write_atomic(&path(".external/docs/new.txt"), b"new content")
+            .expect("write under approved directory root");
+        assert_eq!(std::fs::read(external.join("new.txt")).unwrap(), b"new content");
     }
 
     #[test]

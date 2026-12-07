@@ -36,14 +36,23 @@ pub fn open_read_only_workspace_fs(
     workspace_fs::open_read_only_workspace_fs(root)
 }
 
+/// A separately admitted filesystem root supplied as an already-opened
+/// descriptor. The descriptor must refer to the exact file or directory named
+/// by `root`; its OS rights must be no broader than the worker's admitted access.
+#[cfg(unix)]
+pub struct OpenedWorkspaceRoot {
+    pub descriptor: std::fs::File,
+    pub root: neurust::tool::worker::ExternalWorkspaceRoot,
+}
+
 /// Builds a workspace filesystem capability from a directory descriptor that
 /// a trusted sandbox launcher opened before restricting the worker.
 ///
 /// The descriptor is the authority for filesystem operations; `visible_root`
 /// and `workspace_origin` are used only to interpret absolute symlinks and
-/// diagnostics. This API grants no external roots, so symlinks that resolve
-/// outside the workspace remain denied. A `None` access level must be
-/// represented by omitting the filesystem capability entirely.
+/// diagnostics. Symlinks outside the workspace remain denied unless a matching
+/// opened root is supplied to [`workspace_fs_from_open_roots`]. A `None` access
+/// level must be represented by omitting the filesystem capability entirely.
 #[cfg(unix)]
 pub fn workspace_fs_from_open_root(
     root: std::fs::File,
@@ -52,6 +61,31 @@ pub fn workspace_fs_from_open_root(
     access: neurust::tool::worker::WorkspaceAccess,
     target: Option<neurust::tool::WorkspacePath>,
     sensitive_read_paths: Vec<neurust::tool::WorkspacePath>,
+) -> std::io::Result<std::sync::Arc<dyn neurust::tool::WorkspaceFs>> {
+    workspace_fs_from_open_roots(
+        root,
+        visible_root,
+        workspace_origin,
+        access,
+        target,
+        sensitive_read_paths,
+        Vec::new(),
+    )
+}
+
+/// Builds a workspace filesystem capability from a workspace descriptor and
+/// separately opened roots. Each root keeps its own origin, alias and file or
+/// directory scope. Exact-file roots allow in-place writes but not rename or
+/// unlink; directory roots allow access only below their admitted alias.
+#[cfg(unix)]
+pub fn workspace_fs_from_open_roots(
+    root: std::fs::File,
+    visible_root: &std::path::Path,
+    workspace_origin: &std::path::Path,
+    access: neurust::tool::worker::WorkspaceAccess,
+    target: Option<neurust::tool::WorkspacePath>,
+    sensitive_read_paths: Vec<neurust::tool::WorkspacePath>,
+    external_roots: Vec<OpenedWorkspaceRoot>,
 ) -> std::io::Result<std::sync::Arc<dyn neurust::tool::WorkspaceFs>> {
     let rights = match (access, target) {
         (neurust::tool::worker::WorkspaceAccess::None, _) => {
@@ -81,7 +115,14 @@ pub fn workspace_fs_from_open_root(
         }
     };
 
-    workspace_fs::from_open_root(root, visible_root, workspace_origin, rights, sensitive_read_paths)
+    workspace_fs::from_open_roots(
+        root,
+        visible_root,
+        workspace_origin,
+        rights,
+        sensitive_read_paths,
+        external_roots,
+    )
 }
 
 pub use neurust::tool::{

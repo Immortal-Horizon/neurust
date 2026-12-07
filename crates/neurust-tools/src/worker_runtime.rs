@@ -24,7 +24,7 @@ use tokio::net::{TcpListener, UnixStream};
 #[cfg(target_os = "linux")]
 use self::os_boundary::bring_loopback_up;
 #[cfg(unix)]
-use self::os_boundary::inherited_workspace_root;
+use self::os_boundary::inherited_workspace_roots;
 
 #[cfg(unix)]
 mod os_boundary;
@@ -884,7 +884,12 @@ async fn start_egress_proxy(request: &WorkerRequest) -> Result<EgressProxy, Stri
 
 fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
     #[cfg(unix)]
-    let preopened_root = if request.capabilities.workspace == WorkspaceAccess::None {
+    let preopened_roots = if request.capabilities.workspace == WorkspaceAccess::None {
+        if std::env::var_os("NEURUST_WORKSPACE_FD").is_some()
+            || std::env::var_os("NEURUST_EXTERNAL_WORKSPACE_FDS").is_some()
+        {
+            return Err("workspace descriptors were supplied without workspace access".into());
+        }
         None
     } else {
         let origin = request
@@ -892,18 +897,52 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
             .workspace_origin
             .as_deref()
             .ok_or_else(|| "worker request is missing its workspace identity".to_owned())?;
-        inherited_workspace_root(origin)?
+        inherited_workspace_roots(origin, &request.capabilities.external_workspace_roots)?
     };
     #[cfg(not(unix))]
-    let preopened_root = None;
+    let preopened_roots = None;
 
-    worker_context_with_preopened_root(request, preopened_root)
+    let (preopened_root, external_roots) =
+        preopened_roots.map_or((None, Vec::new()), |(root, external)| (Some(root), external));
+    worker_context_with_preopened_roots(request, preopened_root, external_roots)
 }
 
+#[cfg(test)]
 fn worker_context_with_preopened_root(
     request: &WorkerRequest,
-    mut preopened_root: Option<std::fs::File>,
+    preopened_root: Option<std::fs::File>,
 ) -> Result<ToolContext, String> {
+    worker_context_with_preopened_roots(request, preopened_root, Vec::new())
+}
+
+fn worker_context_with_preopened_roots(
+    request: &WorkerRequest,
+    mut preopened_root: Option<std::fs::File>,
+    mut preopened_external_roots: Vec<crate::tool::OpenedWorkspaceRoot>,
+) -> Result<ToolContext, String> {
+    if request.capabilities.workspace == WorkspaceAccess::None
+        && (preopened_root.is_some() || !preopened_external_roots.is_empty())
+    {
+        return Err("workspace descriptors were supplied without workspace access".into());
+    }
+    if let Some(root) = preopened_root.as_ref() {
+        if preopened_external_roots.len() != request.capabilities.external_workspace_roots.len()
+            || preopened_external_roots
+                .iter()
+                .zip(&request.capabilities.external_workspace_roots)
+                .any(|(opened, expected)| &opened.root != expected)
+        {
+            return Err(
+                "preopened external descriptors do not match the admitted workspace roots".into()
+            );
+        }
+        if !root.metadata().map_err(|error| error.to_string())?.is_dir() {
+            return Err("preopened workspace descriptor is not a directory".into());
+        }
+    } else if !preopened_external_roots.is_empty() {
+        return Err("external workspace descriptors require the workspace descriptor".into());
+    }
+
     let sensitive_read_paths = request
         .capabilities
         .sensitive_read_paths
@@ -933,18 +972,14 @@ fn worker_context_with_preopened_root(
                 .as_deref()
                 .ok_or_else(|| "worker request is missing its workspace identity".to_owned())?;
             let workspace_fs = if let Some(root) = preopened_root.take() {
-                if !request.capabilities.external_workspace_roots.is_empty() {
-                    return Err(
-                        "preopened workspace access does not support external roots yet".into()
-                    );
-                }
-                super::tool::workspace_fs_from_open_root(
+                super::tool::workspace_fs_from_open_roots(
                     root,
                     &path,
                     workspace_origin,
                     request.capabilities.workspace,
                     None,
                     sensitive_read_paths.clone(),
+                    std::mem::take(&mut preopened_external_roots),
                 )
             } else {
                 if !path.is_dir() {
@@ -980,18 +1015,14 @@ fn worker_context_with_preopened_root(
                     "formatter request is missing its workspace identity".to_owned()
                 })?;
             let workspace_fs = if let Some(root) = preopened_root.take() {
-                if !request.capabilities.external_workspace_roots.is_empty() {
-                    return Err(
-                        "preopened workspace access does not support external roots yet".into()
-                    );
-                }
-                super::tool::workspace_fs_from_open_root(
+                super::tool::workspace_fs_from_open_roots(
                     root,
                     &path,
                     workspace_origin,
                     WorkspaceAccess::TargetWrite,
                     Some(target),
                     sensitive_read_paths,
+                    std::mem::take(&mut preopened_external_roots),
                 )
             } else {
                 if !path.is_dir() {
@@ -1167,7 +1198,51 @@ mod tests {
             Ok(_) => panic!("external roots must fail closed without descriptors"),
             Err(error) => error,
         };
-        assert!(error.contains("does not support external roots yet"));
+        assert!(error.contains("do not match the admitted workspace roots"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_context_adopts_each_preopened_external_root_by_its_manifest_identity() {
+        let parent = tempfile::tempdir().expect("parent directory");
+        let workspace = parent.path().join("workspace");
+        let outside = parent.path().join("outside.txt");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        std::fs::write(&outside, b"external content").expect("external file");
+        std::os::unix::fs::symlink(&outside, workspace.join("external-link"))
+            .expect("external symlink");
+        let root = std::fs::File::open(&workspace).expect("preopen workspace directory");
+        let mut request = request(WorkspaceAccess::ReadWrite);
+        request.capabilities.workspace_origin = Some(workspace.clone());
+        let external_root = neurust::tool::worker::ExternalWorkspaceRoot {
+            origin: outside.clone(),
+            alias: ".external/approved.txt".into(),
+            exact_file: true,
+        };
+        request.capabilities.external_workspace_roots.push(external_root.clone());
+
+        let context = worker_context_with_preopened_roots(
+            &request,
+            Some(root),
+            vec![crate::tool::OpenedWorkspaceRoot {
+                descriptor: std::fs::File::open(&outside).expect("preopen external file"),
+                root: external_root,
+            }],
+        )
+        .expect("worker context with external root");
+        let workspace_fs = context.workspace_fs.as_ref().expect("workspace capability");
+        let external_alias = neurust::tool::WorkspacePath::new(".external/approved.txt").unwrap();
+        assert_eq!(workspace_fs.read_file(&external_alias).unwrap(), b"external content");
+        assert_eq!(
+            workspace_fs
+                .read_file(&neurust::tool::WorkspacePath::new("external-link").unwrap())
+                .unwrap(),
+            b"external content"
+        );
+        workspace_fs
+            .write_atomic(&external_alias, b"updated")
+            .expect("write through exact external root");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"updated");
     }
 
     #[tokio::test]

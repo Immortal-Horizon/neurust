@@ -123,7 +123,7 @@ fn no_runtime(identity: &neurust::identity::Identity) -> Error {
         format!(
             "no container runtime found, so no isolation is available. \
              `sandbox` will not run code on the host unconfined — that is not a sandbox. \
-             Install Docker or Podman, or set `sandbox.runtime` in {}.json.",
+             Install Docker or Podman, or set `sandbox.runtime` in {}.toml.",
             identity.name()
         ),
     )

@@ -161,12 +161,13 @@ fn relative_name(base: &Path, path: &Path) -> Option<String> {
 pub fn load_one(name: &str, path: &Path) -> Option<Command> {
     let text = std::fs::read_to_string(path).ok()?;
     let parsed = markdown::parse_toml(&text);
-    if !parsed.data.is_object() {
-        // Frontmatter that is not an object is unusable, and a command that
-        // loads with the wrong shape is a command that silently does nothing.
-        return None;
-    }
-    let meta: CommandMeta = serde_json::from_value(parsed.data).ok()?;
+    let meta: CommandMeta = match parsed.data.deserialize() {
+        Ok(meta) => meta,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "ignoring command with invalid frontmatter");
+            return None;
+        }
+    };
     let template = parsed.body.trim().to_string();
     if template.is_empty() {
         // A command with no body would expand to nothing, and the model would be

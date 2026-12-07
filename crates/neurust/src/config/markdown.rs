@@ -3,22 +3,62 @@
 //! Native agent and command files use TOML frontmatter fenced by `+++` lines.
 //! Skill files also accept YAML frontmatter for third-party compatibility.
 
-use serde_json::Value;
+use serde::de::DeserializeOwned;
+use serde_json::Value as YamlValue;
+
+/// Parsed frontmatter retains the source format so TOML metadata never needs
+/// to pass through a JSON representation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrontmatterData {
+    Toml(toml::Value),
+    /// Third-party skills may still use the YAML subset supported by Neurust.
+    Yaml(YamlValue),
+    Invalid(String),
+}
+
+impl FrontmatterData {
+    /// Whether the decoded metadata is a mapping/table.
+    #[must_use]
+    pub fn is_table(&self) -> bool {
+        match self {
+            Self::Toml(value) => value.is_table(),
+            Self::Yaml(value) => value.is_object(),
+            Self::Invalid(_) => false,
+        }
+    }
+
+    /// Deserialize the parsed metadata into a host-defined type.
+    pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, String> {
+        match self {
+            Self::Toml(value) => value
+                .clone()
+                .try_into()
+                .map_err(|error: toml::de::Error| format!("invalid TOML frontmatter: {error}")),
+            Self::Yaml(value) if !value.is_object() => Err("skill YAML must be a mapping".into()),
+            Self::Yaml(value) => serde_json::from_value(value.clone())
+                .map_err(|error| format!("invalid YAML frontmatter: {error}")),
+            Self::Invalid(error) => Err(error.clone()),
+        }
+    }
+}
 
 pub struct Parsed {
-    pub data: Value,
+    pub data: FrontmatterData,
     pub body: String,
 }
 
 /// Parse native TOML frontmatter, used by agent and command documents.
 #[must_use]
 pub fn parse_toml(content: &str) -> Parsed {
-    parse_fenced(content, "+++", |source| {
-        toml::from_str::<toml::Value>(source)
-            .ok()
-            .and_then(|value| serde_json::to_value(value).ok())
-            .unwrap_or_else(|| Value::Object(Default::default()))
-    })
+    parse_fenced(
+        content,
+        "+++",
+        FrontmatterData::Toml(toml::Value::Table(Default::default())),
+        |source| match toml::from_str::<toml::Value>(source) {
+            Ok(value) => FrontmatterData::Toml(value),
+            Err(error) => FrontmatterData::Invalid(format!("invalid TOML frontmatter: {error}")),
+        },
+    )
 }
 
 /// Parse skill frontmatter, retaining YAML support for third-party skills.
@@ -29,30 +69,39 @@ pub fn parse_skill(content: &str) -> Parsed {
     if without_leading.starts_with("+++") {
         parse_toml(content)
     } else {
-        parse_fenced(content, "---", crate::yaml_lite::parse)
+        parse_fenced(
+            content,
+            "---",
+            FrontmatterData::Yaml(YamlValue::Object(Default::default())),
+            |source| FrontmatterData::Yaml(crate::yaml_lite::parse(source)),
+        )
     }
 }
 
 fn parse_fenced(
     content: &str,
     fence: &'static str,
-    parse_data: impl FnOnce(&str) -> Value,
+    empty_data: FrontmatterData,
+    parse_data: impl FnOnce(&str) -> FrontmatterData,
 ) -> Parsed {
     let normalized = content.strip_prefix('\u{feff}').unwrap_or(content);
     let without_leading = normalized.trim_start_matches(['\n', '\r']);
-    let Some(rest) = without_leading.strip_prefix(fence) else {
-        return empty(normalized);
-    };
-    let rest = rest.strip_prefix(['\n', '\r']).unwrap_or(rest);
+    let (opening, rest) = without_leading.split_once('\n').unwrap_or((without_leading, ""));
+    if opening.trim_end() != fence {
+        return empty(normalized, empty_data);
+    }
     let Some(end) = find_fence(rest, fence) else {
-        return empty(normalized);
+        return Parsed {
+            data: FrontmatterData::Invalid(format!("missing closing {fence} frontmatter fence")),
+            body: String::new(),
+        };
     };
     let body = rest[end + fence.len()..].trim_start_matches(['\n', '\r']);
     Parsed { data: parse_data(&rest[..end]), body: body.trim().to_string() }
 }
 
-fn empty(content: &str) -> Parsed {
-    Parsed { data: Value::Object(Default::default()), body: content.trim().to_string() }
+fn empty(content: &str, data: FrontmatterData) -> Parsed {
+    Parsed { data, body: content.trim().to_string() }
 }
 
 fn find_fence(text: &str, fence: &str) -> Option<usize> {
@@ -77,9 +126,14 @@ mod tests {
         let parsed = parse_toml(
             "+++\nmodel = 'anthropic/claude-sonnet-4-6'\nmode = 'subagent'\n+++\n\nYou are a reviewer.\n",
         );
+        #[derive(Debug, serde::Deserialize, PartialEq)]
+        struct Metadata {
+            model: String,
+            mode: String,
+        }
         assert_eq!(
-            parsed.data,
-            json!({"model": "anthropic/claude-sonnet-4-6", "mode": "subagent"})
+            parsed.data.deserialize::<Metadata>().unwrap(),
+            Metadata { model: "anthropic/claude-sonnet-4-6".into(), mode: "subagent".into() }
         );
         assert_eq!(parsed.body, "You are a reviewer.");
     }
@@ -87,15 +141,49 @@ mod tests {
     #[test]
     fn parses_yaml_only_for_skills() {
         let yaml = parse_skill("---\nname: release\ndescription: Cut a release\n---\n\nBump it.\n");
-        assert_eq!(yaml.data, json!({"name": "release", "description": "Cut a release"}));
+        assert_eq!(
+            yaml.data,
+            FrontmatterData::Yaml(json!({"name": "release", "description": "Cut a release"}))
+        );
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct SkillMetadata {
+            name: String,
+            description: String,
+        }
+        assert_eq!(
+            yaml.data.deserialize::<SkillMetadata>().unwrap(),
+            SkillMetadata { name: "release".into(), description: "Cut a release".into() }
+        );
         assert_eq!(yaml.body, "Bump it.");
-        assert_eq!(parse_toml("---\nname: release\n---\nBody").data, json!({}));
+        assert_eq!(
+            parse_toml("---\nname: release\n---\nBody").data,
+            FrontmatterData::Toml(toml::Value::Table(Default::default()))
+        );
     }
 
     #[test]
     fn documents_without_frontmatter_are_pure_body() {
         let parsed = parse_toml("# Title\n\nText");
-        assert_eq!(parsed.data, json!({}));
+        assert_eq!(parsed.data, FrontmatterData::Toml(toml::Value::Table(Default::default())));
         assert_eq!(parsed.body, "# Title\n\nText");
+    }
+
+    #[test]
+    fn invalid_toml_frontmatter_does_not_become_an_empty_config() {
+        let parsed = parse_toml("+++\nmodel = [\n+++\nBody");
+        assert!(matches!(parsed.data, FrontmatterData::Invalid(_)));
+        assert!(parsed.data.deserialize::<toml::Value>().is_err());
+
+        let json = parse_toml("+++\n{\"model\": \"provider/model\"}\n+++\nBody");
+        assert!(matches!(json.data, FrontmatterData::Invalid(_)));
+    }
+
+    #[test]
+    fn recognizes_only_complete_fence_lines() {
+        let plain = parse_toml("+++ summary\nKeep this line.");
+        assert_eq!(plain.body, "+++ summary\nKeep this line.");
+        let broken = parse_toml("+++\r\ndisabled = true\r\n");
+        assert!(broken.data.deserialize::<crate::config::AgentConfig>().is_err());
+        assert!(broken.body.is_empty());
     }
 }

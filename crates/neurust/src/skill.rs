@@ -229,13 +229,13 @@ pub fn load_one(directory: &Path) -> Option<Skill> {
     let entry = entry?;
     let text = std::fs::read_to_string(&entry).ok()?;
     let parsed = markdown::parse_skill(&text);
-    let meta: Value = parsed.data;
-    if !meta.is_object() {
-        // Frontmatter that is not an object is unusable, and loading a skill
-        // with the wrong shape is how a skill silently does nothing.
-        return None;
-    }
-    let meta: SkillMeta = serde_json::from_value(meta.clone()).ok()?;
+    let meta: SkillMeta = match parsed.data.deserialize() {
+        Ok(meta) => meta,
+        Err(error) => {
+            tracing::warn!(path = %entry.display(), %error, "ignoring skill with invalid frontmatter");
+            return None;
+        }
+    };
 
     let name = meta
         .name

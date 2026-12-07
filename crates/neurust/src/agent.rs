@@ -98,7 +98,13 @@ pub fn load(config: &Config, identity: &crate::identity::Identity) -> Vec<Agent>
             for file in files {
                 let Ok(text) = std::fs::read_to_string(&file) else { continue };
                 let parsed = crate::config::markdown::parse_toml(&text);
-                let Some(item) = decode(&parsed.data, &file) else { continue };
+                let item = match decode(&parsed.data) {
+                    Ok(item) => item,
+                    Err(error) => {
+                        tracing::warn!(path = %file.display(), %error, "ignoring agent with invalid frontmatter");
+                        continue;
+                    }
+                };
                 let id = file
                     .file_stem()
                     .map(|stem| stem.to_string_lossy().to_string())
@@ -123,8 +129,8 @@ pub fn load(config: &Config, identity: &crate::identity::Identity) -> Vec<Agent>
     agents
 }
 
-fn decode(data: &serde_json::Value, _source: &Path) -> Option<AgentConfig> {
-    serde_json::from_value::<AgentConfig>(data.clone()).ok()
+fn decode(data: &crate::config::markdown::FrontmatterData) -> Result<AgentConfig, String> {
+    data.deserialize()
 }
 
 fn apply(

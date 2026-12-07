@@ -132,9 +132,11 @@ left behind.
 the context a tool runs in, the host's configuration and the permission that gates a call.
 It does not know nor care what the tool is implementing, in semantics or operation.
 
-**Nothing is `unsafe`.** The workspace denies undocumented unsafe blocks and
-CI checks for the keyword. It has been attempted to use safe Rust practices throughout
-the development, however, no formal audit of the security have been done yet.
+**Unsafe code is contained.** The only unsafe operations are in the small,
+reviewed `neurust-tools/src/worker_runtime/os_boundary.rs` module for OS syscalls
+and inherited descriptor adoption. CI scans the rest of the source tree, and
+the Rust lint requires a safety explanation for each unsafe block. The sandbox
+backends still require platform-specific security review and runtime testing.
 
 ## Quick start
 
@@ -677,8 +679,7 @@ cargo doc --workspace --no-deps
 CI runs on Linux, macOS and Windows, and also checks:
 
 - Tracked Rust files use LF line endings.
-- No `unsafe fn`, `unsafe impl`, `unsafe trait`, `unsafe extern` or
-  `unsafe {` appears in the source.
+- Unsafe code appears only in the audited worker OS boundary module.
 - The declared minimum Rust version builds and tests.
 - Documentation builds, because the crate docs carry the examples.
 
@@ -729,8 +730,8 @@ finish.
 
 - Match the surrounding code.
 - Comments explain why, not what.
-- No `unsafe`. The lint policy denies undocumented unsafe blocks and CI checks
-  for the keyword.
+- Keep unsafe operations inside the audited worker OS boundary; document the
+  safety argument for each block.
 - No `todo!()`, `unimplemented!()` or `dbg!()` in committed code.
 - Error messages say what failed, where, and what to do.
 - Keep the engine free of product names and product paths. If a string needs

@@ -21,6 +21,14 @@ use neurust::tool::worker::{
 use std::sync::Arc;
 use tokio::net::{TcpListener, UnixStream};
 
+#[cfg(target_os = "linux")]
+use self::os_boundary::bring_loopback_up;
+#[cfg(unix)]
+use self::os_boundary::inherited_workspace_root;
+
+#[cfg(unix)]
+mod os_boundary;
+
 const BROKER_SOCKET: &str = neurust::tool::worker::linux_runtime::EGRESS_BROKER_SOCKET;
 
 /// Run bounded requests until the host closes a persistent worker channel.
@@ -829,55 +837,6 @@ fn setup_failure(request: &WorkerRequest, message: &str) -> WorkerResponse {
     }
 }
 
-/// Bubblewrap creates an isolated network namespace with `lo` down. Bring up
-/// only that namespace's loopback interface so tools can reach the local SOCKS
-/// bridge; the namespace still has no external interfaces or routes.
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn bring_loopback_up() -> Result<(), String> {
-    // SAFETY: socket is called with a supported address family and datagram type;
-    // the returned descriptor is checked before use and closed on every path.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err("cannot open a socket to configure sandbox loopback".into());
-    }
-    let result = (|| {
-        // SAFETY: an all-zero `ifreq` is a valid starting value before the
-        // interface name is copied into its fixed-size name field.
-        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-        let interface = c"lo";
-        // SAFETY: `ifr_name` is a fixed-size array larger than this static
-        // NUL-terminated interface name, and the ranges do not overlap.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                interface.as_ptr(),
-                request.ifr_name.as_mut_ptr(),
-                interface.to_bytes_with_nul().len(),
-            );
-        }
-        // SAFETY: `request` points to a live, writable `ifreq`; the ioctl fills
-        // the flags union field before it is read below.
-        if unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut request) } < 0 {
-            return Err("cannot inspect sandbox loopback interface".into());
-        }
-        // SAFETY: successful SIOCGIFFLAGS initialized the flags member of the
-        // ifreq union, and we write that same member back to the ioctl.
-        unsafe {
-            request.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-        }
-        // SAFETY: `request` contains the interface name and initialized flags
-        // read from SIOCGIFFLAGS, and remains valid for the duration of ioctl.
-        if unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS, &request) } < 0 {
-            return Err("cannot enable sandbox loopback interface".into());
-        }
-        Ok(())
-    })();
-    // SAFETY: `fd` is the live descriptor returned by socket above; this is its
-    // single close site, reached regardless of the ioctl result.
-    unsafe { libc::close(fd) };
-    result
-}
-
 struct EgressProxy {
     proxy_url: String,
     task: tokio::task::JoinHandle<()>,
@@ -924,6 +883,27 @@ async fn start_egress_proxy(request: &WorkerRequest) -> Result<EgressProxy, Stri
 }
 
 fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
+    #[cfg(unix)]
+    let preopened_root = if request.capabilities.workspace == WorkspaceAccess::None {
+        None
+    } else {
+        let origin = request
+            .capabilities
+            .workspace_origin
+            .as_deref()
+            .ok_or_else(|| "worker request is missing its workspace identity".to_owned())?;
+        inherited_workspace_root(origin)?
+    };
+    #[cfg(not(unix))]
+    let preopened_root = None;
+
+    worker_context_with_preopened_root(request, preopened_root)
+}
+
+fn worker_context_with_preopened_root(
+    request: &WorkerRequest,
+    mut preopened_root: Option<std::fs::File>,
+) -> Result<ToolContext, String> {
     let sensitive_read_paths = request
         .capabilities
         .sensitive_read_paths
@@ -947,34 +927,47 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
         WorkspaceAccess::None => (scratch.clone(), None),
         WorkspaceAccess::ReadOnly | WorkspaceAccess::ReadWrite => {
             let path = std::path::PathBuf::from("/workspace");
-            if !path.is_dir() {
-                return Err("the granted workspace is not mounted".into());
-            }
-            let rights = if request.capabilities.workspace == WorkspaceAccess::ReadOnly {
-                super::tool::workspace_fs::Rights::ReadOnly
-            } else {
-                super::tool::workspace_fs::Rights::ReadWrite
-            };
             let workspace_origin = request
                 .capabilities
                 .workspace_origin
                 .as_deref()
                 .ok_or_else(|| "worker request is missing its workspace identity".to_owned())?;
-            let workspace_fs = super::tool::workspace_fs::open_with_roots(
-                &path,
-                workspace_origin,
-                rights,
-                sensitive_read_paths.clone(),
-                request.capabilities.external_workspace_roots.clone(),
-            )
+            let workspace_fs = if let Some(root) = preopened_root.take() {
+                if !request.capabilities.external_workspace_roots.is_empty() {
+                    return Err(
+                        "preopened workspace access does not support external roots yet".into()
+                    );
+                }
+                super::tool::workspace_fs_from_open_root(
+                    root,
+                    &path,
+                    workspace_origin,
+                    request.capabilities.workspace,
+                    None,
+                    sensitive_read_paths.clone(),
+                )
+            } else {
+                if !path.is_dir() {
+                    return Err("the granted workspace is not mounted".into());
+                }
+                let rights = if request.capabilities.workspace == WorkspaceAccess::ReadOnly {
+                    super::tool::workspace_fs::Rights::ReadOnly
+                } else {
+                    super::tool::workspace_fs::Rights::ReadWrite
+                };
+                super::tool::workspace_fs::open_with_roots(
+                    &path,
+                    workspace_origin,
+                    rights,
+                    sensitive_read_paths.clone(),
+                    request.capabilities.external_workspace_roots.clone(),
+                )
+            }
             .map_err(|error| format!("cannot open descriptor-backed workspace: {error}"))?;
             (path, Some(workspace_fs))
         }
         WorkspaceAccess::TargetWrite => {
             let path = std::path::PathBuf::from("/workspace");
-            if !path.is_dir() {
-                return Err("the granted formatter workspace is not mounted".into());
-            }
             let target = request
                 .input
                 .get("path")
@@ -986,12 +979,32 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
                 request.capabilities.workspace_origin.as_deref().ok_or_else(|| {
                     "formatter request is missing its workspace identity".to_owned()
                 })?;
-            let workspace_fs = super::tool::workspace_fs::open(
-                &path,
-                workspace_origin,
-                super::tool::workspace_fs::Rights::TargetWrite(target),
-                sensitive_read_paths,
-            )
+            let workspace_fs = if let Some(root) = preopened_root.take() {
+                if !request.capabilities.external_workspace_roots.is_empty() {
+                    return Err(
+                        "preopened workspace access does not support external roots yet".into()
+                    );
+                }
+                super::tool::workspace_fs_from_open_root(
+                    root,
+                    &path,
+                    workspace_origin,
+                    WorkspaceAccess::TargetWrite,
+                    Some(target),
+                    sensitive_read_paths,
+                )
+            } else {
+                if !path.is_dir() {
+                    return Err("the granted formatter workspace is not mounted".into());
+                }
+                super::tool::workspace_fs::open_with_roots(
+                    &path,
+                    workspace_origin,
+                    super::tool::workspace_fs::Rights::TargetWrite(target),
+                    sensitive_read_paths,
+                    request.capabilities.external_workspace_roots.clone(),
+                )
+            }
             .map_err(|error| {
                 format!("cannot open descriptor-backed formatter workspace: {error}")
             })?;
@@ -1096,6 +1109,65 @@ mod tests {
         request.capabilities.memory_bytes = 1024 * 1024 * 1024;
         request.capabilities.process_count = 64;
         request
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_context_uses_the_preopened_workspace_descriptor() {
+        let parent = tempfile::tempdir().expect("parent directory");
+        let original = parent.path().join("workspace");
+        let moved = parent.path().join("workspace-moved");
+        std::fs::create_dir(&original).expect("workspace directory");
+        std::fs::write(original.join("file.txt"), b"pinned runtime root").expect("workspace file");
+        std::os::unix::fs::symlink(original.join("file.txt"), original.join("absolute-link"))
+            .expect("absolute internal symlink");
+        let root = std::fs::File::open(&original).expect("preopen workspace directory");
+        std::fs::rename(&original, &moved).expect("move workspace path");
+
+        let mut request = request(WorkspaceAccess::ReadWrite);
+        request.capabilities.workspace_origin = Some(original);
+        let context =
+            worker_context_with_preopened_root(&request, Some(root)).expect("worker context");
+        let workspace_fs = context.workspace_fs.as_ref().expect("workspace capability");
+        assert_eq!(
+            workspace_fs
+                .read_file(&neurust::tool::WorkspacePath::new("absolute-link").unwrap())
+                .unwrap(),
+            b"pinned runtime root"
+        );
+        workspace_fs
+            .write_atomic(
+                &neurust::tool::WorkspacePath::new("updated.txt").unwrap(),
+                b"write through descriptor",
+            )
+            .expect("write through the preopened root");
+        assert_eq!(std::fs::read(moved.join("updated.txt")).unwrap(), b"write through descriptor");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_context_rejects_external_roots_without_descriptors() {
+        let parent = tempfile::tempdir().expect("parent directory");
+        let workspace = parent.path().join("workspace");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        std::fs::create_dir(&outside).expect("outside directory");
+        let root = std::fs::File::open(&workspace).expect("preopen workspace directory");
+        let mut request = request(WorkspaceAccess::ReadOnly);
+        request.capabilities.workspace_origin = Some(workspace);
+        request.capabilities.external_workspace_roots.push(
+            neurust::tool::worker::ExternalWorkspaceRoot {
+                origin: outside,
+                alias: "approved".into(),
+                exact_file: false,
+            },
+        );
+
+        let error = match worker_context_with_preopened_root(&request, Some(root)) {
+            Ok(_) => panic!("external roots must fail closed without descriptors"),
+            Err(error) => error,
+        };
+        assert!(error.contains("does not support external roots yet"));
     }
 
     #[tokio::test]

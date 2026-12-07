@@ -571,6 +571,7 @@ mod unix {
         Ok(WorkspaceMetadata { kind, len: stat.st_size.max(0) as u64 })
     }
 
+    #[cfg(test)]
     pub(crate) fn open(
         root: &Path,
         workspace_origin: &Path,
@@ -633,7 +634,10 @@ pub fn open_read_only_workspace_fs(root: &Path) -> io::Result<Arc<dyn WorkspaceF
 }
 
 #[cfg(unix)]
-pub(crate) use unix::{from_open_root, open, open_with_roots};
+pub(crate) use unix::{from_open_root, open_with_roots};
+
+#[cfg(all(test, unix))]
+pub(crate) use unix::open;
 
 #[cfg(all(test, unix))]
 mod tests {

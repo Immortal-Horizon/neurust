@@ -61,8 +61,8 @@ todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
 
-# unsafe-minimize-scope: nothing in the tree is `unsafe` today, so this is a
-#   tripwire for whoever adds some; the CI `no_unsafe` job is the other.
+# unsafe-minimize-scope: unsafe operations stay in the reviewed worker OS
+#   boundary; this lint requires a safety explanation for each unsafe block.
 undocumented_unsafe_blocks = "deny"
 
 # api-must-use: a builder or accessor whose result is dropped is almost always

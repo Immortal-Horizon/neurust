@@ -114,7 +114,7 @@ async fn find_runtime(
 
 /// The refusal, naming the host's own configuration file.
 ///
-/// The file is the host's to name, so the message says `<name>.json` rather
+/// The file is the host's to name, so the message says `<name>.toml` rather
 /// than naming one product's configuration: a message that points at a file
 /// the reader does not have is a message that sends them looking for it.
 fn no_runtime(identity: &neurust::identity::Identity) -> Error {

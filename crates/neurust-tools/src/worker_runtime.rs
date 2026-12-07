@@ -950,12 +950,23 @@ fn worker_context_with_preopened_roots(
         .map(neurust::tool::WorkspacePath::new)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("invalid sensitive workspace capability: {error}"))?;
-    let scratch = std::env::var_os("TMPDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
-        .join("neurust-worker");
-    std::fs::create_dir_all(&scratch)
-        .map_err(|error| format!("cannot create private worker scratch directory: {error}"))?;
+    let capability_mode =
+        std::env::var_os("NEURUST_CAPABILITY_MODE").is_some_and(|mode| mode == "capsicum");
+    let scratch = if capability_mode {
+        // Capsicum workers receive no ambient writable filesystem path. The
+        // workspace path is presentation-only; tools use the injected
+        // descriptor-backed WorkspaceFs for all project access.
+        std::path::PathBuf::from("/workspace")
+    } else {
+        std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+            .join("neurust-worker")
+    };
+    if !capability_mode {
+        std::fs::create_dir_all(&scratch)
+            .map_err(|error| format!("cannot create private worker scratch directory: {error}"))?;
+    }
     let identity = neurust::identity::Identity::under(
         "neurust-worker",
         env!("CARGO_PKG_VERSION"),

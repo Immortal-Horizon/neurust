@@ -183,7 +183,7 @@ pub fn normalize(body: &str) -> Result<Catalog> {
         .map_err(|err| crate::Error::provider("catalog", err.to_string()))?;
     let mut providers = Vec::new();
     for (id, provider) in raw {
-        if id == "opencode" || provider.models.is_empty() {
+        if provider.models.is_empty() {
             continue;
         }
         let api = dialect_for(&provider);

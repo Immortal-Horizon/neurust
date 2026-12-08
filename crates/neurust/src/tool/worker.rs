@@ -288,6 +288,7 @@ fn hardlink_file_identity(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
         Some(HardlinkFileIdentity {
             device: metadata.dev(),
             inode: metadata.ino(),
@@ -408,6 +409,7 @@ fn filesystem_link_count(path: &std::path::Path, metadata: &std::fs::Metadata) -
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
         Some(metadata.nlink())
     }
     #[cfg(windows)]

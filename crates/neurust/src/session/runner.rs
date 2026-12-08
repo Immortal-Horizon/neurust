@@ -1110,7 +1110,10 @@ async fn run_tool(
         }
     }
     let network_access = tool.network_access(&context, &call.input);
-    if let Err(err) = permissions.check_egress(tool.name(), &network_access) {
+    let egress_scope = tool.egress_policy_scope();
+    if let Err(err) =
+        permissions.check_egress_with_scope(tool.name(), egress_scope, &network_access)
+    {
         collector.finish_tool(
             &call,
             ordinal,
@@ -1122,12 +1125,13 @@ async fn run_tool(
         return Ok(());
     }
     let task_policy = permissions.tool_access_policy();
-    let session_shell_egress =
-        if task_policy.is_none() && matches!(tool.name(), "shell" | "sandbox") {
-            permissions.shell_egress()
-        } else {
-            Vec::new()
-        };
+    let session_egress_allowlist = if task_policy.is_none()
+        && egress_scope == crate::tool::EgressPolicyScope::BrokerAllowlist
+    {
+        Some(permissions.shell_egress())
+    } else {
+        None
+    };
     let mut allow_hardlink_writes =
         task_policy.as_ref().is_some_and(|policy| policy.allow_hardlink_writes);
     let mut sensitive_read_paths = Vec::new();
@@ -1360,7 +1364,7 @@ async fn run_tool(
         network_access,
         task_policy,
         system_tool_ceiling: permissions.system_tool_ceiling(),
-        session_shell_egress,
+        session_egress_allowlist,
         policy_generation,
         allow_hardlink_writes,
         approved_hardlink_paths: hardlinked,

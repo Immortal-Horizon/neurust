@@ -497,6 +497,10 @@ impl Tool for SandboxTool {
         }
     }
 
+    fn egress_policy_scope(&self) -> neurust::tool::EgressPolicyScope {
+        neurust::tool::EgressPolicyScope::BrokerAllowlist
+    }
+
     fn container_run_request(
         &self,
         input: &Value,

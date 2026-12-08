@@ -185,6 +185,17 @@ pub enum NetworkAccess {
     Unrestricted,
 }
 
+/// Selects where a tool's admitted egress destinations come from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EgressPolicyScope {
+    /// Use the destinations declared by this call.
+    #[default]
+    Call,
+    /// Use the host's session allowlist interactively and the task allowlist
+    /// for unattended work. The host broker must enforce that list per call.
+    BrokerAllowlist,
+}
+
 /// A container-backed code execution request for a host that owns the runtime.
 /// The tool implementation describes the request but does not confer runtime,
 /// filesystem, or network authority on the caller.
@@ -407,6 +418,13 @@ pub trait Tool: Send + Sync + std::any::Any {
     /// explicitly describes its network behavior.
     fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> NetworkAccess {
         NetworkAccess::Unrestricted
+    }
+
+    /// Declares whether egress comes from this call or a host-managed broker
+    /// allowlist. The host still admits each destination and applies system
+    /// ceilings before dispatch.
+    fn egress_policy_scope(&self) -> EgressPolicyScope {
+        EgressPolicyScope::Call
     }
 
     /// The filesystem path this call acts on, if it takes one.

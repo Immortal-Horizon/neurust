@@ -741,6 +741,16 @@ impl SessionPermissions {
 
     /// Checks every declared network destination against a task's egress grants.
     pub fn check_egress(&self, tool_name: &str, access: &crate::tool::NetworkAccess) -> Result<()> {
+        self.check_egress_with_scope(tool_name, crate::tool::EgressPolicyScope::Call, access)
+    }
+
+    /// Checks egress using the scope declared by the tool implementation.
+    pub fn check_egress_with_scope(
+        &self,
+        tool_name: &str,
+        scope: crate::tool::EgressPolicyScope,
+        access: &crate::tool::NetworkAccess,
+    ) -> Result<()> {
         if let Some(ceiling) = &self.system_tool_ceiling.egress {
             let denied = match access {
                 crate::tool::NetworkAccess::None => Vec::new(),
@@ -771,7 +781,7 @@ impl SessionPermissions {
                 });
             }
         }
-        if self.tool_access.is_none() && matches!(tool_name, "shell" | "sandbox") {
+        if self.tool_access.is_none() && scope == crate::tool::EgressPolicyScope::BrokerAllowlist {
             return match access {
                 crate::tool::NetworkAccess::None => Ok(()),
                 crate::tool::NetworkAccess::Unrestricted
@@ -797,7 +807,7 @@ impl SessionPermissions {
             crate::tool::NetworkAccess::None => return Ok(()),
             crate::tool::NetworkAccess::Destinations(destinations) => destinations,
             crate::tool::NetworkAccess::Unrestricted
-                if tool_name == "sandbox"
+                if scope == crate::tool::EgressPolicyScope::BrokerAllowlist
                     && policy.egress.iter().any(|grant| {
                         grant.tool == tool_name && grant.ports.iter().any(|port| *port != 0)
                     }) =>
@@ -1521,7 +1531,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_egress_is_session_scoped_and_task_policy_takes_precedence() {
+    fn broker_allowlist_egress_is_session_scoped_and_task_policy_takes_precedence() {
         let config = Config::default();
         let permissions = Arc::new(Permissions::new(
             &config,
@@ -1547,11 +1557,18 @@ mod tests {
             Mode::AutoAccept,
             "ses_user",
         );
-        assert!(user.check_egress("shell", &crate::tool::NetworkAccess::Unrestricted).is_ok());
-        assert!(user.check_egress("sandbox", &crate::tool::NetworkAccess::Unrestricted).is_ok());
         assert!(
-            user.check_egress(
-                "shell",
+            user.check_egress_with_scope(
+                "custom_network_tool",
+                crate::tool::EgressPolicyScope::BrokerAllowlist,
+                &crate::tool::NetworkAccess::Unrestricted,
+            )
+            .is_ok()
+        );
+        assert!(
+            user.check_egress_with_scope(
+                "custom_network_tool",
+                crate::tool::EgressPolicyScope::BrokerAllowlist,
                 &crate::tool::NetworkAccess::Destinations(vec![crate::tool::NetworkDestination {
                     host: "other.test".into(),
                     port: 443
@@ -1560,31 +1577,14 @@ mod tests {
             .is_err()
         );
         assert!(user.shell_egress().contains(&destination));
-        assert!(
-            user.check_egress(
-                "sandbox",
-                &crate::tool::NetworkAccess::Destinations(vec![crate::tool::NetworkDestination {
-                    host: "other.test".into(),
-                    port: 443
-                }])
-            )
-            .is_err()
-        );
 
         let task_policy = ToolAccessPolicy {
             tools: Vec::new(),
-            egress: vec![
-                EgressGrant {
-                    tool: "shell".into(),
-                    host: "scheduled.test".into(),
-                    ports: vec![443],
-                },
-                EgressGrant {
-                    tool: "sandbox".into(),
-                    host: "sandbox.example.test".into(),
-                    ports: vec![443],
-                },
-            ],
+            egress: vec![EgressGrant {
+                tool: "custom_network_tool".into(),
+                host: "scheduled.test".into(),
+                ports: vec![443],
+            }],
             allow_hardlink_writes: false,
         };
         permissions.set_session_tool_access_policy("ses_user", Some(task_policy));
@@ -1596,8 +1596,9 @@ mod tests {
         );
         assert!(
             scheduled
-                .check_egress(
-                    "shell",
+                .check_egress_with_scope(
+                    "custom_network_tool",
+                    crate::tool::EgressPolicyScope::BrokerAllowlist,
                     &crate::tool::NetworkAccess::Destinations(vec![
                         crate::tool::NetworkDestination { host: "example.test".into(), port: 443 }
                     ])
@@ -1605,7 +1606,13 @@ mod tests {
                 .is_err()
         );
         assert!(
-            scheduled.check_egress("sandbox", &crate::tool::NetworkAccess::Unrestricted).is_ok()
+            scheduled
+                .check_egress_with_scope(
+                    "custom_network_tool",
+                    crate::tool::EgressPolicyScope::BrokerAllowlist,
+                    &crate::tool::NetworkAccess::Unrestricted
+                )
+                .is_ok()
         );
         assert!(
             scheduled.check_egress("webfetch", &crate::tool::NetworkAccess::Unrestricted).is_err()

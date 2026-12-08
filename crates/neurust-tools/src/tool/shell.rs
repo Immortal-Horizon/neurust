@@ -150,8 +150,16 @@ impl Tool for ShellTool {
         Some(requested_cwd(ctx, input))
     }
 
-    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
-        neurust::tool::NetworkAccess::Unrestricted
+    fn network_access(&self, _ctx: &ToolContext, input: &Value) -> neurust::tool::NetworkAccess {
+        if self.runs_in_daemon_for_input(input) {
+            neurust::tool::NetworkAccess::None
+        } else {
+            neurust::tool::NetworkAccess::Unrestricted
+        }
+    }
+
+    fn egress_policy_scope(&self) -> neurust::tool::EgressPolicyScope {
+        neurust::tool::EgressPolicyScope::BrokerAllowlist
     }
 
     fn execute<'a>(
@@ -599,6 +607,11 @@ mod tests {
         assert!(tool.runs_in_daemon_for_input(&json!({"id": "job_1"})));
         assert!(!tool.runs_in_daemon_for_input(&json!({"command": "echo hi"})));
         assert!(!tool.runs_in_daemon_for_input(&json!({"id": "job_1", "command": "echo hi"})));
+        assert_eq!(
+            tool.network_access(&ctx(std::path::Path::new(".")), &json!({"id": "job_1"})),
+            neurust::tool::NetworkAccess::None
+        );
+        assert_eq!(tool.egress_policy_scope(), neurust::tool::EgressPolicyScope::BrokerAllowlist);
     }
 
     #[test]

@@ -34,9 +34,9 @@ pub struct ToolExecutionCapabilities {
     pub task_policy: Option<Arc<ToolAccessPolicy>>,
     /// Administrator policy captured when this turn was admitted.
     pub system_tool_ceiling: Arc<SystemToolCeiling>,
-    /// Interactive session egress destinations for shell and container sandbox calls.
-    /// Ignored whenever task policy is set.
-    pub session_shell_egress: Vec<NetworkDestination>,
+    /// Host-configured interactive destinations for a tool that declares the
+    /// broker allowlist scope. Ignored whenever task policy is set.
+    pub session_egress_allowlist: Option<Vec<NetworkDestination>>,
     /// Durable session policy version captured when this turn was admitted.
     pub policy_generation: u64,
     /// Host-approved exception for workspace targets with external hard links.
@@ -67,19 +67,8 @@ impl ToolExecutionCapabilities {
         let mut policy = if let Some(policy) = &self.task_policy {
             policy.as_ref().clone()
         } else {
-            let egress = match &self.network_access {
-                NetworkAccess::Destinations(destinations) => destinations
-                    .iter()
-                    .map(|destination: &NetworkDestination| EgressGrant {
-                        tool: tool.to_owned(),
-                        host: destination.host.clone(),
-                        ports: vec![destination.port],
-                    })
-                    .collect(),
-                NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
-            };
-            let egress = if matches!(tool, "shell" | "sandbox") {
-                self.session_shell_egress
+            let egress = if let Some(destinations) = &self.session_egress_allowlist {
+                destinations
                     .iter()
                     .map(|destination| EgressGrant {
                         tool: tool.to_owned(),
@@ -88,7 +77,17 @@ impl ToolExecutionCapabilities {
                     })
                     .collect()
             } else {
-                egress
+                match &self.network_access {
+                    NetworkAccess::Destinations(destinations) => destinations
+                        .iter()
+                        .map(|destination: &NetworkDestination| EgressGrant {
+                            tool: tool.to_owned(),
+                            host: destination.host.clone(),
+                            ports: vec![destination.port],
+                        })
+                        .collect(),
+                    NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
+                }
             };
             ToolAccessPolicy { tools: Vec::new(), egress, allow_hardlink_writes: false }
         };
@@ -174,8 +173,8 @@ impl ToolExecutionCapabilities {
                         .map(|port| NetworkDestination { host: grant.host.clone(), port: *port })
                 })
                 .collect()
-        } else if matches!(tool.name(), "shell" | "sandbox") {
-            self.session_shell_egress.clone()
+        } else if let Some(destinations) = &self.session_egress_allowlist {
+            destinations.clone()
         } else {
             match &self.network_access {
                 NetworkAccess::Destinations(destinations) => destinations.clone(),
@@ -450,7 +449,7 @@ mod tests {
             }]),
             task_policy: None,
             system_tool_ceiling: Arc::new(SystemToolCeiling::default()),
-            session_shell_egress: Vec::new(),
+            session_egress_allowlist: None,
             policy_generation: 0,
             allow_hardlink_writes: false,
             approved_hardlink_paths: Vec::new(),
@@ -479,10 +478,10 @@ mod tests {
             network_access: NetworkAccess::None,
             task_policy: Some(Arc::clone(&policy)),
             system_tool_ceiling: Arc::new(SystemToolCeiling::default()),
-            session_shell_egress: vec![NetworkDestination {
+            session_egress_allowlist: Some(vec![NetworkDestination {
                 host: "ignored.example".into(),
                 port: 443,
-            }],
+            }]),
             policy_generation: 0,
             allow_hardlink_writes: false,
             approved_hardlink_paths: Vec::new(),
@@ -500,23 +499,20 @@ mod tests {
     }
 
     #[test]
-    fn interactive_session_egress_applies_to_shell_and_container_sandbox() {
+    fn interactive_broker_allowlist_applies_to_any_tool_id() {
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::Unrestricted,
-            session_shell_egress: vec![NetworkDestination {
+            session_egress_allowlist: Some(vec![NetworkDestination {
                 host: "build.example.test".into(),
                 port: 443,
-            }],
+            }]),
             ..ToolExecutionCapabilities::default()
         };
-        let policy = capabilities.egress_policy("shell");
+        let policy = capabilities.egress_policy("custom_network_tool");
         assert_eq!(policy.egress.len(), 1);
         assert_eq!(policy.egress[0].host, "build.example.test");
         assert_eq!(policy.egress[0].ports, [443]);
-        let sandbox_policy = capabilities.egress_policy("sandbox");
-        assert_eq!(sandbox_policy.egress.len(), 1);
-        assert_eq!(sandbox_policy.egress[0].tool, "sandbox");
-        assert_eq!(sandbox_policy.egress[0].host, "build.example.test");
+        assert_eq!(policy.egress[0].tool, "custom_network_tool");
     }
 
     #[test]
@@ -537,7 +533,7 @@ mod tests {
             network_access: NetworkAccess::None,
             task_policy: Some(policy),
             system_tool_ceiling: Arc::new(SystemToolCeiling::default()),
-            session_shell_egress: Vec::new(),
+            session_egress_allowlist: None,
             policy_generation: 0,
             allow_hardlink_writes: false,
             approved_hardlink_paths: Vec::new(),
@@ -606,7 +602,7 @@ mod tests {
             }]),
             task_policy: None,
             system_tool_ceiling: Arc::new(SystemToolCeiling::default()),
-            session_shell_egress: Vec::new(),
+            session_egress_allowlist: None,
             policy_generation: 3,
             allow_hardlink_writes: false,
             approved_hardlink_paths: vec![HardlinkWriteApproval {

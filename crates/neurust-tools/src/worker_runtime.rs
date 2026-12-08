@@ -30,8 +30,6 @@ use tokio::net::UnixStream;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::ClientOptions;
 
-#[cfg(target_os = "linux")]
-use self::os_boundary::bring_loopback_up;
 #[cfg(unix)]
 use self::os_boundary::inherited_workspace_roots;
 
@@ -63,6 +61,24 @@ pub trait WorkerBrokerConnector: Send + Sync {
     /// Connect to the daemon broker. The broker still authenticates each
     /// execution ID and fence generation carried by the worker protocol.
     fn connect<'a>(&'a self) -> BoxFuture<'a, Result<BoxedWorkerBrokerIo, String>>;
+}
+
+/// Host setup needed before a worker connects to its private local broker.
+///
+/// Hosts that need namespace-local setup (for example, enabling loopback in a
+/// fresh Linux network namespace) provide it here. The SDK does not assume a
+/// particular operating system or sandbox implementation.
+pub trait WorkerRuntimeHost: Send + Sync {
+    fn prepare_broker_network(&self) -> Result<(), String>;
+}
+
+/// Runtime host for environments where local broker connectivity needs no setup.
+pub struct NoopWorkerRuntimeHost;
+
+impl WorkerRuntimeHost for NoopWorkerRuntimeHost {
+    fn prepare_broker_network(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 struct PlatformWorkerBrokerConnector;
@@ -104,11 +120,24 @@ pub async fn run_stdio() -> Result<(), String> {
 /// This is the entry point for launchers whose broker channel is not a Unix
 /// socket. Calls without egress never open the connector.
 pub async fn run_stdio_with_broker(broker: Arc<dyn WorkerBrokerConnector>) -> Result<(), String> {
+    run_stdio_with_broker_and_host(broker, Arc::new(NoopWorkerRuntimeHost)).await
+}
+
+/// Run the bounded worker protocol with host-specific setup and broker transport.
+pub async fn run_stdio_with_broker_and_host(
+    broker: Arc<dyn WorkerBrokerConnector>,
+    host: Arc<dyn WorkerRuntimeHost>,
+) -> Result<(), String> {
     use tokio::io::{stdin, stdout};
 
     let mut input = stdin();
     let mut output = stdout();
-    run_worker_stream(&mut input, &mut output, broker).await
+    run_worker_stream(&mut input, &mut output, broker, host).await
+}
+
+/// Run the bounded worker protocol with the platform broker and host setup.
+pub async fn run_stdio_with_host(host: Arc<dyn WorkerRuntimeHost>) -> Result<(), String> {
+    run_stdio_with_broker_and_host(Arc::new(PlatformWorkerBrokerConnector), host).await
 }
 
 /// Run one persistent MCP server behind the worker-local, call-fenced SOCKS
@@ -116,6 +145,12 @@ pub async fn run_stdio_with_broker(broker: Arc<dyn WorkerBrokerConnector>) -> Re
 /// process owns the MCP child's stdio and cannot open destination sockets.
 #[cfg(target_os = "linux")]
 pub async fn run_mcp_stdio() -> Result<(), String> {
+    run_mcp_stdio_with_host(Arc::new(NoopWorkerRuntimeHost)).await
+}
+
+/// Run an MCP worker using host-specific broker-network setup.
+#[cfg(target_os = "linux")]
+pub async fn run_mcp_stdio_with_host(host: Arc<dyn WorkerRuntimeHost>) -> Result<(), String> {
     use tokio::io::{stdin, stdout};
 
     let mut input = stdin();
@@ -127,7 +162,7 @@ pub async fn run_mcp_stdio() -> Result<(), String> {
                 "MCP server configuration changed during worker lifetime".into(),
             ),
             None => {
-                match McpService::spawn(request.server.clone()).await {
+                match McpService::spawn(request.server.clone(), Arc::clone(&host)).await {
                     Ok(active) => service = Some(active),
                     Err(error) => {
                         let response = McpWorkerResponse {
@@ -189,11 +224,14 @@ impl McpRequestResult {
 
 #[cfg(target_os = "linux")]
 impl McpService {
-    async fn spawn(spec: neurust::tool::worker::McpServerSpec) -> Result<Self, String> {
+    async fn spawn(
+        spec: neurust::tool::worker::McpServerSpec,
+        host: Arc<dyn WorkerRuntimeHost>,
+    ) -> Result<Self, String> {
         use std::process::Stdio;
         use tokio::process::Command;
 
-        bring_loopback_up()?;
+        host.prepare_broker_network()?;
         let proxy = start_scoped_socks5_proxy(|| async {
             UnixStream::connect(BROKER_SOCKET)
                 .await
@@ -340,6 +378,14 @@ where
 /// lifetime and resource cgroup.
 #[cfg(target_os = "linux")]
 pub async fn run_shell_job_stdio() -> Result<i32, String> {
+    run_shell_job_stdio_with_host(Arc::new(NoopWorkerRuntimeHost)).await
+}
+
+/// Run one background shell worker using host-specific broker-network setup.
+#[cfg(target_os = "linux")]
+pub async fn run_shell_job_stdio_with_host(
+    host: Arc<dyn WorkerRuntimeHost>,
+) -> Result<i32, String> {
     use std::process::Stdio;
     use tokio::io::{stderr, stdin, stdout};
     use tokio::process::Command;
@@ -357,8 +403,7 @@ pub async fn run_shell_job_stdio() -> Result<i32, String> {
     if request.capabilities.workspace != request.tool.workspace {
         return Err("shell job workspace rights do not match the worker contract".into());
     }
-    #[cfg(target_os = "linux")]
-    bring_loopback_up()?;
+    host.prepare_broker_network()?;
     let proxy = start_egress_proxy(&request, Arc::new(PlatformWorkerBrokerConnector)).await?;
     let context = worker_context(&request)?;
     let shell_tool: Arc<dyn Tool> = Arc::new(ShellTool::new(config.config.clone()));
@@ -495,6 +540,7 @@ async fn run_worker_stream<R, W>(
     input: &mut R,
     output: &mut W,
     broker: Arc<dyn WorkerBrokerConnector>,
+    host: Arc<dyn WorkerRuntimeHost>,
 ) -> Result<(), String>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -515,6 +561,11 @@ where
                     continue;
                 }
                 if request.tool.id == crate::worker::BROWSER {
+                    if let Err(error) = host.prepare_broker_network() {
+                        let response = setup_failure(&request, &error);
+                        write_response(&mut *output, &request, &response).await?;
+                        continue;
+                    }
                     if browser_proxy.is_none() {
                         let connector = Arc::clone(&broker);
                         browser_proxy = match start_scoped_socks5_proxy(move || {
@@ -563,6 +614,7 @@ where
                             Some(proxy_url),
                             Some(tool.clone()),
                             Arc::clone(&broker),
+                            Arc::clone(&host),
                         )
                         .await;
                         let freeze_result = freeze_browser_tabs(&tool).await;
@@ -580,7 +632,14 @@ where
                         }
                     }
                 } else {
-                    run_request(request.clone()).await
+                    run_request_with_proxy(
+                        request.clone(),
+                        None,
+                        None,
+                        Arc::clone(&broker),
+                        Arc::clone(&host),
+                    )
+                    .await
                 }
             };
         write_response(&mut *output, &request, &response).await?;
@@ -602,7 +661,7 @@ pub async fn run_request_with_broker(
     request: WorkerRequest,
     broker: Arc<dyn WorkerBrokerConnector>,
 ) -> WorkerResponse {
-    run_request_with_proxy(request, None, None, broker).await
+    run_request_with_proxy(request, None, None, broker, Arc::new(NoopWorkerRuntimeHost)).await
 }
 
 async fn run_request_with_proxy(
@@ -610,6 +669,7 @@ async fn run_request_with_proxy(
     persistent_proxy_url: Option<String>,
     persistent_browser_tool: Option<Arc<BrowserTool>>,
     broker: Arc<dyn WorkerBrokerConnector>,
+    host: Arc<dyn WorkerRuntimeHost>,
 ) -> WorkerResponse {
     let response = |outcome| WorkerResponse {
         protocol: PROTOCOL_VERSION,
@@ -630,8 +690,7 @@ async fn run_request_with_proxy(
             | crate::worker::BROWSER
             | crate::worker::SHELL
     );
-    #[cfg(target_os = "linux")]
-    if network_tool && let Err(error) = bring_loopback_up() {
+    if network_tool && let Err(error) = host.prepare_broker_network() {
         return response(WorkerOutcome::Failed { kind: WorkerFailureKind::Setup, message: error });
     }
 
@@ -1540,6 +1599,33 @@ mod tests {
         ));
     }
 
+    struct RejectBrokerNetworkSetup;
+
+    impl WorkerRuntimeHost for RejectBrokerNetworkSetup {
+        fn prepare_broker_network(&self) -> Result<(), String> {
+            Err("host setup probe".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn host_setup_runs_before_a_network_tool() {
+        let response = run_request_with_proxy(
+            request(WorkspaceAccess::None),
+            None,
+            None,
+            Arc::new(PlatformWorkerBrokerConnector),
+            Arc::new(RejectBrokerNetworkSetup),
+        )
+        .await;
+        assert!(matches!(
+            response.outcome,
+            WorkerOutcome::Failed {
+                kind: WorkerFailureKind::Setup,
+                message
+            } if message == "host setup probe"
+        ));
+    }
+
     #[tokio::test]
     async fn persistent_runtime_returns_one_response_per_request() {
         use tokio::io::AsyncWriteExt;
@@ -1548,14 +1634,20 @@ mod tests {
         let mut second = request(WorkspaceAccess::ReadWrite);
         second.execution_id = "exec_second".into();
         second.call_id = "call_second".into();
-        let (mut host, mut worker) = tokio::io::duplex(4096);
+        let (mut host, worker) = tokio::io::duplex(4096);
         write_request(&mut host, &first).await.unwrap();
         write_request(&mut host, &second).await.unwrap();
         host.shutdown().await.unwrap();
+        let (mut worker_input, mut worker_output) = tokio::io::split(worker);
 
-        run_worker_stream(&mut worker, &mut host, Arc::new(PlatformWorkerBrokerConnector))
-            .await
-            .unwrap();
+        run_worker_stream(
+            &mut worker_input,
+            &mut worker_output,
+            Arc::new(PlatformWorkerBrokerConnector),
+            Arc::new(NoopWorkerRuntimeHost),
+        )
+        .await
+        .unwrap();
 
         let first_response = read_response(&mut host, &first).await.unwrap();
         let second_response = read_response(&mut host, &second).await.unwrap();
@@ -1569,14 +1661,20 @@ mod tests {
 
         let first = browser_request("exec_browser_1", "call_browser_1");
         let second = browser_request("exec_browser_2", "call_browser_2");
-        let (mut host, mut worker) = tokio::io::duplex(4096);
+        let (mut host, worker) = tokio::io::duplex(4096);
         write_request(&mut host, &first).await.unwrap();
         write_request(&mut host, &second).await.unwrap();
         host.shutdown().await.unwrap();
+        let (mut worker_input, mut worker_output) = tokio::io::split(worker);
 
-        run_worker_stream(&mut worker, &mut host, Arc::new(PlatformWorkerBrokerConnector))
-            .await
-            .unwrap();
+        run_worker_stream(
+            &mut worker_input,
+            &mut worker_output,
+            Arc::new(PlatformWorkerBrokerConnector),
+            Arc::new(NoopWorkerRuntimeHost),
+        )
+        .await
+        .unwrap();
 
         let first_response = read_response(&mut host, &first).await.unwrap();
         let second_response = read_response(&mut host, &second).await.unwrap();

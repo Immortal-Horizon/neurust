@@ -3,54 +3,6 @@
 #[cfg(unix)]
 use std::sync::OnceLock;
 
-#[cfg(target_os = "linux")]
-/// Bubblewrap leaves loopback down in its isolated network namespace. Bring it
-/// up only so sandboxed tools can reach the local broker proxy.
-#[allow(unsafe_code)]
-pub(super) fn bring_loopback_up() -> Result<(), String> {
-    // SAFETY: socket is called with a supported address family and datagram type;
-    // the returned descriptor is checked before use and closed on every path.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err("cannot open a socket to configure sandbox loopback".into());
-    }
-    let result = (|| {
-        // SAFETY: an all-zero `ifreq` is a valid starting value before the
-        // interface name is copied into its fixed-size name field.
-        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-        let interface = c"lo";
-        // SAFETY: `ifr_name` is a fixed-size array larger than this static
-        // NUL-terminated interface name, and the ranges do not overlap.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                interface.as_ptr(),
-                request.ifr_name.as_mut_ptr(),
-                interface.to_bytes_with_nul().len(),
-            );
-        }
-        // SAFETY: `request` points to a live, writable `ifreq`; the ioctl fills
-        // the flags union field before it is read below.
-        if unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut request) } < 0 {
-            return Err("cannot inspect sandbox loopback interface".into());
-        }
-        // SAFETY: successful SIOCGIFFLAGS initialized the flags member of the
-        // ifreq union, and we write that same member back to the ioctl.
-        unsafe {
-            request.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-        }
-        // SAFETY: `request` contains the interface name and initialized flags
-        // read from SIOCGIFFLAGS, and remains valid for the duration of ioctl.
-        if unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS, &request) } < 0 {
-            return Err("cannot enable sandbox loopback interface".into());
-        }
-        Ok(())
-    })();
-    // SAFETY: `fd` is the live descriptor returned by socket above; this is its
-    // single close site, reached regardless of the ioctl result.
-    unsafe { libc::close(fd) };
-    result
-}
-
 #[cfg(unix)]
 struct InheritedWorkspaceRoot {
     file: std::fs::File,

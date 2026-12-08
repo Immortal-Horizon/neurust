@@ -11,6 +11,7 @@ use std::io::Read;
 use std::path::Path;
 
 const MAX_SKILL_FRONTMATTER_BYTES: usize = 128 * 1024;
+const MAX_TOML_FRONTMATTER_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_MARKDOWN_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Read an agent, command, or skill document with a bounded allocation.
@@ -89,9 +90,18 @@ pub fn parse_toml(content: &str) -> Parsed {
         content,
         "+++",
         FrontmatterData::Toml(toml::Value::Table(Default::default())),
-        |source| match toml::from_str::<toml::Value>(source) {
-            Ok(value) => FrontmatterData::Toml(value),
-            Err(error) => FrontmatterData::Invalid(format!("invalid TOML frontmatter: {error}")),
+        |source| {
+            if source.len() > MAX_TOML_FRONTMATTER_BYTES {
+                return FrontmatterData::Invalid(format!(
+                    "TOML frontmatter exceeds {MAX_TOML_FRONTMATTER_BYTES} bytes"
+                ));
+            }
+            match toml::from_str::<toml::Value>(source) {
+                Ok(value) => FrontmatterData::Toml(value),
+                Err(error) => {
+                    FrontmatterData::Invalid(format!("invalid TOML frontmatter: {error}"))
+                }
+            }
         },
     )
 }
@@ -289,6 +299,14 @@ mod tests {
         let parsed = parse_toml(&document);
         assert!(matches!(parsed.data, FrontmatterData::Invalid(_)));
         assert!(parsed.body.is_empty());
+    }
+
+    #[test]
+    fn rejects_toml_frontmatter_over_budget() {
+        let frontmatter = format!("+++\nvalue = '{}'\n+++\nBody", "x".repeat(128 * 1024));
+        let parsed = parse_toml(&frontmatter);
+        assert!(matches!(parsed.data, FrontmatterData::Invalid(_)));
+        assert!(parsed.data.deserialize::<toml::Value>().is_err());
     }
 
     #[test]

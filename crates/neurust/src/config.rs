@@ -8,7 +8,6 @@
 pub mod markdown;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use toml::{Table, Value as TomlValue};
@@ -331,7 +330,7 @@ pub struct ModelOverride {
     pub model_id: Option<String>,
     pub family: Option<String>,
     pub limit: Option<LimitOverride>,
-    pub cost: Option<Value>,
+    pub cost: Option<TomlValue>,
     pub disabled: bool,
 }
 
@@ -739,21 +738,35 @@ impl Serialize for WebSearchSelection {
 
 impl<'de> Deserialize<'de> for WebSearchSelection {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
-        match Value::deserialize(deserializer)? {
-            Value::String(id) => Ok(WebSearchSelection::Provider(id)),
-            Value::Bool(false) => Ok(WebSearchSelection::Off),
-            // Rejected rather than guessed at. `true` and a number would
-            // otherwise become a provider id that matches nothing, and the
-            // search would fail by name on first use instead of at load.
-            Value::Bool(true) => Err(D::Error::custom(
-                "`websearch.provider: true` means nothing. Leave it out for the default, or set \
-                 `false` to turn web search off.",
-            )),
-            other => Err(D::Error::custom(format!(
-                "`websearch.provider` must be a provider id or false, got {other}"
-            ))),
+        struct SelectionVisitor;
+
+        impl serde::de::Visitor<'_> for SelectionVisitor {
+            type Value = WebSearchSelection;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a search provider ID or false")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, id: &str) -> Result<Self::Value, E> {
+                Ok(WebSearchSelection::Provider(id.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, id: String) -> Result<Self::Value, E> {
+                Ok(WebSearchSelection::Provider(id))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, enabled: bool) -> Result<Self::Value, E> {
+                if enabled {
+                    Err(E::custom(
+                        "`websearch.provider: true` means nothing. Leave it out for the default, or set `false` to turn web search off.",
+                    ))
+                } else {
+                    Ok(WebSearchSelection::Off)
+                }
+            }
         }
+
+        deserializer.deserialize_any(SelectionVisitor)
     }
 }
 
@@ -1472,6 +1485,42 @@ search = [{ host = "api.example.test", port = 443 }]
         assert_eq!(config.limits.resolved().max_steps, 300);
         assert!((config.limits.resolved().compaction_threshold - 0.7).abs() < 1e-9);
         assert_eq!(config.retry.resolved().max_attempts, 5);
+    }
+
+    #[test]
+    fn websearch_selection_deserializes_from_toml_without_json_intermediary() {
+        let selected: Config =
+            toml::from_str("[websearch]\nprovider = 'private-search'").expect("provider ID");
+        assert_eq!(
+            selected.websearch.provider,
+            Some(WebSearchSelection::Provider("private-search".into()))
+        );
+
+        let disabled: Config = toml::from_str("[websearch]\nprovider = false").expect("false");
+        assert_eq!(disabled.websearch.provider, Some(WebSearchSelection::Off));
+
+        for invalid in ["true", "7", "[]"] {
+            toml::from_str::<Config>(&format!("[websearch]\nprovider = {invalid}"))
+                .expect_err("only a provider ID or false is accepted");
+        }
+    }
+
+    #[test]
+    fn model_cost_override_accepts_toml_values_from_the_json_ipc_snapshot() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "provider": {
+                "local": {
+                    "models": {
+                        "model": {"cost": {"input": 1.25, "output": 2.5}}
+                    }
+                }
+            }
+        }))
+        .expect("dynamic model costs survive the JSON IPC projection");
+
+        let cost = config.provider["local"].models["model"].cost.as_ref().unwrap();
+        assert_eq!(cost["input"].as_float(), Some(1.25));
+        assert_eq!(cost["output"].as_float(), Some(2.5));
     }
 
     fn with_document(toml: &str) -> Config {

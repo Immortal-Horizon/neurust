@@ -4,7 +4,9 @@
 //! Skill files also accept YAML frontmatter for third-party compatibility.
 
 use serde::de::DeserializeOwned;
-use serde_json::Value as YamlValue;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
@@ -35,7 +37,7 @@ pub(crate) fn read_document(path: &Path) -> Result<String, String> {
 pub enum FrontmatterData {
     Toml(toml::Value),
     /// Third-party skills may still use bounded YAML frontmatter.
-    Yaml(YamlValue),
+    Yaml(String),
     Invalid(String),
 }
 
@@ -45,7 +47,7 @@ impl FrontmatterData {
     pub fn is_table(&self) -> bool {
         match self {
             Self::Toml(value) => value.is_table(),
-            Self::Yaml(value) => value.is_object(),
+            Self::Yaml(_) => true,
             Self::Invalid(_) => false,
         }
     }
@@ -57,8 +59,10 @@ impl FrontmatterData {
                 .clone()
                 .try_into()
                 .map_err(|error: toml::de::Error| format!("invalid TOML frontmatter: {error}")),
-            Self::Yaml(value) if !value.is_object() => Err("skill YAML must be a mapping".into()),
-            Self::Yaml(value) => serde_json::from_value(value.clone())
+            Self::Yaml(source) if source.len() > MAX_SKILL_FRONTMATTER_BYTES => {
+                Err(format!("skill YAML frontmatter exceeds {MAX_SKILL_FRONTMATTER_BYTES} bytes"))
+            }
+            Self::Yaml(source) => serde_saphyr::from_str_with_options(source, skill_yaml_options())
                 .map_err(|error| format!("invalid YAML frontmatter: {error}")),
             Self::Invalid(error) => Err(error.clone()),
         }
@@ -92,43 +96,67 @@ pub fn parse_skill(content: &str) -> Parsed {
     if without_leading.starts_with("+++") {
         parse_toml(content)
     } else {
-        parse_fenced(
-            content,
-            "---",
-            FrontmatterData::Yaml(YamlValue::Object(Default::default())),
-            |source| {
-                if source.len() > MAX_SKILL_FRONTMATTER_BYTES {
-                    return FrontmatterData::Invalid(format!(
-                        "skill YAML frontmatter exceeds {MAX_SKILL_FRONTMATTER_BYTES} bytes"
-                    ));
-                }
+        parse_fenced(content, "---", FrontmatterData::Yaml("{}".into()), |source| {
+            if source.len() > MAX_SKILL_FRONTMATTER_BYTES {
+                return FrontmatterData::Invalid(format!(
+                    "skill YAML frontmatter exceeds {MAX_SKILL_FRONTMATTER_BYTES} bytes"
+                ));
+            }
 
-                let parsed = serde_saphyr::from_str_with_options::<YamlValue>(
-                    source,
-                    serde_saphyr::options! {
-                        reject_unsupported_tags: true,
-                        budget: serde_saphyr::budget! {
-                            max_events: 8_192,
-                            max_aliases: 64,
-                            max_anchors: 64,
-                            max_recorded_anchor_events: 8_192,
-                            max_recorded_anchor_bytes: 128 * 1024,
-                            max_depth: 32,
-                            max_documents: 1,
-                            max_nodes: 4_096,
-                            max_total_scalar_bytes: 128 * 1024,
-                            max_merge_keys: 256,
-                        },
-                    },
-                );
-                match parsed {
-                    Ok(value) => FrontmatterData::Yaml(value),
-                    Err(error) => {
-                        FrontmatterData::Invalid(format!("invalid YAML frontmatter: {error}"))
-                    }
+            match serde_saphyr::from_str_with_options::<MappingOnly>(source, skill_yaml_options()) {
+                Ok(_) => FrontmatterData::Yaml(source.to_owned()),
+                Err(error) => {
+                    FrontmatterData::Invalid(format!("invalid YAML frontmatter: {error}"))
                 }
-            },
-        )
+            }
+        })
+    }
+}
+
+fn skill_yaml_options() -> serde_saphyr::Options {
+    serde_saphyr::options! {
+        reject_unsupported_tags: true,
+        budget: serde_saphyr::budget! {
+            max_events: 8_192,
+            max_aliases: 64,
+            max_anchors: 64,
+            max_recorded_anchor_events: 8_192,
+            max_recorded_anchor_bytes: 128 * 1024,
+            max_depth: 32,
+            max_documents: 1,
+            max_nodes: 4_096,
+            max_total_scalar_bytes: 128 * 1024,
+            max_merge_keys: 256,
+        },
+    }
+}
+
+struct MappingOnly;
+
+impl<'de> Deserialize<'de> for MappingOnly {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(MappingOnlyVisitor)
+    }
+}
+
+struct MappingOnlyVisitor;
+
+impl<'de> Visitor<'de> for MappingOnlyVisitor {
+    type Value = MappingOnly;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a YAML mapping with string keys")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+    where
+        M: MapAccess<'de>,
+    {
+        while map.next_entry::<String, IgnoredAny>()?.is_some() {}
+        Ok(MappingOnly)
     }
 }
 
@@ -181,7 +209,6 @@ fn find_fence(text: &str, fence: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn parses_toml_frontmatter_and_body() {
@@ -203,10 +230,7 @@ mod tests {
     #[test]
     fn parses_yaml_only_for_skills() {
         let yaml = parse_skill("---\nname: release\ndescription: Cut a release\n---\n\nBump it.\n");
-        assert_eq!(
-            yaml.data,
-            FrontmatterData::Yaml(json!({"name": "release", "description": "Cut a release"}))
-        );
+        assert!(matches!(yaml.data, FrontmatterData::Yaml(_)));
         #[derive(Debug, PartialEq, serde::Deserialize)]
         struct SkillMetadata {
             name: String,
@@ -228,17 +252,7 @@ mod tests {
         let parsed = parse_skill(
             "---\nname: release\ndescription: >-\n  Cut a release\n  after review\nmetadata: {owner: \"tools: team\", labels: [stable, signed]}\n---\nRun it.\n",
         );
-        assert_eq!(
-            parsed.data,
-            FrontmatterData::Yaml(json!({
-                "name": "release",
-                "description": "Cut a release after review",
-                "metadata": {
-                    "owner": "tools: team",
-                    "labels": ["stable", "signed"]
-                }
-            }))
-        );
+        assert!(matches!(parsed.data, FrontmatterData::Yaml(_)));
         assert_eq!(parsed.body, "Run it.");
     }
 
@@ -247,7 +261,7 @@ mod tests {
         let frontmatter = format!("---\nvalue: {}\n---\nBody", "x".repeat(128 * 1024));
         let parsed = parse_skill(&frontmatter);
         assert!(matches!(parsed.data, FrontmatterData::Invalid(_)));
-        assert!(parsed.data.deserialize::<YamlValue>().is_err());
+        assert!(parsed.data.deserialize::<()>().is_err());
     }
 
     #[test]
@@ -263,6 +277,13 @@ mod tests {
     fn rejects_unsupported_yaml_tags() {
         let parsed = parse_skill("---\nvalue: !custom payload\n---\nBody");
         assert!(matches!(parsed.data, FrontmatterData::Invalid(_)));
+    }
+
+    #[test]
+    fn rejects_non_mapping_skill_yaml_frontmatter() {
+        let parsed = parse_skill("---\n42\n---\nBody");
+        assert!(matches!(parsed.data, FrontmatterData::Invalid(_)));
+        assert!(!parsed.data.is_table());
     }
 
     #[test]

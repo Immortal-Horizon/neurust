@@ -960,7 +960,7 @@ mod tests {
     fn mcp_server() -> McpServerSpec {
         McpServerSpec {
             server_id: "docs_server".into(),
-            command: vec!["/run/agent/executables/0".into()],
+            command: vec!["/host/runtime/mcp-server".into()],
             cwd: Some("/workspace".into()),
             environment: std::collections::HashMap::new(),
             workspace: WorkspaceAccess::ReadWrite,

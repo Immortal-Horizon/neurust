@@ -468,8 +468,9 @@ pub struct WorkerResponse {
 /// Immutable configuration for one sandboxed MCP service process.
 ///
 /// The daemon repeats this value with each RPC so the persistent worker can
-/// reject a mid-lifetime configuration swap. Its executable and cwd must name
-/// paths already mounted by the verified launcher.
+/// reject a mid-lifetime configuration swap. Paths are interpreted inside the
+/// selected backend's namespace; the host backend must verify that they resolve
+/// only to resources admitted by the launch capability.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerSpec {
@@ -1725,27 +1726,16 @@ fn validate_mcp_request(request: &McpWorkerRequest) -> Result<(), String> {
 
 pub fn validate_mcp_server_spec(server: &McpServerSpec) -> Result<(), String> {
     validate_identifier("MCP server id", &server.server_id)?;
-    let Some(program) = server.command.first() else {
+    if server.command.is_empty() {
         return Err("MCP server command must contain an executable".to_owned());
-    };
-    let executable = std::path::Path::new(program);
-    let mut executable_components = executable.components();
-    let executable_is_pinned = matches!(
-        executable_components.next(),
-        Some(std::path::Component::RootDir)
-    ) && matches!(executable_components.next(), Some(std::path::Component::Normal(root)) if root == "run")
-        && matches!(executable_components.next(), Some(std::path::Component::Normal(owner)) if owner == "agent")
-        && matches!(executable_components.next(), Some(std::path::Component::Normal(kind)) if kind == "executables")
-        && matches!(executable_components.next(), Some(std::path::Component::Normal(index)) if index.to_str().is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())))
-        && executable_components.next().is_none();
+    }
     if server.command.len() > 64
         || server
             .command
             .iter()
             .any(|arg| arg.is_empty() || arg.len() > 4096 || arg.chars().any(char::is_control))
-        || !executable_is_pinned
     {
-        return Err("MCP server executable must use a pinned host-owned runtime mount".to_owned());
+        return Err("MCP server command arguments are invalid".to_owned());
     }
     if server.environment.len() > 128 {
         return Err("MCP server environment has too many entries".to_owned());
@@ -1780,24 +1770,12 @@ pub fn validate_mcp_server_spec(server: &McpServerSpec) -> Result<(), String> {
             return Err(format!("MCP server environment key `{key}` is invalid or reserved"));
         }
     }
-    if let Some(cwd) = &server.cwd {
-        let normalized_worker_path = cwd.starts_with('/')
-            && !cwd.contains('\\')
-            && !cwd.chars().any(char::is_control)
-            && cwd
-                .split('/')
-                .skip(1)
-                .all(|component| !component.is_empty() && component != "." && component != "..");
-        if !normalized_worker_path
-            || (server.workspace == WorkspaceAccess::None && cwd != "/tmp")
-            || (server.workspace != WorkspaceAccess::None
-                && cwd != "/workspace"
-                && !cwd.starts_with("/workspace/"))
-        {
-            return Err("MCP server cwd is outside its mounted workspace".to_owned());
-        }
-    } else if server.workspace != WorkspaceAccess::None {
-        return Err("MCP server workspace access requires an explicit cwd".to_owned());
+    if server
+        .cwd
+        .as_ref()
+        .is_some_and(|cwd| cwd.is_empty() || cwd.len() > 4096 || cwd.chars().any(char::is_control))
+    {
+        return Err("MCP server working directory is invalid".to_owned());
     }
     if !(16 * 1024 * 1024..=16 * 1024 * 1024 * 1024).contains(&server.memory_bytes)
         || !(1..=256).contains(&server.process_count)
@@ -1963,7 +1941,7 @@ mod tests {
             params: Some(serde_json::json!({"name": "search", "arguments": {}})),
             server: McpServerSpec {
                 server_id: "docs".into(),
-                command: vec!["/run/agent/executables/0".into()],
+                command: vec!["/host/runtime/mcp-server".into()],
                 cwd: None,
                 environment: std::collections::HashMap::new(),
                 workspace: WorkspaceAccess::None,
@@ -1996,18 +1974,24 @@ mod tests {
     }
 
     #[test]
-    fn mcp_worker_cannot_override_proxy_or_runtime_environment() {
+    fn mcp_worker_cannot_override_proxy_or_credential_environment() {
         let mut request = mcp_request();
         request.server.environment.insert("HTTPS_PROXY".into(), "http://attacker".into());
         assert!(encode_mcp_request(&request).is_err());
 
         request = mcp_request();
-        request.server.command[0] = "/usr/bin/untrusted-server".into();
-        assert!(encode_mcp_request(&request).is_err());
-
-        request = mcp_request();
         request.server.environment.insert("PROVIDER_API_KEY".into(), "credential".into());
         assert!(encode_mcp_request(&request).is_err());
+    }
+
+    #[test]
+    fn mcp_worker_paths_are_interpreted_by_the_host_backend() {
+        let mut request = mcp_request();
+        request.server.command[0] = r"C:\Program Files\Mcp\server.exe".into();
+        request.server.cwd = Some(r"D:\work\repo".into());
+        request.server.workspace = WorkspaceAccess::ReadWrite;
+
+        assert!(encode_mcp_request(&request).is_ok());
     }
 
     #[test]

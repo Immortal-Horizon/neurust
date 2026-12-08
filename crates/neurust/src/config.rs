@@ -22,7 +22,7 @@ const MAX_CONFIG_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
 /// whoever reads that file. `command` replaces the built-in's detection and
 /// arguments entirely, the escape hatch for an unusual toolchain.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct FormatterEntry {
     pub disabled: bool,
     /// The command line. `$FILE` is replaced with the path being formatted.
@@ -113,7 +113,7 @@ impl Default for SandboxLimits {
 ///
 /// A key under `websearch.providers`, so the host's schema.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct SearchProviderConfig {
     /// The instance. Nothing is searched without one.
     pub url: Option<String>,
@@ -291,7 +291,7 @@ struct RuleSpec<'a> {
 // Providers
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderConfig {
     pub name: Option<String>,
     /// Provider API dialect. When absent it is inferred from the provider id.
@@ -325,7 +325,7 @@ impl ProviderConfig {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelOverride {
     pub name: Option<String>,
     pub model_id: Option<String>,
@@ -336,7 +336,7 @@ pub struct ModelOverride {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct LimitOverride {
     pub context: Option<u64>,
     pub input: Option<u64>,
@@ -371,7 +371,7 @@ pub enum AgentMode {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentConfig {
     pub model: Option<String>,
     pub description: Option<String>,
@@ -399,7 +399,7 @@ pub const DEFAULT_MCP_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_MCP_PROCESS_COUNT: u32 = 16;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpServerConfig {
     #[serde(alias = "url")]
     pub server_url: Option<String>,
@@ -513,7 +513,7 @@ impl Default for SandboxConfig {
 /// one meaningful value; an unrecognised one is reported rather than silently
 /// defaulted, so a typo is visible instead of inert.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct TuiConfig {
     /// `"dark"` or `"light"`. Overridden by `themeMode`, and by the top-level
     /// `theme` if this is unset.
@@ -567,7 +567,7 @@ impl Default for TuiConfig {
 /// `maxSteps: 0` would abort every turn, and `compactionThreshold: 0` would
 /// compact on every step.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct LimitsConfig {
     /// Model calls in one turn before it is aborted. An agent may override it.
     pub max_steps: u32,
@@ -652,7 +652,7 @@ pub struct Limits {
 /// the default rather than the ceiling, a model asking for longer still can,
 /// within the clamp the tool already enforced.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolsConfig {
     pub webfetch_timeout_ms: u64,
     pub browser_timeout_ms: u64,
@@ -682,7 +682,7 @@ impl ToolsConfig {
 
 /// How hard to try when a provider call fails.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct RetryConfig {
     /// Total attempts, including the first. One means no retry at all.
     pub max_attempts: u32,
@@ -763,7 +763,7 @@ impl<'de> Deserialize<'de> for WebSearchSelection {
 /// shaped like the first, and a `url: Option<String>` here would have to become
 /// a breaking change.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebSearchConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<WebSearchSelection>,
@@ -802,6 +802,7 @@ pub const STABLE_KEYS: &[&str] = &[
     "permissions",
     "limits",
     "retry",
+    "tools",
     "mcp",
     "tui",
     "experimental",
@@ -823,8 +824,13 @@ pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
             "sessions",
         ],
     ),
-    ("shell", &["path", "args"]),
-    ("sandbox", &["image", "language", "timeoutMs", "memoryMb", "cpus", "pids"]),
+    ("shell", &["path", "args", "timeoutMs"]),
+    ("websearch", &["provider", "providers", "consent"]),
+    (
+        "sandbox",
+        &["network", "readWrite", "image", "language", "timeoutMs", "memoryMb", "cpus", "pids"],
+    ),
+    ("tools", &["webfetchTimeoutMs", "browserTimeoutMs"]),
     (
         "limits",
         &[
@@ -848,7 +854,7 @@ pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
 pub const REMOVED_KEYS: &[&str] = &["autoupdate", "share"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
     #[serde(rename = "$schema")]
     pub schema: Option<String>,
@@ -922,7 +928,7 @@ impl Default for Config {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShellConfig {
     pub path: Option<String>,
     pub args: Vec<String>,
@@ -1075,6 +1081,11 @@ impl Config {
         }
 
         let document = TomlValue::Table(document);
+        let diagnostics = Config { document: document.clone(), ..Config::default() };
+        let problems = diagnostics.unrecognised_keys();
+        if !problems.is_empty() {
+            return Err(format!("invalid configuration:\n{}", problems.join("\n")));
+        }
         let mut config: Config =
             document.clone().try_into().map_err(|err| format!("invalid configuration: {err}"))?;
         config.document = document;
@@ -1090,12 +1101,6 @@ impl Config {
             config.default_agent = None;
         }
 
-        // A key nothing reads is the failure mode of this file. `autoupdate`,
-        // `share` and all seven `tui.*` fields parsed, validated, serialised and
-        // did nothing, and nobody was told.
-        for problem in config.unrecognised_keys() {
-            tracing::warn!("{problem}");
-        }
         Ok(config)
     }
 
@@ -1239,7 +1244,21 @@ fn read_document(path: &Path) -> Result<Option<TomlValue>, String> {
     let value = parse_document(&text).map_err(|error| format!("{}: {error}", path.display()))?;
     reject_legacy_provider_fields(&value)
         .map_err(|error| format!("{}: {error}", path.display()))?;
+    validate_config_document(&value, path)?;
     Ok(Some(value))
+}
+
+fn validate_config_document(document: &TomlValue, path: &Path) -> Result<(), String> {
+    let diagnostics = Config { document: document.clone(), ..Config::default() };
+    let problems = diagnostics.unrecognised_keys();
+    if !problems.is_empty() {
+        return Err(format!("{}: invalid configuration:\n{}", path.display(), problems.join("\n")));
+    }
+    let _: Config = document
+        .clone()
+        .try_into()
+        .map_err(|error| format!("{}: invalid configuration: {error}", path.display()))?;
+    Ok(())
 }
 
 /// Parse configuration without including potentially secret source text in diagnostics.
@@ -1456,7 +1475,7 @@ search = [{ host = "api.example.test", port = 443 }]
     }
 
     fn with_document(toml: &str) -> Config {
-        let mut config: Config = toml::from_str(toml).expect("valid config");
+        let mut config = Config::default();
         config.document = toml::from_str::<TomlValue>(toml).expect("valid document");
         config
     }
@@ -1521,7 +1540,6 @@ search = [{ host = "api.example.test", port = 443 }]
                 [sandbox]
                 image = "alpine"
                 language = "sh"
-                runtime = "docker"
 
                 [provider.a]
                 [agent.build]
@@ -1749,6 +1767,49 @@ baseUrl = "https://x/v1"
         let error = toml::from_str::<Config>("[sandbox]\nruntime = 'docker'")
             .expect_err("the SDK must not accept a host-specific runtime setting");
         assert!(error.to_string().contains("runtime"), "{error}");
+    }
+
+    #[test]
+    fn rejects_unknown_fixed_fields_and_preserves_explicit_extension_tables() {
+        for document in [
+            "modle = 'provider/model'",
+            "[tui]\nshowThiniking = false",
+            "[provider.example]\nunknownOption = true",
+            "[mcp.server]\nunknownOption = true",
+        ] {
+            assert!(
+                toml::from_str::<Config>(document).is_err(),
+                "accepted unknown config field in {document:?}"
+            );
+        }
+
+        let config = toml::from_str::<Config>(
+            "[experimental.preview]\nflag = true\n[provider.local.headers]\nX-Team = 'dev'",
+        )
+        .expect("extension tables retain their declared dynamic keys");
+        assert!(config.experimental.contains_key("preview"));
+        assert_eq!(config.provider["local"].headers["X-Team"], "dev");
+    }
+
+    #[test]
+    fn config_loading_fails_on_unrecognised_and_removed_keys() {
+        for (document, expected) in [
+            ("modle = 'provider/model'", "modle"),
+            ("[tui]\nshowThiniking = false", "tui.showThiniking"),
+            ("[provider.example]\nunknownOption = true", "unknownOption"),
+            ("autoupdate = true", "removed"),
+        ] {
+            let dir = tempdir().unwrap();
+            let identity =
+                crate::identity::Identity::under("host", "0.0.0", dir.path(), dir.path());
+            let name = identity.config_files()[0].clone();
+            std::fs::create_dir_all(&identity.paths().config_dir).unwrap();
+            std::fs::write(identity.paths().config_dir.join(&name), document).unwrap();
+
+            let error = Config::load_with_global(&identity, dir.path()).unwrap_err();
+            assert!(error.contains(expected), "{document:?}: {error}");
+            assert!(error.contains(&name), "the error names the source file: {error}");
+        }
     }
 
     #[test]

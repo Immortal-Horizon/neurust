@@ -45,11 +45,11 @@ pub enum SandboxControl {
 #[serde(deny_unknown_fields)]
 pub struct SandboxRequirements {
     pub controls: BTreeSet<SandboxControl>,
-    /// Allows the backend to report the per-worker process-count ceiling as
-    /// unavailable. This is an explicit host policy exception; all other
-    /// controls remain mandatory.
+    /// Controls this host profile explicitly permits the backend to report as
+    /// unavailable. The attestation must name exactly the controls it cannot
+    /// enforce; network exceptions cannot carry brokered egress.
     #[serde(default)]
-    pub allow_process_limit_unavailable: bool,
+    pub allowed_unavailable_controls: BTreeSet<SandboxControl>,
     pub workspace: WorkspaceAccess,
     pub workspace_origin: Option<PathBuf>,
     pub external_workspace_roots: Vec<crate::tool::worker::ExternalWorkspaceRoot>,
@@ -114,6 +114,9 @@ pub struct SandboxCallRequirements {
     pub call_id: String,
     pub tool: String,
     pub controls: BTreeSet<SandboxControl>,
+    /// Controls inherited from the worker lease that this backend cannot
+    /// enforce for an otherwise offline call.
+    pub allowed_unavailable_controls: BTreeSet<SandboxControl>,
     pub egress: Vec<NetworkDestination>,
     pub timeout_ms: u64,
     pub output_bytes: u32,
@@ -141,7 +144,7 @@ pub struct SandboxLaunchSpec {
     pub working_directory: Option<PathBuf>,
     /// Permit the FreeBSD Capsicum profile to run with an address-space limit
     /// while reporting that it cannot enforce a per-worker PID ceiling.
-    pub allow_process_limit_unavailable: bool,
+    pub allowed_unavailable_controls: BTreeSet<SandboxControl>,
 }
 
 /// Protocol and durable identity selected by the host when creating a lease.
@@ -161,7 +164,7 @@ pub enum SandboxWorkerKind {
 pub struct SandboxLeaseRequirements {
     pub kind: SandboxWorkerKind,
     pub capabilities: CapabilityManifest,
-    pub allow_process_limit_unavailable: bool,
+    pub allowed_unavailable_controls: BTreeSet<SandboxControl>,
 }
 
 impl From<&SandboxLaunchSpec> for SandboxLeaseRequirements {
@@ -169,13 +172,25 @@ impl From<&SandboxLaunchSpec> for SandboxLeaseRequirements {
         Self {
             kind: spec.kind.clone(),
             capabilities: spec.capabilities.clone(),
-            allow_process_limit_unavailable: spec.allow_process_limit_unavailable,
+            allowed_unavailable_controls: spec.allowed_unavailable_controls.clone(),
         }
     }
 }
 
 impl SandboxLeaseRequirements {
     fn verify_launch(&self) -> Result<(), String> {
+        let required = SandboxRequirements::for_capabilities(&self.capabilities);
+        if !self.allowed_unavailable_controls.is_subset(&required.controls) {
+            return Err("sandbox lease allows unavailable controls it does not require".to_owned());
+        }
+        if self.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
+            && required.controls.contains(&SandboxControl::BrokeredEgress)
+        {
+            return Err(
+                "sandbox lease cannot allow direct networking and brokered egress together"
+                    .to_owned(),
+            );
+        }
         match &self.kind {
             SandboxWorkerKind::Tool { session_id, worker }
                 if !session_id.is_empty() && !worker.id.is_empty() =>
@@ -232,6 +247,11 @@ impl SandboxLeaseRequirements {
         {
             return Err("sandbox call exceeds the worker lease capabilities".to_owned());
         }
+        if self.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
+            && !requested.egress.is_empty()
+        {
+            return Err("Capsicum-only worker leases cannot receive egress grants".to_owned());
+        }
         // Egress is an independently fenced per-call capability. Persistent
         // workers may receive different destinations on later calls; the
         // call attestation and host broker verify each active grant.
@@ -255,6 +275,11 @@ impl SandboxLeaseRequirements {
             || request.call.output_bytes > self.capabilities.output_bytes
         {
             return Err("MCP server exceeds the worker lease capabilities".to_owned());
+        }
+        if self.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
+            && !request.call.egress.is_empty()
+        {
+            return Err("Capsicum-only worker leases cannot receive MCP egress grants".to_owned());
         }
         Ok(())
     }
@@ -341,7 +366,7 @@ impl SandboxWorkerLease {
             .await);
         }
         let mut requirements = SandboxRequirements::from(&spec.capabilities);
-        requirements.allow_process_limit_unavailable = spec.allow_process_limit_unavailable;
+        requirements.allowed_unavailable_controls = spec.allowed_unavailable_controls.clone();
         if let Err(error) = requirements.verify(&attestation) {
             return Err(reject_worker(worker, error).await);
         }
@@ -363,12 +388,23 @@ impl SandboxWorkerLease {
     ) -> BoxFuture<'a, Result<WorkerResponse, String>> {
         Box::pin(async move {
             self.requirements.verify_call(request)?;
+            let mut call_requirements = call_requirements.clone();
+            if self.attestation.unavailable_controls.contains(&SandboxControl::NoDirectNetwork) {
+                if !call_requirements.egress.is_empty() || !request.capabilities.egress.is_empty() {
+                    return Err(
+                        "sandbox backend cannot enforce this call's egress grant".to_owned()
+                    );
+                }
+                call_requirements
+                    .allowed_unavailable_controls
+                    .insert(SandboxControl::NoDirectNetwork);
+            }
             call_requirements.verify_request(request)?;
             let verify = |attestation: &SandboxCallAttestation| {
                 call_requirements.verify_backend_call(&self.attestation.backend_id, attestation)?;
                 verify_call(attestation)
             };
-            self.worker.execute(request, call_requirements, &verify).await
+            self.worker.execute(request, &call_requirements, &verify).await
         })
     }
 
@@ -383,12 +419,21 @@ impl SandboxWorkerLease {
         Box::pin(async move {
             crate::tool::worker::encode_mcp_request(request)?;
             self.requirements.verify_mcp_call(request)?;
+            let mut call_requirements = call_requirements.clone();
+            if self.attestation.unavailable_controls.contains(&SandboxControl::NoDirectNetwork) {
+                if !call_requirements.egress.is_empty() || !request.call.egress.is_empty() {
+                    return Err("sandbox backend cannot enforce this MCP egress grant".to_owned());
+                }
+                call_requirements
+                    .allowed_unavailable_controls
+                    .insert(SandboxControl::NoDirectNetwork);
+            }
             call_requirements.verify_mcp_request(request)?;
             let verify = |attestation: &SandboxCallAttestation| {
                 call_requirements.verify_backend_call(&self.attestation.backend_id, attestation)?;
                 verify_call(attestation)
             };
-            self.worker.execute_mcp(request, call_requirements, &verify).await
+            self.worker.execute_mcp(request, &call_requirements, &verify).await
         })
     }
 
@@ -459,7 +504,7 @@ impl SandboxRequirements {
         }
         Self {
             controls,
-            allow_process_limit_unavailable: false,
+            allowed_unavailable_controls: BTreeSet::new(),
             workspace: capabilities.workspace,
             workspace_origin: capabilities.workspace_origin.clone(),
             external_workspace_roots: capabilities.external_workspace_roots.clone(),
@@ -483,21 +528,29 @@ impl SandboxRequirements {
         }
         let missing: BTreeSet<_> =
             self.controls.difference(&attestation.controls).copied().collect();
-        let process_limit_fallback = self.allow_process_limit_unavailable
-            && missing == BTreeSet::from([SandboxControl::ProcessLimit])
-            && attestation.unavailable_controls == missing;
-        if !missing.is_empty() && !process_limit_fallback {
-            let missing: Vec<_> = missing.iter().map(|control| format!("{control:?}")).collect();
+        let unapproved: BTreeSet<_> =
+            missing.difference(&self.allowed_unavailable_controls).copied().collect();
+        if !unapproved.is_empty() || attestation.unavailable_controls != missing {
+            let missing: Vec<_> = unapproved.iter().map(|control| format!("{control:?}")).collect();
             return Err(format!(
                 "sandbox backend is missing required controls: {}",
                 missing.join(", ")
             ));
         }
+        if attestation.unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
+            && self.controls.contains(&SandboxControl::BrokeredEgress)
+        {
+            return Err(
+                "sandbox cannot combine unavailable direct-network blocking with brokered egress"
+                    .to_owned(),
+            );
+        }
         if attestation
             .unavailable_controls
             .iter()
             .any(|control| attestation.controls.contains(control))
-            || (!attestation.unavailable_controls.is_empty() && !process_limit_fallback)
+            || (!attestation.unavailable_controls.is_empty()
+                && !attestation.unavailable_controls.is_subset(&self.allowed_unavailable_controls))
         {
             return Err("sandbox backend reported an unapproved unavailable control".to_owned());
         }
@@ -521,7 +574,9 @@ impl SandboxRequirements {
         {
             return Err("sandbox backend reported an invalid zero resource limit".to_owned());
         }
-        if attestation.process_count.is_none() != process_limit_fallback {
+        if attestation.process_count.is_none()
+            != attestation.unavailable_controls.contains(&SandboxControl::ProcessLimit)
+        {
             return Err("sandbox backend process limit status is inconsistent".to_owned());
         }
         if exceeds(attestation.memory_bytes, self.memory_bytes)
@@ -543,6 +598,18 @@ impl SandboxCallRequirements {
     ) -> Result<(), String> {
         if attestation.backend_id != backend_id {
             return Err("sandbox call attests a different backend than its lease".into());
+        }
+        let missing: BTreeSet<_> =
+            self.controls.difference(&attestation.controls).copied().collect();
+        if !missing.is_subset(&self.allowed_unavailable_controls) {
+            return Err("sandbox call attestation is missing required controls".into());
+        }
+        if self.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
+            && (!self.egress.is_empty() || self.controls.contains(&SandboxControl::BrokeredEgress))
+        {
+            return Err(
+                "sandbox call cannot combine unavailable network blocking with egress".into()
+            );
         }
         self.verify(attestation)
     }
@@ -569,6 +636,7 @@ impl SandboxCallRequirements {
             call_id: request.call_id.clone(),
             tool: request.tool.id.clone(),
             controls,
+            allowed_unavailable_controls: BTreeSet::new(),
             egress,
             timeout_ms: capabilities.timeout_ms,
             output_bytes: capabilities.output_bytes,
@@ -594,6 +662,7 @@ impl SandboxCallRequirements {
             call_id: call.call_id.clone(),
             tool: call.tool.clone(),
             controls,
+            allowed_unavailable_controls: BTreeSet::new(),
             egress,
             timeout_ms: call.timeout_ms,
             output_bytes: call.output_bytes,
@@ -611,12 +680,23 @@ impl SandboxCallRequirements {
         {
             return Err("sandbox call requirements do not match the active call".to_owned());
         }
-        if !self.controls.contains(&SandboxControl::NoDirectNetwork)
+        if !self.allowed_unavailable_controls.is_subset(&self.controls) {
+            return Err("sandbox call allows an unavailable control it does not require".to_owned());
+        }
+        if (!self.controls.contains(&SandboxControl::NoDirectNetwork)
+            && !self.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork))
             || !self.controls.contains(&SandboxControl::Timeout)
             || !self.controls.contains(&SandboxControl::OutputLimit)
             || (!self.egress.is_empty() && !self.controls.contains(&SandboxControl::BrokeredEgress))
         {
             return Err("sandbox call requirements omit required controls".to_owned());
+        }
+        if self.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
+            && (!self.egress.is_empty() || self.controls.contains(&SandboxControl::BrokeredEgress))
+        {
+            return Err(
+                "sandbox call cannot combine unavailable network blocking with egress".to_owned()
+            );
         }
         if self.egress.iter().any(|grant| !request.capabilities.egress.contains(grant)) {
             return Err("host-admitted egress exceeds the worker call capability".to_owned());
@@ -642,12 +722,24 @@ impl SandboxCallRequirements {
         {
             return Err("sandbox MCP requirements do not match the active call".to_owned());
         }
-        if !self.controls.contains(&SandboxControl::NoDirectNetwork)
+        if !self.allowed_unavailable_controls.is_subset(&self.controls) {
+            return Err(
+                "sandbox MCP call allows an unavailable control it does not require".to_owned()
+            );
+        }
+        if (!self.controls.contains(&SandboxControl::NoDirectNetwork)
+            && !self.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork))
             || !self.controls.contains(&SandboxControl::Timeout)
             || !self.controls.contains(&SandboxControl::OutputLimit)
             || (!self.egress.is_empty() && !self.controls.contains(&SandboxControl::BrokeredEgress))
         {
             return Err("sandbox MCP requirements omit required controls".to_owned());
+        }
+        if self.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
+            && (!self.egress.is_empty() || self.controls.contains(&SandboxControl::BrokeredEgress))
+        {
+            return Err("sandbox MCP call cannot combine unavailable network blocking with egress"
+                .to_owned());
         }
         if call.egress != self.egress {
             return Err("sandbox MCP request egress does not match the admitted grant".to_owned());
@@ -678,8 +770,20 @@ impl SandboxCallRequirements {
         {
             return Err("sandbox call attestation does not match the active call fence".to_owned());
         }
-        if !self.controls.is_subset(&attestation.controls) {
+        if !self.allowed_unavailable_controls.is_subset(&self.controls) {
+            return Err("sandbox call allows an unavailable control it does not require".to_owned());
+        }
+        let missing: BTreeSet<_> =
+            self.controls.difference(&attestation.controls).copied().collect();
+        if !missing.is_subset(&self.allowed_unavailable_controls) {
             return Err("sandbox call attestation is missing required controls".to_owned());
+        }
+        if self.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
+            && (!self.egress.is_empty() || !attestation.egress.is_empty())
+        {
+            return Err(
+                "sandbox call cannot combine unavailable network blocking with egress".to_owned()
+            );
         }
         if attestation.egress.iter().any(|grant| !self.egress.contains(grant)) {
             return Err("sandbox call egress exceeds the admitted destinations".to_owned());
@@ -741,6 +845,15 @@ impl SandboxAttestation {
         self.controls.remove(&SandboxControl::ProcessLimit);
         self.unavailable_controls.insert(SandboxControl::ProcessLimit);
         self.process_count = None;
+        self
+    }
+
+    /// Mark direct-network blocking unavailable for an explicitly labeled
+    /// profile. Such a lease must not receive brokered egress grants.
+    #[must_use]
+    pub fn without_direct_network_blocking(mut self) -> Self {
+        self.controls.remove(&SandboxControl::NoDirectNetwork);
+        self.unavailable_controls.insert(SandboxControl::NoDirectNetwork);
         self
     }
 }
@@ -834,7 +947,7 @@ mod tests {
             environment: vec![],
             executable_paths: vec![],
             working_directory: None,
-            allow_process_limit_unavailable: false,
+            allowed_unavailable_controls: BTreeSet::new(),
         }
     }
 
@@ -884,12 +997,23 @@ mod tests {
 
         fn execute<'a>(
             &'a mut self,
-            _request: &'a WorkerRequest,
-            _requirements: &'a SandboxCallRequirements,
-            _verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
+            request: &'a WorkerRequest,
+            requirements: &'a SandboxCallRequirements,
+            verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
         ) -> BoxFuture<'a, Result<WorkerResponse, String>> {
             self.executed.store(true, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async { Err("mock worker should not receive this call".to_owned()) })
+            let attestation = call_attestation(request);
+            let mut attestation = attestation;
+            attestation.controls = requirements
+                .controls
+                .difference(&requirements.allowed_unavailable_controls)
+                .copied()
+                .collect();
+            attestation.egress = requirements.egress.clone();
+            Box::pin(async move {
+                verify_call(&attestation)?;
+                Err("mock worker reached the protocol boundary".to_owned())
+            })
         }
 
         fn execute_mcp<'a>(
@@ -999,7 +1123,7 @@ mod tests {
         assert!(strict.verify(&unavailable).is_err());
 
         let mut fallback = strict.clone();
-        fallback.allow_process_limit_unavailable = true;
+        fallback.allowed_unavailable_controls.insert(SandboxControl::ProcessLimit);
         assert!(fallback.verify(&unavailable).is_ok());
 
         unavailable.controls.remove(&SandboxControl::MemoryLimit);
@@ -1012,6 +1136,30 @@ mod tests {
         unavailable = attestation(&strict).without_process_limit();
         unavailable.process_count = Some(2);
         assert!(fallback.verify(&unavailable).unwrap_err().contains("process limit status"));
+    }
+
+    #[test]
+    fn capsicum_profile_must_disclose_missing_network_control_and_cannot_broker_egress() {
+        let offline =
+            SandboxRequirements::for_worker(&request(WorkspaceAccess::ReadOnly, false, false));
+        let unavailable =
+            attestation(&offline).without_process_limit().without_direct_network_blocking();
+        assert!(offline.verify(&unavailable).is_err());
+
+        let mut capsicum_only = offline.clone();
+        capsicum_only.allowed_unavailable_controls =
+            BTreeSet::from([SandboxControl::ProcessLimit, SandboxControl::NoDirectNetwork]);
+        assert!(capsicum_only.verify(&unavailable).is_ok());
+
+        let with_egress =
+            SandboxRequirements::for_worker(&request(WorkspaceAccess::ReadOnly, true, false));
+        let networked_unavailable =
+            attestation(&with_egress).without_process_limit().without_direct_network_blocking();
+        let mut mixed_profile = with_egress;
+        mixed_profile.allowed_unavailable_controls = capsicum_only.allowed_unavailable_controls;
+        assert!(
+            mixed_profile.verify(&networked_unavailable).unwrap_err().contains("brokered egress")
+        );
     }
 
     #[test]
@@ -1184,7 +1332,7 @@ mod tests {
         assert!(error.contains("missing required controls"));
         assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
 
-        spec.allow_process_limit_unavailable = true;
+        spec.allowed_unavailable_controls.insert(SandboxControl::ProcessLimit);
         let (worker, _, _) = mock_worker(unavailable);
         let mut lease = SandboxWorkerLease::establish(&spec, "test.backend", worker)
             .await
@@ -1195,6 +1343,52 @@ mod tests {
             BTreeSet::from([SandboxControl::ProcessLimit])
         );
         lease.stop().await.expect("test lease stops cleanly");
+    }
+
+    #[tokio::test]
+    async fn capsicum_only_lease_runs_offline_calls_without_claiming_network_isolation() {
+        let request = request(WorkspaceAccess::ReadOnly, false, false);
+        let mut spec = launch_spec(&request);
+        spec.allowed_unavailable_controls =
+            BTreeSet::from([SandboxControl::ProcessLimit, SandboxControl::NoDirectNetwork]);
+        let mut requirements = SandboxRequirements::from(&spec.capabilities);
+        requirements.allowed_unavailable_controls = spec.allowed_unavailable_controls.clone();
+        let unavailable =
+            attestation(&requirements).without_process_limit().without_direct_network_blocking();
+        let (worker, executed, _) = mock_worker(unavailable.clone());
+        let mut lease = SandboxWorkerLease::establish(&spec, "test.backend", worker)
+            .await
+            .expect("explicit Capsicum-only profile permits the disclosed controls");
+        assert!(!lease.attestation().controls.contains(&SandboxControl::NoDirectNetwork));
+        assert!(
+            lease.attestation().unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
+        );
+
+        let call = SandboxCallRequirements::for_worker(&request, Vec::new());
+        let verify = |attestation: &SandboxCallAttestation| {
+            if attestation.controls.contains(&SandboxControl::NoDirectNetwork) {
+                Err("Capsicum worker must not claim network isolation".into())
+            } else {
+                Ok(())
+            }
+        };
+        let error = lease.execute(&request, &call, &verify).await.unwrap_err();
+        assert!(error.contains("reached the protocol boundary"), "{error}");
+        assert!(executed.load(std::sync::atomic::Ordering::SeqCst));
+        lease.stop().await.unwrap();
+
+        let mut widened = request.clone();
+        widened
+            .capabilities
+            .egress
+            .push(NetworkDestination { host: "example.test".into(), port: 443 });
+        let call = SandboxCallRequirements::for_worker(&widened, Vec::new());
+        let error = lease
+            .requirements
+            .verify_call(&widened)
+            .expect_err("a Capsicum-only lease cannot acquire egress authority");
+        assert!(error.contains("cannot receive egress grants"));
+        assert!(call.egress.is_empty());
     }
 
     #[tokio::test]
@@ -1211,7 +1405,7 @@ mod tests {
             environment: vec![],
             executable_paths: vec![PathBuf::from("/trusted/mcp-server")],
             working_directory: None,
-            allow_process_limit_unavailable: false,
+            allowed_unavailable_controls: BTreeSet::new(),
         };
         let requirements = SandboxRequirements::from(&spec.capabilities);
         let (worker, executed, _) = mock_worker(attestation(&requirements));

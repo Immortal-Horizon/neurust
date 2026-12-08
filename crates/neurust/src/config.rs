@@ -438,17 +438,14 @@ impl McpServerConfig {
 
 // Sandbox
 
-/// How `sandbox` gets its isolation.
+/// Model-facing defaults for container sandbox requests.
 ///
-/// The defaults are deliberately restrictive and deliberately **not**
-/// "run it locally". There is no fallback: if no container runtime is
-/// available, the tool says so and does nothing, because unconfined execution
-/// wearing the name of a sandbox is worse than no sandbox.
+/// The host selects and verifies the runtime. These values describe the
+/// request; they do not select a platform backend or authorize the requested
+/// capabilities.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct SandboxConfig {
-    /// Container runtime binary. Discovered from `PATH` when unset.
-    pub runtime: Option<String>,
     /// Allow the container network. Off by default and gated on its own
     /// permission; a setting here is a default, not a grant.
     pub network: bool,
@@ -491,7 +488,6 @@ impl SandboxConfig {
 impl Default for SandboxConfig {
     fn default() -> Self {
         SandboxConfig {
-            runtime: None,
             network: false,
             read_write: false,
             image: "alpine:3.20".to_string(),
@@ -828,7 +824,7 @@ pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("shell", &["path", "args"]),
-    ("sandbox", &["runtime", "image", "language", "timeoutMs", "memoryMb", "cpus", "pids"]),
+    ("sandbox", &["image", "language", "timeoutMs", "memoryMb", "cpus", "pids"]),
     (
         "limits",
         &[
@@ -1096,8 +1092,7 @@ impl Config {
 
         // A key nothing reads is the failure mode of this file. `autoupdate`,
         // `share` and all seven `tui.*` fields parsed, validated, serialised and
-        // did nothing, and nobody was told, which is how `sandbox.runtime` came
-        // to be a setting the product's own error message told users to set.
+        // did nothing, and nobody was told.
         for problem in config.unrecognised_keys() {
             tracing::warn!("{problem}");
         }
@@ -1747,6 +1742,13 @@ baseUrl = "https://x/v1"
         std::fs::write(identity.paths().config_dir.join(&name), "model = [").unwrap();
         let err = Config::load_with_global(&identity, dir.path()).unwrap_err();
         assert!(err.contains(&name), "the message names the file that is wrong: {err}");
+    }
+
+    #[test]
+    fn rejects_host_runtime_selection_in_sandbox_config() {
+        let error = toml::from_str::<Config>("[sandbox]\nruntime = 'docker'")
+            .expect_err("the SDK must not accept a host-specific runtime setting");
+        assert!(error.to_string().contains("runtime"), "{error}");
     }
 
     #[test]

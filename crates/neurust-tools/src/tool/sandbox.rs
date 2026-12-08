@@ -106,7 +106,6 @@ impl SandboxTool {
             .clamp(1_000, 600_000);
 
         Ok(neurust::tool::ContainerRunRequest {
-            runtime: self.config.runtime.clone(),
             image: self.config.image.clone(),
             language,
             argv,
@@ -308,7 +307,6 @@ mod tests {
     #[test]
     fn sandbox_request_is_closed_data_for_the_host_executor() {
         let tool = SandboxTool::new(SandboxConfig {
-            runtime: Some("podman".into()),
             image: "example.test/runner:stable".into(),
             memory_mb: 2048,
             cpus: 2.5,
@@ -318,7 +316,6 @@ mod tests {
         let request = tool
             .run_request(&json!({"code": "print(2)", "language": "python", "timeout": 9000}))
             .expect("valid sandbox invocation");
-        assert_eq!(request.runtime.as_deref(), Some("podman"));
         assert_eq!(request.image, "example.test/runner:stable");
         assert_eq!(request.language, "python");
         assert_eq!(request.argv, ["python3", "-c", "print(2)"]);

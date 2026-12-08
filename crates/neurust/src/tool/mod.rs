@@ -201,7 +201,6 @@ pub enum EgressPolicyScope {
 /// filesystem, or network authority on the caller.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContainerRunRequest {
-    pub runtime: Option<String>,
     pub image: String,
     pub language: String,
     pub argv: Vec<String>,

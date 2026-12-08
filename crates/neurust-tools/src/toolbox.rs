@@ -47,8 +47,8 @@ pub fn builtin() -> ToolRegistry {
 /// The built-ins, with `websearch` included if the config has an instance to
 /// search.
 ///
-/// The host's configuration reaches the tools it names: `sandbox.runtime` and
-/// `sandbox.image` reach the sandbox, `shell.path` and `shell.args` reach the
+/// The host's configuration reaches the tools it names: `sandbox.image`
+/// reaches the container request, `shell.path` and `shell.args` reach the
 /// shell, `formatter` reaches the tools that format, and `tools` reaches the
 /// tools that wait.
 ///
@@ -117,13 +117,9 @@ pub fn builtin_with_search(search: search::Registry) -> ToolRegistry {
 /// As [`builtin_with_search`], with the permission gate a hosted provider needs
 /// before its first query leaves the machine.
 ///
-/// `sandbox` is a parameter rather than read from a global because the registry
-/// is built from a `Config` at the edge and nothing else. It was built from
-/// `SandboxTool::default()` instead, which made `sandbox.runtime`,
-/// `sandbox.image` and `sandbox.language` parse, validate and then do
-/// nothing, while the sandbox tool's own error told users to go and set
-/// `sandbox.runtime`. A setting the product names in its failure message has
-/// to be one it reads.
+/// `sandbox` is passed from the config edge so the tool describes requests
+/// using the configured image and interpreter defaults. Runtime selection and
+/// launch remain host responsibilities.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn builtin_with_consent(

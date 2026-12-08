@@ -1,9 +1,9 @@
 //! Workspace filesystem operations for a Windows worker.
 //!
-//! The host must place this worker in an AppContainer whose filesystem ACLs
-//! expose only the admitted workspace roots. The path checks here preserve the
+//! The host must restrict this process to the admitted workspace roots using
+//! its selected operating-system sandbox. The path checks here preserve the
 //! same tool-level rules as the Unix descriptor implementation; they are not a
-//! substitute for the OS sandbox boundary.
+//! substitute for the host's OS sandbox boundary.
 
 use neurust::tool::worker::ExternalWorkspaceRoot;
 use neurust::tool::{

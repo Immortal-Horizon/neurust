@@ -1480,7 +1480,7 @@ fn open_request_workspace_fs(
         if preopened_root.is_some() || !preopened_external_roots.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "Windows worker filesystem uses the AppContainer workspace root, not inherited descriptors",
+                "Windows worker filesystem uses the host-supplied workspace root, not inherited descriptors",
             ));
         }
         crate::tool::open_workspace_fs(

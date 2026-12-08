@@ -40,9 +40,9 @@ pub fn open_read_only_workspace_fs(
     workspace_fs::open_read_only_workspace_fs(root)
 }
 
-/// Creates a workspace filesystem capability rooted at a directory already
-/// restricted by the Windows AppContainer. The path checks here enforce tool
-/// rights inside that root; the AppContainer ACLs must enforce OS confinement.
+/// Creates a workspace filesystem capability rooted at the host-supplied path.
+/// The host's operating-system sandbox must enforce confinement to that root;
+/// this capability additionally enforces tool-level workspace rights.
 #[cfg(windows)]
 pub fn open_workspace_fs(
     root: &std::path::Path,

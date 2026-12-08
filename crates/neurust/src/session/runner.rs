@@ -721,7 +721,9 @@ impl SessionActor<'_> {
                 match permissions.approve_external_instruction(&path, &self.session.id).await {
                     Ok(()) => {
                         if let Some(instruction) = instructions::read(&path) {
-                            instructions.push(instruction);
+                            if !instructions::append_bounded(&mut instructions, instruction) {
+                                break;
+                            }
                         }
                     }
                     Err(crate::error::Error::PermissionDenied { .. }) => {}
@@ -736,6 +738,7 @@ impl SessionActor<'_> {
         }
         instructions.extend(self.runtime.project_instructions());
         instructions.extend(self.runtime.session_instruction_overrides(&self.session.id));
+        let instructions = instructions::limit_set(instructions);
         // Phase 1: durable instruction delta
         match instructions::persist_delta(
             &self.session.id,

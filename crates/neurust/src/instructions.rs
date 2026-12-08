@@ -3,7 +3,12 @@
 use crate::config::Config;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+const MAX_INSTRUCTION_DOCUMENT_BYTES: usize = crate::config::markdown::MAX_MARKDOWN_DOCUMENT_BYTES;
+const MAX_INSTRUCTION_SET_BYTES: usize = crate::config::markdown::MAX_MARKDOWN_DOCUMENT_BYTES;
+const MAX_INSTRUCTION_FILES: usize = 1024;
 
 /// The instruction file names to look for, most preferred first.
 ///
@@ -54,13 +59,28 @@ pub fn discover_in_workspace(
     let mut found = Vec::new();
     for name in file_names(identity) {
         let Ok(relative) = crate::tool::WorkspacePath::new(&name) else { continue };
+        if let Ok(metadata) = workspace_fs.metadata(&relative)
+            && metadata.len > MAX_INSTRUCTION_DOCUMENT_BYTES as u64
+        {
+            tracing::warn!("workspace instruction {} exceeds the byte limit", name);
+            continue;
+        }
         let Ok(bytes) = workspace_fs.read_file(&relative) else { continue };
+        if bytes.len() > MAX_INSTRUCTION_DOCUMENT_BYTES {
+            tracing::warn!("workspace instruction {} exceeds the byte limit", name);
+            continue;
+        }
         let Ok(text) = String::from_utf8(bytes) else { continue };
         let content = crate::util::bom::split(text.trim()).text;
         if content.is_empty() {
             continue;
         }
-        found.push(Instruction { path: workspace_root.join(&name), content, name });
+        if !append_bounded(
+            &mut found,
+            Instruction { path: workspace_root.join(&name), content, name },
+        ) {
+            break;
+        }
         break;
     }
     found
@@ -69,12 +89,11 @@ pub fn discover_in_workspace(
 #[must_use]
 pub fn discover_in(dirs: &[PathBuf], identity: &crate::identity::Identity) -> Vec<Instruction> {
     let mut found = Vec::new();
-    let mut seen = Vec::new();
     let file_names = file_names(identity);
     for dir in dirs {
         for name in &file_names {
             let path = dir.join(name);
-            let Ok(content) = std::fs::read_to_string(&path) else { continue };
+            let Some(content) = read_content(&path) else { continue };
             let content = content.trim();
             // An `AGENTS.md` saved by an editor that writes a marker is the most
             // likely BOM'd file in a repository, and it lands at the very front of
@@ -85,8 +104,9 @@ pub fn discover_in(dirs: &[PathBuf], identity: &crate::identity::Identity) -> Ve
             if content.is_empty() {
                 continue;
             }
-            seen.push(name.to_string());
-            found.push(Instruction { path, content, name: name.to_string() });
+            if !append_bounded(&mut found, Instruction { path, content, name: name.to_string() }) {
+                return found;
+            }
             break;
         }
     }
@@ -105,13 +125,15 @@ pub fn from_config(config: &Config) -> Vec<Instruction> {
 #[must_use]
 pub fn from_config_with_roots(config: &Config, roots: &[PathBuf]) -> Vec<Instruction> {
     let mut found = Vec::new();
-    for entry in &config.instructions {
+    'entries: for entry in &config.instructions {
         let path = Path::new(entry);
         let wildcard = entry.contains('*') || entry.contains('?') || entry.contains('[');
         if path.is_absolute() && !wildcard {
             for base in roots.iter().rev() {
                 if let Some(instruction) = read_within(base, path) {
-                    found.push(instruction);
+                    if !append_bounded(&mut found, instruction) {
+                        break 'entries;
+                    }
                     break;
                 }
             }
@@ -142,11 +164,19 @@ pub fn from_config_with_roots(config: &Config, roots: &[PathBuf]) -> Vec<Instruc
                 if matches.is_empty() {
                     continue;
                 }
-                found.extend(matches.iter().filter_map(|path| read_within(root, path)));
+                for path in &matches {
+                    if let Some(instruction) = read_within(root, path)
+                        && !append_bounded(&mut found, instruction)
+                    {
+                        break 'entries;
+                    }
+                }
                 break;
             }
             if let Some(instruction) = read_within(root, &base.join(entry)) {
-                found.push(instruction);
+                if !append_bounded(&mut found, instruction) {
+                    break 'entries;
+                }
                 break;
             }
         }
@@ -196,6 +226,62 @@ pub fn content_hash(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
     format!("{:x}", hasher.finalize())
+}
+
+/// Append an instruction without exceeding the per-file, combined text, or file-count budget.
+/// Returns false when the set is full; oversized files are skipped.
+#[must_use]
+pub fn append_bounded(found: &mut Vec<Instruction>, instruction: Instruction) -> bool {
+    if found.len() >= MAX_INSTRUCTION_FILES {
+        tracing::warn!(limit = MAX_INSTRUCTION_FILES, "instruction file count limit reached");
+        return false;
+    }
+    let current_bytes =
+        found.iter().fold(0usize, |total, item| total.saturating_add(item.content.len()));
+    if instruction.content.len() > MAX_INSTRUCTION_DOCUMENT_BYTES {
+        tracing::warn!(
+            path = %instruction.path.display(),
+            limit = MAX_INSTRUCTION_DOCUMENT_BYTES,
+            "instruction file exceeds the byte limit"
+        );
+        return true;
+    }
+    if current_bytes.saturating_add(instruction.content.len()) > MAX_INSTRUCTION_SET_BYTES {
+        tracing::warn!(
+            limit = MAX_INSTRUCTION_SET_BYTES,
+            "instruction set exceeds the byte limit; remaining files are skipped"
+        );
+        return false;
+    }
+    found.push(instruction);
+    true
+}
+
+/// Keep a completed session instruction set within the shared document budget.
+#[must_use]
+pub fn limit_set(instructions: Vec<Instruction>) -> Vec<Instruction> {
+    let mut limited = Vec::new();
+    for instruction in instructions {
+        if !append_bounded(&mut limited, instruction) {
+            break;
+        }
+    }
+    limited
+}
+
+fn read_content(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take((MAX_INSTRUCTION_DOCUMENT_BYTES + 1) as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > MAX_INSTRUCTION_DOCUMENT_BYTES {
+        tracing::warn!(
+            path = %path.display(),
+            limit = MAX_INSTRUCTION_DOCUMENT_BYTES,
+            "instruction file exceeds the byte limit"
+        );
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// Persists instruction value deltas to durable storage.
@@ -332,7 +418,7 @@ pub fn render(instructions: &[Instruction]) -> String {
 
 #[must_use]
 pub fn read(path: &Path) -> Option<Instruction> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = read_content(path)?;
     let content = crate::util::bom::split(content.trim()).text;
     if content.is_empty() {
         return None;
@@ -445,6 +531,81 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, assets.join("guidance/guide.md").canonicalize().unwrap());
         assert_eq!(found[0].content, "snapshotted guide");
+    }
+
+    #[test]
+    fn configured_instruction_file_read_is_bounded() {
+        let directory = tempfile::tempdir().unwrap();
+        let oversized = directory.path().join("oversized.md");
+        std::fs::write(&oversized, vec![b'x'; MAX_INSTRUCTION_DOCUMENT_BYTES + 1]).unwrap();
+        let config = Config {
+            instructions: vec!["oversized.md".to_string()],
+            dirs: vec![directory.path().to_path_buf()],
+            ..Config::default()
+        };
+
+        assert!(from_config(&config).is_empty());
+    }
+
+    #[test]
+    fn configured_instruction_globs_obey_a_total_byte_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let file_bytes = MAX_INSTRUCTION_SET_BYTES * 3 / 4;
+        std::fs::write(directory.path().join("a.md"), vec![b'a'; file_bytes]).unwrap();
+        std::fs::write(directory.path().join("b.md"), vec![b'b'; file_bytes]).unwrap();
+        let config = Config {
+            instructions: vec!["*.md".to_string()],
+            dirs: vec![directory.path().to_path_buf()],
+            ..Config::default()
+        };
+
+        let found = from_config(&config);
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].content.len(), file_bytes);
+    }
+
+    #[test]
+    fn completed_instruction_set_obeys_total_limit_across_sources() {
+        let instruction = |name: &str, content: &str| Instruction {
+            path: PathBuf::from(name),
+            content: content.to_string(),
+            name: name.to_string(),
+        };
+        let chunk = "x".repeat(MAX_INSTRUCTION_SET_BYTES * 3 / 4);
+
+        let found = limit_set(vec![
+            instruction("project.md", &chunk),
+            instruction("configured.md", &chunk),
+        ]);
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "project.md");
+    }
+
+    #[test]
+    fn instruction_set_has_a_file_count_limit() {
+        let mut found = Vec::new();
+        for index in 0..MAX_INSTRUCTION_FILES {
+            assert!(append_bounded(
+                &mut found,
+                Instruction {
+                    path: PathBuf::from(format!("{index}.md")),
+                    content: "x".to_string(),
+                    name: index.to_string(),
+                }
+            ));
+        }
+
+        assert!(!append_bounded(
+            &mut found,
+            Instruction {
+                path: PathBuf::from("overflow.md"),
+                content: "x".to_string(),
+                name: "overflow".to_string(),
+            }
+        ));
+        assert_eq!(found.len(), MAX_INSTRUCTION_FILES);
     }
 
     #[test]

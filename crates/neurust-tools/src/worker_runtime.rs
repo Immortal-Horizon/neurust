@@ -746,11 +746,9 @@ async fn run_request_with_proxy(
         return response(WorkerOutcome::Failed { kind: WorkerFailureKind::Setup, message: error });
     }
 
-    let network_tool = matches!(
-        request.tool.id.as_str(),
-        crate::worker::WEBFETCH | crate::worker::WEBSEARCH | crate::worker::BROWSER
-    ) || (request.tool.id == crate::worker::SHELL
-        && !request.capabilities.egress.is_empty());
+    let network_tool =
+        matches!(request.tool.id.as_str(), crate::worker::WEBSEARCH | crate::worker::BROWSER)
+            || (request.tool.id == crate::worker::SHELL && !request.capabilities.egress.is_empty());
     if network_tool
         && persistent_browser_tool.is_none()
         && let Err(error) = host.prepare_broker_network()
@@ -815,7 +813,7 @@ async fn run_request_with_proxy(
         if let Some(proxy_url) = persistent_proxy_url {
             Some(proxy_url)
         } else {
-            match start_egress_proxy(&request, broker).await {
+            match start_egress_proxy(&request, Arc::clone(&broker)).await {
                 Ok(proxy) => {
                     let proxy_url = proxy.proxy_url.clone();
                     call_proxy = Some(proxy);
@@ -891,7 +889,11 @@ async fn run_request_with_proxy(
             match parse_worker_config::<crate::worker::WebFetchConfig>(&request) {
                 Ok(config) => Arc::new(
                     WebFetchTool::new(config.default_timeout_ms, config.user_agent)
-                        .with_worker_proxy(proxy_url.as_ref().expect("network tool proxy").clone()),
+                        .with_worker_egress(
+                            Arc::clone(&broker),
+                            request.execution_id.clone(),
+                            request.fence_generation,
+                        ),
                 ),
                 Err(error) => {
                     return response(WorkerOutcome::Failed {
@@ -1965,7 +1967,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_setup_runs_before_a_network_tool() {
+    async fn direct_broker_webfetch_skips_worker_socket_setup() {
         let response = run_request_with_proxy(
             request(WorkspaceAccess::None),
             None,
@@ -1974,13 +1976,7 @@ mod tests {
             Arc::new(RejectBrokerNetworkSetup),
         )
         .await;
-        assert!(matches!(
-            response.outcome,
-            WorkerOutcome::Failed {
-                kind: WorkerFailureKind::Setup,
-                message
-            } if message == "host setup probe"
-        ));
+        assert!(!format!("{:?}", response.outcome).contains("host setup probe"));
     }
 
     #[tokio::test]

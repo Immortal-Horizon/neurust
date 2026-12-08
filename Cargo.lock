@@ -954,21 +954,28 @@ name = "neurust-tools"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "futures-util",
  "globset",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "ignore",
  "libc",
  "neurust",
  "regex",
  "reqwest",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
+ "webpki-roots",
  "windows-sys 0.61.2",
 ]
 

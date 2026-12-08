@@ -602,6 +602,36 @@ mod tests {
         assert_eq!(found[0].content, "capability bytes");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn configured_workspace_symlinks_use_internal_target_and_reject_external_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(workspace.join("guide.md"), "host path bytes").unwrap();
+        std::fs::write(outside.join("secret.md"), "external secret").unwrap();
+        std::os::unix::fs::symlink("guide.md", workspace.join("internal-link.md")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), workspace.join("external-link.md"))
+            .unwrap();
+        let workspace_fs = InstructionWorkspaceFs(std::collections::HashMap::from([(
+            PathBuf::from("guide.md"),
+            b"capability bytes".to_vec(),
+        )]));
+        let config = Config {
+            instructions: vec!["internal-link.md".to_string(), "external-link.md".to_string()],
+            dirs: vec![workspace.clone()],
+            ..Config::default()
+        };
+
+        let found = from_config_with_workspace_fs(&config, &config.dirs, &workspace, &workspace_fs);
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, workspace.join("guide.md").canonicalize().unwrap());
+        assert_eq!(found[0].content, "capability bytes");
+    }
+
     #[test]
     fn configured_instruction_file_read_is_bounded() {
         let directory = tempfile::tempdir().unwrap();

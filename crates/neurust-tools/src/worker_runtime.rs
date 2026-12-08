@@ -748,11 +748,9 @@ async fn run_request_with_proxy(
 
     let network_tool = matches!(
         request.tool.id.as_str(),
-        crate::worker::WEBFETCH
-            | crate::worker::WEBSEARCH
-            | crate::worker::BROWSER
-            | crate::worker::SHELL
-    );
+        crate::worker::WEBFETCH | crate::worker::WEBSEARCH | crate::worker::BROWSER
+    ) || (request.tool.id == crate::worker::SHELL
+        && !request.capabilities.egress.is_empty());
     if network_tool
         && persistent_browser_tool.is_none()
         && let Err(error) = host.prepare_broker_network()

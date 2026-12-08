@@ -29,6 +29,8 @@ const MAX_DOM_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const CDP_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INTERCEPTED_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_INTERCEPTED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const CDP_CONTROLLER_ORIGIN: &str = "http://agent.invalid";
 
 fn worker_output_prefix(rendered: &str) -> (String, bool) {
@@ -158,6 +160,9 @@ pub struct BrowserTool {
     /// Set only by the sandbox worker runtime so Chromium cannot open direct
     /// network sockets from the isolated namespace.
     proxy: Option<String>,
+    /// Present only for hosts that route each intercepted browser request
+    /// through a private daemon broker stream instead of a worker-local proxy.
+    worker_egress: Option<crate::worker_http::WorkerFetchEgress>,
     /// Shared only by clones of this session's worker tool.
     controller: std::sync::Arc<tokio::sync::Mutex<Option<BrowserController>>>,
 }
@@ -172,6 +177,16 @@ impl BrowserTool {
     #[must_use]
     pub fn with_worker_proxy(mut self, proxy: impl Into<String>) -> Self {
         self.proxy = Some(proxy.into());
+        self
+    }
+
+    /// Require CDP interception and one host-brokered stream per HTTP request.
+    #[must_use]
+    pub(crate) fn with_worker_egress(
+        mut self,
+        egress: crate::worker_http::WorkerFetchEgress,
+    ) -> Self {
+        self.worker_egress = Some(egress);
         self
     }
 
@@ -280,6 +295,7 @@ struct BrowserController {
     socket: BrowserSocket,
     tabs: HashMap<String, BrowserTab>,
     next_command_id: u64,
+    broker_egress: Option<crate::worker_http::WorkerFetchEgress>,
     _stdout_task: tokio::task::JoinHandle<Vec<u8>>,
     _stderr_task: tokio::task::JoinHandle<Vec<u8>>,
 }
@@ -292,7 +308,11 @@ impl Drop for BrowserController {
 }
 
 impl BrowserController {
-    async fn start(session_id: &str, proxy: Option<&str>) -> Result<Self> {
+    async fn start(
+        session_id: &str,
+        proxy: Option<&str>,
+        broker_egress: Option<crate::worker_http::WorkerFetchEgress>,
+    ) -> Result<Self> {
         let (name, path) = find_browser()?;
         let profile = create_profile_directory(session_id)?;
         let args = match proxy {
@@ -403,6 +423,7 @@ impl BrowserController {
             socket,
             tabs: HashMap::new(),
             next_command_id: 1,
+            broker_egress,
             _stdout_task: stdout_task,
             _stderr_task: stderr_task,
         })
@@ -462,6 +483,10 @@ impl BrowserController {
             let response: Value = serde_json::from_str(text.as_str()).map_err(|error| {
                 Error::tool("browser", format!("invalid CDP response: {error}"))
             })?;
+            if response.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused") {
+                self.handle_paused_request(&response).await?;
+                continue;
+            }
             if response.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
@@ -472,6 +497,137 @@ impl BrowserController {
             }
             return Ok(response.get("result").cloned().unwrap_or(Value::Null));
         }
+    }
+
+    async fn send_cdp_without_wait(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<()> {
+        let id = self.next_command_id;
+        self.next_command_id = self
+            .next_command_id
+            .checked_add(1)
+            .ok_or_else(|| Error::tool("browser", "CDP command id exhausted"))?;
+        let mut message = json!({"id": id, "method": method, "params": params});
+        if let Some(session_id) = session_id {
+            message["sessionId"] = Value::String(session_id.to_owned());
+        }
+        let encoded = serde_json::to_string(&message).map_err(|error| {
+            Error::tool("browser", format!("cannot encode CDP request: {error}"))
+        })?;
+        if encoded.len() > CDP_MAX_MESSAGE_BYTES {
+            return Err(Error::tool("browser", "CDP request exceeds its message limit"));
+        }
+        self.socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(encoded.into()))
+            .await
+            .map_err(|error| Error::tool("browser", format!("cannot send CDP request: {error}")))
+    }
+
+    async fn handle_paused_request(&mut self, event: &Value) -> Result<()> {
+        let params = event.get("params").cloned().unwrap_or(Value::Null);
+        let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
+            return Err(Error::tool("browser", "CDP paused request has no request id"));
+        };
+        let session_id = event.get("sessionId").and_then(Value::as_str);
+        let request_url =
+            params.pointer("/request/url").and_then(Value::as_str).unwrap_or_default();
+        if matches!(
+            reqwest::Url::parse(request_url).ok().map(|url| url.scheme().to_owned()).as_deref(),
+            Some("data" | "blob" | "about")
+        ) {
+            return self
+                .send_cdp_without_wait(
+                    "Fetch.continueRequest",
+                    json!({"requestId": request_id}),
+                    session_id,
+                )
+                .await;
+        }
+        let result = self.fulfill_paused_request(&params).await;
+        match result {
+            Ok((status, headers, body)) => {
+                let mut response_headers = headers
+                    .into_iter()
+                    .map(|(name, value)| json!({"name": name, "value": value}))
+                    .collect::<Vec<_>>();
+                if !matches!(status, 204 | 304) {
+                    response_headers
+                        .push(json!({"name": "content-length", "value": body.len().to_string()}));
+                }
+                self.send_cdp_without_wait(
+                    "Fetch.fulfillRequest",
+                    json!({
+                        "requestId": request_id,
+                        "responseCode": status,
+                        "responseHeaders": response_headers,
+                        "body": neurust::base64_lite::encode_base64(&body)
+                    }),
+                    session_id,
+                )
+                .await
+            }
+            Err(_) => {
+                self.send_cdp_without_wait(
+                    "Fetch.failRequest",
+                    json!({"requestId": request_id, "errorReason": "BlockedByClient"}),
+                    session_id,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn fulfill_paused_request(
+        &self,
+        params: &Value,
+    ) -> std::result::Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        let egress = self
+            .broker_egress
+            .as_ref()
+            .ok_or_else(|| "browser request has no broker fence".to_owned())?;
+        let request = params.get("request").ok_or("paused request has no details")?;
+        let url = request.get("url").and_then(Value::as_str).ok_or("request has no URL")?;
+        let method =
+            request.get("method").and_then(Value::as_str).ok_or("request has no method")?;
+        let headers = request
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value.as_str().map(|value| (name.clone(), value.to_owned()))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let body = match request.get("postData").and_then(Value::as_str) {
+            Some(body) => body.as_bytes(),
+            None if request.get("hasPostData").and_then(Value::as_bool) == Some(true) => {
+                return Err("browser request body was omitted by CDP".into());
+            }
+            None => &[],
+        };
+        let response = crate::worker_http::worker_http_request(
+            egress,
+            crate::worker_http::WorkerHttpRequest {
+                url,
+                method,
+                headers: &headers,
+                body,
+                timeout_ms: 30_000,
+                request_limit: MAX_INTERCEPTED_REQUEST_BYTES,
+                response_limit: MAX_INTERCEPTED_RESPONSE_BYTES,
+            },
+        )
+        .await?;
+        if response.over_limit {
+            return Err("browser response exceeded its limit".into());
+        }
+        Ok((response.status, response.headers, response.bytes))
     }
 
     async fn session_command(
@@ -520,6 +676,20 @@ impl BrowserController {
         self.command("Page.enable", json!({}), Some(&session_id)).await?;
         self.command("Runtime.enable", json!({}), Some(&session_id)).await?;
         self.command("Network.enable", json!({}), Some(&session_id)).await?;
+        if self.broker_egress.is_some() {
+            self.command(
+                "Network.setBlockedURLs",
+                json!({"urlPatterns": ["ws://*", "wss://*"]}),
+                Some(&session_id),
+            )
+            .await?;
+            self.command(
+                "Fetch.enable",
+                json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
+                Some(&session_id),
+            )
+            .await?;
+        }
         self.command("Network.setBypassServiceWorker", json!({"bypass": true}), Some(&session_id))
             .await?;
         let tab_id = format!("tab_{}", neurust::id::ascending());
@@ -826,7 +996,7 @@ impl Tool for BrowserTool {
                 .and_then(Value::as_u64)
                 .map(|requested| requested.clamp(1_000, 120_000))
                 .unwrap_or_else(|| self.default_timeout_ms());
-            if self.proxy.is_none() {
+            if self.proxy.is_none() && self.worker_egress.is_none() {
                 return Err(Error::tool(
                     "browser",
                     "browser calls require the isolated worker egress broker",
@@ -834,10 +1004,18 @@ impl Tool for BrowserTool {
             }
             let mut controller = self.controller.lock().await;
             if controller.is_none() {
-                *controller =
-                    Some(BrowserController::start(&ctx.session_id, self.proxy.as_deref()).await?);
+                *controller = Some(
+                    BrowserController::start(
+                        &ctx.session_id,
+                        self.proxy.as_deref(),
+                        self.worker_egress.clone(),
+                    )
+                    .await?,
+                );
             }
-            tokio::time::timeout(
+            controller.as_mut().expect("controller started").broker_egress =
+                self.worker_egress.clone();
+            let result = tokio::time::timeout(
                 Duration::from_millis(timeout_ms),
                 controller.as_mut().expect("controller started").act(
                     action,
@@ -845,8 +1023,21 @@ impl Tool for BrowserTool {
                     Duration::from_millis(timeout_ms),
                 ),
             )
-            .await
-            .map_err(|_| {
+            .await;
+            if self.worker_egress.is_some() {
+                match &result {
+                    Ok(Ok(_)) | Ok(Err(_)) => {
+                        controller.as_mut().expect("controller started").broker_egress = None;
+                    }
+                    Err(_) => {
+                        // A timed-out CDP command may leave paused requests in
+                        // Chromium. Drop the process so a later call cannot
+                        // resume them under a different call's egress fence.
+                        controller.take();
+                    }
+                }
+            }
+            result.map_err(|_| {
                 Error::tool(
                     "browser",
                     format!("browser {} action timed out after {timeout_ms}ms", action.as_str()),

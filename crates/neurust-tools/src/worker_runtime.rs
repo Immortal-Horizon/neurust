@@ -64,6 +64,12 @@ pub trait WorkerBrokerConnector: Send + Sync {
 pub trait WorkerRuntimeHost: Send + Sync {
     fn prepare_broker_network(&self) -> Result<(), String>;
 
+    /// Route browser HTTP requests directly through the host broker using CDP
+    /// interception instead of opening a worker-local proxy listener.
+    fn supports_intercepted_http_egress(&self) -> bool {
+        false
+    }
+
     /// Open the workspace capability for this call when the host owns the
     /// filesystem boundary (for example, a brokered filesystem on a platform
     /// without inherited directory descriptors). The returned implementation
@@ -613,17 +619,23 @@ where
     let mut browser_proxy: Option<ScopedSocks5Proxy> = None;
     let mut browser_tool: Option<Arc<BrowserTool>> = None;
     while let Some(request) = read_request_or_eof(&mut *input).await? {
-        let response =
-            if session_id.as_ref().is_some_and(|session_id| session_id != &request.session_id) {
-                setup_failure(&request, "worker channel cannot change its host-assigned session")
-            } else {
-                session_id.get_or_insert_with(|| request.session_id.clone());
-                if let Err(error) = validate_builtin_worker_request(&request) {
-                    let response = setup_failure(&request, &error);
-                    write_response(&mut *output, &request, &response).await?;
-                    continue;
-                }
-                if request.tool.id == crate::worker::BROWSER {
+        let response = if session_id
+            .as_ref()
+            .is_some_and(|session_id| session_id != &request.session_id)
+        {
+            setup_failure(&request, "worker channel cannot change its host-assigned session")
+        } else {
+            session_id.get_or_insert_with(|| request.session_id.clone());
+            if let Err(error) = validate_builtin_worker_request(&request) {
+                let response = setup_failure(&request, &error);
+                write_response(&mut *output, &request, &response).await?;
+                continue;
+            }
+            if request.tool.id == crate::worker::BROWSER {
+                let direct_broker = host.supports_intercepted_http_egress();
+                let proxy_url = if direct_broker {
+                    None
+                } else {
                     if let Err(error) = host.prepare_broker_network() {
                         let response = setup_failure(&request, &error);
                         write_response(&mut *output, &request, &response).await?;
@@ -645,66 +657,83 @@ where
                             }
                         };
                     }
-                    let proxy = browser_proxy.as_ref().expect("browser proxy was initialized");
-                    let proxy_url = format!("socks5h://{}", proxy.address());
-                    let tool = browser_tool
-                        .get_or_insert_with(|| {
-                            Arc::new(
-                                BrowserTool::new(
-                                    parse_worker_config::<crate::worker::BrowserConfig>(&request)
-                                        .expect("validated browser worker config")
-                                        .default_timeout_ms,
-                                )
-                                .with_worker_proxy(
-                                    proxy_url.replacen("socks5h://", "socks5://", 1),
-                                ),
-                            )
+                    Some(format!(
+                        "socks5h://{}",
+                        browser_proxy.as_ref().expect("browser proxy was initialized").address()
+                    ))
+                };
+                let config = parse_worker_config::<crate::worker::BrowserConfig>(&request)
+                    .expect("validated browser worker config");
+                let tool = browser_tool
+                    .get_or_insert_with(|| {
+                        let tool = BrowserTool::new(config.default_timeout_ms);
+                        Arc::new(match proxy_url.as_deref() {
+                            Some(proxy) => {
+                                tool.with_worker_proxy(proxy.replacen("socks5h://", "socks5://", 1))
+                            }
+                            None => tool,
                         })
-                        .clone();
-                    if let Err(error) = freeze_browser_tabs(&tool).await {
-                        setup_failure(
-                            &request,
-                            &format!("cannot freeze inactive browser tabs: {error}"),
-                        )
-                    } else if let Err(error) = proxy
+                    })
+                    .clone();
+                let tool = if direct_broker {
+                    Arc::new(tool.as_ref().clone().with_worker_egress(
+                        crate::worker_http::WorkerFetchEgress {
+                            connector: Arc::clone(&broker),
+                            execution_id: request.execution_id.clone(),
+                            fence_generation: request.fence_generation,
+                        },
+                    ))
+                } else {
+                    tool
+                };
+                if let Err(error) = freeze_browser_tabs(&tool).await {
+                    setup_failure(
+                        &request,
+                        &format!("cannot freeze inactive browser tabs: {error}"),
+                    )
+                } else if let Some(proxy) = browser_proxy.as_ref()
+                    && let Err(error) = proxy
                         .set_scope(Some(request.execution_id.clone()), request.fence_generation)
                         .await
-                    {
-                        setup_failure(&request, &error)
-                    } else {
-                        let response = run_request_with_proxy(
-                            request.clone(),
-                            Some(proxy_url),
-                            Some(tool.clone()),
-                            Arc::clone(&broker),
-                            Arc::clone(&host),
-                        )
-                        .await;
-                        let freeze_result = freeze_browser_tabs(&tool).await;
-                        let revoke_result = proxy.set_scope(None, 0).await;
-                        match (freeze_result, revoke_result) {
-                            (_, Err(error)) => setup_failure(
-                                &request,
-                                &format!("cannot revoke browser egress scope: {error}"),
-                            ),
-                            (Err(error), Ok(())) => setup_failure(
-                                &request,
-                                &format!("cannot freeze browser tabs after call: {error}"),
-                            ),
-                            (Ok(()), Ok(())) => response,
-                        }
-                    }
+                {
+                    setup_failure(&request, &error)
                 } else {
-                    run_request_with_proxy(
+                    let response = run_request_with_proxy(
                         request.clone(),
-                        None,
-                        None,
+                        proxy_url,
+                        Some(tool.clone()),
                         Arc::clone(&broker),
                         Arc::clone(&host),
                     )
-                    .await
+                    .await;
+                    let freeze_result = freeze_browser_tabs(&tool).await;
+                    let revoke_result = match browser_proxy.as_ref() {
+                        Some(proxy) => proxy.set_scope(None, 0).await,
+                        None => Ok(()),
+                    };
+                    match (freeze_result, revoke_result) {
+                        (_, Err(error)) => setup_failure(
+                            &request,
+                            &format!("cannot revoke browser egress scope: {error}"),
+                        ),
+                        (Err(error), Ok(())) => setup_failure(
+                            &request,
+                            &format!("cannot freeze browser tabs after call: {error}"),
+                        ),
+                        (Ok(()), Ok(())) => response,
+                    }
                 }
-            };
+            } else {
+                run_request_with_proxy(
+                    request.clone(),
+                    None,
+                    None,
+                    Arc::clone(&broker),
+                    Arc::clone(&host),
+                )
+                .await
+            }
+        };
         write_response(&mut *output, &request, &response).await?;
     }
     if let Some(proxy) = browser_proxy {
@@ -750,6 +779,7 @@ async fn run_request_with_proxy(
         || (request.tool.id == crate::worker::SHELL && !request.capabilities.egress.is_empty());
     if network_tool
         && persistent_browser_tool.is_none()
+        && !host.supports_intercepted_http_egress()
         && let Err(error) = host.prepare_broker_network()
     {
         return response(WorkerOutcome::Failed { kind: WorkerFailureKind::Setup, message: error });
@@ -808,7 +838,9 @@ async fn run_request_with_proxy(
     }
 
     let mut call_proxy = None;
-    let proxy_url = if network_tool {
+    let broker_intercept =
+        request.tool.id == crate::worker::BROWSER && host.supports_intercepted_http_egress();
+    let proxy_url = if network_tool && !broker_intercept {
         if let Some(proxy_url) = persistent_proxy_url {
             Some(proxy_url)
         } else {

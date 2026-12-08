@@ -654,12 +654,11 @@ pub struct Limits {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolsConfig {
     pub webfetch_timeout_ms: u64,
-    pub browser_timeout_ms: u64,
 }
 
 impl Default for ToolsConfig {
     fn default() -> Self {
-        ToolsConfig { webfetch_timeout_ms: 30_000, browser_timeout_ms: 45_000 }
+        ToolsConfig { webfetch_timeout_ms: 30_000 }
     }
 }
 
@@ -669,11 +668,6 @@ impl ToolsConfig {
     #[must_use]
     pub fn webfetch_timeout_ms(&self) -> u64 {
         self.webfetch_timeout_ms.clamp(1_000, 120_000)
-    }
-
-    #[must_use]
-    pub fn browser_timeout_ms(&self) -> u64 {
-        self.browser_timeout_ms.clamp(1_000, 120_000)
     }
 }
 
@@ -843,7 +837,7 @@ pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
         "sandbox",
         &["network", "readWrite", "image", "language", "timeoutMs", "memoryMb", "cpus", "pids"],
     ),
-    ("tools", &["webfetchTimeoutMs", "browserTimeoutMs"]),
+    ("tools", &["webfetchTimeoutMs"]),
     (
         "limits",
         &[

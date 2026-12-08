@@ -3,7 +3,7 @@
 //! ## What this is
 //!
 //! The toolbox: `read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`,
-//! `webfetch`, `browser`, `sandbox`, `websearch`, `skill`, `question` and
+//! `webfetch`, `sandbox`, `websearch`, `skill`, `question` and
 //! `task`, plus the search machinery `websearch` needs.
 //!
 //! ## Why it is a separate crate

@@ -9,7 +9,6 @@
 //!
 //! [`Tool`]: neurust::tool::Tool
 
-pub mod browser;
 pub mod edit;
 pub mod formatter;
 pub mod glob;

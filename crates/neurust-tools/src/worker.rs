@@ -17,7 +17,6 @@ pub const FORMATTER: &str = "neurust-tools.formatter";
 pub const SHELL: &str = "neurust-tools.shell";
 pub const WEBFETCH: &str = "neurust-tools.webfetch";
 pub const WEBSEARCH: &str = "neurust-tools.websearch";
-pub const BROWSER: &str = "neurust-tools.browser";
 
 /// Nonsecret provider settings needed to reconstruct a search registry in a
 /// worker process. Credentials are supplied through the host's credential
@@ -47,12 +46,6 @@ pub(crate) struct WrappedShellConfig {
 pub(crate) struct WebFetchConfig {
     pub default_timeout_ms: u64,
     pub user_agent: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BrowserConfig {
-    pub default_timeout_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -188,13 +181,6 @@ pub fn validate_request(request: &neurust::tool::worker::WorkerRequest) -> Resul
                         );
                     }
                 }
-            }
-            WorkspaceAccess::None
-        }
-        BROWSER => {
-            let config: BrowserConfig = parse_config(config, &request.tool.id)?;
-            if !(1_000..=120_000).contains(&config.default_timeout_ms) {
-                return Err("browser worker timeout must be between 1000 and 120000 ms".into());
             }
             WorkspaceAccess::None
         }

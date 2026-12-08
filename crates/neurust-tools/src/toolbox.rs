@@ -16,8 +16,7 @@ use std::sync::Arc;
 
 use crate::search;
 use crate::tool::{
-    browser, edit, glob, grep, patch, question, read, sandbox, shell, task, webfetch, websearch,
-    write,
+    edit, glob, grep, patch, question, read, sandbox, shell, task, webfetch, websearch, write,
 };
 
 /// The built-in tools, with no configuration applied.
@@ -142,7 +141,6 @@ pub fn builtin_with_consent(
         Arc::new(shell::ShellTool::new(config_shell.clone())),
         Arc::new(webfetch::WebFetchTool::new(config_tools.webfetch_timeout_ms(), user_agent)),
         Arc::new(sandbox::SandboxTool::new(sandbox)),
-        Arc::new(browser::BrowserTool::new(config_tools.browser_timeout_ms())),
         Arc::new(task::TaskTool),
         Arc::new(question::QuestionTool),
     ];
@@ -155,4 +153,14 @@ pub fn builtin_with_consent(
         base.push(Arc::new(tool));
     }
     ToolRegistry::new(base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::builtin;
+
+    #[test]
+    fn browser_tool_is_not_registered() {
+        assert!(!builtin().scope().names().contains(&"browser"));
+    }
 }

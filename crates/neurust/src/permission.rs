@@ -257,7 +257,7 @@ pub struct Permissions {
     tool_access: Option<Arc<ToolAccessPolicy>>,
     system_tool_ceiling: std::sync::RwLock<Arc<SystemToolCeiling>>,
     session_tool_access: std::sync::RwLock<HashMap<String, Arc<ToolAccessPolicy>>>,
-    session_shell_egress:
+    session_egress_allowlist:
         std::sync::RwLock<HashMap<String, Arc<[crate::tool::NetworkDestination]>>>,
 }
 
@@ -326,7 +326,7 @@ impl Permissions {
             tool_access: tool_access.map(Arc::new),
             system_tool_ceiling: std::sync::RwLock::new(Arc::new(SystemToolCeiling::default())),
             session_tool_access: std::sync::RwLock::new(HashMap::new()),
-            session_shell_egress: std::sync::RwLock::new(HashMap::new()),
+            session_egress_allowlist: std::sync::RwLock::new(HashMap::new()),
         }
     }
 
@@ -354,14 +354,16 @@ impl Permissions {
         }
     }
 
-    /// Installs the daemon-persisted interactive shell destination list.
-    pub fn set_session_shell_egress(
+    /// Installs the host-persisted interactive session egress allowlist.
+    pub fn set_session_egress_allowlist(
         &self,
         session_id: &str,
         destinations: Vec<crate::tool::NetworkDestination>,
     ) {
-        let mut policies =
-            self.session_shell_egress.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut policies = self
+            .session_egress_allowlist
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         policies.insert(session_id.to_owned(), Arc::from(destinations));
     }
 
@@ -387,7 +389,7 @@ impl Permissions {
             rules,
             mode,
             tool_access: this.tool_access.clone(),
-            shell_egress: None,
+            egress_allowlist: None,
             system_tool_ceiling: Arc::clone(
                 &this.system_tool_ceiling.read().unwrap_or_else(std::sync::PoisonError::into_inner),
             ),
@@ -420,7 +422,7 @@ impl Permissions {
             rules,
             mode,
             tool_access: this.tool_access.clone(),
-            shell_egress: None,
+            egress_allowlist: None,
             system_tool_ceiling: Arc::clone(
                 &this.system_tool_ceiling.read().unwrap_or_else(std::sync::PoisonError::into_inner),
             ),
@@ -431,9 +433,9 @@ impl Permissions {
             scoped.tool_access = Some(Arc::clone(tool_access));
         }
         let egress =
-            this.session_shell_egress.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            this.session_egress_allowlist.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(destinations) = egress.get(session_id) {
-            scoped.shell_egress = Some(Arc::clone(destinations));
+            scoped.egress_allowlist = Some(Arc::clone(destinations));
         }
         scoped
     }
@@ -572,7 +574,7 @@ pub struct SessionPermissions {
     rules: Vec<PermissionRule>,
     mode: Mode,
     tool_access: Option<Arc<ToolAccessPolicy>>,
-    shell_egress: Option<Arc<[crate::tool::NetworkDestination]>>,
+    egress_allowlist: Option<Arc<[crate::tool::NetworkDestination]>>,
     system_tool_ceiling: Arc<SystemToolCeiling>,
 }
 
@@ -628,10 +630,10 @@ impl SessionPermissions {
         Arc::clone(&self.system_tool_ceiling)
     }
 
-    /// Snapshot of the session's interactive shell destinations.
+    /// Snapshot of the session's interactive egress allowlist.
     #[must_use]
-    pub fn shell_egress(&self) -> Vec<crate::tool::NetworkDestination> {
-        self.shell_egress.as_deref().unwrap_or_default().to_vec()
+    pub fn egress_allowlist(&self) -> Vec<crate::tool::NetworkDestination> {
+        self.egress_allowlist.as_deref().unwrap_or_default().to_vec()
     }
     /// Snapshot the host-installed task allowlist for an admitted worker call.
     ///
@@ -785,13 +787,15 @@ impl SessionPermissions {
             return match access {
                 crate::tool::NetworkAccess::None => Ok(()),
                 crate::tool::NetworkAccess::Unrestricted
-                    if self.shell_egress.as_ref().is_some_and(|list| !list.is_empty()) =>
+                    if self.egress_allowlist.as_ref().is_some_and(|list| !list.is_empty()) =>
                 {
                     Ok(())
                 }
                 crate::tool::NetworkAccess::Destinations(destinations)
                     if destinations.iter().all(|destination| {
-                        self.shell_egress.as_ref().is_some_and(|list| list.contains(destination))
+                        self.egress_allowlist
+                            .as_ref()
+                            .is_some_and(|list| list.contains(destination))
                     }) =>
                 {
                     Ok(())
@@ -1543,7 +1547,7 @@ mod tests {
         ));
         let destination =
             crate::tool::NetworkDestination { host: "example.test".into(), port: 443 };
-        permissions.set_session_shell_egress("ses_user", vec![destination.clone()]);
+        permissions.set_session_egress_allowlist("ses_user", vec![destination.clone()]);
         let session_policy = SessionPolicy {
             agent_id: "build".into(),
             agent_mode: AgentMode::Primary,
@@ -1576,7 +1580,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(user.shell_egress().contains(&destination));
+        assert!(user.egress_allowlist().contains(&destination));
 
         let task_policy = ToolAccessPolicy {
             tools: Vec::new(),

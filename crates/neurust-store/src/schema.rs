@@ -110,7 +110,13 @@ CREATE TABLE session_instruction_grant (
 );
 "##;
 
-pub const VERSION: u32 = 12;
+/// Gives the session network boundary a tool-neutral name without dropping
+/// existing grants.
+const MIGRATIONS_V13: &str = r##"
+ALTER TABLE session_shell_egress RENAME TO session_egress_allowlist;
+"##;
+
+pub const VERSION: u32 = 13;
 
 /// The initial schema. Frozen at version 1: never edit this again.
 const BASE: &str = r#"
@@ -322,6 +328,7 @@ const STEPS: &[&str] = &[
     MIGRATIONS_V10,
     MIGRATIONS_V11,
     MIGRATIONS_V12,
+    MIGRATIONS_V13,
 ];
 
 /// Applies every migration that has not run yet, in order, each in its own
@@ -393,7 +400,7 @@ mod tests {
             "scheduler_config",
             "scheduled_task",
             "scheduled_task_run",
-            "session_shell_egress",
+            "session_egress_allowlist",
             "session_instruction_grant",
         ] {
             let exists: i64 = connection
@@ -420,6 +427,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(dropped, 0, "session_event should have been dropped");
+
+        let old_egress_table: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_shell_egress'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_egress_table, 0, "legacy egress table should be renamed");
     }
 
     /// Every historical version must upgrade cleanly to the current one. This is
@@ -453,6 +469,51 @@ mod tests {
                 "upgrade from v{from} left session without forked_from"
             );
         }
+    }
+
+    #[test]
+    fn v12_session_egress_grants_survive_the_tool_neutral_rename() {
+        let connection = Connection::open_in_memory().unwrap();
+        for step in STEPS.iter().take(12) {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('version', '12')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO project (id, directory, created_at) VALUES ('prj_1', '/workspace', 0)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session (id, project_id, created_at, updated_at)
+                 VALUES ('ses_1', 'prj_1', 0, 0)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_shell_egress (session_id, host, port)
+                 VALUES ('ses_1', 'example.test', 443)",
+                [],
+            )
+            .unwrap();
+
+        assert_eq!(migrate(&connection).unwrap(), VERSION);
+        let grant: (String, i64) = connection
+            .query_row(
+                "SELECT host, port FROM session_egress_allowlist WHERE session_id = 'ses_1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(grant, ("example.test".into(), 443));
     }
 
     /// Migrating an already-current database must be a no-op.

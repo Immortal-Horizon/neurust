@@ -1128,7 +1128,7 @@ async fn run_tool(
     let session_egress_allowlist = if task_policy.is_none()
         && egress_scope == crate::tool::EgressPolicyScope::BrokerAllowlist
     {
-        Some(permissions.shell_egress())
+        Some(permissions.egress_allowlist())
     } else {
         None
     };

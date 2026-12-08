@@ -618,14 +618,14 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Installs the host-persisted interactive shell egress list for a session.
-    pub async fn set_session_shell_egress(
+    /// Installs the host-persisted interactive session egress allowlist.
+    pub async fn set_session_egress_allowlist(
         &self,
         session_id: &str,
         destinations: Vec<crate::tool::NetworkDestination>,
     ) -> Result<()> {
         self.get(session_id).await?;
-        self.permissions.set_session_shell_egress(session_id, destinations);
+        self.permissions.set_session_egress_allowlist(session_id, destinations);
         Ok(())
     }
 

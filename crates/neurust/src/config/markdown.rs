@@ -6,12 +6,14 @@
 use serde::de::DeserializeOwned;
 use serde_json::Value as YamlValue;
 
+const MAX_SKILL_FRONTMATTER_BYTES: usize = 128 * 1024;
+
 /// Parsed frontmatter retains the source format so TOML metadata never needs
 /// to pass through a JSON representation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FrontmatterData {
     Toml(toml::Value),
-    /// Third-party skills may still use the YAML subset supported by Neurust.
+    /// Third-party skills may still use bounded YAML frontmatter.
     Yaml(YamlValue),
     Invalid(String),
 }
@@ -73,7 +75,38 @@ pub fn parse_skill(content: &str) -> Parsed {
             content,
             "---",
             FrontmatterData::Yaml(YamlValue::Object(Default::default())),
-            |source| FrontmatterData::Yaml(crate::yaml_lite::parse(source)),
+            |source| {
+                if source.len() > MAX_SKILL_FRONTMATTER_BYTES {
+                    return FrontmatterData::Invalid(format!(
+                        "skill YAML frontmatter exceeds {MAX_SKILL_FRONTMATTER_BYTES} bytes"
+                    ));
+                }
+
+                let parsed = serde_saphyr::from_str_with_options::<YamlValue>(
+                    source,
+                    serde_saphyr::options! {
+                        reject_unsupported_tags: true,
+                        budget: serde_saphyr::budget! {
+                            max_events: 8_192,
+                            max_aliases: 64,
+                            max_anchors: 64,
+                            max_recorded_anchor_events: 8_192,
+                            max_recorded_anchor_bytes: 128 * 1024,
+                            max_depth: 32,
+                            max_documents: 1,
+                            max_nodes: 4_096,
+                            max_total_scalar_bytes: 128 * 1024,
+                            max_merge_keys: 256,
+                        },
+                    },
+                );
+                match parsed {
+                    Ok(value) => FrontmatterData::Yaml(value),
+                    Err(error) => {
+                        FrontmatterData::Invalid(format!("invalid YAML frontmatter: {error}"))
+                    }
+                }
+            },
         )
     }
 }
@@ -159,6 +192,39 @@ mod tests {
             parse_toml("---\nname: release\n---\nBody").data,
             FrontmatterData::Toml(toml::Value::Table(Default::default()))
         );
+    }
+
+    #[test]
+    fn parses_common_third_party_yaml_frontmatter_features() {
+        let parsed = parse_skill(
+            "---\nname: release\ndescription: >-\n  Cut a release\n  after review\nmetadata: {owner: \"tools: team\", labels: [stable, signed]}\n---\nRun it.\n",
+        );
+        assert_eq!(
+            parsed.data,
+            FrontmatterData::Yaml(json!({
+                "name": "release",
+                "description": "Cut a release after review",
+                "metadata": {
+                    "owner": "tools: team",
+                    "labels": ["stable", "signed"]
+                }
+            }))
+        );
+        assert_eq!(parsed.body, "Run it.");
+    }
+
+    #[test]
+    fn rejects_yaml_frontmatter_over_budget() {
+        let frontmatter = format!("---\nvalue: {}\n---\nBody", "x".repeat(128 * 1024));
+        let parsed = parse_skill(&frontmatter);
+        assert!(matches!(parsed.data, FrontmatterData::Invalid(_)));
+        assert!(parsed.data.deserialize::<YamlValue>().is_err());
+    }
+
+    #[test]
+    fn rejects_unsupported_yaml_tags() {
+        let parsed = parse_skill("---\nvalue: !custom payload\n---\nBody");
+        assert!(matches!(parsed.data, FrontmatterData::Invalid(_)));
     }
 
     #[test]

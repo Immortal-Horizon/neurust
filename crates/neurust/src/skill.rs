@@ -39,6 +39,7 @@ use crate::config::markdown;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt::Write;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Frontmatter fields a skill may set.
@@ -153,6 +154,9 @@ impl Skill {
 /// never the one it wanted.
 const MAX_LISTED_FILES: usize = 10;
 
+/// Bound the complete instruction document before parsing its frontmatter.
+const MAX_SKILL_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Escapes a value for a bare XML-ish attribute.
 ///
 /// The wrapper is a convention the model reads, not parsed, but an unescaped
@@ -227,7 +231,27 @@ pub fn load_one(directory: &Path) -> Option<Skill> {
         }
     }
     let entry = entry?;
-    let text = std::fs::read_to_string(&entry).ok()?;
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(&entry).ok()?;
+    if let Err(error) = file.take((MAX_SKILL_DOCUMENT_BYTES + 1) as u64).read_to_end(&mut bytes) {
+        tracing::warn!(path = %entry.display(), %error, "ignoring unreadable skill document");
+        return None;
+    }
+    if bytes.len() > MAX_SKILL_DOCUMENT_BYTES {
+        tracing::warn!(
+            path = %entry.display(),
+            max_bytes = MAX_SKILL_DOCUMENT_BYTES,
+            "ignoring oversized skill document"
+        );
+        return None;
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::warn!(path = %entry.display(), %error, "ignoring non-UTF-8 skill document");
+            return None;
+        }
+    };
     let parsed = markdown::parse_skill(&text);
     let meta: SkillMeta = match parsed.data.deserialize() {
         Ok(meta) => meta,
@@ -575,6 +599,15 @@ mod tests {
         write(dir.path(), "notes.md", "just a note");
         write(dir.path(), "release/SKILL.md", "Release.\n");
         assert_eq!(load(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn oversized_skill_document_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let document =
+            format!("---\nname: too-large\n---\n{}", "x".repeat(MAX_SKILL_DOCUMENT_BYTES));
+        write(dir.path(), "too-large/SKILL.md", &document);
+        assert!(load(dir.path()).is_empty());
     }
 
     /// A missing root is empty, not an error: agents and sessions must not fail

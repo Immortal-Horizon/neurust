@@ -712,7 +712,15 @@ impl SessionActor<'_> {
         let config = self.runtime.config();
         let mut roots = config.dirs.clone();
         roots.push(self.runtime.workspace_root.clone());
-        let mut instructions = instructions::from_config_with_roots(&config, &roots);
+        let mut instructions = match &self.runtime.instruction_workspace_fs {
+            Some(workspace_fs) => instructions::from_config_with_workspace_fs(
+                &config,
+                &roots,
+                &self.runtime.workspace_root,
+                workspace_fs.as_ref(),
+            ),
+            None => instructions::from_config_with_roots(&config, &roots),
+        };
         // Scheduled runs install their separately granted live instruction
         // files as session overrides. They must not inherit arbitrary external
         // paths from the interactive config snapshot.
@@ -720,10 +728,10 @@ impl SessionActor<'_> {
             for path in instructions::external_config_paths(&config, &roots) {
                 match permissions.approve_external_instruction(&path, &self.session.id).await {
                     Ok(()) => {
-                        if let Some(instruction) = instructions::read(&path) {
-                            if !instructions::append_bounded(&mut instructions, instruction) {
-                                break;
-                            }
+                        if let Some(instruction) = instructions::read(&path)
+                            && !instructions::append_bounded(&mut instructions, instruction)
+                        {
+                            break;
                         }
                     }
                     Err(crate::error::Error::PermissionDenied { .. }) => {}

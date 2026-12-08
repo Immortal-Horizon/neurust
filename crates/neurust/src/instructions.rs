@@ -124,13 +124,34 @@ pub fn from_config(config: &Config) -> Vec<Instruction> {
 /// Loads configured instructions from the supplied workspace and asset roots.
 #[must_use]
 pub fn from_config_with_roots(config: &Config, roots: &[PathBuf]) -> Vec<Instruction> {
+    from_config_inner(config, roots, None)
+}
+
+/// Loads configured instructions through the workspace capability when the
+/// resolved file is inside the session workspace. Other approved roots, such
+/// as client-snapshotted user assets, continue to use their host-owned paths.
+#[must_use]
+pub fn from_config_with_workspace_fs(
+    config: &Config,
+    roots: &[PathBuf],
+    workspace_root: &Path,
+    workspace_fs: &dyn crate::tool::WorkspaceFs,
+) -> Vec<Instruction> {
+    from_config_inner(config, roots, Some((workspace_root, workspace_fs)))
+}
+
+fn from_config_inner(
+    config: &Config,
+    roots: &[PathBuf],
+    workspace: Option<(&Path, &dyn crate::tool::WorkspaceFs)>,
+) -> Vec<Instruction> {
     let mut found = Vec::new();
     'entries: for entry in &config.instructions {
         let path = Path::new(entry);
         let wildcard = entry.contains('*') || entry.contains('?') || entry.contains('[');
         if path.is_absolute() && !wildcard {
             for base in roots.iter().rev() {
-                if let Some(instruction) = read_within(base, path) {
+                if let Some(instruction) = read_within(base, path, workspace) {
                     if !append_bounded(&mut found, instruction) {
                         break 'entries;
                     }
@@ -165,7 +186,7 @@ pub fn from_config_with_roots(config: &Config, roots: &[PathBuf]) -> Vec<Instruc
                     continue;
                 }
                 for path in &matches {
-                    if let Some(instruction) = read_within(root, path)
+                    if let Some(instruction) = read_within(root, path, workspace)
                         && !append_bounded(&mut found, instruction)
                     {
                         break 'entries;
@@ -173,7 +194,7 @@ pub fn from_config_with_roots(config: &Config, roots: &[PathBuf]) -> Vec<Instruc
                 }
                 break;
             }
-            if let Some(instruction) = read_within(root, &base.join(entry)) {
+            if let Some(instruction) = read_within(root, &base.join(entry), workspace) {
                 if !append_bounded(&mut found, instruction) {
                     break 'entries;
                 }
@@ -212,11 +233,37 @@ pub fn external_config_paths(config: &Config, roots: &[PathBuf]) -> Vec<PathBuf>
     paths
 }
 
-fn read_within(root: &Path, path: &Path) -> Option<Instruction> {
+fn read_within(
+    root: &Path,
+    path: &Path,
+    workspace: Option<(&Path, &dyn crate::tool::WorkspaceFs)>,
+) -> Option<Instruction> {
     let root = root.canonicalize().ok()?;
     let path = path.canonicalize().ok()?;
     if !path.starts_with(&root) {
         return None;
+    }
+    if let Some((workspace_root, workspace_fs)) = workspace {
+        let workspace_root = workspace_root.canonicalize().ok()?;
+        if let Ok(relative) = path.strip_prefix(&workspace_root) {
+            let relative = crate::tool::WorkspacePath::new(relative).ok()?;
+            let bytes = workspace_fs.read_file(&relative).ok()?;
+            if bytes.len() > MAX_INSTRUCTION_DOCUMENT_BYTES {
+                tracing::warn!(
+                    path = %path.display(),
+                    limit = MAX_INSTRUCTION_DOCUMENT_BYTES,
+                    "instruction file exceeds the byte limit"
+                );
+                return None;
+            }
+            let content = String::from_utf8(bytes).ok()?;
+            let content = crate::util::bom::split(content.trim()).text;
+            if content.is_empty() {
+                return None;
+            }
+            let name = path.file_name().map(|name| name.to_string_lossy().to_string())?;
+            return Some(Instruction { path, content, name });
+        }
     }
     read(&path)
 }
@@ -531,6 +578,28 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, assets.join("guidance/guide.md").canonicalize().unwrap());
         assert_eq!(found[0].content, "snapshotted guide");
+    }
+
+    #[test]
+    fn configured_workspace_instructions_read_bytes_through_workspace_capability() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("guide.md"), "host path bytes").unwrap();
+        let workspace_fs = InstructionWorkspaceFs(std::collections::HashMap::from([(
+            PathBuf::from("guide.md"),
+            b"capability bytes".to_vec(),
+        )]));
+        let config = Config {
+            instructions: vec!["guide.md".to_string()],
+            dirs: vec![workspace.clone()],
+            ..Config::default()
+        };
+
+        let found = from_config_with_workspace_fs(&config, &config.dirs, &workspace, &workspace_fs);
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].content, "capability bytes");
     }
 
     #[test]

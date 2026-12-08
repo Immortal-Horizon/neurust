@@ -345,6 +345,13 @@ pub trait SandboxedWorker: Send + Sync {
         Box::pin(async { Err("sandbox backend does not support MCP worker calls".to_owned()) })
     }
 
+    /// Immediately revoke this worker's authority and signal its complete
+    /// process tree to stop. This method must not wait; the lease calls it
+    /// when dropped, including when its caller is cancelled. It must be safe
+    /// to call more than once. Use [`Self::stop`] when asynchronous reaping
+    /// and cleanup can be awaited.
+    fn abort(&mut self) -> Result<(), String>;
+
     /// Stop and reap this worker lease and all descendants it owns.
     fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>>;
 }
@@ -456,10 +463,26 @@ impl SandboxWorkerLease {
     }
 }
 
+impl Drop for SandboxWorkerLease {
+    fn drop(&mut self) {
+        if let Err(error) = self.worker.abort() {
+            tracing::error!(target: "neurust::sandbox", %error, "sandbox worker abort failed during lease drop");
+        }
+    }
+}
+
 async fn reject_worker(mut worker: Box<dyn SandboxedWorker>, error: String) -> String {
-    match worker.stop().await {
-        Ok(()) => error,
-        Err(cleanup) => format!("{error}; rejected worker cleanup failed: {cleanup}"),
+    let cleanup = worker.stop().await;
+    let abort = worker.abort();
+    match (cleanup, abort) {
+        (Ok(()), Ok(())) => error,
+        (Err(cleanup), Ok(())) => {
+            format!("{error}; rejected worker cleanup failed: {cleanup}")
+        }
+        (Ok(()), Err(abort)) => format!("{error}; rejected worker abort failed: {abort}"),
+        (Err(cleanup), Err(abort)) => {
+            format!("{error}; rejected worker cleanup failed: {cleanup}; abort failed: {abort}")
+        }
     }
 }
 
@@ -1079,6 +1102,11 @@ mod tests {
             self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async { Ok(()) })
         }
+
+        fn abort(&mut self) -> Result<(), String> {
+            self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
     }
 
     fn mock_worker(
@@ -1334,6 +1362,19 @@ mod tests {
         assert!(executed.load(std::sync::atomic::Ordering::SeqCst));
         lease.stop().await.unwrap();
         assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn dropping_worker_lease_aborts_the_backend() {
+        let request = request(WorkspaceAccess::None, false, false);
+        let spec = launch_spec(&request);
+        let requirements = SandboxRequirements::from(&spec.capabilities);
+        let (worker, _, aborted) = mock_worker(attestation(&requirements));
+        let lease = SandboxWorkerLease::establish(&spec, "test.backend", worker).await.unwrap();
+
+        drop(lease);
+
+        assert!(aborted.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]

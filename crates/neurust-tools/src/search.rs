@@ -695,6 +695,33 @@ pub fn from_worker_config(config: &crate::worker::WebSearchWorkerConfig, proxy: 
     )
 }
 
+/// Rebuilds configured SearXNG providers to use per-call daemon broker streams
+/// without opening worker-local sockets.
+pub fn from_worker_config_with_egress(
+    config: &crate::worker::WebSearchWorkerConfig,
+    connector: std::sync::Arc<dyn crate::worker_runtime::WorkerBrokerConnector>,
+    execution_id: impl Into<String>,
+    fence_generation: u64,
+) -> Registry {
+    use neurust::config::WebSearchSelection;
+    let selection = match config.provider.as_ref() {
+        None => Selection::Any,
+        Some(WebSearchSelection::Off) => Selection::Off,
+        Some(WebSearchSelection::Provider(id)) if id.trim().is_empty() => Selection::Any,
+        Some(WebSearchSelection::Provider(id)) => Selection::Provider(id.trim().to_string()),
+    };
+    searxng::build_with_worker_egress(
+        Some(selection),
+        &config.providers,
+        &config.user_agent,
+        crate::tool::webfetch::WorkerFetchEgress {
+            connector,
+            execution_id: execution_id.into(),
+            fence_generation,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

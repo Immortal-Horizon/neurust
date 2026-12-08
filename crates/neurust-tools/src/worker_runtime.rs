@@ -746,9 +746,8 @@ async fn run_request_with_proxy(
         return response(WorkerOutcome::Failed { kind: WorkerFailureKind::Setup, message: error });
     }
 
-    let network_tool =
-        matches!(request.tool.id.as_str(), crate::worker::WEBSEARCH | crate::worker::BROWSER)
-            || (request.tool.id == crate::worker::SHELL && !request.capabilities.egress.is_empty());
+    let network_tool = request.tool.id == crate::worker::BROWSER
+        || (request.tool.id == crate::worker::SHELL && !request.capabilities.egress.is_empty());
     if network_tool
         && persistent_browser_tool.is_none()
         && let Err(error) = host.prepare_broker_network()
@@ -906,9 +905,11 @@ async fn run_request_with_proxy(
         crate::worker::WEBSEARCH => {
             match parse_worker_config::<crate::worker::WebSearchWorkerConfig>(&request) {
                 Ok(config) => {
-                    let registry = crate::search::from_worker_config(
+                    let registry = crate::search::from_worker_config_with_egress(
                         &config,
-                        proxy_url.as_deref().expect("network tool proxy"),
+                        Arc::clone(&broker),
+                        request.execution_id.clone(),
+                        request.fence_generation,
                     );
                     Arc::new(WebSearchTool::new(registry))
                 }

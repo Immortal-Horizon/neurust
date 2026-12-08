@@ -70,6 +70,7 @@ pub struct Searxng {
     /// Set only by the isolated worker runtime. It replaces all environment
     /// proxy discovery with the daemon's per-call broker endpoint.
     proxy: Option<String>,
+    worker_egress: Option<crate::tool::webfetch::WorkerFetchEgress>,
 }
 
 impl Searxng {
@@ -78,11 +79,22 @@ impl Searxng {
         config: SearchProviderConfig,
         user_agent: impl Into<String>,
     ) -> Self {
-        Searxng { id: id.into(), config, user_agent: user_agent.into(), proxy: None }
+        Searxng {
+            id: id.into(),
+            config,
+            user_agent: user_agent.into(),
+            proxy: None,
+            worker_egress: None,
+        }
     }
 
     fn with_worker_proxy(mut self, proxy: String) -> Self {
         self.proxy = Some(proxy);
+        self
+    }
+
+    fn with_worker_egress(mut self, egress: crate::tool::webfetch::WorkerFetchEgress) -> Self {
+        self.worker_egress = Some(egress);
         self
     }
 }
@@ -108,9 +120,16 @@ impl Provider for Searxng {
     }
 
     fn search<'a>(&'a self, query: &'a Query) -> BoxFuture<'a, Result<Results, Failure>> {
-        Box::pin(
-            async move { run(&self.config, query, &self.user_agent, self.proxy.as_deref()).await },
-        )
+        Box::pin(async move {
+            run(
+                &self.config,
+                query,
+                &self.user_agent,
+                self.proxy.as_deref(),
+                self.worker_egress.as_ref(),
+            )
+            .await
+        })
     }
 }
 
@@ -304,33 +323,61 @@ async fn run(
     query: &Query,
     user_agent: &str,
     proxy: Option<&str>,
+    worker_egress: Option<&crate::tool::webfetch::WorkerFetchEgress>,
 ) -> Result<Results, Failure> {
     let endpoint = endpoint(config)?;
     let url = url_with_query(&endpoint, config, query);
 
-    let mut client = reqwest::Client::builder();
-    if let Some(proxy) = proxy {
-        let proxy = reqwest::Proxy::all(proxy)
-            .map_err(|_| Failure::Malformed("worker proxy URL is invalid".to_owned()))?;
-        client = client.no_proxy().proxy(proxy).redirect(reqwest::redirect::Policy::none());
-    }
-    let response = client
-        .build()
-        .map_err(classify_transport)?
-        .get(&url)
-        .timeout(DEFAULT_TIMEOUT)
-        .header("user-agent", user_agent)
-        .header("accept", "application/json")
-        .send()
+    let (status, response_headers, bytes) = if let Some(egress) = worker_egress {
+        let response = crate::tool::webfetch::worker_http_get(
+            egress,
+            &url,
+            DEFAULT_TIMEOUT.as_millis() as u64,
+            user_agent,
+            "application/json",
+            MAX_RESPONSE_BYTES,
+            false,
+        )
         .await
-        .map_err(classify_transport)?;
-
-    let status = response.status().as_u16();
-    let response_headers = response.headers().clone();
-    // Read the body before classifying: a proxy in front of a misconfigured
-    // instance answers 200 with an HTML error page, and that is a different
-    // problem from a 403.
-    let bytes = bounded(response).await.map_err(classify_transport)?;
+        .map_err(|error| {
+            if error == "request timed out" {
+                Failure::TimedOut
+            } else {
+                Failure::Unreachable(error)
+            }
+        })?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(value) = response.retry_after
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(&value)
+        {
+            headers.insert(reqwest::header::RETRY_AFTER, value);
+        }
+        (response.status, headers, response.bytes)
+    } else {
+        let mut client = reqwest::Client::builder();
+        if let Some(proxy) = proxy {
+            let proxy = reqwest::Proxy::all(proxy)
+                .map_err(|_| Failure::Malformed("worker proxy URL is invalid".to_owned()))?;
+            client = client.no_proxy().proxy(proxy).redirect(reqwest::redirect::Policy::none());
+        }
+        let response = client
+            .build()
+            .map_err(classify_transport)?
+            .get(&url)
+            .timeout(DEFAULT_TIMEOUT)
+            .header("user-agent", user_agent)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .map_err(classify_transport)?;
+        let status = response.status().as_u16();
+        let response_headers = response.headers().clone();
+        // Read the body before classifying: a proxy in front of a misconfigured
+        // instance answers 200 with an HTML error page, and that is a different
+        // problem from a 403.
+        let bytes = bounded(response).await.map_err(classify_transport)?;
+        (status, response_headers, bytes)
+    };
     let body = String::from_utf8_lossy(&bytes);
 
     classify(status, &response_headers)?;
@@ -386,6 +433,25 @@ pub fn build_with_worker_proxy(
     user_agent: &str,
     proxy: Option<String>,
 ) -> super::Registry {
+    build_with_transports(selection, configs, user_agent, proxy, None)
+}
+
+pub(crate) fn build_with_worker_egress(
+    selection: Option<super::Selection>,
+    configs: &HashMap<String, SearchProviderConfig>,
+    user_agent: &str,
+    egress: crate::tool::webfetch::WorkerFetchEgress,
+) -> super::Registry {
+    build_with_transports(selection, configs, user_agent, None, Some(egress))
+}
+
+fn build_with_transports(
+    selection: Option<super::Selection>,
+    configs: &HashMap<String, SearchProviderConfig>,
+    user_agent: &str,
+    proxy: Option<String>,
+    egress: Option<crate::tool::webfetch::WorkerFetchEgress>,
+) -> super::Registry {
     let mut registry = super::Registry::new();
     let mut ceiling = 0usize;
     // Sorted, so the registry's failover order is the order the user wrote in
@@ -404,6 +470,10 @@ pub fn build_with_worker_proxy(
             Some(proxy) => provider.with_worker_proxy(proxy.clone()),
             None => provider,
         };
+        let provider = match &egress {
+            Some(egress) => provider.with_worker_egress(egress.clone()),
+            None => provider,
+        };
         registry.add(std::sync::Arc::new(provider));
     }
     if let Some(selection) = selection {
@@ -416,6 +486,99 @@ pub fn build_with_worker_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn worker_search_uses_the_scoped_broker_stream_without_redirecting() {
+        use futures_util::future::BoxFuture;
+        use neurust::tool::worker::{
+            EgressOpenResponse, EgressOpenStatus, PROTOCOL_VERSION, read_egress_open,
+            write_egress_open_response,
+        };
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct FakeBroker {
+            opened: Arc<Mutex<Vec<neurust::tool::NetworkDestination>>>,
+        }
+
+        impl crate::worker_runtime::WorkerBrokerConnector for FakeBroker {
+            fn connect<'a>(
+                &'a self,
+            ) -> BoxFuture<
+                'a,
+                std::result::Result<crate::worker_runtime::BoxedWorkerBrokerIo, String>,
+            > {
+                let opened = Arc::clone(&self.opened);
+                Box::pin(async move {
+                    let (worker, mut broker) = tokio::io::duplex(64 * 1024);
+                    tokio::spawn(async move {
+                        let open = read_egress_open(&mut broker).await.expect("valid open");
+                        opened.lock().expect("opened lock").push(open.destination.clone());
+                        write_egress_open_response(
+                            &mut broker,
+                            &open,
+                            &EgressOpenResponse {
+                                protocol: PROTOCOL_VERSION,
+                                execution_id: open.execution_id.clone(),
+                                fence_generation: open.fence_generation,
+                                request_id: open.request_id.clone(),
+                                status: EgressOpenStatus::Connected,
+                            },
+                        )
+                        .await
+                        .expect("broker decision");
+                        let mut request = Vec::new();
+                        let mut byte = [0; 1];
+                        while !request.ends_with(b"\r\n\r\n") {
+                            broker.read_exact(&mut byte).await.expect("HTTP request");
+                            request.push(byte[0]);
+                            assert!(request.len() < 16 * 1024);
+                        }
+                        assert!(request.starts_with(b"GET /base/search?"));
+                        assert!(request.windows(b"accept: application/json".len()).any(|window| {
+                            window.eq_ignore_ascii_case(b"accept: application/json")
+                        }));
+                        let body =
+                            br#"{"results":[{"url":"https://docs.example/page","title":"Docs"}]}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        broker.write_all(response.as_bytes()).await.expect("HTTP headers");
+                        broker.write_all(body).await.expect("HTTP body");
+                    });
+                    Ok(Box::new(worker) as crate::worker_runtime::BoxedWorkerBrokerIo)
+                })
+            }
+        }
+
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let egress = crate::tool::webfetch::WorkerFetchEgress {
+            connector: Arc::new(FakeBroker { opened: Arc::clone(&opened) }),
+            execution_id: "exec_search".into(),
+            fence_generation: 12,
+        };
+        let config = SearchProviderConfig {
+            url: Some("http://search.example/base/".into()),
+            ..SearchProviderConfig::default()
+        };
+        let results = run(
+            &config,
+            &Query { text: "project docs".into(), max_results: 8 },
+            "test-agent/1",
+            None,
+            Some(&egress),
+        )
+        .await
+        .expect("brokered search");
+
+        assert_eq!(results.hits.len(), 1);
+        assert_eq!(results.hits[0].url, "https://docs.example/page");
+        assert_eq!(
+            *opened.lock().expect("opened lock"),
+            vec![neurust::tool::NetworkDestination { host: "search.example".into(), port: 80 }]
+        );
+    }
 
     fn config() -> SearchProviderConfig {
         SearchProviderConfig {

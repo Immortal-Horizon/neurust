@@ -150,10 +150,10 @@ pub struct WebFetchTool {
 }
 
 #[derive(Clone)]
-struct WorkerFetchEgress {
-    connector: Arc<dyn crate::worker_runtime::WorkerBrokerConnector>,
-    execution_id: String,
-    fence_generation: u64,
+pub(crate) struct WorkerFetchEgress {
+    pub(crate) connector: Arc<dyn crate::worker_runtime::WorkerBrokerConnector>,
+    pub(crate) execution_id: String,
+    pub(crate) fence_generation: u64,
 }
 
 impl WebFetchTool {
@@ -291,9 +291,18 @@ impl Tool for WebFetchTool {
             };
             let (status, content_type, challenged, base, bytes, over_limit) =
                 if let Some(egress) = &self.worker_egress {
-                    brokered_fetch(egress, &url, &format, timeout_ms, &self.user_agent)
-                        .await
-                        .map_err(|err| Error::tool("webfetch", format!("{url}: {err}")))?
+                    worker_http_get(
+                        egress,
+                        &url,
+                        timeout_ms,
+                        &self.user_agent,
+                        accept_header(&format),
+                        MAX_RESPONSE_BYTES,
+                        true,
+                    )
+                    .await
+                    .map_err(|err| Error::tool("webfetch", format!("{url}: {err}")))?
+                    .into_tuple()
                 } else {
                     let response = send(&client, &url, &format, timeout_ms, &self.user_agent)
                         .await
@@ -434,47 +443,58 @@ impl<T> FetchIo for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Un
 type BoxFetchIo = Box<dyn FetchIo>;
 
 #[cfg(any(unix, windows))]
-struct BrokeredFetchResponse {
-    status: u16,
-    content_type: String,
-    challenged: bool,
-    final_url: String,
-    bytes: Vec<u8>,
-    over_limit: bool,
+pub(crate) struct BrokeredFetchResponse {
+    pub(crate) status: u16,
+    pub(crate) content_type: String,
+    pub(crate) challenged: bool,
+    pub(crate) final_url: String,
+    pub(crate) retry_after: Option<String>,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) over_limit: bool,
+}
+
+impl BrokeredFetchResponse {
+    fn into_tuple(self) -> (u16, String, bool, String, Vec<u8>, bool) {
+        (
+            self.status,
+            self.content_type,
+            self.challenged,
+            self.final_url,
+            self.bytes,
+            self.over_limit,
+        )
+    }
 }
 
 /// Fetch through one daemon-authorized stream per destination. Redirects open
 /// a new stream, so the daemon checks every destination against the call fence.
 #[cfg(any(unix, windows))]
-async fn brokered_fetch(
+pub(crate) async fn worker_http_get(
     egress: &WorkerFetchEgress,
     raw_url: &str,
-    format: &str,
     timeout_ms: u64,
     user_agent: &str,
-) -> std::result::Result<(u16, String, bool, String, Vec<u8>, bool), String> {
+    accept: &str,
+    response_limit: usize,
+    follow_redirects: bool,
+) -> std::result::Result<BrokeredFetchResponse, String> {
     let result = tokio::time::timeout(
         std::time::Duration::from_millis(timeout_ms),
-        brokered_fetch_inner(egress, raw_url, format, user_agent),
+        brokered_fetch_inner(egress, raw_url, user_agent, accept, response_limit, follow_redirects),
     )
     .await
     .map_err(|_| "request timed out".to_owned())??;
-    Ok((
-        result.status,
-        result.content_type,
-        result.challenged,
-        result.final_url,
-        result.bytes,
-        result.over_limit,
-    ))
+    Ok(result)
 }
 
 #[cfg(any(unix, windows))]
 async fn brokered_fetch_inner(
     egress: &WorkerFetchEgress,
     raw_url: &str,
-    format: &str,
     user_agent: &str,
+    accept: &str,
+    response_limit: usize,
+    follow_redirects: bool,
 ) -> std::result::Result<BrokeredFetchResponse, String> {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
@@ -553,7 +573,7 @@ async fn brokered_fetch_inner(
             .uri(path)
             .header("host", authority)
             .header("user-agent", user_agent)
-            .header("accept", accept_header(format))
+            .header("accept", accept)
             .header("accept-language", "en-US,en;q=0.9")
             .header("accept-encoding", "identity")
             .header("connection", "close")
@@ -564,7 +584,8 @@ async fn brokered_fetch_inner(
             .await
             .map_err(|error| format!("HTTP request failed: {error}"))?;
         let status = response.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308)
+        if follow_redirects
+            && matches!(status, 301 | 302 | 303 | 307 | 308)
             && let Some(location) = response.headers().get(hyper::header::LOCATION)
         {
             if redirect == 10 {
@@ -592,6 +613,11 @@ async fn brokered_fetch_inner(
             .get("cf-mitigated")
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.eq_ignore_ascii_case("challenge"));
+        let retry_after = response
+            .headers()
+            .get(hyper::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         if response
             .headers()
             .get(hyper::header::CONTENT_ENCODING)
@@ -606,8 +632,8 @@ async fn brokered_fetch_inner(
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|error| format!("HTTP body failed: {error}"))?;
             if let Ok(data) = frame.into_data() {
-                if bytes.len().saturating_add(data.len()) > MAX_RESPONSE_BYTES {
-                    let remaining = MAX_RESPONSE_BYTES.saturating_sub(bytes.len());
+                if bytes.len().saturating_add(data.len()) > response_limit {
+                    let remaining = response_limit.saturating_sub(bytes.len());
                     bytes.extend_from_slice(&data[..remaining]);
                     over_limit = true;
                     break;
@@ -620,6 +646,7 @@ async fn brokered_fetch_inner(
             content_type,
             challenged,
             final_url: current.to_string(),
+            retry_after,
             bytes,
             over_limit,
         });
@@ -722,16 +749,23 @@ mod tests {
             execution_id: "exec_test".into(),
             fence_generation: 7,
         };
-        let fetched =
-            brokered_fetch(&egress, "http://start.example/first", "text", 5_000, "test-agent/1")
-                .await
-                .expect("brokered HTTP fetch");
+        let fetched = worker_http_get(
+            &egress,
+            "http://start.example/first",
+            5_000,
+            "test-agent/1",
+            "text/plain",
+            MAX_RESPONSE_BYTES,
+            true,
+        )
+        .await
+        .expect("brokered HTTP fetch");
 
-        assert_eq!(fetched.0, 200);
-        assert_eq!(fetched.1, "text/plain");
-        assert_eq!(fetched.3, "http://final.example/page");
-        assert_eq!(fetched.4, b"hello");
-        assert!(!fetched.5);
+        assert_eq!(fetched.status, 200);
+        assert_eq!(fetched.content_type, "text/plain");
+        assert_eq!(fetched.final_url, "http://final.example/page");
+        assert_eq!(fetched.bytes, b"hello");
+        assert!(!fetched.over_limit);
         assert_eq!(
             *destinations.lock().expect("destination lock"),
             vec![

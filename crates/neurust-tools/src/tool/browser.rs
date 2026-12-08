@@ -1,29 +1,21 @@
 //! Stateful, session-scoped control of a private headless Chromium instance.
 //! The worker owns the browser profile and tab IDs. CDP access is limited to a
-//! private CDP transport (inherited pipes on Windows, loopback WebSocket on
-//! Unix), while page egress goes through the per-call broker. All tabs are
-//! frozen before a new call receives egress and again before the worker returns.
+//! loopback WebSocket with a fixed Origin, while page egress goes through the
+//! per-call broker. All tabs are frozen before a new call receives egress and
+//! again before the worker returns its response.
 
 use super::{Tool, ToolContext, ToolOutput, object_schema};
-use futures_util::future::BoxFuture;
-#[cfg(not(windows))]
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use neurust::error::{Error, Result};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
-#[cfg(windows)]
-use tokio::io::AsyncBufReadExt;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
-#[cfg(not(windows))]
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-#[cfg(not(windows))]
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
-#[cfg(not(windows))]
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-#[cfg(not(windows))]
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 const DEFAULT_TIMEOUT_MS: u64 = 45_000;
@@ -39,7 +31,6 @@ const MAX_TEXT_BYTES: usize = 256 * 1024;
 const CDP_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INTERCEPTED_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_INTERCEPTED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-#[cfg(not(windows))]
 const CDP_CONTROLLER_ORIGIN: &str = "http://agent.invalid";
 
 fn worker_output_prefix(rendered: &str) -> (String, bool) {
@@ -143,7 +134,7 @@ fn profile_name(session_id: &str) -> String {
 /// are created and navigated only through the worker's bounded CDP client.
 #[must_use]
 pub fn build_args(profile: &str) -> Vec<String> {
-    let args = vec![
+    vec![
         "--headless".into(),
         // A renderer in a terminal has no GPU, and asking for one only produces
         // noise on stderr.
@@ -153,19 +144,10 @@ pub fn build_args(profile: &str) -> Vec<String> {
         "--no-default-browser-check".into(),
         "--no-startup-window".into(),
         format!("--user-data-dir={profile}"),
-    ];
-    #[cfg(not(windows))]
-    {
-        let mut args = args;
-        args.extend([
-            "--remote-debugging-address=127.0.0.1".into(),
-            "--remote-debugging-port=0".into(),
-            format!("--remote-allow-origins={CDP_CONTROLLER_ORIGIN}"),
-        ]);
-        args
-    }
-    #[cfg(windows)]
-    args
+        "--remote-debugging-address=127.0.0.1".into(),
+        "--remote-debugging-port=0".into(),
+        format!("--remote-allow-origins={CDP_CONTROLLER_ORIGIN}"),
+    ]
 }
 
 #[derive(Clone, Default)]
@@ -304,163 +286,7 @@ struct BrowserTab {
     title: String,
 }
 
-enum BrowserSocket {
-    #[cfg(not(windows))]
-    WebSocket(WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>),
-    #[cfg(windows)]
-    Pipe(BrowserPipeSocket),
-}
-
-#[cfg(windows)]
-struct BrowserPipeSocket {
-    reader: tokio::io::BufReader<tokio::fs::File>,
-    writer: tokio::fs::File,
-}
-
-impl BrowserSocket {
-    async fn send_text(&mut self, text: String) -> Result<()> {
-        match self {
-            #[cfg(not(windows))]
-            Self::WebSocket(socket) => socket
-                .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
-                .await
-                .map_err(|error| {
-                    Error::tool("browser", format!("cannot send CDP request: {error}"))
-                }),
-            #[cfg(windows)]
-            Self::Pipe(pipe) => {
-                if text.len() > CDP_MAX_MESSAGE_BYTES {
-                    return Err(Error::tool("browser", "CDP request exceeds its message limit"));
-                }
-                pipe.writer.write_all(text.as_bytes()).await.map_err(|error| {
-                    Error::tool("browser", format!("cannot write CDP request: {error}"))
-                })?;
-                pipe.writer.write_all(&[0]).await.map_err(|error| {
-                    Error::tool("browser", format!("cannot terminate CDP request: {error}"))
-                })?;
-                pipe.writer.flush().await.map_err(|error| {
-                    Error::tool("browser", format!("cannot flush CDP request: {error}"))
-                })
-            }
-        }
-    }
-
-    async fn next_text(&mut self) -> Result<Option<String>> {
-        match self {
-            #[cfg(not(windows))]
-            Self::WebSocket(socket) => loop {
-                let Some(message) = socket.next().await else {
-                    return Ok(None);
-                };
-                match message.map_err(|error| {
-                    Error::tool("browser", format!("CDP receive failed: {error}"))
-                })? {
-                    tokio_tungstenite::tungstenite::Message::Text(text) => {
-                        if text.len() > CDP_MAX_MESSAGE_BYTES {
-                            return Err(Error::tool(
-                                "browser",
-                                "CDP response exceeds its message limit",
-                            ));
-                        }
-                        return Ok(Some(text.to_string()));
-                    }
-                    tokio_tungstenite::tungstenite::Message::Ping(payload) => {
-                        socket
-                            .send(tokio_tungstenite::tungstenite::Message::Pong(payload))
-                            .await
-                            .map_err(|error| {
-                            Error::tool("browser", format!("CDP pong failed: {error}"))
-                        })?;
-                    }
-                    tokio_tungstenite::tungstenite::Message::Close(_) => return Ok(None),
-                    _ => {}
-                }
-            },
-            #[cfg(windows)]
-            Self::Pipe(pipe) => {
-                let mut frame = Vec::new();
-                loop {
-                    let available = pipe.reader.fill_buf().await.map_err(|error| {
-                        Error::tool("browser", format!("CDP pipe receive failed: {error}"))
-                    })?;
-                    if available.is_empty() {
-                        return if frame.is_empty() {
-                            Ok(None)
-                        } else {
-                            Err(Error::tool(
-                                "browser",
-                                "Chromium closed a partial CDP pipe message",
-                            ))
-                        };
-                    }
-                    let end = available.iter().position(|byte| *byte == 0);
-                    let count = end.unwrap_or(available.len());
-                    if frame.len().saturating_add(count) > CDP_MAX_MESSAGE_BYTES {
-                        return Err(Error::tool(
-                            "browser",
-                            "CDP response exceeds its message limit",
-                        ));
-                    }
-                    frame.extend_from_slice(&available[..count]);
-                    pipe.reader.consume(count + usize::from(end.is_some()));
-                    if end.is_some() {
-                        return String::from_utf8(frame).map(Some).map_err(|error| {
-                            Error::tool("browser", format!("CDP response is not UTF-8: {error}"))
-                        });
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn windows_cdp_pipes(
-    profile: &str,
-    proxy: Option<&str>,
-) -> Result<(Vec<String>, std::process::Stdio, std::process::Stdio, BrowserSocket)> {
-    use std::os::windows::io::{AsHandle, AsRawHandle};
-
-    let (child_input, parent_input) = std::io::pipe().map_err(|error| {
-        Error::tool("browser", format!("cannot create private CDP pipe: {error}"))
-    })?;
-    let (parent_output, child_output) = std::io::pipe().map_err(|error| {
-        Error::tool("browser", format!("cannot create private CDP pipe: {error}"))
-    })?;
-    let input_handle = u32::try_from(child_input.as_raw_handle() as usize).map_err(|_| {
-        Error::tool("browser", "CDP input handle exceeds Chromium's Windows handle format")
-    })?;
-    let output_handle = u32::try_from(child_output.as_raw_handle() as usize).map_err(|_| {
-        Error::tool("browser", "CDP output handle exceeds Chromium's Windows handle format")
-    })?;
-    let handles = format!("{input_handle},{output_handle}");
-    let mut args = match proxy {
-        Some(proxy) => worker_args(profile, proxy),
-        None => build_args(profile),
-    };
-    args.retain(|arg| {
-        !arg.starts_with("--remote-debugging-address=")
-            && !arg.starts_with("--remote-debugging-port=")
-            && !arg.starts_with("--remote-allow-origins=")
-    });
-    args.push("--remote-debugging-pipe".into());
-    args.push(format!("--remote-debugging-io-pipes={handles}"));
-    let stdin = std::process::Stdio::from(child_input);
-    let stdout = std::process::Stdio::from(child_output);
-    let parent_output =
-        std::fs::File::from(parent_output.as_handle().try_clone_to_owned().map_err(|error| {
-            Error::tool("browser", format!("cannot retain private CDP output pipe: {error}"))
-        })?);
-    let parent_input =
-        std::fs::File::from(parent_input.as_handle().try_clone_to_owned().map_err(|error| {
-            Error::tool("browser", format!("cannot retain private CDP input pipe: {error}"))
-        })?);
-    let socket = BrowserSocket::Pipe(BrowserPipeSocket {
-        reader: tokio::io::BufReader::new(tokio::fs::File::from_std(parent_output)),
-        writer: tokio::fs::File::from_std(parent_input),
-    });
-    Ok((args, stdin, stdout, socket))
-}
+type BrowserSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 struct BrowserController {
     name: String,
@@ -470,7 +296,7 @@ struct BrowserController {
     tabs: HashMap<String, BrowserTab>,
     next_command_id: u64,
     broker_egress: Option<crate::worker_http::WorkerFetchEgress>,
-    _stdout_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    _stdout_task: tokio::task::JoinHandle<Vec<u8>>,
     _stderr_task: tokio::task::JoinHandle<Vec<u8>>,
 }
 
@@ -489,134 +315,106 @@ impl BrowserController {
     ) -> Result<Self> {
         let (name, path) = find_browser()?;
         let profile = create_profile_directory(session_id)?;
-        #[cfg(windows)]
-        let (args, child_stdin, child_stdout, socket) =
-            windows_cdp_pipes(&profile.to_string_lossy(), proxy)?;
-        #[cfg(not(windows))]
         let args = match proxy {
             Some(proxy) => worker_args(&profile.to_string_lossy(), proxy),
             None => build_args(&profile.to_string_lossy()),
         };
-        let mut command = Command::new(&path);
-        command.args(&args);
-        #[cfg(windows)]
-        {
-            command.stdin(child_stdin).stdout(child_stdout);
-        }
-        #[cfg(not(windows))]
-        {
-            command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped());
-        }
-        let mut child = command
+        let mut child = Command::new(&path)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|err| Error::tool("browser", format!("could not start {name}: {err}")))?;
-        #[cfg(not(windows))]
         let stdout_task = child
             .stdout
             .take()
             .map(|stream| tokio::spawn(drain_child_output(stream)))
             .ok_or_else(|| Error::tool("browser", "could not capture browser output"))?;
-        #[cfg(windows)]
-        let stdout_task = None;
         let stderr_task = child
             .stderr
             .take()
             .map(|stream| tokio::spawn(drain_child_output(stream)))
             .ok_or_else(|| Error::tool("browser", "could not capture browser diagnostics"))?;
 
-        #[cfg(not(windows))]
+        let active_port = profile.join("DevToolsActivePort");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        #[cfg(not(windows))]
-        let endpoint_path = {
-            let active_port = profile.join("DevToolsActivePort");
-            let endpoint_path = loop {
-                if let Ok(contents) = tokio::fs::read_to_string(&active_port).await {
-                    let mut lines = contents.lines();
-                    let port = lines.next().and_then(|value| value.parse::<u16>().ok());
-                    let endpoint =
-                        lines.next().filter(|path| path.starts_with("/devtools/browser/"));
-                    if let (Some(port), Some(endpoint)) = (port.filter(|port| *port != 0), endpoint)
-                    {
-                        break format!("ws://127.0.0.1:{port}{endpoint}");
-                    }
+        let endpoint_path = loop {
+            if let Ok(contents) = tokio::fs::read_to_string(&active_port).await {
+                let mut lines = contents.lines();
+                let port = lines.next().and_then(|value| value.parse::<u16>().ok());
+                let endpoint = lines.next().filter(|path| path.starts_with("/devtools/browser/"));
+                if let (Some(port), Some(endpoint)) = (port.filter(|port| *port != 0), endpoint) {
+                    break format!("ws://127.0.0.1:{port}{endpoint}");
                 }
-                if let Some(status) = child.try_wait().map_err(|error| {
-                    Error::tool("browser", format!("could not inspect {name}: {error}"))
-                })? {
-                    let _ = stdout_task.await;
-                    let stderr = stderr_task.await.unwrap_or_default();
-                    let detail = String::from_utf8_lossy(&stderr);
-                    let tail = detail
-                        .lines()
-                        .rev()
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<Vec<_>>();
-                    let _ = std::fs::remove_dir_all(&profile);
-                    return Err(Error::tool(
-                        "browser",
-                        format!(
-                            "{name} exited before its debugging endpoint started ({:?}){}",
-                            status.code(),
-                            if tail.is_empty() {
-                                String::new()
-                            } else {
-                                format!(": {}", tail.join(" | "))
-                            }
-                        ),
-                    ));
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    let _ = stdout_task.await;
-                    let _ = stderr_task.await;
-                    let _ = std::fs::remove_dir_all(&profile);
-                    return Err(Error::tool(
-                        "browser",
-                        "timed out starting Chromium's private debugging endpoint",
-                    ));
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            };
-            endpoint_path
+            }
+            if let Some(status) = child.try_wait().map_err(|error| {
+                Error::tool("browser", format!("could not inspect {name}: {error}"))
+            })? {
+                let _ = stdout_task.await;
+                let stderr = stderr_task.await.unwrap_or_default();
+                let detail = String::from_utf8_lossy(&stderr);
+                let tail = detail
+                    .lines()
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>();
+                let _ = std::fs::remove_dir_all(&profile);
+                return Err(Error::tool(
+                    "browser",
+                    format!(
+                        "{name} exited before its debugging endpoint started ({:?}){}",
+                        status.code(),
+                        if tail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", tail.join(" | "))
+                        }
+                    ),
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
+                let _ = std::fs::remove_dir_all(&profile);
+                return Err(Error::tool(
+                    "browser",
+                    "timed out starting Chromium's private debugging endpoint",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         };
 
-        #[cfg(not(windows))]
-        let socket = {
-            let mut request = endpoint_path.into_client_request().map_err(|error| {
-                Error::tool("browser", format!("invalid Chromium debugging endpoint: {error}"))
-            })?;
-            request.headers_mut().insert(
-                HeaderName::from_static("origin"),
-                HeaderValue::from_static(CDP_CONTROLLER_ORIGIN),
-            );
-            let mut config = WebSocketConfig::default();
-            config.max_message_size = Some(CDP_MAX_MESSAGE_BYTES);
-            config.max_frame_size = Some(CDP_MAX_MESSAGE_BYTES);
-            let (socket, _) = tokio::time::timeout_at(
-                deadline,
-                connect_async_with_config(request, Some(config), false),
+        let mut request = endpoint_path.into_client_request().map_err(|error| {
+            Error::tool("browser", format!("invalid Chromium debugging endpoint: {error}"))
+        })?;
+        request.headers_mut().insert(
+            HeaderName::from_static("origin"),
+            HeaderValue::from_static(CDP_CONTROLLER_ORIGIN),
+        );
+        let mut config = WebSocketConfig::default();
+        config.max_message_size = Some(CDP_MAX_MESSAGE_BYTES);
+        config.max_frame_size = Some(CDP_MAX_MESSAGE_BYTES);
+        let (socket, _) = tokio::time::timeout_at(
+            deadline,
+            connect_async_with_config(request, Some(config), false),
+        )
+        .await
+        .map_err(|_| {
+            Error::tool("browser", "timed out connecting to Chromium's private debugging endpoint")
+        })?
+        .map_err(|error| {
+            Error::tool(
+                "browser",
+                format!("cannot connect to Chromium debugging endpoint: {error}"),
             )
-            .await
-            .map_err(|_| {
-                Error::tool(
-                    "browser",
-                    "timed out connecting to Chromium's private debugging endpoint",
-                )
-            })?
-            .map_err(|error| {
-                Error::tool(
-                    "browser",
-                    format!("cannot connect to Chromium debugging endpoint: {error}"),
-                )
-            })?;
-            BrowserSocket::WebSocket(socket)
-        };
+        })?;
 
         Ok(Self {
             name,
@@ -652,19 +450,37 @@ impl BrowserController {
         if encoded.len() > CDP_MAX_MESSAGE_BYTES {
             return Err(Error::tool("browser", "CDP request exceeds its message limit"));
         }
-        self.socket.send_text(encoded).await?;
+        self.socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(encoded.into()))
+            .await
+            .map_err(|error| Error::tool("browser", format!("cannot send CDP request: {error}")))?;
         loop {
-            let Some(text) =
-                self.socket.next_text().await.map_err(|_| {
-                    Error::tool("browser", "Chromium closed its debugging connection")
-                })?
-            else {
-                return Err(Error::tool("browser", "Chromium closed its debugging connection"));
+            let message = self
+                .socket
+                .next()
+                .await
+                .ok_or_else(|| Error::tool("browser", "Chromium closed its debugging connection"))?
+                .map_err(|error| Error::tool("browser", format!("CDP receive failed: {error}")))?;
+            let text = match message {
+                tokio_tungstenite::tungstenite::Message::Text(text) => text,
+                tokio_tungstenite::tungstenite::Message::Ping(payload) => {
+                    self.socket
+                        .send(tokio_tungstenite::tungstenite::Message::Pong(payload))
+                        .await
+                        .map_err(|error| {
+                            Error::tool("browser", format!("CDP pong failed: {error}"))
+                        })?;
+                    continue;
+                }
+                tokio_tungstenite::tungstenite::Message::Close(_) => {
+                    return Err(Error::tool("browser", "Chromium closed its debugging connection"));
+                }
+                _ => continue,
             };
             if text.len() > CDP_MAX_MESSAGE_BYTES {
                 return Err(Error::tool("browser", "CDP response exceeds its message limit"));
             }
-            let response: Value = serde_json::from_str(&text).map_err(|error| {
+            let response: Value = serde_json::from_str(text.as_str()).map_err(|error| {
                 Error::tool("browser", format!("invalid CDP response: {error}"))
             })?;
             if response.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused") {
@@ -704,7 +520,10 @@ impl BrowserController {
         if encoded.len() > CDP_MAX_MESSAGE_BYTES {
             return Err(Error::tool("browser", "CDP request exceeds its message limit"));
         }
-        self.socket.send_text(encoded).await
+        self.socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(encoded.into()))
+            .await
+            .map_err(|error| Error::tool("browser", format!("cannot send CDP request: {error}")))
     }
 
     async fn handle_paused_request(&mut self, event: &Value) -> Result<()> {
@@ -1310,27 +1129,10 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.contains("--headless"));
         assert!(joined.contains("--no-startup-window"));
-        #[cfg(not(windows))]
         assert!(joined.contains("--remote-debugging-address=127.0.0.1"));
-        #[cfg(not(windows))]
         assert!(joined.contains("--remote-debugging-port=0"));
-        #[cfg(not(windows))]
         assert!(joined.contains("--remote-allow-origins=http://agent.invalid"));
-        #[cfg(windows)]
-        assert!(!joined.contains("--remote-debugging-address="));
         assert!(!joined.contains("--dump-dom"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_chromium_uses_only_inherited_private_cdp_pipes() {
-        let (args, stdin, stdout, socket) = windows_cdp_pipes("profile", None).unwrap();
-        let joined = args.join(" ");
-        assert!(joined.contains("--remote-debugging-pipe"));
-        assert!(joined.contains("--remote-debugging-io-pipes="));
-        assert!(!joined.contains("--remote-debugging-address="));
-        assert!(!joined.contains("--remote-debugging-port="));
-        drop((stdin, stdout, socket));
     }
 
     #[test]

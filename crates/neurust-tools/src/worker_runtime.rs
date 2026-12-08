@@ -690,7 +690,10 @@ async fn run_request_with_proxy(
             | crate::worker::BROWSER
             | crate::worker::SHELL
     );
-    if network_tool && let Err(error) = host.prepare_broker_network() {
+    if network_tool
+        && persistent_browser_tool.is_none()
+        && let Err(error) = host.prepare_broker_network()
+    {
         return response(WorkerOutcome::Failed { kind: WorkerFailureKind::Setup, message: error });
     }
 

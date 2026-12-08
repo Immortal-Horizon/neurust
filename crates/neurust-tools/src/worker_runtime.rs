@@ -1118,6 +1118,10 @@ fn worker_context(
     #[cfg(not(any(unix, windows)))]
     let workspace_root = None;
     let host_filesystem = host_workspace_filesystem(request, host, workspace_root.as_deref())?;
+    #[cfg(windows)]
+    if host_filesystem.is_none() && !request.capabilities.external_workspace_roots.is_empty() {
+        return Err("external workspace roots require a host-provided filesystem capability".into());
+    }
 
     #[cfg(unix)]
     let preopened_roots = if host_filesystem.is_some() {
@@ -1633,6 +1637,52 @@ mod tests {
         assert_eq!(capability.sensitive_read_paths[0].as_path(), std::path::Path::new(".env"));
         assert!(capability.external_roots.is_empty());
         assert!(!capability.allow_hardlink_writes);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_external_workspace_roots_require_a_host_filesystem() {
+        struct RuntimePaths {
+            workspace: std::path::PathBuf,
+            scratch: std::path::PathBuf,
+        }
+
+        impl WorkerRuntimeHost for RuntimePaths {
+            fn prepare_broker_network(&self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn worker_workspace_root(&self) -> Option<std::path::PathBuf> {
+                Some(self.workspace.clone())
+            }
+
+            fn worker_scratch_directory(&self) -> Option<std::path::PathBuf> {
+                Some(self.scratch.clone())
+            }
+        }
+
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let scratch = tempfile::tempdir().expect("scratch directory");
+        let outside = tempfile::tempdir().expect("external directory");
+        let workspace_root = workspace.path().canonicalize().expect("canonical workspace");
+        let mut request = request(WorkspaceAccess::ReadOnly);
+        request.capabilities.workspace_origin = Some(workspace_root.clone());
+        request.capabilities.external_workspace_roots.push(
+            neurust::tool::worker::ExternalWorkspaceRoot {
+                origin: outside.path().canonicalize().expect("canonical external root"),
+                alias: ".external".into(),
+                exact_file: false,
+            },
+        );
+        let host =
+            RuntimePaths { workspace: workspace_root, scratch: scratch.path().to_path_buf() };
+
+        let error = match worker_context(&request, &host) {
+            Ok(_) => panic!("default Windows filesystem must not expose external roots"),
+            Err(error) => error,
+        };
+
+        assert!(error.contains("require a host-provided filesystem capability"));
     }
 
     #[cfg(windows)]

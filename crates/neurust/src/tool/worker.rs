@@ -217,7 +217,7 @@ pub fn hardlinked_write_targets_with_external_dirs(
                 return Err(format!("cannot inspect write target {}: {error}", path.display()));
             }
         };
-        if filesystem_link_count(&metadata).is_some_and(|count| count > 1)
+        if filesystem_link_count(&path, &metadata).is_some_and(|count| count > 1)
             && !hardlinked.iter().any(|existing| existing == &path)
         {
             hardlinked.push(path);
@@ -267,7 +267,7 @@ pub fn hardlinked_write_approval_snapshot(
                     path.display()
                 ));
             }
-            let identity = hardlink_file_identity(&metadata).ok_or_else(|| {
+            let identity = hardlink_file_identity(&path, &metadata).ok_or_else(|| {
                 format!("cannot verify hard-linked write target {}", path.display())
             })?;
             if identity.link_count <= 1 {
@@ -281,7 +281,10 @@ pub fn hardlinked_write_approval_snapshot(
         .collect()
 }
 
-fn hardlink_file_identity(metadata: &std::fs::Metadata) -> Option<HardlinkFileIdentity> {
+fn hardlink_file_identity(
+    path: &std::path::Path,
+    metadata: &std::fs::Metadata,
+) -> Option<HardlinkFileIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -291,9 +294,14 @@ fn hardlink_file_identity(metadata: &std::fs::Metadata) -> Option<HardlinkFileId
             link_count: metadata.nlink(),
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         let _ = metadata;
+        windows_file_identity(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, metadata);
         None
     }
 }
@@ -319,7 +327,7 @@ fn hardlinked_workspace_files_in_grants(
             let metadata = std::fs::metadata(&path).map_err(|error| {
                 format!("cannot inspect admitted external file {}: {error}", path.display())
             })?;
-            match filesystem_link_count(&metadata) {
+            match filesystem_link_count(&path, &metadata) {
                 Some(count) if count > 1 => hardlinked.push(path),
                 Some(_) => {}
                 None => {
@@ -379,7 +387,7 @@ fn hardlinked_workspace_files(
                 continue;
             }
             if metadata.is_file() {
-                match filesystem_link_count(&metadata) {
+                match filesystem_link_count(&path, &metadata) {
                     Some(count) if count > 1 => hardlinked.push(path),
                     Some(_) => {}
                     None => {
@@ -396,7 +404,7 @@ fn hardlinked_workspace_files(
     Ok(hardlinked)
 }
 
-fn filesystem_link_count(metadata: &std::fs::Metadata) -> Option<u64> {
+fn filesystem_link_count(path: &std::path::Path, metadata: &std::fs::Metadata) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -404,17 +412,80 @@ fn filesystem_link_count(metadata: &std::fs::Metadata) -> Option<u64> {
     }
     #[cfg(windows)]
     {
-        // The standard library does not expose a stable Windows link-count
-        // query. Treat inspection as unavailable; the Windows worker backend
-        // remains disabled until it can provide an equivalent host check.
         let _ = metadata;
-        None
+        windows_file_identity(path).map(|identity| identity.link_count)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = metadata;
+        let _ = (path, metadata);
         None
     }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn windows_file_identity(path: &std::path::Path) -> Option<HardlinkFileIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time_low: u32,
+        creation_time_high: u32,
+        last_access_time_low: u32,
+        last_access_time_high: u32,
+        last_write_time_low: u32,
+        last_write_time_high: u32,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "Kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut information = ByHandleFileInformation {
+        file_attributes: 0,
+        creation_time_low: 0,
+        creation_time_high: 0,
+        last_access_time_low: 0,
+        last_access_time_high: 0,
+        last_write_time_low: 0,
+        last_write_time_high: 0,
+        volume_serial_number: 0,
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    // SAFETY: the handle comes from a live File and the output points to a
+    // fully initialized, correctly laid out BY_HANDLE_FILE_INFORMATION value.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
+        return None;
+    }
+    Some(HardlinkFileIdentity {
+        device: u64::from(information.volume_serial_number),
+        inode: (u64::from(information.file_index_high) << 32)
+            | u64::from(information.file_index_low),
+        link_count: u64::from(information.number_of_links),
+    })
 }
 
 /// One allowlisted tool invocation sent over a private worker channel.
@@ -2191,6 +2262,30 @@ mod tests {
 
         let found = hardlinked_workspace_files(root.path()).expect("workspace scan succeeds");
         assert_eq!(found, vec![target]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_workspace_scan_uses_file_identity_and_link_count() {
+        let root = tempfile::tempdir().expect("workspace exists");
+        let outside = tempfile::tempdir().expect("outside directory exists");
+        let target = root.path().join("target.txt");
+        let alias = outside.path().join("outside.txt");
+        std::fs::write(&target, "shared").expect("target written");
+        std::fs::hard_link(&target, &alias).expect("hard link created");
+
+        let metadata = std::fs::symlink_metadata(&target).expect("target metadata");
+        let identity = hardlink_file_identity(&target, &metadata).expect("file identity");
+        assert_eq!(identity.link_count, 2);
+        assert_eq!(filesystem_link_count(&target, &metadata), Some(2));
+        assert_eq!(
+            hardlink_file_identity(&alias, &std::fs::symlink_metadata(&alias).unwrap()),
+            Some(identity),
+        );
+        assert_eq!(
+            hardlinked_workspace_files(root.path()).unwrap(),
+            vec![target.canonicalize().unwrap()]
+        );
     }
 
     #[cfg(unix)]

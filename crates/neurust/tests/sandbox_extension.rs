@@ -18,6 +18,9 @@ const WORKER_ID: &str = "example.echo";
 struct HostBackend {
     stopped: Arc<AtomicBool>,
     verified: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+    reject_preflight: bool,
+    attested_backend: &'static str,
 }
 
 impl SandboxBackend for HostBackend {
@@ -31,7 +34,11 @@ impl SandboxBackend for HostBackend {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             self.verified.store(true, Ordering::SeqCst);
-            Ok(())
+            if self.reject_preflight {
+                Err("host backend preflight rejected".to_owned())
+            } else {
+                Ok(())
+            }
         })
     }
 
@@ -40,9 +47,10 @@ impl SandboxBackend for HostBackend {
         spec: SandboxLaunchSpec,
     ) -> BoxFuture<'a, Result<Box<dyn SandboxedWorker>, String>> {
         Box::pin(async move {
+            self.started.store(true, Ordering::SeqCst);
             let requirements = SandboxRequirements::from(&spec.capabilities);
             let attestation = SandboxAttestation::new(
-                BACKEND_ID,
+                self.attested_backend,
                 requirements.controls.iter().copied(),
                 &requirements,
                 requirements.memory_bytes,
@@ -148,12 +156,8 @@ fn request() -> WorkerRequest {
     }
 }
 
-#[tokio::test]
-async fn downstream_host_can_own_custom_worker_dispatch_and_sandbox_backend() {
-    let request = request();
-    let stopped = Arc::new(AtomicBool::new(false));
-    let verified = Arc::new(AtomicBool::new(false));
-    let spec = SandboxLaunchSpec {
+fn launch_spec(request: &WorkerRequest) -> SandboxLaunchSpec {
+    SandboxLaunchSpec {
         kind: neurust::sandbox::SandboxWorkerKind::Tool {
             session_id: request.session_id.clone(),
             worker: request.tool.clone(),
@@ -165,12 +169,35 @@ async fn downstream_host_can_own_custom_worker_dispatch_and_sandbox_backend() {
         executable_paths: Vec::new(),
         working_directory: None,
         allowed_unavailable_controls: Default::default(),
-    };
-    let mut lease = HostBackend { stopped: Arc::clone(&stopped), verified: Arc::clone(&verified) }
-        .launch(spec)
+    }
+}
+
+fn backend(
+    stopped: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+) -> HostBackend {
+    HostBackend {
+        stopped,
+        verified,
+        started,
+        reject_preflight: false,
+        attested_backend: BACKEND_ID,
+    }
+}
+
+#[tokio::test]
+async fn downstream_host_can_own_custom_worker_dispatch_and_sandbox_backend() {
+    let request = request();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let verified = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let mut lease = backend(Arc::clone(&stopped), Arc::clone(&verified), Arc::clone(&started))
+        .launch(launch_spec(&request))
         .await
         .expect("verified custom worker lease");
     assert!(verified.load(Ordering::SeqCst), "SDK launch verifies backend first");
+    assert!(started.load(Ordering::SeqCst), "SDK starts the host worker after verification");
     let call = SandboxCallRequirements::for_worker(&request, Vec::new());
     let result = lease
         .execute(&request, &call, &|attestation| call.verify(attestation))
@@ -182,5 +209,44 @@ async fn downstream_host_can_own_custom_worker_dispatch_and_sandbox_backend() {
         WorkerOutcome::Failed { kind, message } => panic!("{kind:?}: {message}"),
     }
     lease.stop().await.expect("backend tears down worker");
+    assert!(stopped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn failed_backend_preflight_does_not_start_a_worker() {
+    let request = request();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let verified = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let mut backend = backend(stopped, Arc::clone(&verified), Arc::clone(&started));
+    backend.reject_preflight = true;
+
+    let error = match backend.launch(launch_spec(&request)).await {
+        Ok(_) => panic!("failed backend preflight must reject launch"),
+        Err(error) => error,
+    };
+
+    assert_eq!(error, "host backend preflight rejected");
+    assert!(verified.load(Ordering::SeqCst));
+    assert!(!started.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_rejected_launch_attestation_stops_the_worker() {
+    let request = request();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let verified = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let mut backend = backend(Arc::clone(&stopped), Arc::clone(&verified), Arc::clone(&started));
+    backend.attested_backend = "example.unexpected-backend";
+
+    let error = match backend.launch(launch_spec(&request)).await {
+        Ok(_) => panic!("invalid launch attestation must be rejected"),
+        Err(error) => error,
+    };
+
+    assert!(error.contains("different backend"));
+    assert!(verified.load(Ordering::SeqCst));
+    assert!(started.load(Ordering::SeqCst));
     assert!(stopped.load(Ordering::SeqCst));
 }

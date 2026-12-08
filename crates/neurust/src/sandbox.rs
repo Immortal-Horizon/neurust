@@ -1293,6 +1293,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generic_lease_dispatches_host_defined_worker_ids() {
+        let mut request = request(WorkspaceAccess::None, false, false);
+        request.tool.id = "sample.echo".into();
+        request.tool.config = serde_json::json!({"prefix": "host-owned"});
+        let spec = launch_spec(&request);
+        let requirements = SandboxRequirements::from(&spec.capabilities);
+        let (worker, executed, stopped) = mock_worker(attestation(&requirements));
+        let mut lease = SandboxWorkerLease::establish(&spec, "test.backend", worker).await.unwrap();
+        let call =
+            SandboxCallRequirements::for_worker(&request, request.capabilities.egress.clone());
+        let verify = |_attestation: &SandboxCallAttestation| Ok(());
+
+        let error = lease.execute(&request, &call, &verify).await.unwrap_err();
+
+        assert!(error.contains("reached the protocol boundary"), "{error}");
+        assert!(executed.load(std::sync::atomic::Ordering::SeqCst));
+        lease.stop().await.unwrap();
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn verified_lease_checks_before_dispatching_to_backend() {
         let request = request(WorkspaceAccess::ReadWrite, false, false);
         let spec = launch_spec(&request);

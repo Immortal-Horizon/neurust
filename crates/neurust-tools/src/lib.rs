@@ -46,7 +46,7 @@ pub mod tool;
 pub mod toolbox;
 pub mod util;
 pub mod worker;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod worker_runtime;
 
 pub use toolbox::{

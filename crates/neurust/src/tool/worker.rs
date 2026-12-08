@@ -27,8 +27,6 @@ pub mod linux_runtime {
     pub const DIRECTORY: &str = "/run/agent";
     /// Read-only mount for the host-selected worker executable.
     pub const WORKER_EXECUTABLE: &str = "/run/agent/worker";
-    /// Private daemon broker socket mounted only for calls with egress.
-    pub const EGRESS_BROKER_SOCKET: &str = "/run/agent/broker.sock";
     /// Directory containing pinned host-selected executables.
     pub const EXECUTABLES_DIRECTORY: &str = "/run/agent/executables";
 }

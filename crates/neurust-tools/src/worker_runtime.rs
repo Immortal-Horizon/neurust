@@ -25,19 +25,12 @@ use neurust::tool::worker::{
 };
 use std::sync::Arc;
 use tokio::net::TcpListener;
-#[cfg(unix)]
-use tokio::net::UnixStream;
-#[cfg(windows)]
-use tokio::net::windows::named_pipe::ClientOptions;
 
 #[cfg(unix)]
 use self::os_boundary::inherited_workspace_roots;
 
 #[cfg(any(unix, windows))]
 mod os_boundary;
-
-#[cfg(unix)]
-const BROKER_SOCKET: &str = neurust::tool::worker::linux_runtime::EGRESS_BROKER_SOCKET;
 
 #[cfg(unix)]
 type PreopenedExternalRoots = Vec<crate::tool::OpenedWorkspaceRoot>;
@@ -81,38 +74,21 @@ impl WorkerRuntimeHost for NoopWorkerRuntimeHost {
     }
 }
 
-struct PlatformWorkerBrokerConnector;
+struct UnavailableWorkerBrokerConnector;
 
-impl WorkerBrokerConnector for PlatformWorkerBrokerConnector {
+impl WorkerBrokerConnector for UnavailableWorkerBrokerConnector {
     fn connect<'a>(&'a self) -> BoxFuture<'a, Result<BoxedWorkerBrokerIo, String>> {
-        Box::pin(async {
-            #[cfg(unix)]
-            {
-                UnixStream::connect(BROKER_SOCKET)
-                    .await
-                    .map(|stream| Box::new(stream) as BoxedWorkerBrokerIo)
-                    .map_err(|error| format!("cannot reach the daemon egress broker: {error}"))
-            }
-            #[cfg(windows)]
-            {
-                let pipe = std::env::var("NEURUST_EGRESS_PIPE")
-                    .map_err(|_| "host did not provide the worker egress pipe".to_owned())?;
-                ClientOptions::new()
-                    .open(&pipe)
-                    .map(|stream| Box::new(stream) as BoxedWorkerBrokerIo)
-                    .map_err(|error| format!("cannot reach the daemon egress broker: {error}"))
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                Err("this worker runtime requires a host-provided egress broker connector".into())
-            }
-        })
+        Box::pin(async { Err("host did not provide a worker egress broker connector".into()) })
     }
 }
 
 /// Run bounded requests until the host closes a persistent worker channel.
+///
+/// This convenience entry point has no broker transport. Network-capable calls
+/// fail closed; hosts that support brokered egress should call
+/// [`run_stdio_with_broker`] or [`run_stdio_with_broker_and_host`].
 pub async fn run_stdio() -> Result<(), String> {
-    run_stdio_with_broker(Arc::new(PlatformWorkerBrokerConnector)).await
+    run_stdio_with_broker(Arc::new(UnavailableWorkerBrokerConnector)).await
 }
 
 /// Run the bounded worker protocol using the host's broker transport.
@@ -135,9 +111,9 @@ pub async fn run_stdio_with_broker_and_host(
     run_worker_stream(&mut input, &mut output, broker, host).await
 }
 
-/// Run the bounded worker protocol with the platform broker and host setup.
+/// Run the bounded worker protocol with host setup and no broker transport.
 pub async fn run_stdio_with_host(host: Arc<dyn WorkerRuntimeHost>) -> Result<(), String> {
-    run_stdio_with_broker_and_host(Arc::new(PlatformWorkerBrokerConnector), host).await
+    run_stdio_with_broker_and_host(Arc::new(UnavailableWorkerBrokerConnector), host).await
 }
 
 /// Run one persistent MCP server behind the worker-local, call-fenced SOCKS
@@ -145,12 +121,25 @@ pub async fn run_stdio_with_host(host: Arc<dyn WorkerRuntimeHost>) -> Result<(),
 /// process owns the MCP child's stdio and cannot open destination sockets.
 #[cfg(target_os = "linux")]
 pub async fn run_mcp_stdio() -> Result<(), String> {
-    run_mcp_stdio_with_host(Arc::new(NoopWorkerRuntimeHost)).await
+    run_mcp_stdio_with_broker_and_host(
+        Arc::new(UnavailableWorkerBrokerConnector),
+        Arc::new(NoopWorkerRuntimeHost),
+    )
+    .await
 }
 
 /// Run an MCP worker using host-specific broker-network setup.
 #[cfg(target_os = "linux")]
 pub async fn run_mcp_stdio_with_host(host: Arc<dyn WorkerRuntimeHost>) -> Result<(), String> {
+    run_mcp_stdio_with_broker_and_host(Arc::new(UnavailableWorkerBrokerConnector), host).await
+}
+
+/// Run an MCP worker with an explicit broker transport and host setup.
+#[cfg(target_os = "linux")]
+pub async fn run_mcp_stdio_with_broker_and_host(
+    broker: Arc<dyn WorkerBrokerConnector>,
+    host: Arc<dyn WorkerRuntimeHost>,
+) -> Result<(), String> {
     use tokio::io::{stdin, stdout};
 
     let mut input = stdin();
@@ -162,7 +151,13 @@ pub async fn run_mcp_stdio_with_host(host: Arc<dyn WorkerRuntimeHost>) -> Result
                 "MCP server configuration changed during worker lifetime".into(),
             ),
             None => {
-                match McpService::spawn(request.server.clone(), Arc::clone(&host)).await {
+                match McpService::spawn(
+                    request.server.clone(),
+                    Arc::clone(&broker),
+                    Arc::clone(&host),
+                )
+                .await
+                {
                     Ok(active) => service = Some(active),
                     Err(error) => {
                         let response = McpWorkerResponse {
@@ -226,16 +221,17 @@ impl McpRequestResult {
 impl McpService {
     async fn spawn(
         spec: neurust::tool::worker::McpServerSpec,
+        broker: Arc<dyn WorkerBrokerConnector>,
         host: Arc<dyn WorkerRuntimeHost>,
     ) -> Result<Self, String> {
         use std::process::Stdio;
         use tokio::process::Command;
 
         host.prepare_broker_network()?;
-        let proxy = start_scoped_socks5_proxy(|| async {
-            UnixStream::connect(BROKER_SOCKET)
-                .await
-                .map_err(|error| format!("cannot connect to daemon egress broker: {error}"))
+        let connector = Arc::clone(&broker);
+        let proxy = start_scoped_socks5_proxy(move || {
+            let connector = Arc::clone(&connector);
+            async move { connector.connect().await }
         })
         .await?;
 
@@ -378,12 +374,25 @@ where
 /// lifetime and resource cgroup.
 #[cfg(target_os = "linux")]
 pub async fn run_shell_job_stdio() -> Result<i32, String> {
-    run_shell_job_stdio_with_host(Arc::new(NoopWorkerRuntimeHost)).await
+    run_shell_job_stdio_with_broker_and_host(
+        Arc::new(UnavailableWorkerBrokerConnector),
+        Arc::new(NoopWorkerRuntimeHost),
+    )
+    .await
 }
 
 /// Run one background shell worker using host-specific broker-network setup.
 #[cfg(target_os = "linux")]
 pub async fn run_shell_job_stdio_with_host(
+    host: Arc<dyn WorkerRuntimeHost>,
+) -> Result<i32, String> {
+    run_shell_job_stdio_with_broker_and_host(Arc::new(UnavailableWorkerBrokerConnector), host).await
+}
+
+/// Run one background shell worker with an explicit broker transport.
+#[cfg(target_os = "linux")]
+pub async fn run_shell_job_stdio_with_broker_and_host(
+    broker: Arc<dyn WorkerBrokerConnector>,
     host: Arc<dyn WorkerRuntimeHost>,
 ) -> Result<i32, String> {
     use std::process::Stdio;
@@ -404,7 +413,7 @@ pub async fn run_shell_job_stdio_with_host(
         return Err("shell job workspace rights do not match the worker contract".into());
     }
     host.prepare_broker_network()?;
-    let proxy = start_egress_proxy(&request, Arc::new(PlatformWorkerBrokerConnector)).await?;
+    let proxy = start_egress_proxy(&request, broker).await?;
     let context = worker_context(&request)?;
     let shell_tool: Arc<dyn Tool> = Arc::new(ShellTool::new(config.config.clone()));
     let hardlinked = neurust::tool::worker::hardlinked_write_targets(
@@ -653,7 +662,7 @@ where
 /// Execute one allowlisted worker request. Exported for protocol tests and
 /// alternate host launchers; it never accepts a host `ToolContext`.
 pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
-    run_request_with_broker(request, Arc::new(PlatformWorkerBrokerConnector)).await
+    run_request_with_broker(request, Arc::new(UnavailableWorkerBrokerConnector)).await
 }
 
 /// Execute one request using a host-provided egress broker transport.
@@ -1616,7 +1625,7 @@ mod tests {
             request(WorkspaceAccess::None),
             None,
             None,
-            Arc::new(PlatformWorkerBrokerConnector),
+            Arc::new(UnavailableWorkerBrokerConnector),
             Arc::new(RejectBrokerNetworkSetup),
         )
         .await;
@@ -1646,7 +1655,7 @@ mod tests {
         run_worker_stream(
             &mut worker_input,
             &mut worker_output,
-            Arc::new(PlatformWorkerBrokerConnector),
+            Arc::new(UnavailableWorkerBrokerConnector),
             Arc::new(NoopWorkerRuntimeHost),
         )
         .await
@@ -1673,7 +1682,7 @@ mod tests {
         run_worker_stream(
             &mut worker_input,
             &mut worker_output,
-            Arc::new(PlatformWorkerBrokerConnector),
+            Arc::new(UnavailableWorkerBrokerConnector),
             Arc::new(NoopWorkerRuntimeHost),
         )
         .await

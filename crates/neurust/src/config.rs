@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use toml::{Table, Value as TomlValue};
 
 pub const DEFAULT_AGENT: &str = "build";
-const MAX_CONFIG_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_CONFIG_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A formatter the configuration can turn on, off, or replace.
 ///

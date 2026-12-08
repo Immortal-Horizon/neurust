@@ -142,8 +142,8 @@ pub struct SandboxLaunchSpec {
     /// and mount only these exact files.
     pub executable_paths: Vec<PathBuf>,
     pub working_directory: Option<PathBuf>,
-    /// Permit the FreeBSD Capsicum profile to run with an address-space limit
-    /// while reporting that it cannot enforce a per-worker PID ceiling.
+    /// Host-approved sandbox controls the selected backend must report as
+    /// unavailable, even though the worker may still run with other limits.
     pub allowed_unavailable_controls: BTreeSet<SandboxControl>,
 }
 
@@ -250,7 +250,10 @@ impl SandboxLeaseRequirements {
         if self.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
             && !requested.egress.is_empty()
         {
-            return Err("Capsicum-only worker leases cannot receive egress grants".to_owned());
+            return Err(
+                "worker leases without direct-network blocking cannot receive egress grants"
+                    .to_owned(),
+            );
         }
         // Egress is an independently fenced per-call capability. Persistent
         // workers may receive different destinations on later calls; the
@@ -279,7 +282,10 @@ impl SandboxLeaseRequirements {
         if self.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
             && !request.call.egress.is_empty()
         {
-            return Err("Capsicum-only worker leases cannot receive MCP egress grants".to_owned());
+            return Err(
+                "worker leases without direct-network blocking cannot receive MCP egress grants"
+                    .to_owned(),
+            );
         }
         Ok(())
     }
@@ -1139,24 +1145,24 @@ mod tests {
     }
 
     #[test]
-    fn capsicum_profile_must_disclose_missing_network_control_and_cannot_broker_egress() {
+    fn limited_profile_must_disclose_missing_network_control_and_cannot_broker_egress() {
         let offline =
             SandboxRequirements::for_worker(&request(WorkspaceAccess::ReadOnly, false, false));
         let unavailable =
             attestation(&offline).without_process_limit().without_direct_network_blocking();
         assert!(offline.verify(&unavailable).is_err());
 
-        let mut capsicum_only = offline.clone();
-        capsicum_only.allowed_unavailable_controls =
+        let mut limited_profile = offline.clone();
+        limited_profile.allowed_unavailable_controls =
             BTreeSet::from([SandboxControl::ProcessLimit, SandboxControl::NoDirectNetwork]);
-        assert!(capsicum_only.verify(&unavailable).is_ok());
+        assert!(limited_profile.verify(&unavailable).is_ok());
 
         let with_egress =
             SandboxRequirements::for_worker(&request(WorkspaceAccess::ReadOnly, true, false));
         let networked_unavailable =
             attestation(&with_egress).without_process_limit().without_direct_network_blocking();
         let mut mixed_profile = with_egress;
-        mixed_profile.allowed_unavailable_controls = capsicum_only.allowed_unavailable_controls;
+        mixed_profile.allowed_unavailable_controls = limited_profile.allowed_unavailable_controls;
         assert!(
             mixed_profile.verify(&networked_unavailable).unwrap_err().contains("brokered egress")
         );
@@ -1346,7 +1352,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capsicum_only_lease_runs_offline_calls_without_claiming_network_isolation() {
+    async fn limited_profile_lease_runs_offline_calls_without_claiming_network_isolation() {
         let request = request(WorkspaceAccess::ReadOnly, false, false);
         let mut spec = launch_spec(&request);
         spec.allowed_unavailable_controls =
@@ -1358,7 +1364,7 @@ mod tests {
         let (worker, executed, _) = mock_worker(unavailable.clone());
         let mut lease = SandboxWorkerLease::establish(&spec, "test.backend", worker)
             .await
-            .expect("explicit Capsicum-only profile permits the disclosed controls");
+            .expect("host-approved profile permits the disclosed controls");
         assert!(!lease.attestation().controls.contains(&SandboxControl::NoDirectNetwork));
         assert!(
             lease.attestation().unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
@@ -1367,7 +1373,7 @@ mod tests {
         let call = SandboxCallRequirements::for_worker(&request, Vec::new());
         let verify = |attestation: &SandboxCallAttestation| {
             if attestation.controls.contains(&SandboxControl::NoDirectNetwork) {
-                Err("Capsicum worker must not claim network isolation".into())
+                Err("backend must not claim unavailable network isolation".into())
             } else {
                 Ok(())
             }
@@ -1386,7 +1392,7 @@ mod tests {
         let error = lease
             .requirements
             .verify_call(&widened)
-            .expect_err("a Capsicum-only lease cannot acquire egress authority");
+            .expect_err("a profile without network blocking cannot acquire egress authority");
         assert!(error.contains("cannot receive egress grants"));
         assert!(call.egress.is_empty());
     }

@@ -1,7 +1,7 @@
 use futures_util::future::BoxFuture;
 use neurust::sandbox::{
     SandboxAttestation, SandboxBackend, SandboxCallAttestation, SandboxCallRequirements,
-    SandboxLaunchSpec, SandboxRequirements, SandboxWorkerLease, SandboxedWorker,
+    SandboxLaunchSpec, SandboxRequirements, SandboxedWorker,
 };
 use neurust::tool::ToolOutput;
 use neurust::tool::worker::{
@@ -17,6 +17,7 @@ const WORKER_ID: &str = "example.echo";
 
 struct HostBackend {
     stopped: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
 }
 
 impl SandboxBackend for HostBackend {
@@ -28,15 +29,17 @@ impl SandboxBackend for HostBackend {
         &'a self,
         _requirements: &'a SandboxRequirements,
     ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.verified.store(true, Ordering::SeqCst);
+            Ok(())
+        })
     }
 
-    fn launch<'a>(
+    fn start_worker<'a>(
         &'a self,
         spec: SandboxLaunchSpec,
-    ) -> BoxFuture<'a, Result<SandboxWorkerLease, String>> {
+    ) -> BoxFuture<'a, Result<Box<dyn SandboxedWorker>, String>> {
         Box::pin(async move {
-            self.verify_backend(&SandboxRequirements::from(&spec.capabilities)).await?;
             let requirements = SandboxRequirements::from(&spec.capabilities);
             let attestation = SandboxAttestation::new(
                 BACKEND_ID,
@@ -47,12 +50,9 @@ impl SandboxBackend for HostBackend {
                 requirements.timeout_ms,
                 requirements.output_bytes,
             );
-            SandboxWorkerLease::establish(
-                &spec,
-                BACKEND_ID,
-                Box::new(EchoWorker { attestation, stopped: Arc::clone(&self.stopped) }),
-            )
-            .await
+            let worker: Box<dyn SandboxedWorker> =
+                Box::new(EchoWorker { attestation, stopped: Arc::clone(&self.stopped) });
+            Ok(worker)
         })
     }
 }
@@ -152,6 +152,7 @@ fn request() -> WorkerRequest {
 async fn downstream_host_can_own_custom_worker_dispatch_and_sandbox_backend() {
     let request = request();
     let stopped = Arc::new(AtomicBool::new(false));
+    let verified = Arc::new(AtomicBool::new(false));
     let spec = SandboxLaunchSpec {
         kind: neurust::sandbox::SandboxWorkerKind::Tool {
             session_id: request.session_id.clone(),
@@ -165,10 +166,11 @@ async fn downstream_host_can_own_custom_worker_dispatch_and_sandbox_backend() {
         working_directory: None,
         allowed_unavailable_controls: Default::default(),
     };
-    let mut lease = HostBackend { stopped: Arc::clone(&stopped) }
+    let mut lease = HostBackend { stopped: Arc::clone(&stopped), verified: Arc::clone(&verified) }
         .launch(spec)
         .await
         .expect("verified custom worker lease");
+    assert!(verified.load(Ordering::SeqCst), "SDK launch verifies backend first");
     let call = SandboxCallRequirements::for_worker(&request, Vec::new());
     let result = lease
         .execute(&request, &call, &|attestation| call.verify(attestation))

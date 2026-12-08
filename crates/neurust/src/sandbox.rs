@@ -474,13 +474,29 @@ pub trait SandboxBackend: Send + Sync {
         requirements: &'a SandboxRequirements,
     ) -> BoxFuture<'a, Result<(), String>>;
 
-    /// Launch a worker lease and return only after its lifetime sandbox is
-    /// established and attested. The host verifies that attestation before
-    /// using the lease; per-call attestations are verified before dispatch.
+    /// Launch a verified worker lease. The SDK runs backend verification and
+    /// validates the worker attestation before returning the lease to the host.
     fn launch<'a>(
         &'a self,
         spec: SandboxLaunchSpec,
-    ) -> BoxFuture<'a, Result<SandboxWorkerLease, String>>;
+    ) -> BoxFuture<'a, Result<SandboxWorkerLease, String>> {
+        Box::pin(async move {
+            SandboxLeaseRequirements::from(&spec).verify_launch()?;
+            let mut requirements = SandboxRequirements::from(&spec.capabilities);
+            requirements.allowed_unavailable_controls = spec.allowed_unavailable_controls.clone();
+            self.verify_backend(&requirements).await?;
+            let worker = self.start_worker(spec.clone()).await?;
+            SandboxWorkerLease::establish(&spec, self.backend_id(), worker).await
+        })
+    }
+
+    /// Start the platform worker and return its unverified process handle.
+    /// Hosts provide dispatch and worker selection; the SDK owns launch
+    /// verification and lease attestation.
+    fn start_worker<'a>(
+        &'a self,
+        spec: SandboxLaunchSpec,
+    ) -> BoxFuture<'a, Result<Box<dyn SandboxedWorker>, String>>;
 }
 
 impl SandboxRequirements {

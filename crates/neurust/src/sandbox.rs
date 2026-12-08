@@ -3,6 +3,13 @@
 //! Neurust defines the controls a worker requires and checks a backend's
 //! attestation. A host supplies the operating-system launcher and must report
 //! only controls it established and verified for the execution.
+//!
+//! Hosts own worker ID registries, executable selection, and dispatch by
+//! implementing [`SandboxBackend`] and [`SandboxedWorker`].
+//!
+//! They build [`SandboxLaunchSpec`] from trusted settings; [`SandboxWorkerLease`]
+//! verifies launch attestations and fences typed calls with Neurust's generic
+//! protocol and verification primitives.
 
 use crate::tool::NetworkDestination;
 use crate::tool::worker::{

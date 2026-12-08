@@ -5,8 +5,29 @@
 
 use serde::de::DeserializeOwned;
 use serde_json::Value as YamlValue;
+use std::io::Read;
+use std::path::Path;
 
 const MAX_SKILL_FRONTMATTER_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_MARKDOWN_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Read an agent, command, or skill document with a bounded allocation.
+pub(crate) fn read_document(path: &Path) -> Result<String, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot open Markdown config {}: {error}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_MARKDOWN_DOCUMENT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read Markdown config {}: {error}", path.display()))?;
+    if bytes.len() > MAX_MARKDOWN_DOCUMENT_BYTES {
+        return Err(format!(
+            "Markdown config {} exceeds the {MAX_MARKDOWN_DOCUMENT_BYTES} byte limit",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| format!("Markdown config {} is not UTF-8: {error}", path.display()))
+}
 
 /// Parsed frontmatter retains the source format so TOML metadata never needs
 /// to pass through a JSON representation.
@@ -117,6 +138,14 @@ fn parse_fenced(
     empty_data: FrontmatterData,
     parse_data: impl FnOnce(&str) -> FrontmatterData,
 ) -> Parsed {
+    if content.len() > MAX_MARKDOWN_DOCUMENT_BYTES {
+        return Parsed {
+            data: FrontmatterData::Invalid(format!(
+                "Markdown config exceeds the {MAX_MARKDOWN_DOCUMENT_BYTES} byte limit"
+            )),
+            body: String::new(),
+        };
+    }
     let normalized = content.strip_prefix('\u{feff}').unwrap_or(content);
     let without_leading = normalized.trim_start_matches(['\n', '\r']);
     let (opening, rest) = without_leading.split_once('\n').unwrap_or((without_leading, ""));
@@ -219,6 +248,15 @@ mod tests {
         let parsed = parse_skill(&frontmatter);
         assert!(matches!(parsed.data, FrontmatterData::Invalid(_)));
         assert!(parsed.data.deserialize::<YamlValue>().is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_toml_markdown_documents() {
+        let document =
+            format!("+++\nname = 'large'\n+++\n{}", "x".repeat(MAX_MARKDOWN_DOCUMENT_BYTES));
+        let parsed = parse_toml(&document);
+        assert!(matches!(parsed.data, FrontmatterData::Invalid(_)));
+        assert!(parsed.body.is_empty());
     }
 
     #[test]

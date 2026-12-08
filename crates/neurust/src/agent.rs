@@ -96,7 +96,13 @@ pub fn load(config: &Config, identity: &crate::identity::Identity) -> Vec<Agent>
             collect_markdown(&root, &mut files);
             files.sort();
             for file in files {
-                let Ok(text) = std::fs::read_to_string(&file) else { continue };
+                let text = match crate::config::markdown::read_document(&file) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        tracing::warn!(path = %file.display(), %error, "ignoring unreadable agent document");
+                        continue;
+                    }
+                };
                 let parsed = crate::config::markdown::parse_toml(&text);
                 let item = match decode(&parsed.data) {
                     Ok(item) => item,

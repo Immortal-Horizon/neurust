@@ -159,7 +159,13 @@ fn relative_name(base: &Path, path: &Path) -> Option<String> {
 /// Loads one command file.
 #[must_use]
 pub fn load_one(name: &str, path: &Path) -> Option<Command> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = match markdown::read_document(path) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "ignoring unreadable command document");
+            return None;
+        }
+    };
     let parsed = markdown::parse_toml(&text);
     let meta: CommandMeta = match parsed.data.deserialize() {
         Ok(meta) => meta,

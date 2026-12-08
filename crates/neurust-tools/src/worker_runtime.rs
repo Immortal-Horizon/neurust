@@ -13,6 +13,8 @@ use futures_util::future::BoxFuture;
 use neurust::tool::ToolContext;
 use neurust::tool::ToolOutput;
 #[cfg(target_os = "linux")]
+use neurust::tool::worker::{ScopedSocks5Proxy, start_scoped_socks5_proxy};
+#[cfg(target_os = "linux")]
 use neurust::tool::worker::{
     McpWorkerOutcome, McpWorkerRequest, McpWorkerResponse, read_mcp_request_or_eof,
     write_mcp_response,

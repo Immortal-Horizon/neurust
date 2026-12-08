@@ -1069,8 +1069,7 @@ fn worker_context_with_preopened_roots(
         .map_err(|error| format!("invalid sensitive workspace capability: {error}"))?;
     let filesystem_confined = worker_filesystem_is_confined(
         std::env::var_os("NEURUST_WORKER_NO_AMBIENT_FILESYSTEM").as_deref(),
-    ) || std::env::var_os("NEURUST_CAPABILITY_MODE")
-        .is_some_and(|mode| mode == "capsicum");
+    );
     let scratch = if filesystem_confined && cfg!(unix) {
         // The host has confined the worker's ambient filesystem. The workspace
         // path is presentation-only; tools use the injected descriptor-backed

@@ -10,6 +10,7 @@ use crate::tool::{
     read::ReadTool, shell::ShellTool, webfetch::WebFetchTool, websearch::WebSearchTool,
     write::WriteTool,
 };
+use futures_util::future::BoxFuture;
 use neurust::tool::ToolContext;
 use neurust::tool::ToolOutput;
 #[cfg(target_os = "linux")]
@@ -23,7 +24,9 @@ use neurust::tool::worker::{
     write_response,
 };
 use std::sync::Arc;
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 
 #[cfg(target_os = "linux")]
 use self::os_boundary::bring_loopback_up;
@@ -35,13 +38,60 @@ mod os_boundary;
 
 const BROKER_SOCKET: &str = neurust::tool::worker::linux_runtime::EGRESS_BROKER_SOCKET;
 
+/// A host-provided worker-side channel to the daemon's egress broker.
+///
+/// The worker runtime owns the SOCKS protocol and call fencing; the launcher
+/// chooses how this private channel reaches the daemon (for example, a Unix
+/// socket or an inherited/named-pipe stream).
+pub trait WorkerBrokerIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+
+impl<T> WorkerBrokerIo for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+
+/// A boxed bidirectional broker stream supplied by the host.
+pub type BoxedWorkerBrokerIo = Box<dyn WorkerBrokerIo>;
+
+/// Opens a private, per-connection channel from a worker to its host broker.
+pub trait WorkerBrokerConnector: Send + Sync {
+    /// Connect to the daemon broker. The broker still authenticates each
+    /// execution ID and fence generation carried by the worker protocol.
+    fn connect<'a>(&'a self) -> BoxFuture<'a, Result<BoxedWorkerBrokerIo, String>>;
+}
+
+struct PlatformWorkerBrokerConnector;
+
+impl WorkerBrokerConnector for PlatformWorkerBrokerConnector {
+    fn connect<'a>(&'a self) -> BoxFuture<'a, Result<BoxedWorkerBrokerIo, String>> {
+        Box::pin(async {
+            #[cfg(unix)]
+            {
+                UnixStream::connect(BROKER_SOCKET)
+                    .await
+                    .map(|stream| Box::new(stream) as BoxedWorkerBrokerIo)
+                    .map_err(|error| format!("cannot reach the daemon egress broker: {error}"))
+            }
+            #[cfg(not(unix))]
+            {
+                Err("this worker runtime requires a host-provided egress broker connector".into())
+            }
+        })
+    }
+}
+
 /// Run bounded requests until the host closes a persistent worker channel.
 pub async fn run_stdio() -> Result<(), String> {
+    run_stdio_with_broker(Arc::new(PlatformWorkerBrokerConnector)).await
+}
+
+/// Run the bounded worker protocol using the host's broker transport.
+///
+/// This is the entry point for launchers whose broker channel is not a Unix
+/// socket. Calls without egress never open the connector.
+pub async fn run_stdio_with_broker(broker: Arc<dyn WorkerBrokerConnector>) -> Result<(), String> {
     use tokio::io::{stdin, stdout};
 
     let mut input = stdin();
     let mut output = stdout();
-    run_worker_stream(&mut input, &mut output).await
+    run_worker_stream(&mut input, &mut output, broker).await
 }
 
 /// Run one persistent MCP server behind the worker-local, call-fenced SOCKS
@@ -292,7 +342,7 @@ pub async fn run_shell_job_stdio() -> Result<i32, String> {
     }
     #[cfg(target_os = "linux")]
     bring_loopback_up()?;
-    let proxy = start_egress_proxy(&request).await?;
+    let proxy = start_egress_proxy(&request, Arc::new(PlatformWorkerBrokerConnector)).await?;
     let context = worker_context(&request)?;
     let shell_tool: Arc<dyn Tool> = Arc::new(ShellTool::new(config.config.clone()));
     let hardlinked = neurust::tool::worker::hardlinked_write_targets(
@@ -424,7 +474,11 @@ where
     }
 }
 
-async fn run_worker_stream<R, W>(input: &mut R, output: &mut W) -> Result<(), String>
+async fn run_worker_stream<R, W>(
+    input: &mut R,
+    output: &mut W,
+    broker: Arc<dyn WorkerBrokerConnector>,
+) -> Result<(), String>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -445,10 +499,10 @@ where
                 }
                 if request.tool.id == crate::worker::BROWSER {
                     if browser_proxy.is_none() {
-                        browser_proxy = match start_scoped_socks5_proxy(|| async {
-                            UnixStream::connect(BROKER_SOCKET).await.map_err(|error| {
-                                format!("cannot reach the daemon egress broker: {error}")
-                            })
+                        let connector = Arc::clone(&broker);
+                        browser_proxy = match start_scoped_socks5_proxy(move || {
+                            let connector = Arc::clone(&connector);
+                            async move { connector.connect().await }
                         })
                         .await
                         {
@@ -491,6 +545,7 @@ where
                             request.clone(),
                             Some(proxy_url),
                             Some(tool.clone()),
+                            Arc::clone(&broker),
                         )
                         .await;
                         let freeze_result = tool.freeze_tabs().await;
@@ -522,13 +577,22 @@ where
 /// Execute one allowlisted worker request. Exported for protocol tests and
 /// alternate host launchers; it never accepts a host `ToolContext`.
 pub async fn run_request(request: WorkerRequest) -> WorkerResponse {
-    run_request_with_proxy(request, None, None).await
+    run_request_with_broker(request, Arc::new(PlatformWorkerBrokerConnector)).await
+}
+
+/// Execute one request using a host-provided egress broker transport.
+pub async fn run_request_with_broker(
+    request: WorkerRequest,
+    broker: Arc<dyn WorkerBrokerConnector>,
+) -> WorkerResponse {
+    run_request_with_proxy(request, None, None, broker).await
 }
 
 async fn run_request_with_proxy(
     request: WorkerRequest,
     persistent_proxy_url: Option<String>,
     persistent_browser_tool: Option<Arc<BrowserTool>>,
+    broker: Arc<dyn WorkerBrokerConnector>,
 ) -> WorkerResponse {
     let response = |outcome| WorkerResponse {
         protocol: PROTOCOL_VERSION,
@@ -611,7 +675,7 @@ async fn run_request_with_proxy(
         if let Some(proxy_url) = persistent_proxy_url {
             Some(proxy_url)
         } else {
-            match start_egress_proxy(&request).await {
+            match start_egress_proxy(&request, broker).await {
                 Ok(proxy) => {
                     let proxy_url = proxy.proxy_url.clone();
                     call_proxy = Some(proxy);
@@ -858,7 +922,10 @@ impl Drop for EgressProxy {
     }
 }
 
-async fn start_egress_proxy(request: &WorkerRequest) -> Result<EgressProxy, String> {
+async fn start_egress_proxy(
+    request: &WorkerRequest,
+    broker: Arc<dyn WorkerBrokerConnector>,
+) -> Result<EgressProxy, String> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|error| format!("cannot start private egress listener: {error}"))?;
@@ -871,8 +938,9 @@ async fn start_egress_proxy(request: &WorkerRequest) -> Result<EgressProxy, Stri
         loop {
             let Ok((client, _)) = listener.accept().await else { break };
             let execution_id = execution_id.clone();
+            let broker = Arc::clone(&broker);
             tokio::spawn(async move {
-                let Ok(broker) = UnixStream::connect(BROKER_SOCKET).await else { return };
+                let Ok(broker) = broker.connect().await else { return };
                 let _ = neurust::tool::worker::serve_socks5_connection(
                     client,
                     broker,
@@ -1171,6 +1239,43 @@ mod tests {
         request
     }
 
+    struct RejectingBrokerConnector(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl WorkerBrokerConnector for RejectingBrokerConnector {
+        fn connect<'a>(&'a self) -> BoxFuture<'a, Result<BoxedWorkerBrokerIo, String>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err("test broker unavailable".into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn one_shot_proxy_uses_the_host_broker_connector() {
+        use tokio::io::AsyncReadExt;
+
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let broker = Arc::new(RejectingBrokerConnector(Arc::clone(&connections)));
+        let proxy = start_egress_proxy(&request(WorkspaceAccess::None), broker)
+            .await
+            .expect("worker proxy starts");
+        let address: std::net::SocketAddr = proxy
+            .proxy_url
+            .strip_prefix("socks5h://")
+            .expect("SOCKS proxy URL")
+            .parse()
+            .expect("SOCKS proxy address");
+        let mut client = tokio::net::TcpStream::connect(address).await.expect("connect to proxy");
+        let mut response = [0_u8; 1];
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut response))
+                .await
+                .expect("proxy closes when its host connector rejects the channel")
+                .expect("read proxy close");
+
+        assert_eq!(closed, 0);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(proxy);
+    }
+
     #[cfg(unix)]
     #[test]
     fn worker_context_uses_the_preopened_workspace_descriptor() {
@@ -1296,7 +1401,9 @@ mod tests {
         write_request(&mut host, &second).await.unwrap();
         host.shutdown().await.unwrap();
 
-        run_worker_stream(&mut worker, &mut host).await.unwrap();
+        run_worker_stream(&mut worker, &mut host, Arc::new(PlatformWorkerBrokerConnector))
+            .await
+            .unwrap();
 
         let first_response = read_response(&mut host, &first).await.unwrap();
         let second_response = read_response(&mut host, &second).await.unwrap();
@@ -1315,7 +1422,9 @@ mod tests {
         write_request(&mut host, &second).await.unwrap();
         host.shutdown().await.unwrap();
 
-        run_worker_stream(&mut worker, &mut host).await.unwrap();
+        run_worker_stream(&mut worker, &mut host, Arc::new(PlatformWorkerBrokerConnector))
+            .await
+            .unwrap();
 
         let first_response = read_response(&mut host, &first).await.unwrap();
         let second_response = read_response(&mut host, &second).await.unwrap();

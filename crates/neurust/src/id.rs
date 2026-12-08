@@ -1,5 +1,5 @@
-//! Sortable, prefixed identifiers compatible with the OpenCode ID shape:
-//! 12 lowercase hex time characters followed by 14 random base62 characters.
+//! Sortable prefixed identifiers use a 12-character lowercase hexadecimal time
+//! prefix followed by 14 random base62 characters.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};

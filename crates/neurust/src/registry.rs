@@ -14,24 +14,6 @@
 //! There is no dynamic loading and no plugin ABI; the tools are compiled in and
 //! only the set is dynamic.
 //!
-//! ## Where a plugin system would attach
-//!
-//! A `plugin` module once existed: a `Plugin` trait, a `NativeCompaction` trait,
-//! and a `load_plugins` that read `.opencode/plugins/`, logged the filenames, and
-//! loaded nothing. It was deleted, because a surface that advertises a capability
-//! and does nothing costs credibility and looks finished, so nobody revisits it.
-//!
-//! If it is built, this file is where it goes. A plugin adding a tool needs
-//! [`ToolEdit::Add`], dropping one needs [`ToolEdit::Remove`], and computing a
-//! change uses [`ToolEdit::Apply`]. A step takes a [`crate::registry::ToolSet`]
-//! once and reads it many times, so a mid-turn registration cannot move the set
-//! under a step that already advertised its tools.
-//!
-//! Module loading, a JavaScript runtime, per-plugin storage and failure
-//! supervision are weeks of work a local single-process app does not need. The
-//! narrow version, in-process `tool`, `prompt` and `compaction` hooks, is a
-//! weekend and waits for a user.
-
 use crate::catalog::Catalog;
 use crate::provider::registry::Client;
 use serde_json::Value;

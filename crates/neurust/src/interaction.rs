@@ -392,8 +392,8 @@ mod tests {
         assert_eq!(outcome, Outcome::Answered(vec!["postgres".into()]));
     }
 
-    /// The answer must reach the model as an answer, with the reasoning OpenCode
-    /// uses, so the model continues rather than re-asks.
+    /// The model should receive an answer that lets it continue rather than ask
+    /// the same question again.
     #[tokio::test]
     async fn an_answer_reads_as_an_answer_to_the_model() {
         let text = Outcome::Answered(vec!["postgres".into()]).to_model_content();

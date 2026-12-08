@@ -1862,6 +1862,22 @@ baseUrl = "https://x/v1"
     }
 
     #[test]
+    fn config_loading_rejects_legacy_json_and_yaml_syntax() {
+        for document in [r#"{"model":"provider/model"}"#, "model: provider/model\n"] {
+            let dir = tempdir().unwrap();
+            let identity =
+                crate::identity::Identity::under("host", "0.0.0", dir.path(), dir.path());
+            let name = identity.config_files()[0].clone();
+            std::fs::create_dir_all(&identity.paths().config_dir).unwrap();
+            std::fs::write(identity.paths().config_dir.join(&name), document).unwrap();
+
+            let error = Config::load_with_global(&identity, dir.path())
+                .expect_err("user config accepts TOML syntax only");
+            assert!(error.contains(&name), "the error names the source file: {error}");
+        }
+    }
+
+    #[test]
     fn syntax_errors_report_location_without_echoing_credentials() {
         let error = super::parse_document("[provider.test]\napi_key = 'private-value' !")
             .expect_err("trailing token");

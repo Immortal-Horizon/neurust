@@ -154,13 +154,3 @@ pub fn builtin_with_consent(
     }
     ToolRegistry::new(base)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::builtin;
-
-    #[test]
-    fn browser_tool_is_not_registered() {
-        assert!(!builtin().scope().names().contains(&"browser"));
-    }
-}

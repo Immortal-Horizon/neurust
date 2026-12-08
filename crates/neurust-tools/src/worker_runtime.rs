@@ -1633,13 +1633,13 @@ mod tests {
         assert_eq!(std::fs::read(origin.join("input.txt")).unwrap(), b"readable");
     }
 
-    fn browser_request(execution_id: &str, call_id: &str) -> WorkerRequest {
+    fn unsupported_worker_request(execution_id: &str, call_id: &str) -> WorkerRequest {
         let mut request = request(WorkspaceAccess::None);
         request.execution_id = execution_id.to_owned();
         request.call_id = call_id.to_owned();
         request.tool = WorkerSpec::new(
-            "neurust-tools.browser",
-            serde_json::json!({"default_timeout_ms": 5_000}),
+            "neurust-tools.unimplemented",
+            serde_json::json!({}),
             WorkspaceAccess::None,
             DefaultResourceLimits {
                 memory_bytes: 1024 * 1024 * 1024,
@@ -1882,11 +1882,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_browser_worker_is_rejected() {
+    async fn unsupported_worker_is_rejected() {
         use tokio::io::AsyncWriteExt;
 
-        let first = browser_request("exec_browser_1", "call_browser_1");
-        let second = browser_request("exec_browser_2", "call_browser_2");
+        let first = unsupported_worker_request("exec_unknown_1", "call_unknown_1");
+        let second = unsupported_worker_request("exec_unknown_2", "call_unknown_2");
         let (mut host, worker) = tokio::io::duplex(4096);
         write_request(&mut host, &first).await.unwrap();
         write_request(&mut host, &second).await.unwrap();

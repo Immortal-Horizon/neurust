@@ -1159,12 +1159,16 @@ mod tests {
         let shell = Shell::new(Bus::new(64), root.clone()).with_job_store(Arc::clone(&store));
         let job = start(&shell, &chain(&["echo retained", &nap("30")]), None).await;
 
-        for _ in 0..100 {
-            if shell.output(&job.id, 0, 4096).await.expect("output").text.contains("retained") {
-                break;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if shell.output(&job.id, 0, 4096).await.expect("output").text.contains("retained") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        })
+        .await
+        .expect("job should spool output before shutdown");
         shell.shutdown().await.expect("shutdown should persist terminal state");
 
         let recovered = Shell::new(Bus::new(64), root).with_job_store(store);

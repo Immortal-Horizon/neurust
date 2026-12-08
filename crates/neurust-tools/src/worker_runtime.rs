@@ -63,6 +63,23 @@ pub trait WorkerBrokerConnector: Send + Sync {
 /// particular operating system or sandbox implementation.
 pub trait WorkerRuntimeHost: Send + Sync {
     fn prepare_broker_network(&self) -> Result<(), String>;
+
+    /// Namespace path where the launcher exposes the admitted workspace.
+    ///
+    /// Hosts can choose a platform-specific path without changing the worker
+    /// protocol. `None` keeps the SDK's conventional `/workspace` path; Windows
+    /// hosts may instead provide the path through `NEURUST_WORKSPACE_ROOT`.
+    fn worker_workspace_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Namespace path for the worker's private scratch directory.
+    ///
+    /// Hosts can override the platform default when their sandbox exposes a
+    /// different writable location.
+    fn worker_scratch_directory(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// Runtime host for environments where local broker connectivity needs no setup.
@@ -414,7 +431,7 @@ pub async fn run_shell_job_stdio_with_broker_and_host(
     }
     host.prepare_broker_network()?;
     let proxy = start_egress_proxy(&request, broker).await?;
-    let context = worker_context(&request)?;
+    let context = worker_context(&request, host.as_ref())?;
     let shell_tool: Arc<dyn Tool> = Arc::new(ShellTool::new(config.config.clone()));
     let hardlinked = neurust::tool::worker::hardlinked_write_targets(
         shell_tool.as_ref(),
@@ -706,7 +723,7 @@ async fn run_request_with_proxy(
         return response(WorkerOutcome::Failed { kind: WorkerFailureKind::Setup, message: error });
     }
 
-    let context = match worker_context(&request) {
+    let context = match worker_context(&request, host.as_ref()) {
         Ok(context) => context,
         Err(error) => {
             return response(WorkerOutcome::Failed {
@@ -1042,7 +1059,10 @@ async fn start_egress_proxy(
     Ok(EgressProxy { proxy_url: format!("socks5h://{address}"), task })
 }
 
-fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
+fn worker_context(
+    request: &WorkerRequest,
+    host: &dyn WorkerRuntimeHost,
+) -> Result<ToolContext, String> {
     #[cfg(unix)]
     let preopened_roots = if request.capabilities.workspace == WorkspaceAccess::None {
         if std::env::var_os("NEURUST_WORKSPACE_FD").is_some()
@@ -1066,14 +1086,17 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
         if !request.capabilities.external_workspace_roots.is_empty() {
             return Err("external workspace roots are unavailable in the Windows worker".into());
         }
-        let root = std::env::var_os("NEURUST_WORKSPACE_ROOT")
-            .map(std::path::PathBuf::from)
+        let root = host
+            .worker_workspace_root()
+            .or_else(|| std::env::var_os("NEURUST_WORKSPACE_ROOT").map(std::path::PathBuf::from))
             .ok_or_else(|| "host did not provide the restricted workspace root".to_owned())?;
         if !root.is_absolute() {
             return Err("host-provided workspace root must be absolute".into());
         }
         Some(root)
     };
+    #[cfg(unix)]
+    let workspace_root = host.worker_workspace_root();
     #[cfg(windows)]
     let preopened_roots = None;
     #[cfg(not(any(unix, windows)))]
@@ -1081,9 +1104,15 @@ fn worker_context(request: &WorkerRequest) -> Result<ToolContext, String> {
 
     let (preopened_root, external_roots) =
         preopened_roots.map_or((None, Vec::new()), |(root, external)| (Some(root), external));
-    #[cfg(unix)]
+    #[cfg(not(any(unix, windows)))]
     let workspace_root = None;
-    worker_context_with_preopened_roots(request, preopened_root, external_roots, workspace_root)
+    worker_context_with_preopened_roots(
+        request,
+        preopened_root,
+        external_roots,
+        workspace_root,
+        host.worker_scratch_directory(),
+    )
 }
 
 #[cfg(all(test, unix))]
@@ -1091,7 +1120,7 @@ fn worker_context_with_preopened_root(
     request: &WorkerRequest,
     preopened_root: Option<std::fs::File>,
 ) -> Result<ToolContext, String> {
-    worker_context_with_preopened_roots(request, preopened_root, Vec::new(), None)
+    worker_context_with_preopened_roots(request, preopened_root, Vec::new(), None, None)
 }
 
 fn worker_context_with_preopened_roots(
@@ -1099,11 +1128,18 @@ fn worker_context_with_preopened_roots(
     preopened_root: Option<std::fs::File>,
     preopened_external_roots: PreopenedExternalRoots,
     workspace_root_override: Option<std::path::PathBuf>,
+    scratch_directory_override: Option<std::path::PathBuf>,
 ) -> Result<ToolContext, String> {
     if request.capabilities.workspace == WorkspaceAccess::None
         && (preopened_root.is_some() || !preopened_external_roots.is_empty())
     {
         return Err("workspace descriptors were supplied without workspace access".into());
+    }
+    if workspace_root_override.as_ref().is_some_and(|path| !path.is_absolute()) {
+        return Err("host-provided workspace namespace path must be absolute".into());
+    }
+    if scratch_directory_override.as_ref().is_some_and(|path| !path.is_absolute()) {
+        return Err("host-provided worker scratch path must be absolute".into());
     }
     #[cfg(unix)]
     {
@@ -1145,7 +1181,9 @@ fn worker_context_with_preopened_roots(
         // The host has confined the worker's ambient filesystem. The workspace
         // path is presentation-only; tools use the injected descriptor-backed
         // WorkspaceFs for all project access.
-        std::path::PathBuf::from("/workspace")
+        workspace_root_override.clone().unwrap_or_else(|| std::path::PathBuf::from("/workspace"))
+    } else if let Some(scratch) = scratch_directory_override {
+        scratch
     } else {
         #[cfg(windows)]
         {
@@ -1411,6 +1449,43 @@ mod tests {
         }
     }
 
+    struct ExplicitRuntimePaths {
+        workspace_root: std::path::PathBuf,
+        scratch_directory: std::path::PathBuf,
+    }
+
+    impl WorkerRuntimeHost for ExplicitRuntimePaths {
+        fn prepare_broker_network(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn worker_workspace_root(&self) -> Option<std::path::PathBuf> {
+            Some(self.workspace_root.clone())
+        }
+
+        fn worker_scratch_directory(&self) -> Option<std::path::PathBuf> {
+            Some(self.scratch_directory.clone())
+        }
+    }
+
+    #[test]
+    fn worker_context_uses_host_supplied_workspace_and_scratch_paths() {
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let origin = workspace.path().canonicalize().expect("canonical workspace");
+        let scratch = tempfile::tempdir().expect("scratch directory");
+        let host = ExplicitRuntimePaths {
+            workspace_root: origin.clone(),
+            scratch_directory: scratch.path().to_path_buf(),
+        };
+        let mut request = request(WorkspaceAccess::ReadOnly);
+        request.capabilities.workspace_origin = Some(origin.clone());
+
+        let context = worker_context(&request, &host).expect("worker context");
+
+        assert_eq!(context.workspace_root, origin);
+        assert_eq!(context.identity.paths().config_dir, scratch.path().join("config"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_worker_workspace_fs_enforces_read_only_access() {
@@ -1513,8 +1588,15 @@ mod tests {
 
         let mut request = request(WorkspaceAccess::ReadWrite);
         request.capabilities.workspace_origin = Some(original);
-        let context =
-            worker_context_with_preopened_root(&request, Some(root)).expect("worker context");
+        let context = worker_context_with_preopened_roots(
+            &request,
+            Some(root),
+            Vec::new(),
+            Some(std::path::PathBuf::from("/sandbox/session")),
+            None,
+        )
+        .expect("worker context");
+        assert_eq!(context.workspace_root, std::path::PathBuf::from("/sandbox/session"));
         let workspace_fs = context.workspace_fs.as_ref().expect("workspace capability");
         assert_eq!(
             workspace_fs
@@ -1529,6 +1611,22 @@ mod tests {
             )
             .expect("write through the preopened root");
         assert_eq!(std::fs::read(moved.join("updated.txt")).unwrap(), b"write through descriptor");
+    }
+
+    #[test]
+    fn worker_context_rejects_relative_host_workspace_paths() {
+        let request = request(WorkspaceAccess::None);
+        let error = worker_context_with_preopened_roots(
+            &request,
+            None,
+            Vec::new(),
+            Some(std::path::PathBuf::from("workspace")),
+            None,
+        )
+        .err()
+        .expect("workspace namespace paths must be absolute");
+
+        assert!(error.contains("must be absolute"));
     }
 
     #[cfg(unix)]
@@ -1584,6 +1682,7 @@ mod tests {
                 descriptor: std::fs::File::open(&outside).expect("preopen external file"),
                 root: external_root,
             }],
+            None,
             None,
         )
         .expect("worker context with external root");

@@ -70,7 +70,7 @@ pub struct Searxng {
     /// Set only by the isolated worker runtime. It replaces all environment
     /// proxy discovery with the daemon's per-call broker endpoint.
     proxy: Option<String>,
-    worker_egress: Option<crate::tool::webfetch::WorkerFetchEgress>,
+    worker_egress: Option<crate::worker_http::WorkerFetchEgress>,
 }
 
 impl Searxng {
@@ -93,7 +93,7 @@ impl Searxng {
         self
     }
 
-    fn with_worker_egress(mut self, egress: crate::tool::webfetch::WorkerFetchEgress) -> Self {
+    fn with_worker_egress(mut self, egress: crate::worker_http::WorkerFetchEgress) -> Self {
         self.worker_egress = Some(egress);
         self
     }
@@ -323,13 +323,13 @@ async fn run(
     query: &Query,
     user_agent: &str,
     proxy: Option<&str>,
-    worker_egress: Option<&crate::tool::webfetch::WorkerFetchEgress>,
+    worker_egress: Option<&crate::worker_http::WorkerFetchEgress>,
 ) -> Result<Results, Failure> {
     let endpoint = endpoint(config)?;
     let url = url_with_query(&endpoint, config, query);
 
     let (status, response_headers, bytes) = if let Some(egress) = worker_egress {
-        let response = crate::tool::webfetch::worker_http_get(
+        let response = crate::worker_http::worker_http_get(
             egress,
             &url,
             DEFAULT_TIMEOUT.as_millis() as u64,
@@ -440,7 +440,7 @@ pub(crate) fn build_with_worker_egress(
     selection: Option<super::Selection>,
     configs: &HashMap<String, SearchProviderConfig>,
     user_agent: &str,
-    egress: crate::tool::webfetch::WorkerFetchEgress,
+    egress: crate::worker_http::WorkerFetchEgress,
 ) -> super::Registry {
     build_with_transports(selection, configs, user_agent, None, Some(egress))
 }
@@ -450,7 +450,7 @@ fn build_with_transports(
     configs: &HashMap<String, SearchProviderConfig>,
     user_agent: &str,
     proxy: Option<String>,
-    egress: Option<crate::tool::webfetch::WorkerFetchEgress>,
+    egress: Option<crate::worker_http::WorkerFetchEgress>,
 ) -> super::Registry {
     let mut registry = super::Registry::new();
     let mut ceiling = 0usize;
@@ -553,7 +553,7 @@ mod tests {
         }
 
         let opened = Arc::new(Mutex::new(Vec::new()));
-        let egress = crate::tool::webfetch::WorkerFetchEgress {
+        let egress = crate::worker_http::WorkerFetchEgress {
             connector: Arc::new(FakeBroker { opened: Arc::clone(&opened) }),
             execution_id: "exec_search".into(),
             fence_generation: 12,

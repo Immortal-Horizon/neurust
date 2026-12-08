@@ -714,7 +714,7 @@ pub fn from_worker_config_with_egress(
         Some(selection),
         &config.providers,
         &config.user_agent,
-        crate::tool::webfetch::WorkerFetchEgress {
+        crate::worker_http::WorkerFetchEgress {
             connector,
             execution_id: execution_id.into(),
             fence_generation,

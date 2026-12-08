@@ -1061,7 +1061,7 @@ impl Config {
             dirs.push(system_dir.to_path_buf());
             for file in global_candidates(system_dir, identity) {
                 if let Some(value) = read_document(&file)? {
-                    merge_toml_into(&mut document, value);
+                    merge_into(&mut document, value);
                     sources.push(file);
                     break;
                 }
@@ -1072,7 +1072,7 @@ impl Config {
 
         for file in global_candidates(global_dir, identity) {
             if let Some(value) = read_document(&file)? {
-                merge_toml_into(&mut document, value);
+                merge_into(&mut document, value);
                 sources.push(file);
                 break;
             }
@@ -1082,7 +1082,7 @@ impl Config {
         for dir in &project_dirs {
             for candidate in project_candidates(dir, identity) {
                 if let Some(value) = read_document(&candidate)? {
-                    merge_toml_into(&mut document, value);
+                    merge_into(&mut document, value);
                     sources.push(candidate);
                     break;
                 }
@@ -1322,37 +1322,14 @@ fn reject_legacy_provider_fields(document: &TomlValue) -> Result<(), String> {
 }
 
 /// Merge two TOML configuration layers, replacing arrays and scalar values.
-pub fn merge_toml_into(base: &mut Table, overlay: TomlValue) {
+pub fn merge_into(base: &mut Table, overlay: TomlValue) {
     let TomlValue::Table(overlay) = overlay else { return };
     for (key, value) in overlay {
         match (base.get_mut(&key), value) {
             (Some(TomlValue::Table(target)), TomlValue::Table(source)) => {
-                merge_toml_into(target, TomlValue::Table(source))
+                merge_into(target, TomlValue::Table(source))
             }
             (Some(TomlValue::Array(target)), TomlValue::Array(source)) => *target = source,
-            (Some(slot), value) => *slot = value,
-            (None, value) => {
-                base.insert(key, value);
-            }
-        }
-    }
-}
-
-/// Merge two JSON config snapshots at the IPC boundary, replacing arrays and
-/// scalar values. On-disk configuration is parsed and merged as TOML.
-pub fn merge_into(
-    base: &mut serde_json::Map<String, serde_json::Value>,
-    overlay: serde_json::Value,
-) {
-    let serde_json::Value::Object(overlay) = overlay else { return };
-    for (key, value) in overlay {
-        match (base.get_mut(&key), value) {
-            (Some(serde_json::Value::Object(target)), serde_json::Value::Object(source)) => {
-                merge_into(target, serde_json::Value::Object(source))
-            }
-            (Some(serde_json::Value::Array(target)), serde_json::Value::Array(source)) => {
-                *target = source
-            }
             (Some(slot), value) => *slot = value,
             (None, value) => {
                 base.insert(key, value);
@@ -1718,7 +1695,7 @@ baseUrl = "https://x/v1"
     fn deep_merges_objects_and_replaces_arrays() {
         let mut base = toml::from_str::<Table>("[a]\nx = 1\ny = 2\nl = [1, 2]").unwrap();
         let overlay = toml::from_str::<TomlValue>("[a]\ny = 3\nl = [9]").unwrap();
-        merge_toml_into(&mut base, overlay);
+        merge_into(&mut base, overlay);
         assert_eq!(base["a"]["x"].as_integer(), Some(1));
         assert_eq!(base["a"]["y"].as_integer(), Some(3));
         assert_eq!(base["a"]["l"].as_array().unwrap().len(), 1);

@@ -137,7 +137,7 @@ pub struct ToolContext {
     /// Who the host is.
     ///
     /// The engine does not know its own name, so a tool that has to name
-    /// something, a browser profile, a container, a temporary directory,
+    /// something, a container, or a temporary directory,
     /// asks the host it is running under. Two hosts in one process get two
     /// different answers, which is the whole point.
     pub identity: Arc<crate::identity::Identity>,
@@ -565,7 +565,6 @@ pub fn aliases(name: &'static str) -> &'static [&'static str] {
         "grep" => &["search", "search_content"],
         "webfetch" => &["fetch", "web_fetch"],
         "sandbox" => &["execute_sandboxed"],
-        "browser" => &["open_browser", "render_page"],
         _ => &[],
     }
 }

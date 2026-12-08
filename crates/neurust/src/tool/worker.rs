@@ -1200,7 +1200,7 @@ pub struct Socks5Proxy {
 }
 
 impl Socks5Proxy {
-    /// Address for the worker tool's HTTP client or browser proxy setting.
+    /// Address for the worker tool's HTTP client proxy setting.
     #[must_use]
     pub fn address(&self) -> std::net::SocketAddr {
         self.address
@@ -1249,7 +1249,7 @@ enum ScopedProxyCommand {
 }
 
 impl ScopedSocks5Proxy {
-    /// Address for a persistent browser's SOCKS proxy setting.
+    /// Address for a persistent worker's SOCKS proxy setting.
     #[must_use]
     pub fn address(&self) -> std::net::SocketAddr {
         self.address

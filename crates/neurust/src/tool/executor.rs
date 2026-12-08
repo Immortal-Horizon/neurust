@@ -371,9 +371,9 @@ mod tests {
         }
     }
 
-    fn browser_worker(memory_bytes: u64, process_count: u32) -> WorkerSpec {
+    fn test_worker(memory_bytes: u64, process_count: u32) -> WorkerSpec {
         WorkerSpec::new(
-            "fixture.browser",
+            "fixture.worker",
             Value::Null,
             WorkspaceAccess::None,
             DefaultResourceLimits { memory_bytes, process_count, output_bytes: 1024 * 1024 },
@@ -468,7 +468,7 @@ mod tests {
         let policy = Arc::new(ToolAccessPolicy {
             tools: Vec::new(),
             egress: vec![EgressGrant {
-                tool: "browser".into(),
+                tool: "custom.worker".into(),
                 host: "assets.example.test".into(),
                 ports: vec![443, 8443],
             }],
@@ -488,7 +488,7 @@ mod tests {
             sensitive_read_paths: Vec::new(),
             approved_external_paths: Vec::new(),
         };
-        assert_eq!(capabilities.egress_policy("browser"), *policy);
+        assert_eq!(capabilities.egress_policy("custom.worker"), *policy);
         assert!(
             capabilities
                 .egress_policy("shell")
@@ -519,7 +519,7 @@ mod tests {
     fn scheduled_worker_limits_override_compiled_defaults_per_tool() {
         let policy = Arc::new(ToolAccessPolicy {
             tools: vec![crate::permission::ToolResourceGrant {
-                name: "browser".into(),
+                name: "custom.worker".into(),
                 resources: vec!["https://docs.example.test/**".into()],
                 commands: Vec::new(),
                 memory_bytes: 2 * 1024 * 1024 * 1024,
@@ -540,9 +540,9 @@ mod tests {
             sensitive_read_paths: Vec::new(),
             approved_external_paths: Vec::new(),
         };
-        let worker = browser_worker(1024 * 1024 * 1024, 64);
+        let worker = test_worker(1024 * 1024 * 1024, 64);
 
-        let limits = capabilities.resource_limits("browser", &worker);
+        let limits = capabilities.resource_limits("custom.worker", &worker);
 
         assert_eq!(limits.memory_bytes, 2 * 1024 * 1024 * 1024);
         assert_eq!(limits.process_count, 96);
@@ -550,11 +550,11 @@ mod tests {
     }
 
     #[test]
-    fn interactive_browser_uses_compiled_process_tree_limits() {
+    fn interactive_worker_uses_compiled_process_tree_limits() {
         let capabilities = ToolExecutionCapabilities::default();
-        let worker = browser_worker(1024 * 1024 * 1024, 64);
+        let worker = test_worker(1024 * 1024 * 1024, 64);
 
-        let limits = capabilities.resource_limits("browser", &worker);
+        let limits = capabilities.resource_limits("custom.worker", &worker);
 
         assert_eq!(limits.memory_bytes, 1024 * 1024 * 1024);
         assert_eq!(limits.process_count, 64);
@@ -580,9 +580,9 @@ mod tests {
             }),
             ..ToolExecutionCapabilities::default()
         };
-        let worker = browser_worker(1024 * 1024 * 1024, 64);
+        let worker = test_worker(1024 * 1024 * 1024, 64);
 
-        let limits = capabilities.resource_limits("browser", &worker);
+        let limits = capabilities.resource_limits("custom.worker", &worker);
         let egress = capabilities.egress_policy("webfetch");
 
         assert_eq!(limits.memory_bytes, 128 * 1024 * 1024);

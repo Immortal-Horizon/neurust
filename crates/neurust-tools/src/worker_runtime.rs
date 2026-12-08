@@ -1210,7 +1210,15 @@ fn host_workspace_filesystem(
         external_roots: request.capabilities.external_workspace_roots.clone(),
         allow_hardlink_writes: request.capabilities.allow_hardlink_writes,
     };
-    host.open_workspace_filesystem(&capability)
+    let filesystem = host.open_workspace_filesystem(&capability)?;
+    #[cfg(windows)]
+    if filesystem.is_none() {
+        return Err(
+            "Windows workers require a daemon-brokered workspace filesystem; direct workspace access is disabled"
+                .into(),
+        );
+    }
+    Ok(filesystem)
 }
 
 #[cfg(all(test, unix))]
@@ -1682,7 +1690,45 @@ mod tests {
             Err(error) => error,
         };
 
-        assert!(error.contains("require a host-provided filesystem capability"));
+        assert!(error.contains("require a daemon-brokered workspace filesystem"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_workspace_access_requires_a_host_broker() {
+        struct RuntimePaths {
+            workspace: std::path::PathBuf,
+            scratch: std::path::PathBuf,
+        }
+
+        impl WorkerRuntimeHost for RuntimePaths {
+            fn prepare_broker_network(&self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn worker_workspace_root(&self) -> Option<std::path::PathBuf> {
+                Some(self.workspace.clone())
+            }
+
+            fn worker_scratch_directory(&self) -> Option<std::path::PathBuf> {
+                Some(self.scratch.clone())
+            }
+        }
+
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let scratch = tempfile::tempdir().expect("scratch directory");
+        let workspace_root = workspace.path().canonicalize().expect("canonical workspace");
+        let mut request = request(WorkspaceAccess::ReadOnly);
+        request.capabilities.workspace_origin = Some(workspace_root.clone());
+        let host =
+            RuntimePaths { workspace: workspace_root, scratch: scratch.path().to_path_buf() };
+
+        let error = match worker_context(&request, &host) {
+            Ok(_) => panic!("Windows worker must not open workspace paths directly"),
+            Err(error) => error,
+        };
+
+        assert!(error.contains("require a daemon-brokered workspace filesystem"));
     }
 
     #[cfg(windows)]

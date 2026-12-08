@@ -37,8 +37,17 @@ pub(crate) fn read_document(path: &Path) -> Result<String, String> {
 pub enum FrontmatterData {
     Toml(toml::Value),
     /// Third-party skills may still use bounded YAML frontmatter.
-    Yaml(String),
+    Yaml(SkillYamlFrontmatter),
     Invalid(String),
+}
+
+/// Bounded YAML frontmatter validated as a string-keyed mapping.
+///
+/// Its source stays private so callers can only obtain a value that passed the
+/// skill parser's size, syntax, and root-shape checks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkillYamlFrontmatter {
+    source: String,
 }
 
 impl FrontmatterData {
@@ -59,11 +68,10 @@ impl FrontmatterData {
                 .clone()
                 .try_into()
                 .map_err(|error: toml::de::Error| format!("invalid TOML frontmatter: {error}")),
-            Self::Yaml(source) if source.len() > MAX_SKILL_FRONTMATTER_BYTES => {
-                Err(format!("skill YAML frontmatter exceeds {MAX_SKILL_FRONTMATTER_BYTES} bytes"))
+            Self::Yaml(source) => {
+                serde_saphyr::from_str_with_options(&source.source, skill_yaml_options())
+                    .map_err(|error| format!("invalid YAML frontmatter: {error}"))
             }
-            Self::Yaml(source) => serde_saphyr::from_str_with_options(source, skill_yaml_options())
-                .map_err(|error| format!("invalid YAML frontmatter: {error}")),
             Self::Invalid(error) => Err(error.clone()),
         }
     }
@@ -96,20 +104,30 @@ pub fn parse_skill(content: &str) -> Parsed {
     if without_leading.starts_with("+++") {
         parse_toml(content)
     } else {
-        parse_fenced(content, "---", FrontmatterData::Yaml("{}".into()), |source| {
-            if source.len() > MAX_SKILL_FRONTMATTER_BYTES {
-                return FrontmatterData::Invalid(format!(
-                    "skill YAML frontmatter exceeds {MAX_SKILL_FRONTMATTER_BYTES} bytes"
-                ));
-            }
-
-            match serde_saphyr::from_str_with_options::<MappingOnly>(source, skill_yaml_options()) {
-                Ok(_) => FrontmatterData::Yaml(source.to_owned()),
-                Err(error) => {
-                    FrontmatterData::Invalid(format!("invalid YAML frontmatter: {error}"))
+        parse_fenced(
+            content,
+            "---",
+            FrontmatterData::Yaml(SkillYamlFrontmatter { source: "{}".into() }),
+            |source| {
+                if source.len() > MAX_SKILL_FRONTMATTER_BYTES {
+                    return FrontmatterData::Invalid(format!(
+                        "skill YAML frontmatter exceeds {MAX_SKILL_FRONTMATTER_BYTES} bytes"
+                    ));
                 }
-            }
-        })
+
+                match serde_saphyr::from_str_with_options::<MappingOnly>(
+                    source,
+                    skill_yaml_options(),
+                ) {
+                    Ok(_) => {
+                        FrontmatterData::Yaml(SkillYamlFrontmatter { source: source.to_owned() })
+                    }
+                    Err(error) => {
+                        FrontmatterData::Invalid(format!("invalid YAML frontmatter: {error}"))
+                    }
+                }
+            },
+        )
     }
 }
 

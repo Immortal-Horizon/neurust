@@ -12,6 +12,7 @@ use super::{NetworkDestination, ToolOutput};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::{self, Write};
 
 pub const PROTOCOL_VERSION: u16 = 8;
 pub const MAX_REQUEST_FRAME_BYTES: usize = 1024 * 1024;
@@ -1669,17 +1670,12 @@ pub(crate) fn validate_reply_with_limit(
     {
         return Err("worker response does not match the outstanding execution".to_owned());
     }
-    let response_bytes = serde_json::to_vec(response)
-        .map_err(|error| format!("cannot encode worker response for validation: {error}"))?;
-    if response_bytes.len() > MAX_RESPONSE_FRAME_BYTES {
-        return Err("worker response exceeds the protocol frame limit".to_owned());
-    }
+    encode_frame(response, MAX_RESPONSE_FRAME_BYTES)
+        .map_err(|_| "worker response exceeds the protocol frame limit".to_owned())?;
     if let WorkerOutcome::Completed { output } = &response.outcome {
-        let output_bytes = serde_json::to_vec(output)
-            .map_err(|error| format!("cannot encode worker output for validation: {error}"))?;
-        if output_bytes.len() > output_limit as usize {
-            return Err("worker output exceeds the admitted call limit".to_owned());
-        }
+        let output_limit = (output_limit as usize).min(MAX_RESPONSE_FRAME_BYTES);
+        serialize_limited(output, output_limit)
+            .map_err(|_| "worker output exceeds the admitted call limit".to_owned())?;
     }
     Ok(())
 }
@@ -1903,19 +1899,18 @@ pub(crate) fn validate_mcp_reply_with_limit(
         return Err("MCP worker response does not match the outstanding request".to_owned());
     }
     validate_mcp_response(response)?;
-    let response_bytes = serde_json::to_vec(response)
-        .map_err(|error| format!("cannot encode MCP response for validation: {error}"))?;
-    if response_bytes.len() > MAX_RESPONSE_FRAME_BYTES {
-        return Err("MCP worker response exceeds the protocol frame limit".to_owned());
-    }
-    let result_bytes = match &response.outcome {
-        McpWorkerOutcome::Completed { result } => serde_json::to_vec(result)
-            .map_err(|error| format!("cannot encode MCP result for validation: {error}"))?
-            .len(),
-        McpWorkerOutcome::Failed { message } => message.len(),
-    };
-    if result_bytes > output_limit as usize {
-        return Err("MCP worker output exceeds the admitted call limit".to_owned());
+    encode_frame(response, MAX_RESPONSE_FRAME_BYTES)
+        .map_err(|_| "MCP worker response exceeds the protocol frame limit".to_owned())?;
+    match &response.outcome {
+        McpWorkerOutcome::Completed { result } => {
+            let output_limit = (output_limit as usize).min(MAX_RESPONSE_FRAME_BYTES);
+            serialize_limited(result, output_limit)
+                .map_err(|_| "MCP worker output exceeds the admitted call limit".to_owned())?;
+        }
+        McpWorkerOutcome::Failed { message } if message.len() > output_limit as usize => {
+            return Err("MCP worker output exceeds the admitted call limit".to_owned());
+        }
+        McpWorkerOutcome::Failed { .. } => {}
     }
     Ok(())
 }
@@ -1977,15 +1972,55 @@ fn validate_identifier(label: &str, value: &str) -> Result<(), String> {
 }
 
 fn encode_frame<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>, String> {
-    let body = serde_json::to_vec(value)
-        .map_err(|error| format!("cannot encode worker frame: {error}"))?;
-    if body.is_empty() || body.len() > limit || body.len() > u32::MAX as usize {
+    let body = serialize_limited(value, limit)?;
+    if body.is_empty() || body.len() > u32::MAX as usize {
         return Err(format!("worker frame exceeds the {limit}-byte limit"));
     }
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
     frame.extend_from_slice(&body);
     Ok(frame)
+}
+
+fn serialize_limited<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>, String> {
+    let mut body = LimitedBuffer::new(limit);
+    if let Err(error) = serde_json::to_writer(&mut body, value) {
+        if body.exceeded {
+            return Err(format!("serialized worker value exceeds the {limit}-byte limit"));
+        }
+        return Err(format!("cannot encode worker frame: {error}"));
+    }
+    Ok(body.bytes)
+}
+
+struct LimitedBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl LimitedBuffer {
+    fn new(limit: usize) -> Self {
+        Self { bytes: Vec::with_capacity(limit), limit, exceeded: false }
+    }
+}
+
+impl Write for LimitedBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "serialized worker value exceeds its byte limit",
+            ));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn decode_frame<T: DeserializeOwned>(frame: &[u8], limit: usize) -> Result<T, String> {
@@ -2101,6 +2136,14 @@ mod tests {
                 .unwrap_err()
                 .contains("output exceeds the admitted call limit")
         );
+
+        let mut exact_limit = request.clone();
+        let McpWorkerOutcome::Completed { result } = &response.outcome else {
+            unreachable!();
+        };
+        exact_limit.call.output_bytes =
+            serde_json::to_vec(result).expect("result serializes").len() as u32;
+        assert!(validate_mcp_reply(&exact_limit, &response).is_ok());
 
         let mut stale = response;
         stale.request_id += 1;
@@ -2267,6 +2310,23 @@ mod tests {
     }
 
     #[test]
+    fn response_output_limit_excludes_the_worker_frame_prefix() {
+        let mut request = request();
+        let output = ToolOutput::default();
+        request.capabilities.output_bytes =
+            serde_json::to_vec(&output).expect("output serializes").len() as u32;
+        let response = WorkerResponse {
+            protocol: PROTOCOL_VERSION,
+            execution_id: request.execution_id.clone(),
+            fence_generation: request.fence_generation,
+            call_id: request.call_id.clone(),
+            outcome: WorkerOutcome::Completed { output },
+        };
+
+        validate_reply(&request, &response).expect("exactly sized output is admitted");
+    }
+
+    #[test]
     fn request_rejects_zero_limits_and_wrong_frame_lengths() {
         let mut invalid = request();
         invalid.capabilities.process_count = 0;
@@ -2298,6 +2358,15 @@ mod tests {
         let mut oversized = request();
         oversized.input = Value::String("x".repeat(MAX_REQUEST_FRAME_BYTES));
         assert!(encode_request(&oversized).unwrap_err().contains("exceeds"));
+    }
+
+    #[test]
+    fn limited_buffer_never_retains_bytes_past_its_limit() {
+        let mut buffer = LimitedBuffer::new(3);
+        buffer.write_all(b"abc").expect("write up to the limit");
+        assert!(buffer.write_all(b"d").is_err());
+        assert_eq!(buffer.bytes, b"abc");
+        assert!(buffer.exceeded);
     }
 
     #[test]

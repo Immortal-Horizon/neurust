@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 
 /// Frontmatter a command may set.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CommandMeta {
     /// Shown wherever commands are listed. The only field that changes behaviour
     /// of nothing, which is why it is the one worth requiring in practice.
@@ -626,6 +626,18 @@ mod tests {
     fn an_empty_command_is_not_loaded() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "commands/blank.md", "+++\ndescription = 'Nothing'\n+++\n\n");
+        assert!(load(dir.path(), &crate::identity::Identity::anonymous()).is_empty());
+    }
+
+    #[test]
+    fn unknown_toml_command_metadata_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "commands/release.md",
+            "+++\ndescription = 'Cut a release'\nunknown_key = true\n+++\n\nTag it.\n",
+        );
+
         assert!(load(dir.path(), &crate::identity::Identity::anonymous()).is_empty());
     }
 

@@ -68,6 +68,29 @@ pub struct SkillMeta {
     pub source: Option<PathBuf>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TomlSkillMeta {
+    name: Option<String>,
+    description: Option<String>,
+    tools: Vec<String>,
+    active: Option<bool>,
+    autoinvoke: Option<bool>,
+}
+
+impl From<TomlSkillMeta> for SkillMeta {
+    fn from(meta: TomlSkillMeta) -> Self {
+        Self {
+            name: meta.name,
+            description: meta.description,
+            tools: meta.tools,
+            active: meta.active,
+            autoinvoke: meta.autoinvoke,
+            source: None,
+        }
+    }
+}
+
 /// A loaded skill.
 #[derive(Clone, Debug)]
 pub struct Skill {
@@ -236,7 +259,7 @@ pub fn load_one(directory: &Path) -> Option<Skill> {
         }
     };
     let parsed = markdown::parse_skill(&text);
-    let meta: SkillMeta = match parsed.data.deserialize() {
+    let meta: SkillMeta = match deserialize_meta(&parsed.data) {
         Ok(meta) => meta,
         Err(error) => {
             tracing::warn!(path = %entry.display(), %error, "ignoring skill with invalid frontmatter");
@@ -270,6 +293,19 @@ pub fn load_one(directory: &Path) -> Option<Skill> {
         source: entry,
         autoinvoke: meta.autoinvoke,
     })
+}
+
+fn deserialize_meta(data: &markdown::FrontmatterData) -> Result<SkillMeta, String> {
+    match data {
+        markdown::FrontmatterData::Toml(value) => {
+            value.clone().try_into::<TomlSkillMeta>().map(SkillMeta::from).map_err(
+                |error: toml::de::Error| format!("invalid TOML skill frontmatter: {error}"),
+            )
+        }
+        markdown::FrontmatterData::Yaml(_) | markdown::FrontmatterData::Invalid(_) => {
+            data.deserialize()
+        }
+    }
 }
 
 /// The instructions a skill injects, or the model has no way to know it exists.
@@ -577,6 +613,33 @@ mod tests {
         assert_eq!(skill.name, "release");
         assert_eq!(skill.description, "Cut a release");
         assert!(skill.is_eager());
+    }
+
+    #[test]
+    fn unknown_native_toml_skill_metadata_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "release/SKILL.md",
+            "+++\nname = 'release'\nunknown_key = true\n+++\n\nTag it.\n",
+        );
+
+        assert!(load(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn third_party_yaml_skills_keep_additional_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "release/SKILL.md",
+            "---\nname: release\ndescription: Cut a release\nlicense: MIT\ncompatibility: shell\nmetadata: {author: tools}\nallowed-tools: Bash(git status)\n---\n\nTag it.\n",
+        );
+
+        let skills = load(dir.path());
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "release");
+        assert_eq!(skills[0].description, "Cut a release");
     }
 
     /// The directory name is the fallback when the frontmatter has none.

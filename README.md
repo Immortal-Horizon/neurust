@@ -782,20 +782,11 @@ finish.
 - Do not mix a refactor with a behaviour change.
 - If you change a contract, update the document or the trait that states it.
 
-## History
+## Origins
 
-This engine was originally a part of an agentic coding harness, named "picogent",
-however, as the core grew, the utility of a re-usable, portable and flexible SDK
-for writing agentic software became evident. Thus, the picogent architecture was
-reworked, and the core was split into neurust.
-
-You will still find some references to picogent in the files, we may clean that later.
-
-The name is a blend of neuron and Rust. The shorter names were taken on
-crates.io, so this is the one that was left, and it says what the crates are.
-
-Picogent is the first consumer, not the only one. The engine is open to other
-hosts, and the identity mechanism is what makes that possible.
+Neurust grew out of an agentic coding harness. Its core was split into a Rust
+SDK so other applications can supply their own identity, configuration,
+storage, tools, and sandbox backends. The name combines “neuron” and “Rust.”
 
 ## Licence
 

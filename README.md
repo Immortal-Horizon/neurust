@@ -496,7 +496,7 @@ The host supplies:
 - `config_dirs`, the directories inside a project that hold configuration.
 - The global configuration directory, through `Paths::config_dir`.
 
-Native agent, command and Picogent-owned skill frontmatter uses TOML fenced by `+++`. Skills from third parties may keep YAML frontmatter fenced by `---`.
+Agent, command, and host-authored skill frontmatter uses TOML fenced by `+++`. The skill loader can also read bounded YAML frontmatter fenced by `---` for third-party skills.
 
 The engine merges documents from lowest to highest precedence, parses them,
 and reports keys that nothing reads. A key that was removed gets a different

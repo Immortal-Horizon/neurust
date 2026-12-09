@@ -507,10 +507,14 @@ The TOML-native engine key set is frozen at 2.0.0. The former host-specific
 top-level `theme` and `[tui]` settings were retired from the SDK surface and
 now live in the host's extension table.
 
-`$schema`, `model`, `small_model`, `default_agent`, `username`,
+`$schema`, `model`, `small_model`, `default_agent`, `default_subagent`, `username`,
 `instructions`, `disabled_providers`, `shell`, `formatter`, `websearch`,
 `sandbox`, `provider`, `agent`, `permissions`, `limits`, `retry`, `tools`, `mcp`,
 `extensions`, `experimental`.
+
+`default_subagent` selects the configured subagent used when a `task` request
+omits its `subagent_type`. A host can set it in config or leave it unset to use
+the first available configured subagent.
 
 Nested stable sections are `shell`, `websearch`, `sandbox`, `tools`, `limits`
 and `retry`. `[extensions.<host>]` is preserved as a host-owned TOML table;

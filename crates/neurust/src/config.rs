@@ -741,6 +741,7 @@ pub const STABLE_KEYS: &[&str] = &[
     "model",
     "small_model",
     "default_agent",
+    "default_subagent",
     "username",
     "instructions",
     "disabled_providers",
@@ -800,6 +801,8 @@ pub struct Config {
     pub model: Option<String>,
     pub small_model: Option<String>,
     pub default_agent: Option<String>,
+    /// Host-selected subagent for `task` calls that omit a subagent name.
+    pub default_subagent: Option<String>,
     pub username: Option<String>,
     pub instructions: Vec<String>,
     pub disabled_providers: Vec<String>,
@@ -845,6 +848,7 @@ impl Default for Config {
             model: None,
             small_model: None,
             default_agent: None,
+            default_subagent: None,
             username: None,
             instructions: Vec::new(),
             disabled_providers: Vec::new(),
@@ -1040,6 +1044,9 @@ impl Config {
 
         if config.default_agent.as_deref() == Some("") {
             config.default_agent = None;
+        }
+        if config.default_subagent.as_deref() == Some("") {
+            config.default_subagent = None;
         }
 
         Ok(config)
@@ -1507,6 +1514,7 @@ search = [{ host = "api.example.test", port = 443 }]
                 model = "a/b"
                 small_model = "a/c"
                 default_agent = "build"
+                default_subagent = "general"
                 username = "sam"
                 instructions = ["docs/STYLE.md"]
                 disabled_providers = ["x"]
@@ -1570,6 +1578,7 @@ search = [{ host = "api.example.test", port = 443 }]
             r#"
 model = "anthropic/claude-sonnet-4-6"
 default_agent = "plan"
+default_subagent = "general"
 
 [permissions]
 edit = "ask"
@@ -1590,6 +1599,7 @@ mode = "subagent"
 "#,
         );
         assert_eq!(config.model.as_deref(), Some("anthropic/claude-sonnet-4-6"));
+        assert_eq!(config.default_subagent.as_deref(), Some("general"));
         assert_eq!(config.provider("anthropic").unwrap().key().as_deref(), Some("test-key"));
         assert_eq!(
             config.provider("anthropic").unwrap().headers().get("X-Test").map(String::as_str),

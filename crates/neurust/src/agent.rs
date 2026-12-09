@@ -226,6 +226,19 @@ pub fn default_id(config: &Config, agents: &[Agent]) -> String {
         .unwrap_or_else(|| FALLBACK_ID.to_string())
 }
 
+/// Returns the configured default subagent when it names an available
+/// subagent, or the first available subagent otherwise.
+#[must_use]
+pub fn default_subagent_id(config: &Config, agents: &[Agent]) -> Option<String> {
+    config
+        .default_subagent
+        .as_deref()
+        .and_then(|id| get(agents, id))
+        .filter(|agent| agent.mode == AgentMode::Subagent)
+        .or_else(|| agents.iter().find(|agent| agent.mode == AgentMode::Subagent))
+        .map(|agent| agent.id.clone())
+}
+
 fn collect_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut paths: Vec<PathBuf> =
@@ -277,6 +290,32 @@ mod tests {
 
         let config = Config::default();
         assert_eq!(default_id(&config, &[]), FALLBACK_ID);
+    }
+
+    #[test]
+    fn default_subagent_uses_config_then_first_available_subagent() {
+        let mut config = Config::default();
+        config.agent.insert(
+            "alpha".into(),
+            AgentConfig { mode: Some(AgentMode::Subagent), ..Default::default() },
+        );
+        config.agent.insert(
+            "beta".into(),
+            AgentConfig { mode: Some(AgentMode::Subagent), ..Default::default() },
+        );
+        config.agent.insert(
+            "primary".into(),
+            AgentConfig { mode: Some(AgentMode::Primary), ..Default::default() },
+        );
+        let agents = load(&config);
+
+        assert_eq!(default_subagent_id(&config, &agents).as_deref(), Some("alpha"));
+        config.default_subagent = Some("beta".into());
+        assert_eq!(default_subagent_id(&config, &agents).as_deref(), Some("beta"));
+        config.default_subagent = Some("primary".into());
+        assert_eq!(default_subagent_id(&config, &agents).as_deref(), Some("alpha"));
+        config.default_subagent = Some("missing".into());
+        assert_eq!(default_subagent_id(&config, &agents).as_deref(), Some("alpha"));
     }
 
     #[test]

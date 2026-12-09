@@ -512,6 +512,9 @@ mod tests {
         fs::create_dir(workspace.join(".azure")).expect("Azure credential directory");
         fs::write(workspace.join(".azure/accessTokens.json"), b"access token")
             .expect("Azure access token cache");
+        fs::create_dir_all(workspace.join(".aws/sso/cache")).expect("AWS SSO cache directory");
+        fs::write(workspace.join(".aws/sso/cache/token.json"), b"refresh token")
+            .expect("AWS SSO token cache");
         fs::write(parent.path().join("outside.txt"), b"outside").expect("outside file");
         let capability = open_read_only_workspace_fs(&workspace).expect("workspace capability");
 
@@ -520,7 +523,11 @@ mod tests {
             capability.read_file(&path(".env")).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
-        for secret in [".gnupg/private-keys-v1.d/key", ".azure/accessTokens.json"] {
+        for secret in [
+            ".gnupg/private-keys-v1.d/key",
+            ".azure/accessTokens.json",
+            ".aws/sso/cache/token.json",
+        ] {
             assert_eq!(
                 capability.read_file(&path(secret)).unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied,

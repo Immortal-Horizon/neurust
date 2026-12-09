@@ -129,17 +129,21 @@ pub fn sensitive_workspace_path(path: &std::path::Path) -> bool {
                 | (".azure", "accesstokens.json")
                 | (".terraform", "credentials.tfrc.json")
         )
-    }) || components.windows(3).any(|parts| {
-        parts[0] == ".config"
-            && match parts[1].as_str() {
-                "containers" => parts[2] == "auth.json",
-                "gcloud" => matches!(
-                    parts[2].as_str(),
-                    "application_default_credentials.json" | "credentials.db" | "access_tokens.db"
-                ),
-                "gh" => matches!(parts[2].as_str(), "hosts.yml" | "hosts.yaml"),
-                _ => false,
-            }
+    }) || components.windows(3).any(|parts| match parts[0].as_str() {
+        ".aws" => matches!(parts[1].as_str(), "cli" | "sso" | "login") && parts[2] == "cache",
+        ".config" => match parts[1].as_str() {
+            "containers" => parts[2] == "auth.json",
+            "gcloud" => matches!(
+                parts[2].as_str(),
+                "application_default_credentials.json"
+                    | "credentials.db"
+                    | "access_tokens.db"
+                    | "legacy_credentials"
+            ),
+            "gh" => matches!(parts[2].as_str(), "hosts.yml" | "hosts.yaml"),
+            _ => false,
+        },
+        _ => false,
     })
 }
 
@@ -2811,8 +2815,12 @@ mod tests {
             ".gnupg/private-keys-v1.d/secret.key",
             "certs/server.pem",
             ".aws/credentials",
+            ".aws/cli/cache/role.json",
+            ".aws/sso/cache/token.json",
+            ".aws/login/cache/session.json",
             ".config/gcloud/application_default_credentials.json",
             ".config/gcloud/credentials.db",
+            ".config/gcloud/legacy_credentials/account/adc.json",
             ".config/containers/auth.json",
             ".azure/accessTokens.json",
             ".kube/config",

@@ -1034,6 +1034,9 @@ mod tests {
         std::fs::create_dir(workspace.join(".azure")).expect("Azure credential directory");
         std::fs::write(workspace.join(".azure/accessTokens.json"), "access token")
             .expect("Azure access token cache");
+        std::fs::create_dir_all(workspace.join(".aws/sso/cache")).expect("AWS SSO cache directory");
+        std::fs::write(workspace.join(".aws/sso/cache/token.json"), "refresh token")
+            .expect("AWS SSO token cache");
         std::fs::write(parent.path().join("AGENTS.md"), "parent rules")
             .expect("parent instructions");
         std::fs::write(workspace.join("docs/AGENTS.md"), "workspace rules")
@@ -1043,7 +1046,11 @@ mod tests {
         let fs = open_read_only_workspace_fs(&workspace).expect("workspace capability");
         let identity = neurust::identity::Identity::anonymous();
 
-        for secret in [".gnupg/private-keys-v1.d/key", ".azure/accessTokens.json"] {
+        for secret in [
+            ".gnupg/private-keys-v1.d/key",
+            ".azure/accessTokens.json",
+            ".aws/sso/cache/token.json",
+        ] {
             assert_eq!(
                 fs.read_file(&path(secret)).unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied,

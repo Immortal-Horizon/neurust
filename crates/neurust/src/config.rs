@@ -1794,8 +1794,10 @@ base_url = "https://x/v1"
         for document in [
             "modle = 'provider/model'",
             "smallModel = 'provider/model'",
+            "defaultAgent = 'primary'",
             "[tui]\nshowThiniking = false",
             "[tui]\nthemeMode = 'dark'",
+            "[shell]\ntimeoutMs = 1000",
             "[provider.example]\napiKey = 'secret'",
             "[provider.example]\nunknownOption = true",
             "[mcp.server]\nunknownOption = true",

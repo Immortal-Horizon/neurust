@@ -152,8 +152,8 @@ impl SystemToolCeiling {
 
 /// How a permission request is answered.
 ///
-/// The mode is the answer to "who is watching" for a session. Hosts may choose
-/// a default when creating sessions, then persist a separate mode per session.
+/// The mode controls how a session handles permission requests. Hosts choose
+/// which modes to offer and persist the selected mode per session.
 ///
 /// # Examples
 ///
@@ -169,24 +169,15 @@ impl SystemToolCeiling {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// Ask the user for every `ask` decision.
-    ///
-    /// The mode of the terminal interface, where somebody is watching.
+    /// Ask the host's interaction handler for every `ask` decision.
     Prompt,
-    /// Answer every request with `once` (used by `--auto` / `--yes`).
-    ///
-    /// The tool runs, and the user is not asked about this one.
+    /// Approve each request once without asking the interaction handler.
     AutoAccept,
-    /// Answer every request with `reject`.
-    ///
-    /// The mode of a headless run with nobody there to answer. Denying is the
-    /// only answer that cannot leave a turn hanging for ever.
+    /// Reject each request without asking the interaction handler.
     #[default]
     DenyAll,
-    /// Skip permission handling entirely (used by `--yolo`).
-    ///
-    /// The tool runs whatever it asks for. A host that offers this is saying
-    /// the workspace is disposable.
+    /// Skip permission handling. Hosts decide whether this mode is available
+    /// and which additional safeguards it requires.
     Bypass,
 }
 

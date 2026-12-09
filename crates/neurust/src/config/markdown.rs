@@ -98,12 +98,21 @@ pub fn parse_toml(content: &str) -> Parsed {
             }
             match toml::from_str::<toml::Value>(source) {
                 Ok(value) => FrontmatterData::Toml(value),
-                Err(error) => {
-                    FrontmatterData::Invalid(format!("invalid TOML frontmatter: {error}"))
-                }
+                Err(error) => FrontmatterData::Invalid(toml_frontmatter_error(source, error)),
             }
         },
     )
+}
+
+fn toml_frontmatter_error(source: &str, error: toml::de::Error) -> String {
+    match error.span().and_then(|span| source.get(..span.start)) {
+        Some(prefix) => {
+            let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+            let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            format!("invalid TOML frontmatter at line {line}, column {column}")
+        }
+        None => "invalid TOML frontmatter".into(),
+    }
 }
 
 /// Parse skill frontmatter, retaining YAML support for third-party skills.
@@ -337,6 +346,18 @@ mod tests {
 
         let json = parse_toml("+++\n{\"model\": \"provider/model\"}\n+++\nBody");
         assert!(matches!(json.data, FrontmatterData::Invalid(_)));
+    }
+
+    #[test]
+    fn invalid_toml_frontmatter_does_not_echo_source_values() {
+        const SECRET: &str = "frontmatter-secret-sentinel";
+        let parsed = parse_toml(&format!("+++\napi_key = '{SECRET}' unexpected\n+++\nBody"));
+        let FrontmatterData::Invalid(error) = parsed.data else {
+            panic!("malformed TOML must be rejected");
+        };
+        assert!(error.contains("line"), "{error}");
+        assert!(error.contains("column"), "{error}");
+        assert!(!error.contains(SECRET), "diagnostic exposed source text: {error}");
     }
 
     #[test]

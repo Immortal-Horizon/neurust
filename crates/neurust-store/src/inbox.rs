@@ -401,6 +401,76 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_admission_and_mode_changes_keep_one_policy_snapshot() {
+        use neurust::permission::Mode;
+        use std::sync::{Arc, Barrier};
+
+        const SUBMITTERS: usize = 4;
+        const PROMPTS_PER_SUBMITTER: usize = 25;
+        const MODE_CHANGES: usize = 40;
+
+        let store = Arc::new(Store::memory().unwrap());
+        let session_id = session(&store);
+        let barrier = Arc::new(Barrier::new(SUBMITTERS + 1));
+
+        std::thread::scope(|scope| {
+            for submitter in 0..SUBMITTERS {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                let session_id = session_id.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for prompt in 0..PROMPTS_PER_SUBMITTER {
+                        let id = format!("concurrent_{submitter}_{prompt}");
+                        assert!(
+                            store
+                                .admit_prompt_inbox(
+                                    &id,
+                                    &session_id,
+                                    r#"{"text":"hello"}"#,
+                                    None,
+                                    Delivery::Queue,
+                                    now_ms(),
+                                )
+                                .unwrap()
+                        );
+                    }
+                });
+            }
+
+            let store = Arc::clone(&store);
+            let barrier = Arc::clone(&barrier);
+            let session_id = session_id.clone();
+            scope.spawn(move || {
+                barrier.wait();
+                for change in 0..MODE_CHANGES {
+                    let mode = if change % 2 == 0 { Mode::Prompt } else { Mode::AutoAccept };
+                    store.set_session_mode(&session_id, mode).unwrap();
+                }
+            });
+        });
+
+        let items = store.inbox_items(&session_id).unwrap();
+        assert_eq!(items.len(), SUBMITTERS * PROMPTS_PER_SUBMITTER);
+        for item in items {
+            let payload: serde_json::Value = serde_json::from_str(&item.payload).unwrap();
+            let mode = payload["permission_mode"].as_str().expect("admitted mode");
+            let generation = payload["policy_generation"].as_u64().expect("admitted generation");
+            let expected_mode = match generation {
+                0 => "deny_all",
+                generation if generation % 2 == 1 => "prompt",
+                _ => "auto_accept",
+            };
+            assert_eq!(mode, expected_mode, "mode and generation must come from one snapshot");
+            assert!(generation <= MODE_CHANGES as u64);
+        }
+
+        let session = store.session(&session_id).unwrap().unwrap();
+        assert_eq!(session.permission_mode, Mode::AutoAccept);
+        assert_eq!(session.policy_generation, MODE_CHANGES as u64);
+    }
+
+    #[test]
     fn delivery_is_recorded_once() {
         let store = Store::memory().unwrap();
         let session_id = session(&store);

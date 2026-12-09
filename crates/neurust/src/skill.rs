@@ -43,10 +43,10 @@ use std::path::{Path, PathBuf};
 
 /// Frontmatter fields a skill may set.
 ///
-/// `rename_all = "camelCase"` because the TOML config uses that shape and skill
-/// authors should not have to remember a second convention.
+/// TOML frontmatter uses snake_case field names. Third-party skills
+/// with YAML frontmatter continue to use the bounded YAML reader.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default)]
 pub struct SkillMeta {
     pub name: Option<String>,
     pub description: Option<String>,
@@ -562,6 +562,21 @@ mod tests {
         assert!(skill.instructions.contains("Bump the version"));
         assert_eq!(skill.files.len(), 1);
         assert!(skill.files[0].ends_with("checklist.md"));
+    }
+
+    #[test]
+    fn native_skill_frontmatter_uses_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "release/SKILL.md",
+            "+++\nname = 'release'\ndescription = 'Cut a release'\nautoinvoke = false\n+++\n\nTag it.\n",
+        );
+
+        let skill = &load(dir.path())[0];
+        assert_eq!(skill.name, "release");
+        assert_eq!(skill.description, "Cut a release");
+        assert!(skill.is_eager());
     }
 
     /// The directory name is the fallback when the frontmatter has none.

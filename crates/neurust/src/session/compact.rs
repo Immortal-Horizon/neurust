@@ -40,7 +40,7 @@ pub fn should_compact(history: &[crate::model::MessageWithParts], context_limit:
 ///
 /// `0.82` was tuned for one context size. On a 1M-token model it compacts far
 /// too late, and on a 32k one it fires almost immediately, both with no way for
-/// the user to change it, which is what `limits.compactionThreshold` is for.
+/// the user to change it, which is what `limits.compaction_threshold` is for.
 #[must_use]
 pub fn should_compact_with(
     limits: &crate::config::LimitsConfig,
@@ -473,7 +473,7 @@ mod tests {
         assert_eq!(window(&history).len(), 3);
     }
 
-    /// `limits.compactionThreshold` decides when, so a user on a large-context model
+    /// `limits.compaction_threshold` decides when, so a user on a large-context model
     /// is not held to a threshold tuned for a different size.
     #[test]
     fn the_configured_threshold_decides_when_to_compact() {

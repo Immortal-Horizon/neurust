@@ -176,7 +176,7 @@ fn the_request_never_exceeds_the_provider_allowance() {
     }
 }
 
-/// The escape hatch has to mean what it says. `cacheBreakpoints = 0` is for a
+/// The escape hatch has to mean what it says. `cache_breakpoints = 0` is for a
 /// provider that rejects `cache_control`, and a partial job would be worse than
 /// either state.
 #[test]

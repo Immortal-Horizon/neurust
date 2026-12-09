@@ -725,7 +725,7 @@ pub fn transport_for(
             Ok(Box::new(transport) as Box<dyn Transport>)
         }));
     }
-    Err("neither `command` nor `serverUrl` is set".to_string())
+    Err("neither `command` nor `server_url` is set".to_string())
 }
 
 /// Renders a transport failure for the model, naming the server.

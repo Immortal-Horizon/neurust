@@ -21,7 +21,7 @@ pub const MAX_CONFIG_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
 /// whoever reads that file. `command` replaces the built-in's detection and
 /// arguments entirely, the escape hatch for an unusual toolchain.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct FormatterEntry {
     pub disabled: bool,
     /// The command line. `$FILE` is replaced with the path being formatted.
@@ -112,7 +112,7 @@ impl Default for SandboxLimits {
 ///
 /// A key under `websearch.providers`, so the host's schema.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct SearchProviderConfig {
     /// The instance. Nothing is searched without one.
     pub url: Option<String>,
@@ -290,7 +290,7 @@ struct RuleSpec<'a> {
 // Providers
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ProviderConfig {
     pub name: Option<String>,
     /// Provider API dialect. When absent it is inferred from the provider id.
@@ -324,7 +324,7 @@ impl ProviderConfig {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ModelOverride {
     pub name: Option<String>,
     pub model_id: Option<String>,
@@ -335,7 +335,7 @@ pub struct ModelOverride {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct LimitOverride {
     pub context: Option<u64>,
     pub input: Option<u64>,
@@ -370,7 +370,7 @@ pub enum AgentMode {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub model: Option<String>,
     pub description: Option<String>,
@@ -398,9 +398,8 @@ pub const DEFAULT_MCP_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_MCP_PROCESS_COUNT: u32 = 16;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct McpServerConfig {
-    #[serde(alias = "url")]
     pub server_url: Option<String>,
     pub command: Option<Vec<String>>,
     pub cwd: Option<String>,
@@ -443,7 +442,7 @@ impl McpServerConfig {
 /// request; they do not select a platform backend or authorize the requested
 /// capabilities.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct SandboxConfig {
     /// Allow the container network. Off by default and gated on its own
     /// permission; a setting here is a default, not a grant.
@@ -505,16 +504,16 @@ impl Default for SandboxConfig {
 ///
 /// Every field here was parsed, validated, serialised and then discarded: the
 /// TUI loaded the config, wired the store and MCP servers from it, and let it
-/// go. A user who set `tui.showThinking: false` got a file that read back
+/// go. A user who set `tui.show_thinking: false` got a file that read back
 /// correctly and a UI that ignored it.
 ///
-/// `sidebar` and `theme`/`themeMode` are strings because they have more than
+/// `sidebar` and `theme`/`theme_mode` are strings because they have more than
 /// one meaningful value; an unrecognised one is reported rather than silently
 /// defaulted, so a typo is visible instead of inert.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct TuiConfig {
-    /// `"dark"` or `"light"`. Overridden by `themeMode`, and by the top-level
+    /// `"dark"` or `"light"`. Overridden by `theme_mode`, and by the top-level
     /// `theme` if this is unset.
     pub theme: Option<String>,
     /// `"dark"`, `"light"`, or `"auto"` to defer to `theme`. The more explicit
@@ -558,15 +557,15 @@ impl Default for TuiConfig {
 ///
 /// Every value here was a hardcoded constant with a defensible default and no
 /// way to change it, which fails at the edge: a long refactor that stops at
-/// `maxSteps`, a reasoning model capped at 32k output tokens, a large-context
+/// `max_steps`, a reasoning model capped at 32k output tokens, a large-context
 /// model that compacts far too late.
 ///
 /// Each default is the value that was hardcoded, so a config that says nothing
 /// behaves as before. Values that would break something are clamped:
-/// `maxSteps: 0` would abort every turn, and `compactionThreshold: 0` would
+/// `max_steps: 0` would abort every turn, and `compaction_threshold: 0` would
 /// compact on every step.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct LimitsConfig {
     /// Model calls in one turn before it is aborted. An agent may override it.
     pub max_steps: u32,
@@ -651,7 +650,7 @@ pub struct Limits {
 /// the default rather than the ceiling, a model asking for longer still can,
 /// within the clamp the tool already enforced.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ToolsConfig {
     pub webfetch_timeout_ms: u64,
 }
@@ -675,11 +674,11 @@ impl ToolsConfig {
 
 /// How hard to try when a provider call fails.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct RetryConfig {
     /// Total attempts, including the first. One means no retry at all.
     pub max_attempts: u32,
-    /// First backoff, doubled per attempt up to `maxBackoffMs`.
+    /// First backoff, doubled per attempt up to `max_backoff_ms`.
     pub base_backoff_ms: u64,
     /// Ceiling on the backoff, and on a server's `Retry-After`.
     pub max_backoff_ms: u64,
@@ -738,7 +737,7 @@ impl<'de> Deserialize<'de> for WebSearchSelection {
             type Value = WebSearchSelection;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a search provider ID or false")
+                formatter.write_str("a search provider id or false")
             }
 
             fn visit_str<E: serde::de::Error>(self, id: &str) -> Result<Self::Value, E> {
@@ -770,7 +769,7 @@ impl<'de> Deserialize<'de> for WebSearchSelection {
 /// shaped like the first, and a `url: Option<String>` here would have to become
 /// a breaking change.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct WebSearchConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<WebSearchSelection>,
@@ -794,12 +793,12 @@ pub struct WebSearchConfig {
 pub const STABLE_KEYS: &[&str] = &[
     "$schema",
     "model",
-    "smallModel",
-    "defaultAgent",
+    "small_model",
+    "default_agent",
     "theme",
     "username",
     "instructions",
-    "disabledProviders",
+    "disabled_providers",
     "shell",
     "formatter",
     "websearch",
@@ -822,34 +821,34 @@ pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
         "tui",
         &[
             "theme",
-            "themeMode",
+            "theme_mode",
             "mouse",
             "sidebar",
-            "diffView",
-            "showThinking",
+            "diff_view",
+            "show_thinking",
             "animations",
             "sessions",
         ],
     ),
-    ("shell", &["path", "args", "timeoutMs"]),
+    ("shell", &["path", "args", "timeout_ms"]),
     ("websearch", &["provider", "providers", "consent"]),
     (
         "sandbox",
-        &["network", "readWrite", "image", "language", "timeoutMs", "memoryMb", "cpus", "pids"],
+        &["network", "read_write", "image", "language", "timeout_ms", "memory_mb", "cpus", "pids"],
     ),
-    ("tools", &["webfetchTimeoutMs"]),
+    ("tools", &["webfetch_timeout_ms"]),
     (
         "limits",
         &[
-            "maxSteps",
-            "compactionThreshold",
-            "compactionOutputAllowance",
-            "defaultMaxOutputTokens",
-            "maxOutputTokens",
-            "historyPageSize",
+            "max_steps",
+            "compaction_threshold",
+            "compaction_output_allowance",
+            "default_max_output_tokens",
+            "max_output_tokens",
+            "history_page_size",
         ],
     ),
-    ("retry", &["maxAttempts", "baseBackoffMs", "maxBackoffMs"]),
+    ("retry", &["max_attempts", "base_backoff_ms", "max_backoff_ms"]),
 ];
 
 /// Keys that were real and are gone.
@@ -861,7 +860,7 @@ pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
 pub const REMOVED_KEYS: &[&str] = &["autoupdate", "share"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     #[serde(rename = "$schema")]
     pub schema: Option<String>,
@@ -935,7 +934,7 @@ impl Default for Config {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ShellConfig {
     pub path: Option<String>,
     pub args: Vec<String>,
@@ -1340,10 +1339,10 @@ mod tests {
     fn mcp_egress_is_keyed_by_remote_tool_name() {
         let config: McpServerConfig = toml::from_str(
             r#"
-memoryBytes = 268435456
-processCount = 8
+memory_bytes = 268435456
+process_count = 8
 
-[toolEgress]
+[tool_egress]
 search = [{ host = "api.example.test", port = 443 }]
 "#,
         )
@@ -1450,7 +1449,7 @@ search = [{ host = "api.example.test", port = 443 }]
     #[test]
     fn the_two_new_sections_parse() {
         let config: Config = toml::from_str(
-            "[limits]\nmaxSteps = 300\ncompactionThreshold = 0.7\n[retry]\nmaxAttempts = 5",
+            "[limits]\nmax_steps = 300\ncompaction_threshold = 0.7\n[retry]\nmax_attempts = 5",
         )
         .expect("valid");
         assert_eq!(config.limits.resolved().max_steps, 300);
@@ -1495,9 +1494,10 @@ search = [{ host = "api.example.test", port = 443 }]
     }
 
     fn with_document(toml: &str) -> Config {
-        let mut config = Config::default();
-        config.document = toml::from_str::<TomlValue>(toml).expect("valid document");
-        config
+        Config {
+            document: toml::from_str::<TomlValue>(toml).expect("valid document"),
+            ..Config::default()
+        }
     }
 
     /// A key nothing reads is the failure mode this file has produced repeatedly.
@@ -1542,12 +1542,12 @@ search = [{ host = "api.example.test", port = 443 }]
             r#"
                 "$schema" = "x"
                 model = "a/b"
-                smallModel = "a/c"
-                defaultAgent = "build"
+                small_model = "a/c"
+                default_agent = "build"
                 theme = "dark"
                 username = "sam"
                 instructions = ["docs/STYLE.md"]
-                disabledProviders = ["x"]
+                disabled_providers = ["x"]
                 formatter = true
 
                 [shell]
@@ -1565,11 +1565,11 @@ search = [{ host = "api.example.test", port = 443 }]
                 [agent.build]
                 [tui]
                 theme = "light"
-                themeMode = "auto"
+                theme_mode = "auto"
                 mouse = true
                 sidebar = "auto"
-                diffView = "auto"
-                showThinking = true
+                diff_view = "auto"
+                show_thinking = true
                 animations = true
                 sessions = 5
 
@@ -1603,7 +1603,7 @@ search = [{ host = "api.example.test", port = 443 }]
         let config = config_from(
             r#"
 model = "anthropic/claude-sonnet-4-6"
-defaultAgent = "plan"
+default_agent = "plan"
 
 [permissions]
 edit = "ask"
@@ -1613,7 +1613,7 @@ edit = "ask"
 "git *" = "allow"
 
 [provider.anthropic]
-apiKey = "test-key"
+api_key = "test-key"
 
 [provider.anthropic.headers]
 "X-Test" = "1"
@@ -1639,8 +1639,8 @@ mode = "subagent"
         let config = config_from(
             r#"
 [provider.openrouter]
-apiKey = "sk-or"
-baseUrl = "https://x/v1"
+api_key = "sk-or"
+base_url = "https://x/v1"
 "#,
         );
         let provider = config.provider("openrouter").unwrap();
@@ -1793,9 +1793,14 @@ baseUrl = "https://x/v1"
     fn rejects_unknown_fixed_fields_and_preserves_explicit_extension_tables() {
         for document in [
             "modle = 'provider/model'",
+            "smallModel = 'provider/model'",
             "[tui]\nshowThiniking = false",
+            "[tui]\nthemeMode = 'dark'",
+            "[provider.example]\napiKey = 'secret'",
             "[provider.example]\nunknownOption = true",
             "[mcp.server]\nunknownOption = true",
+            "[mcp.server]\nserverUrl = 'https://example.test/mcp'",
+            "[mcp.server]\nurl = 'https://example.test/mcp'",
         ] {
             assert!(
                 toml::from_str::<Config>(document).is_err(),
@@ -1863,7 +1868,7 @@ baseUrl = "https://x/v1"
         std::fs::create_dir_all(&identity.paths().config_dir).unwrap();
         std::fs::write(
             identity.paths().config_dir.join(&name),
-            "[provider.example.options]\napiKey = 'legacy-secret'",
+            "[provider.example.options]\napi_key = 'legacy-secret'",
         )
         .unwrap();
         let err = Config::load_with_global(&identity, dir.path()).unwrap_err();

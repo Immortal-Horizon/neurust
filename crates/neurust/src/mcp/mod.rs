@@ -398,7 +398,7 @@ fn validate_remote_tool_egress(
     for spec in specs {
         let destinations = tool_egress.get(&spec.name).ok_or_else(|| {
             format!(
-                "remote MCP tool `{}` must declare its server endpoint {}:{} in toolEgress; the host cannot constrain the remote server's own network access",
+                "remote MCP tool `{}` must declare its server endpoint {}:{} in tool_egress; the host cannot constrain the remote server's own network access",
                 spec.name, endpoint.host, endpoint.port
             )
         })?;

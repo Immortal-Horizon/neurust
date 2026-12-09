@@ -100,7 +100,7 @@ All four are supplied by the host.
 | Crate | What it carries |
 |---|---|
 | `neurust` | The engine: the turn loop, sessions and subagents, provider dialects, permissions and interaction, MCP, skills, the event vocabulary, and the four durability ports. |
-| `neurust-tools` | The optional toolbox: `read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `webfetch`, `browser`, `sandbox`, `websearch`, `skill`, `question` and `task`, with the search machinery `websearch` needs. |
+| `neurust-tools` | The optional toolbox: `read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `webfetch`, `sandbox`, `websearch`, `skill`, `question` and `task`, with the search machinery `websearch` needs. |
 | `neurust-store` | The SQLite implementation of the engine's ports, and the conformance suite that says what any implementation owes. |
 
 The engine depends on neither of the other two. The toolbox and the store
@@ -351,8 +351,8 @@ split into a stable half and a volatile half, and cache breakpoints are placed
 on the parts worth reusing. Dialects that do not understand cache markers
 ignore them.
 
-Retries are bounded by `retry.maxAttempts`, `retry.baseBackoffMs` and
-`retry.maxBackoffMs`. A retry is a physical attempt, not a logical step, so it
+Retries are bounded by `retry.max_attempts`, `retry.base_backoff_ms` and
+`retry.max_backoff_ms`. A retry is a physical attempt, not a logical step, so it
 does not consume the agent's step budget.
 
 ## The tool protocol and the toolbox
@@ -380,7 +380,6 @@ The toolbox implements the built-ins:
 | `grep` | Search file contents. |
 | `shell` | Run a command in the workspace. |
 | `webfetch` | Fetch a URL and return readable text. |
-| `browser` | Render a page in a local headless Chromium-family browser. |
 | `sandbox` | Run code in a container with real containment. |
 | `websearch` | Query a configured SearXNG instance. |
 | `skill` | Load a skill's instructions on demand. |
@@ -453,8 +452,8 @@ inspect is a delegation you have to trust.
 
 ### Compaction
 
-When the transcript crosses `limits.compactionThreshold`, the engine
-summarises it and continues from the summary. `compactionOutputAllowance`
+When the transcript crosses `limits.compaction_threshold`, the engine
+summarises it and continues from the summary. `compaction_output_allowance`
 reserves room for the summary itself.
 
 ## Configuration
@@ -468,19 +467,21 @@ The host supplies:
 - `config_dirs`, the directories inside a project that hold configuration.
 - The global configuration directory, through `Paths::config_dir`.
 
+Native agent, command and Picogent-owned skill frontmatter uses TOML fenced by `+++`. Skills from third parties may keep YAML frontmatter fenced by `---`.
+
 The engine merges documents from lowest to highest precedence, parses them,
 and reports keys that nothing reads. A key that was removed gets a different
 message from a key that never existed, because "this was removed" and "this is
 a typo" send the reader to different places.
 
-The stable key set is frozen at 1.0.0:
+The TOML-native stable key set is frozen at 2.0.0:
 
-`$schema`, `model`, `smallModel`, `defaultAgent`, `theme`, `username`,
-`instructions`, `disabledProviders`, `shell`, `formatter`, `websearch`,
-`sandbox`, `provider`, `agent`, `permissions`, `limits`, `retry`, `mcp`,
+`$schema`, `model`, `small_model`, `default_agent`, `theme`, `username`,
+`instructions`, `disabled_providers`, `shell`, `formatter`, `websearch`,
+`sandbox`, `provider`, `agent`, `permissions`, `limits`, `retry`, `tools`, `mcp`,
 `tui`, `experimental`.
 
-Nested stable sections are `tui`, `shell`, `sandbox`, `limits` and `retry`.
+Nested stable sections are `tui`, `shell`, `websearch`, `sandbox`, `tools`, `limits` and `retry`.
 
 ### Permissions
 

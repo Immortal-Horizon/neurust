@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 
 /// Frontmatter a command may set.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default)]
 pub struct CommandMeta {
     /// Shown wherever commands are listed. The only field that changes behaviour
     /// of nothing, which is why it is the one worth requiring in practice.

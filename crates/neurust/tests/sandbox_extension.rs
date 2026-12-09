@@ -20,6 +20,8 @@ struct HostBackend {
     stopped: Arc<AtomicBool>,
     verified: Arc<AtomicBool>,
     started: Arc<AtomicBool>,
+    stop_started: Option<Arc<tokio::sync::Notify>>,
+    stop_gate: Option<Arc<tokio::sync::Notify>>,
     reject_preflight: bool,
     attested_backend: &'static str,
 }
@@ -59,8 +61,12 @@ impl SandboxBackend for HostBackend {
                 requirements.timeout_ms,
                 requirements.output_bytes,
             );
-            let worker: Box<dyn SandboxedWorker> =
-                Box::new(EchoWorker { attestation, stopped: Arc::clone(&self.stopped) });
+            let worker: Box<dyn SandboxedWorker> = Box::new(EchoWorker {
+                attestation,
+                stopped: Arc::clone(&self.stopped),
+                stop_started: self.stop_started.clone(),
+                stop_gate: self.stop_gate.clone(),
+            });
             Ok(worker)
         })
     }
@@ -69,6 +75,8 @@ impl SandboxBackend for HostBackend {
 struct EchoWorker {
     attestation: SandboxAttestation,
     stopped: Arc<AtomicBool>,
+    stop_started: Option<Arc<tokio::sync::Notify>>,
+    stop_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl SandboxedWorker for EchoWorker {
@@ -149,8 +157,16 @@ impl SandboxedWorker for EchoWorker {
     }
 
     fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
+        let stop_started = self.stop_started.clone();
+        let stop_gate = self.stop_gate.clone();
         Box::pin(async move {
             self.stopped.store(true, Ordering::SeqCst);
+            if let Some(stop_started) = stop_started {
+                stop_started.notify_one();
+            }
+            if let Some(stop_gate) = stop_gate {
+                stop_gate.notified().await;
+            }
             Ok(())
         })
     }
@@ -217,6 +233,8 @@ fn backend(
         stopped,
         verified,
         started,
+        stop_started: None,
+        stop_gate: None,
         reject_preflight: false,
         attested_backend: BACKEND_ID,
     }
@@ -258,6 +276,36 @@ async fn downstream_host_can_own_custom_worker_dispatch_and_sandbox_backend() {
         .await
         .expect_err("a stopped worker lease must reject later calls");
     assert_eq!(error, "sandbox worker lease has been stopped");
+}
+
+#[tokio::test]
+async fn cancelling_backend_stop_still_closes_the_sdk_lease() {
+    let request = request();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let verified = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let stop_started = Arc::new(tokio::sync::Notify::new());
+    let stop_gate = Arc::new(tokio::sync::Notify::new());
+    let mut backend = backend(stopped, verified, started);
+    backend.stop_started = Some(Arc::clone(&stop_started));
+    backend.stop_gate = Some(Arc::clone(&stop_gate));
+    let mut lease =
+        backend.launch(launch_spec(&request)).await.expect("verified custom worker lease");
+    let mut stop = lease.stop();
+
+    tokio::select! {
+        result = &mut stop => panic!("backend stop should remain pending: {result:?}"),
+        () = stop_started.notified() => {}
+    }
+    drop(stop);
+
+    let call = SandboxCallRequirements::for_worker(&request, Vec::new());
+    let error = lease
+        .execute(&request, &call, &|attestation| call.verify(attestation))
+        .await
+        .expect_err("cancelling backend cleanup must not reopen the SDK lease");
+    assert_eq!(error, "sandbox worker lease has been stopped");
+    stop_gate.notify_one();
 }
 
 #[tokio::test]

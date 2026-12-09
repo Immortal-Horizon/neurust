@@ -1519,6 +1519,41 @@ mod tests {
     }
 
     #[test]
+    fn reloaded_ceiling_applies_to_new_turn_scopes_in_an_open_session() {
+        let permissions = Arc::new(Permissions::new(
+            &Config::default(),
+            "prj_t",
+            "/w",
+            Mode::Bypass,
+            Bus::new(8),
+            memory(),
+        ));
+        let session_policy = SessionPolicy {
+            agent_id: "build".into(),
+            agent_mode: AgentMode::Primary,
+            rules: Vec::new(),
+            project_id: "prj_t".into(),
+            workspace_root: "/w".into(),
+        };
+        permissions.set_system_tool_ceiling(SystemToolCeiling {
+            allowed_tools: Some(vec!["read".into(), "shell".into()]),
+            ..Default::default()
+        });
+        let active_turn = Permissions::scoped(&permissions, session_policy.clone());
+        assert!(active_turn.check_tool_access("shell", &["pwd".into()]).is_ok());
+
+        permissions.set_system_tool_ceiling(SystemToolCeiling {
+            allowed_tools: Some(vec!["read".into()]),
+            ..Default::default()
+        });
+
+        assert!(active_turn.check_tool_access("shell", &["pwd".into()]).is_ok());
+        let next_turn = Permissions::scoped(&permissions, session_policy);
+        assert!(next_turn.check_tool_access("read", &["src/main.rs".into()]).is_ok());
+        assert!(next_turn.check_tool_access("shell", &["pwd".into()]).is_err());
+    }
+
+    #[test]
     fn broker_allowlist_egress_is_session_scoped_and_task_policy_takes_precedence() {
         let config = Config::default();
         let permissions = Arc::new(Permissions::new(

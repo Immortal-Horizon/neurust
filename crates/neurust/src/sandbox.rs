@@ -407,6 +407,7 @@ impl SandboxWorkerLease {
         verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
     ) -> BoxFuture<'a, Result<WorkerResponse, String>> {
         Box::pin(async move {
+            crate::tool::worker::encode_request(request)?;
             self.requirements.verify_call(request)?;
             let mut call_requirements = call_requirements.clone();
             if self.attestation.unavailable_controls.contains(&SandboxControl::NoDirectNetwork) {
@@ -1416,6 +1417,25 @@ mod tests {
         assert!(error.contains("lease identity"));
         assert!(!executed.load(std::sync::atomic::Ordering::SeqCst));
 
+        lease.stop().await.unwrap();
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn verified_lease_rejects_invalid_worker_protocol_before_dispatch() {
+        let mut request = request(WorkspaceAccess::None, false, false);
+        request.protocol += 1;
+        let spec = launch_spec(&request);
+        let requirements = SandboxRequirements::from(&spec.capabilities);
+        let (worker, executed, stopped) = mock_worker(attestation(&requirements));
+        let mut lease = SandboxWorkerLease::establish(&spec, "test.backend", worker).await.unwrap();
+        let call = SandboxCallRequirements::for_worker(&request, Vec::new());
+        let verify = |_attestation: &SandboxCallAttestation| Ok(());
+
+        let error = lease.execute(&request, &call, &verify).await.unwrap_err();
+
+        assert!(error.contains("unsupported worker protocol version"), "{error}");
+        assert!(!executed.load(std::sync::atomic::Ordering::SeqCst));
         lease.stop().await.unwrap();
         assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
     }

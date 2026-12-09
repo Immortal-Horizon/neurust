@@ -1027,6 +1027,13 @@ mod tests {
         let workspace = parent.path().join("workspace");
         std::fs::create_dir(&workspace).expect("workspace");
         std::fs::create_dir(workspace.join("docs")).expect("docs");
+        std::fs::create_dir_all(workspace.join(".gnupg/private-keys-v1.d"))
+            .expect("private key directory");
+        std::fs::write(workspace.join(".gnupg/private-keys-v1.d/key"), "private key")
+            .expect("GnuPG private key");
+        std::fs::create_dir(workspace.join(".azure")).expect("Azure credential directory");
+        std::fs::write(workspace.join(".azure/accessTokens.json"), "access token")
+            .expect("Azure access token cache");
         std::fs::write(parent.path().join("AGENTS.md"), "parent rules")
             .expect("parent instructions");
         std::fs::write(workspace.join("docs/AGENTS.md"), "workspace rules")
@@ -1035,6 +1042,14 @@ mod tests {
             .expect("internal instruction link");
         let fs = open_read_only_workspace_fs(&workspace).expect("workspace capability");
         let identity = neurust::identity::Identity::anonymous();
+
+        for secret in [".gnupg/private-keys-v1.d/key", ".azure/accessTokens.json"] {
+            assert_eq!(
+                fs.read_file(&path(secret)).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "secret path {secret} must be hidden",
+            );
+        }
 
         let found =
             neurust::instructions::discover_in_workspace(fs.as_ref(), &workspace, &identity);

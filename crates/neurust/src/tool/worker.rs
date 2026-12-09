@@ -86,7 +86,7 @@ pub fn sensitive_workspace_path(path: &std::path::Path) -> bool {
         return false;
     }
     let basename = components.last().map(String::as_str).unwrap_or_default();
-    if components.iter().any(|part| part == ".ssh") {
+    if components.iter().any(|part| matches!(part.as_str(), ".ssh" | ".gnupg")) {
         return true;
     }
     if basename == ".env"
@@ -101,10 +101,16 @@ pub fn sensitive_workspace_path(path: &std::path::Path) -> bool {
                 | "credentials"
                 | "credentials.json"
                 | "application_default_credentials.json"
+                | "accesstokens.json"
+                | "msal_token_cache.bin"
+                | "auth.json"
                 | ".netrc"
                 | ".git-credentials"
                 | ".npmrc"
                 | ".pypirc"
+                | ".pgpass"
+                | ".my.cnf"
+                | ".htpasswd"
         )
         || [".pem", ".key", ".p12", ".pfx"].iter().any(|suffix| basename.ends_with(suffix))
     {
@@ -115,16 +121,25 @@ pub fn sensitive_workspace_path(path: &std::path::Path) -> bool {
             (pair[0].as_str(), pair[1].as_str()),
             (".aws", "credentials")
                 | (".docker", "config.json")
+                | (".config", "containers")
                 | (".config", "hosts.yml")
                 | (".config", "hosts.yaml")
+                | (".kube", "config")
+                | (".azure", "azureprofile.json")
+                | (".azure", "accesstokens.json")
+                | (".terraform", "credentials.tfrc.json")
         )
     }) || components.windows(3).any(|parts| {
-        (parts[0] == ".config"
-            && ((parts[1] == "gcloud" && parts[2] == "application_default_credentials.json")
-                || (parts[1] == "gh" && matches!(parts[2].as_str(), "hosts.yml" | "hosts.yaml"))))
-            || (parts[0] == ".kube" && parts[1] == "config")
-            || (parts[0] == ".azure" && parts[1] == "azureprofile.json")
-            || (parts[0] == ".terraform" && parts[1] == "credentials.tfrc.json")
+        parts[0] == ".config"
+            && match parts[1].as_str() {
+                "containers" => parts[2] == "auth.json",
+                "gcloud" => matches!(
+                    parts[2].as_str(),
+                    "application_default_credentials.json" | "credentials.db" | "access_tokens.db"
+                ),
+                "gh" => matches!(parts[2].as_str(), "hosts.yml" | "hosts.yaml"),
+                _ => false,
+            }
     })
 }
 
@@ -2793,13 +2808,27 @@ mod tests {
             ".env",
             "service/.env.production",
             ".ssh/id_ed25519",
+            ".gnupg/private-keys-v1.d/secret.key",
             "certs/server.pem",
             ".aws/credentials",
             ".config/gcloud/application_default_credentials.json",
+            ".config/gcloud/credentials.db",
+            ".config/containers/auth.json",
+            ".azure/accessTokens.json",
+            ".kube/config",
+            ".azure/azureProfile.json",
+            ".terraform/credentials.tfrc.json",
+            ".pgpass",
+            "auth.json",
         ] {
             assert!(sensitive_workspace_path(std::path::Path::new(path)), "{path}");
         }
-        for path in [".env.example", "src/main.rs", "Cargo.lock"] {
+        for path in [
+            ".env.example",
+            ".config/gcloud/configurations/config_default",
+            "src/main.rs",
+            "Cargo.lock",
+        ] {
             assert!(!sensitive_workspace_path(std::path::Path::new(path)), "{path}");
         }
     }

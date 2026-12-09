@@ -505,6 +505,13 @@ mod tests {
         fs::create_dir(&workspace).expect("workspace");
         fs::write(workspace.join("visible.txt"), b"visible").expect("visible file");
         fs::write(workspace.join(".env"), b"token=secret").expect("secret file");
+        fs::create_dir_all(workspace.join(".gnupg/private-keys-v1.d"))
+            .expect("private key directory");
+        fs::write(workspace.join(".gnupg/private-keys-v1.d/key"), b"private key")
+            .expect("GnuPG private key");
+        fs::create_dir(workspace.join(".azure")).expect("Azure credential directory");
+        fs::write(workspace.join(".azure/accessTokens.json"), b"access token")
+            .expect("Azure access token cache");
         fs::write(parent.path().join("outside.txt"), b"outside").expect("outside file");
         let capability = open_read_only_workspace_fs(&workspace).expect("workspace capability");
 
@@ -513,7 +520,17 @@ mod tests {
             capability.read_file(&path(".env")).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
-        assert_eq!(capability.read_dir(&path(".")).unwrap().len(), 1, "secret entries are omitted");
+        for secret in [".gnupg/private-keys-v1.d/key", ".azure/accessTokens.json"] {
+            assert_eq!(
+                capability.read_file(&path(secret)).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "secret path {secret} remains hidden",
+            );
+        }
+        let entries = capability.read_dir(&path(".")).unwrap();
+        assert!(entries.iter().any(|entry| entry.name == ".azure"));
+        assert!(!entries.iter().any(|entry| entry.name == ".gnupg"));
+        assert!(capability.read_dir(&path(".azure")).unwrap().is_empty());
         assert!(WorkspacePath::new("../outside.txt").is_err());
     }
 

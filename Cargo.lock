@@ -866,7 +866,6 @@ dependencies = [
  "globset",
  "ignore",
  "rand 0.9.5",
- "regex",
  "reqwest",
  "serde",
  "serde-saphyr",

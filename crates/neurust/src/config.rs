@@ -528,6 +528,8 @@ pub struct TuiConfig {
     pub diff_view: String,
     /// Show the model's reasoning blocks in the transcript.
     pub show_thinking: bool,
+    /// Begin reasoning blocks expanded in the transcript.
+    pub thinking_expanded: bool,
     /// Motion that marks state changes. **Implemented**, and narrowly: a row that has
     /// just arrived is marked for a moment, and the working indicator turns.
     /// Nothing else moves. With this off both are still correct, just still.
@@ -545,6 +547,7 @@ impl Default for TuiConfig {
             sidebar: "auto".to_string(),
             diff_view: "auto".to_string(),
             show_thinking: true,
+            thinking_expanded: false,
             animations: true,
             sessions: 20,
         }
@@ -826,6 +829,7 @@ pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
             "sidebar",
             "diff_view",
             "show_thinking",
+            "thinking_expanded",
             "animations",
             "sessions",
         ],

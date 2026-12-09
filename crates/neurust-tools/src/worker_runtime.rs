@@ -1187,7 +1187,7 @@ fn worker_context_with_preopened_roots(
         {
             let scratch = std::env::var_os("NEURUST_WORKER_SCRATCH")
                 .map(std::path::PathBuf::from)
-                .ok_or_else(|| "host did not provide a restricted worker scratch directory")?;
+                .ok_or("host did not provide a restricted worker scratch directory")?;
             if !scratch.is_absolute() {
                 return Err("host-provided worker scratch directory must be absolute".into());
             }

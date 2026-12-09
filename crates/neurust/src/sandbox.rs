@@ -365,6 +365,7 @@ pub struct SandboxWorkerLease {
     requirements: SandboxLeaseRequirements,
     attestation: SandboxAttestation,
     worker: Box<dyn SandboxedWorker>,
+    closed: bool,
 }
 
 impl SandboxWorkerLease {
@@ -390,7 +391,12 @@ impl SandboxWorkerLease {
         if let Err(error) = requirements.verify(&attestation) {
             return Err(reject_worker(worker, error).await);
         }
-        Ok(Self { requirements: SandboxLeaseRequirements::from(spec), attestation, worker })
+        Ok(Self {
+            requirements: SandboxLeaseRequirements::from(spec),
+            attestation,
+            worker,
+            closed: false,
+        })
     }
 
     /// Lifetime controls established by the verified backend.
@@ -407,6 +413,9 @@ impl SandboxWorkerLease {
         verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
     ) -> BoxFuture<'a, Result<WorkerResponse, String>> {
         Box::pin(async move {
+            if self.closed {
+                return Err("sandbox worker lease has been stopped".to_owned());
+            }
             crate::tool::worker::encode_request(request)?;
             self.requirements.verify_call(request)?;
             let mut call_requirements = call_requirements.clone();
@@ -444,6 +453,9 @@ impl SandboxWorkerLease {
         verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
     ) -> BoxFuture<'a, Result<McpWorkerResponse, String>> {
         Box::pin(async move {
+            if self.closed {
+                return Err("sandbox worker lease has been stopped".to_owned());
+            }
             crate::tool::worker::encode_mcp_request(request)?;
             self.requirements.verify_mcp_call(request)?;
             let mut call_requirements = call_requirements.clone();
@@ -470,8 +482,12 @@ impl SandboxWorkerLease {
         })
     }
 
-    /// Stop and reap the backend worker lease.
+    /// Close the lease, then stop and reap the backend worker.
+    ///
+    /// The lease rejects further calls as soon as this method is invoked,
+    /// including when backend cleanup fails or its future is cancelled.
     pub fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
+        self.closed = true;
         self.worker.stop()
     }
 }

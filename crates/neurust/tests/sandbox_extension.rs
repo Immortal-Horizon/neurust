@@ -253,6 +253,11 @@ async fn downstream_host_can_own_custom_worker_dispatch_and_sandbox_backend() {
     }
     lease.stop().await.expect("backend tears down worker");
     assert!(stopped.load(Ordering::SeqCst));
+    let error = lease
+        .execute(&request, &call, &|attestation| call.verify(attestation))
+        .await
+        .expect_err("a stopped worker lease must reject later calls");
+    assert_eq!(error, "sandbox worker lease has been stopped");
 }
 
 #[tokio::test]
@@ -337,6 +342,11 @@ async fn downstream_host_can_run_typed_mcp_calls_through_a_verified_lease() {
     );
     lease.stop().await.expect("backend tears down MCP server");
     assert!(stopped.load(Ordering::SeqCst));
+    let error = lease
+        .execute_mcp(&request, &call, &|attestation| call.verify(attestation))
+        .await
+        .expect_err("a stopped MCP lease must reject later calls");
+    assert_eq!(error, "sandbox worker lease has been stopped");
 }
 
 #[tokio::test]

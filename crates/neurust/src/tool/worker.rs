@@ -1512,6 +1512,102 @@ mod scoped_proxy_tests {
             .expect("broker relay task joins");
         proxy.shutdown().await.expect("proxy shuts down");
     }
+
+    #[tokio::test]
+    async fn scoped_proxy_switches_call_identity_after_closing_old_relays() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let (opened_tx, mut opened_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = start_scoped_socks5_proxy(move || {
+            let (worker, mut daemon) = duplex(4096);
+            let opened_tx = opened_tx.clone();
+            let closed_tx = closed_tx.clone();
+            tokio::spawn(async move {
+                let request = read_egress_open(&mut daemon).await.expect("broker reads open");
+                opened_tx
+                    .send((request.execution_id.clone(), request.fence_generation))
+                    .expect("test receives broker identity");
+                let response = EgressOpenResponse {
+                    protocol: PROTOCOL_VERSION,
+                    execution_id: request.execution_id.clone(),
+                    fence_generation: request.fence_generation,
+                    request_id: request.request_id.clone(),
+                    status: EgressOpenStatus::Connected,
+                };
+                write_egress_open_response(&mut daemon, &request, &response)
+                    .await
+                    .expect("broker allows active grant");
+
+                let mut byte = [0_u8; 1];
+                while daemon.read(&mut byte).await.unwrap_or(0) != 0 {}
+                let _ = closed_tx.send(());
+            });
+            async move { Ok::<_, String>(worker) }
+        })
+        .await
+        .expect("scoped proxy starts");
+
+        async fn open_proxy(address: std::net::SocketAddr) -> tokio::net::TcpStream {
+            let mut client = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("worker connects to local proxy");
+            client.write_all(&[5, 1, 0]).await.expect("worker offers no-auth");
+            let mut method = [0_u8; 2];
+            client.read_exact(&mut method).await.expect("worker reads auth choice");
+            assert_eq!(method, [5, 0]);
+
+            let host = b"example.test";
+            let host_len = u8::try_from(host.len()).expect("test hostname length fits SOCKS5");
+            let mut request = vec![5, 1, 0, 3, host_len];
+            request.extend_from_slice(host);
+            request.extend_from_slice(&[1, 187]);
+            client.write_all(&request).await.expect("worker requests destination");
+            let mut connected = [0_u8; 10];
+            client.read_exact(&mut connected).await.expect("worker receives connect reply");
+            assert_eq!(&connected[..2], &[5, 0]);
+            client
+        }
+
+        proxy.set_scope(Some("exec_first".into()), 11).await.expect("first scope activates");
+        let mut first_client = open_proxy(proxy.address()).await;
+        let first = tokio::time::timeout(Duration::from_secs(1), opened_rx.recv())
+            .await
+            .expect("first broker call starts")
+            .expect("first broker identity is reported");
+        assert_eq!(first, ("exec_first".into(), 11));
+
+        proxy.set_scope(Some("exec_second".into()), 12).await.expect("second scope replaces first");
+        let mut byte = [0_u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(1), first_client.read(&mut byte))
+            .await
+            .expect("first call relay closes")
+            .expect("first call client read succeeds");
+        assert_eq!(closed, 0, "the old call cannot retain its relay");
+
+        let mut second_client = open_proxy(proxy.address()).await;
+        let second = tokio::time::timeout(Duration::from_secs(1), opened_rx.recv())
+            .await
+            .expect("second broker call starts")
+            .expect("second broker identity is reported");
+        assert_eq!(second, ("exec_second".into(), 12));
+
+        proxy.set_scope(None, 0).await.expect("second scope revokes");
+        let closed = tokio::time::timeout(Duration::from_secs(1), second_client.read(&mut byte))
+            .await
+            .expect("second call relay closes")
+            .expect("second call client read succeeds");
+        assert_eq!(closed, 0, "revocation closes the active relay");
+        proxy.shutdown().await.expect("proxy shuts down");
+        tokio::time::timeout(Duration::from_secs(1), closed_rx.recv())
+            .await
+            .expect("first broker relay exits")
+            .expect("first broker relay reports closure");
+        tokio::time::timeout(Duration::from_secs(1), closed_rx.recv())
+            .await
+            .expect("second broker relay exits")
+            .expect("second broker relay reports closure");
+    }
 }
 
 /// Start a loopback-only SOCKS5 endpoint. `connect_broker` must create a new

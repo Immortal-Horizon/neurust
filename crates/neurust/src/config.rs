@@ -1866,6 +1866,16 @@ base_url = "https://x/v1"
     }
 
     #[test]
+    fn config_parser_rejects_excessively_nested_toml() {
+        let within_limit = format!("value = {}0{}", "[".repeat(79), "]".repeat(79));
+        super::parse_document(&within_limit).expect("nesting below the parser limit is accepted");
+
+        let nested = format!("value = {}0{}", "[".repeat(128), "]".repeat(128));
+        let error = super::parse_document(&nested).expect_err("excessive nesting is rejected");
+        assert!(error.starts_with("invalid TOML at line 1, column "), "{error}");
+    }
+
+    #[test]
     fn rejects_removed_opencode_provider_fields() {
         let dir = tempdir().unwrap();
         let identity = crate::identity::Identity::under("host", "0.0.0", dir.path(), dir.path());

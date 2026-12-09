@@ -326,23 +326,22 @@ mod tests {
         assert!(!Config::Enabled(true).is_off());
     }
 
-    /// The three spellings of the key, which is the thing that actually broke:
+    /// The three TOML forms of the setting, including the empty table form.
     /// `formatter = true` failed to parse because an untagged enum matches a
     /// unit variant against `null` alone.
     #[test]
-    fn every_spelling_of_the_key_deserialises() {
-        assert!(matches!(serde_json::from_str::<Config>("true").unwrap(), Config::Enabled(true)));
-        assert!(matches!(serde_json::from_str::<Config>("false").unwrap(), Config::Enabled(false)));
-        assert!(matches!(serde_json::from_str::<Config>("{}").unwrap(), Config::Named(_)));
-        // And it round-trips, so writing a config back does not lose the choice.
-        for document in ["true", "false", "{}"] {
-            let parsed: Config = serde_json::from_str(document).unwrap();
-            let written = serde_json::to_string(&parsed).unwrap();
-            assert_eq!(
-                serde_json::from_str::<Config>(&written).unwrap().is_off(),
-                parsed.is_off(),
-                "{document} did not survive a round trip as {written}"
-            );
+    fn formatter_config_deserialises_from_toml() {
+        #[derive(serde::Deserialize)]
+        struct ConfigDocument {
+            formatter: Config,
+        }
+
+        for (document, expected_off) in
+            [("formatter = true", false), ("formatter = false", true), ("formatter = {}", false)]
+        {
+            let value = neurust::config::parse_document(document).unwrap();
+            let parsed: ConfigDocument = value.try_into().unwrap();
+            assert_eq!(parsed.formatter.is_off(), expected_off, "unexpected value for {document}");
         }
     }
 

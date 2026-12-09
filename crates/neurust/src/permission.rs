@@ -1514,24 +1514,32 @@ mod tests {
 
         assert!(scoped.check_tool_access("read", &["src/main.rs".into()]).is_ok());
         assert!(scoped.check_tool_access("shell", &["pwd".into()]).is_err());
-        assert!(scoped
-            .check_egress(
-                "webfetch",
-                &crate::tool::NetworkAccess::Destinations(vec![crate::tool::NetworkDestination {
-                    host: "docs.example.com".into(),
-                    port: 443,
-                }]),
-            )
-            .is_ok());
-        assert!(scoped
-            .check_egress(
-                "webfetch",
-                &crate::tool::NetworkAccess::Destinations(vec![crate::tool::NetworkDestination {
-                    host: "other.example.com".into(),
-                    port: 443,
-                }]),
-            )
-            .is_err());
+        assert!(
+            scoped
+                .check_egress(
+                    "webfetch",
+                    &crate::tool::NetworkAccess::Destinations(vec![
+                        crate::tool::NetworkDestination {
+                            host: "docs.example.com".into(),
+                            port: 443,
+                        }
+                    ]),
+                )
+                .is_ok()
+        );
+        assert!(
+            scoped
+                .check_egress(
+                    "webfetch",
+                    &crate::tool::NetworkAccess::Destinations(vec![
+                        crate::tool::NetworkDestination {
+                            host: "other.example.com".into(),
+                            port: 443,
+                        }
+                    ]),
+                )
+                .is_err()
+        );
     }
 
     #[test]

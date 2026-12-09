@@ -424,7 +424,13 @@ impl SandboxWorkerLease {
                 call_requirements.verify_backend_call(&self.attestation.backend_id, attestation)?;
                 verify_call(attestation)
             };
-            self.worker.execute(request, &call_requirements, &verify).await
+            let response = self.worker.execute(request, &call_requirements, &verify).await?;
+            crate::tool::worker::validate_reply_with_limit(
+                request,
+                &response,
+                call_requirements.output_bytes,
+            )?;
+            Ok(response)
         })
     }
 
@@ -453,7 +459,13 @@ impl SandboxWorkerLease {
                 call_requirements.verify_backend_call(&self.attestation.backend_id, attestation)?;
                 verify_call(attestation)
             };
-            self.worker.execute_mcp(request, &call_requirements, &verify).await
+            let response = self.worker.execute_mcp(request, &call_requirements, &verify).await?;
+            crate::tool::worker::validate_mcp_reply_with_limit(
+                request,
+                &response,
+                call_requirements.output_bytes,
+            )?;
+            Ok(response)
         })
     }
 

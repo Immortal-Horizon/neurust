@@ -5,7 +5,8 @@ use neurust::sandbox::{
 };
 use neurust::tool::ToolOutput;
 use neurust::tool::worker::{
-    CapabilityManifest, DefaultResourceLimits, PROTOCOL_VERSION, WorkerOutcome, WorkerRequest,
+    CapabilityManifest, DefaultResourceLimits, McpCallScope, McpServerSpec, McpWorkerOutcome,
+    McpWorkerRequest, McpWorkerResponse, PROTOCOL_VERSION, WorkerOutcome, WorkerRequest,
     WorkerResponse, WorkerSpec, WorkspaceAccess,
 };
 use serde_json::json;
@@ -112,6 +113,36 @@ impl SandboxedWorker for EchoWorker {
         })
     }
 
+    fn execute_mcp<'a>(
+        &'a mut self,
+        request: &'a McpWorkerRequest,
+        requirements: &'a SandboxCallRequirements,
+        verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
+    ) -> BoxFuture<'a, Result<McpWorkerResponse, String>> {
+        Box::pin(async move {
+            let attestation = SandboxCallAttestation {
+                backend_id: BACKEND_ID.to_owned(),
+                session_id: request.call.session_id.clone(),
+                execution_id: request.call.execution_id.clone(),
+                fence_generation: request.call.fence_generation,
+                call_id: request.call.call_id.clone(),
+                tool: request.call.tool.clone(),
+                controls: requirements.controls.clone(),
+                egress: requirements.egress.clone(),
+                timeout_ms: requirements.timeout_ms,
+                output_bytes: requirements.output_bytes,
+            };
+            verify_call(&attestation)?;
+            Ok(McpWorkerResponse {
+                protocol: PROTOCOL_VERSION,
+                request_id: request.request_id,
+                outcome: McpWorkerOutcome::Completed {
+                    result: json!({"server": request.server.server_id, "tool": request.call.tool}),
+                },
+            })
+        })
+    }
+
     fn abort(&mut self) -> Result<(), String> {
         self.stopped.store(true, Ordering::SeqCst);
         Ok(())
@@ -204,6 +235,13 @@ async fn downstream_host_can_own_custom_worker_dispatch_and_sandbox_backend() {
     assert!(verified.load(Ordering::SeqCst), "SDK launch verifies backend first");
     assert!(started.load(Ordering::SeqCst), "SDK starts the host worker after verification");
     let call = SandboxCallRequirements::for_worker(&request, Vec::new());
+    let mut narrowed_call = call.clone();
+    narrowed_call.output_bytes = 4;
+    let error = lease
+        .execute(&request, &narrowed_call, &|attestation| narrowed_call.verify(attestation))
+        .await
+        .unwrap_err();
+    assert!(error.contains("output exceeds the admitted call limit"));
     let result = lease
         .execute(&request, &call, &|attestation| call.verify(attestation))
         .await
@@ -214,6 +252,90 @@ async fn downstream_host_can_own_custom_worker_dispatch_and_sandbox_backend() {
         WorkerOutcome::Failed { kind, message } => panic!("{kind:?}: {message}"),
     }
     lease.stop().await.expect("backend tears down worker");
+    assert!(stopped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn downstream_host_can_run_typed_mcp_calls_through_a_verified_lease() {
+    let server = McpServerSpec {
+        server_id: "example.docs".to_owned(),
+        command: vec!["/host/selected/mcp-server".to_owned()],
+        cwd: None,
+        environment: Default::default(),
+        workspace: WorkspaceAccess::None,
+        memory_bytes: 16 * 1024 * 1024,
+        process_count: 1,
+        timeout_ms: 5_000,
+    };
+    let request = McpWorkerRequest {
+        protocol: PROTOCOL_VERSION,
+        request_id: 1,
+        method: "tools/call".to_owned(),
+        params: Some(json!({"name": "search", "arguments": {"query": "sandbox APIs"}})),
+        server: server.clone(),
+        call: McpCallScope {
+            session_id: "session-1".to_owned(),
+            execution_id: "execution-1".to_owned(),
+            fence_generation: 7,
+            call_id: "call-1".to_owned(),
+            tool: "mcp__example_docs__search".to_owned(),
+            egress: Vec::new(),
+            timeout_ms: 5_000,
+            output_bytes: 4096,
+        },
+    };
+    let capabilities = CapabilityManifest {
+        workspace: WorkspaceAccess::None,
+        workspace_origin: None,
+        external_workspace_roots: Vec::new(),
+        sensitive_read_paths: Vec::new(),
+        allow_hardlink_writes: false,
+        egress: Vec::new(),
+        timeout_ms: 5_000,
+        memory_bytes: 16 * 1024 * 1024,
+        process_count: 1,
+        output_bytes: 4096,
+    };
+    let spec = SandboxLaunchSpec {
+        kind: neurust::sandbox::SandboxWorkerKind::McpServer { server },
+        capabilities,
+        executable: std::path::PathBuf::from("/host/selected/worker"),
+        arguments: vec!["__mcp_worker".to_owned()],
+        environment: Vec::new(),
+        executable_paths: Vec::new(),
+        working_directory: None,
+        allowed_unavailable_controls: Default::default(),
+    };
+    let stopped = Arc::new(AtomicBool::new(false));
+    let verified = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let mut lease = backend(Arc::clone(&stopped), Arc::clone(&verified), Arc::clone(&started))
+        .launch(spec)
+        .await
+        .expect("verified MCP server lease");
+    let call = SandboxCallRequirements::for_mcp(&request, Vec::new());
+    let mut narrowed_call = call.clone();
+    narrowed_call.output_bytes = 8;
+    let error = lease
+        .execute_mcp(&request, &narrowed_call, &|attestation| narrowed_call.verify(attestation))
+        .await
+        .unwrap_err();
+    assert!(error.contains("output exceeds the admitted call limit"));
+    let response = lease
+        .execute_mcp(&request, &call, &|attestation| call.verify(attestation))
+        .await
+        .expect("host-owned MCP worker dispatch");
+
+    assert!(verified.load(Ordering::SeqCst));
+    assert!(started.load(Ordering::SeqCst));
+    assert_eq!(response.request_id, request.request_id);
+    assert_eq!(
+        response.outcome,
+        McpWorkerOutcome::Completed {
+            result: json!({"server": "example.docs", "tool": "mcp__example_docs__search"}),
+        }
+    );
+    lease.stop().await.expect("backend tears down MCP server");
     assert!(stopped.load(Ordering::SeqCst));
 }
 

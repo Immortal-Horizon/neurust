@@ -1653,6 +1653,14 @@ where
 /// Ensure the reply belongs to the outstanding request, not another or stale
 /// execution on a reused channel.
 pub fn validate_reply(request: &WorkerRequest, response: &WorkerResponse) -> Result<(), String> {
+    validate_reply_with_limit(request, response, request.capabilities.output_bytes)
+}
+
+pub(crate) fn validate_reply_with_limit(
+    request: &WorkerRequest,
+    response: &WorkerResponse,
+    output_limit: u32,
+) -> Result<(), String> {
     validate_response(response)?;
     if request.protocol != response.protocol
         || request.execution_id != response.execution_id
@@ -1661,11 +1669,16 @@ pub fn validate_reply(request: &WorkerRequest, response: &WorkerResponse) -> Res
     {
         return Err("worker response does not match the outstanding execution".to_owned());
     }
+    let response_bytes = serde_json::to_vec(response)
+        .map_err(|error| format!("cannot encode worker response for validation: {error}"))?;
+    if response_bytes.len() > MAX_RESPONSE_FRAME_BYTES {
+        return Err("worker response exceeds the protocol frame limit".to_owned());
+    }
     if let WorkerOutcome::Completed { output } = &response.outcome {
         let output_bytes = serde_json::to_vec(output)
             .map_err(|error| format!("cannot encode worker output for validation: {error}"))?;
-        if output_bytes.len() > request.capabilities.output_bytes as usize {
-            return Err("worker output exceeds the capability manifest limit".to_owned());
+        if output_bytes.len() > output_limit as usize {
+            return Err("worker output exceeds the admitted call limit".to_owned());
         }
     }
     Ok(())
@@ -1874,14 +1887,37 @@ fn validate_mcp_response(response: &McpWorkerResponse) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_mcp_reply(
+pub(crate) fn validate_mcp_reply(
     request: &McpWorkerRequest,
     response: &McpWorkerResponse,
+) -> Result<(), String> {
+    validate_mcp_reply_with_limit(request, response, request.call.output_bytes)
+}
+
+pub(crate) fn validate_mcp_reply_with_limit(
+    request: &McpWorkerRequest,
+    response: &McpWorkerResponse,
+    output_limit: u32,
 ) -> Result<(), String> {
     if request.protocol != response.protocol || request.request_id != response.request_id {
         return Err("MCP worker response does not match the outstanding request".to_owned());
     }
-    validate_mcp_response(response)
+    validate_mcp_response(response)?;
+    let response_bytes = serde_json::to_vec(response)
+        .map_err(|error| format!("cannot encode MCP response for validation: {error}"))?;
+    if response_bytes.len() > MAX_RESPONSE_FRAME_BYTES {
+        return Err("MCP worker response exceeds the protocol frame limit".to_owned());
+    }
+    let result_bytes = match &response.outcome {
+        McpWorkerOutcome::Completed { result } => serde_json::to_vec(result)
+            .map_err(|error| format!("cannot encode MCP result for validation: {error}"))?
+            .len(),
+        McpWorkerOutcome::Failed { message } => message.len(),
+    };
+    if result_bytes > output_limit as usize {
+        return Err("MCP worker output exceeds the admitted call limit".to_owned());
+    }
+    Ok(())
 }
 
 fn validate_response(response: &WorkerResponse) -> Result<(), String> {
@@ -2044,6 +2080,35 @@ mod tests {
         let mut invalid = request;
         invalid.call.fence_generation = 0;
         assert!(encode_mcp_request(&invalid).is_err());
+    }
+
+    #[test]
+    fn mcp_worker_reply_must_match_request_and_output_limit() {
+        let request = mcp_request();
+        let response = McpWorkerResponse {
+            protocol: PROTOCOL_VERSION,
+            request_id: request.request_id,
+            outcome: McpWorkerOutcome::Completed {
+                result: serde_json::json!({"content": "bounded"}),
+            },
+        };
+        assert!(validate_mcp_reply(&request, &response).is_ok());
+
+        let mut oversized = request.clone();
+        oversized.call.output_bytes = 4;
+        assert!(
+            validate_mcp_reply(&oversized, &response)
+                .unwrap_err()
+                .contains("output exceeds the admitted call limit")
+        );
+
+        let mut stale = response;
+        stale.request_id += 1;
+        assert!(
+            validate_mcp_reply(&request, &stale)
+                .unwrap_err()
+                .contains("does not match the outstanding request")
+        );
     }
 
     #[test]

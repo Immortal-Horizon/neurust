@@ -104,10 +104,11 @@ All four are supplied by the host.
 | `neurust-store` | The SQLite implementation of the engine's ports, and the conformance suite that says what any implementation owes. |
 | `neurust-coding-agents` | Optional reusable coding, planning, and review agent profiles for hosts that want a ready-made starting point. |
 
-The engine depends on neither of the other two. The toolbox and the store
-depend on the engine, but logically speaking you will atleast need to provide
-a toolbox for a real, usable agentic system; you can either use the provided
-crates, customize them, or make your own from scratch.
+The optional crates depend on the engine, not on one another. Select the
+toolbox, store, and coding-agent profiles independently: a host may supply its
+own tools or storage, and it can use the coding-agent profiles without using
+the toolbox. For a usable agentic system, the host still needs to provide the
+tools its application requires.
 
 ## Design principles
 

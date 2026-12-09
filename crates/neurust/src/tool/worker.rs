@@ -2262,7 +2262,7 @@ mod tests {
         assert!(
             validate_reply(&small_output_request, &over_limit)
                 .unwrap_err()
-                .contains("capability manifest limit")
+                .contains("admitted call limit")
         );
     }
 

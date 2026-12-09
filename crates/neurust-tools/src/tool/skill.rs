@@ -256,7 +256,7 @@ mod tests {
             std::fs::create_dir_all(dir.path().join(name)).unwrap();
             std::fs::write(
                 dir.path().join(name).join("SKILL.md"),
-                format!("---\ndescription: Does {name}\n---\n\nBody of {name}.\n"),
+                format!("+++\ndescription = 'Does {name}'\n+++\n\nBody of {name}.\n"),
             )
             .unwrap();
         }

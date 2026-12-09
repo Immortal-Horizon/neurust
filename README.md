@@ -380,7 +380,7 @@ The toolbox implements the built-ins:
 | `grep` | Search file contents. |
 | `shell` | Run a command in the workspace. |
 | `webfetch` | Fetch a URL and return readable text. |
-| `sandbox` | Run code in a container with real containment. |
+| `sandbox` | Submit code to the host's verified container route. |
 | `websearch` | Query a configured SearXNG instance. |
 | `skill` | Load a skill's instructions on demand. |
 | `question` | Ask the user a question and wait for an answer. |
@@ -394,6 +394,35 @@ The toolbox reads the host's configuration; it does not define it. `sandbox`
 limits, `shell` path and arguments, `formatter` settings and the tool waits
 all live in the engine's `config` module because they are part of the host's
 schema.
+
+### Supplying a sandbox backend
+
+Neurust defines the sandbox contract; the application supplies the operating
+system launcher and the worker runtime. Implement `SandboxBackend` to check
+whether the requested controls are available and start a worker. The host builds
+`SandboxLaunchSpec` from its trusted admission result, then returns a
+`SandboxedWorker` that owns the process or other execution resource. Neurust
+validates the launch attestation before creating a `SandboxWorkerLease` and
+checks every tool or typed MCP call against that lease's capabilities and
+fencing identity.
+
+Keep executable selection, worker-ID dispatch, process setup, and OS-specific
+APIs in the host. A host can map the contract to Linux namespaces and cgroups,
+FreeBSD Capsicum, OpenBSD pledge/unveil, Windows AppContainer and job objects,
+or a different verified runtime. Neurust does not choose a backend or assume
+that a platform feature exists. If a backend cannot establish a requested
+control, it must fail the launch unless the host explicitly admits that
+specific unavailable control under a weaker profile. A worker's own claim is
+not evidence that the launcher established a control.
+
+Tools that access files should use the injected `WorkspaceFs` capability so a
+host can enforce workspace-relative access through descriptors or a broker.
+Custom worker IDs remain host-owned: the host validates their configuration,
+selects the executable, and implements the worker protocol. Neurust supplies
+the generic lease and attestation checks without maintaining a registry of
+application-specific worker factories. The default `InProcessToolExecutor`
+does not establish process isolation; applications that require isolation must
+install an executor backed by their verified sandbox route.
 
 ### Formatting after writes
 

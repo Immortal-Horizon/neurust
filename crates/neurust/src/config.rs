@@ -1799,9 +1799,12 @@ base_url = "https://x/v1"
             "[tui]\nthemeMode = 'dark'",
             "[shell]\ntimeoutMs = 1000",
             "[provider.example]\napiKey = 'secret'",
+            "[provider.example]\ntimeoutMs = 1000",
             "[provider.example]\nunknownOption = true",
             "[mcp.server]\nunknownOption = true",
             "[mcp.server]\nserverUrl = 'https://example.test/mcp'",
+            "[mcp.server]\nallowHardlinkWrites = true",
+            "[websearch.providers.local]\nmaxResults = 4",
             "[mcp.server]\nurl = 'https://example.test/mcp'",
         ] {
             assert!(

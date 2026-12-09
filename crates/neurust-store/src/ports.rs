@@ -218,51 +218,6 @@ impl EventLog for Store {
     }
 }
 
-#[cfg(test)]
-mod shell_job_tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    #[test]
-    fn shell_job_records_round_trip_and_can_be_removed() {
-        let store = Store::memory().expect("store");
-        let job = Job {
-            id: "sh_test".into(),
-            session_id: "ses_test".into(),
-            command: "cargo test".into(),
-            workdir: PathBuf::from("/workspace"),
-            path: PathBuf::from("/state/shell/ses_test/sh_test.out"),
-            started_at: 100,
-            sequence: 3,
-            elapsed_ms: None,
-            outcome: neurust::shell::Outcome::Running,
-            bytes: 0,
-        };
-
-        store.save(&job, "owner-a").expect("save running job");
-        let loaded = store.load().expect("load job");
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].job.id, job.id);
-        assert_eq!(loaded[0].job.path, job.path);
-        assert_eq!(loaded[0].owner_epoch, "owner-a");
-        assert_eq!(loaded[0].job.outcome, neurust::shell::Outcome::Running);
-
-        let mut finished = loaded[0].job.clone();
-        finished.outcome = neurust::shell::Outcome::Killed;
-        finished.elapsed_ms = Some(50);
-        finished.bytes = 12;
-        store.save(&finished, "owner-b").expect("save terminal job");
-        let loaded = store.load().expect("reload terminal job");
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].job.outcome, neurust::shell::Outcome::Killed);
-        assert_eq!(loaded[0].job.elapsed_ms, Some(50));
-        assert_eq!(loaded[0].job.bytes, 12);
-
-        store.remove(&job.id).expect("remove job");
-        assert!(store.load().expect("load after removal").is_empty());
-    }
-}
-
 impl ProjectionSink for Store {
     type Tx = rusqlite::Connection;
 
@@ -485,5 +440,50 @@ impl State for Store {
     ) -> neurust::Result<()> {
         self.insert_instruction_blob(id, session_id, key, hash, content, created_at)
             .map_err(engine_error)
+    }
+}
+
+#[cfg(test)]
+mod shell_job_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn shell_job_records_round_trip_and_can_be_removed() {
+        let store = Store::memory().expect("store");
+        let job = Job {
+            id: "sh_test".into(),
+            session_id: "ses_test".into(),
+            command: "cargo test".into(),
+            workdir: PathBuf::from("/workspace"),
+            path: PathBuf::from("/state/shell/ses_test/sh_test.out"),
+            started_at: 100,
+            sequence: 3,
+            elapsed_ms: None,
+            outcome: neurust::shell::Outcome::Running,
+            bytes: 0,
+        };
+
+        store.save(&job, "owner-a").expect("save running job");
+        let loaded = store.load().expect("load job");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].job.id, job.id);
+        assert_eq!(loaded[0].job.path, job.path);
+        assert_eq!(loaded[0].owner_epoch, "owner-a");
+        assert_eq!(loaded[0].job.outcome, neurust::shell::Outcome::Running);
+
+        let mut finished = loaded[0].job.clone();
+        finished.outcome = neurust::shell::Outcome::Killed;
+        finished.elapsed_ms = Some(50);
+        finished.bytes = 12;
+        store.save(&finished, "owner-b").expect("save terminal job");
+        let loaded = store.load().expect("reload terminal job");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].job.outcome, neurust::shell::Outcome::Killed);
+        assert_eq!(loaded[0].job.elapsed_ms, Some(50));
+        assert_eq!(loaded[0].job.bytes, 12);
+
+        store.remove(&job.id).expect("remove job");
+        assert!(store.load().expect("load after removal").is_empty());
     }
 }

@@ -102,6 +102,7 @@ All four are supplied by the host.
 | `neurust` | The engine: the turn loop, sessions and subagents, provider dialects, permissions and interaction, MCP, skills, the event vocabulary, and the four durability ports. |
 | `neurust-tools` | The optional toolbox: `read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `webfetch`, `sandbox`, `websearch`, `skill`, `question` and `task`, with the search machinery `websearch` needs. |
 | `neurust-store` | The SQLite implementation of the engine's ports, and the conformance suite that says what any implementation owes. |
+| `neurust-coding-agents` | Optional reusable coding, planning, and review agent profiles for hosts that want a ready-made starting point. |
 
 The engine depends on neither of the other two. The toolbox and the store
 depend on the engine, but logically speaking you will atleast need to provide

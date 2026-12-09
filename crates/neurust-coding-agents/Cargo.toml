@@ -1,0 +1,15 @@
+[package]
+name = "neurust-coding-agents"
+description = "Optional reusable coding agents for Neurust hosts"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+neurust.workspace = true
+
+[lints]
+workspace = true

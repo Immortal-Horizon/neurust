@@ -65,13 +65,13 @@ impl FrontmatterData {
     /// Deserialize the parsed metadata into a host-defined type.
     pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, String> {
         match self {
-            Self::Toml(value) => value
-                .clone()
-                .try_into()
-                .map_err(|error: toml::de::Error| format!("invalid TOML frontmatter: {error}")),
+            Self::Toml(value) => value.clone().try_into().map_err(|_: toml::de::Error| {
+                "TOML frontmatter does not match the expected metadata schema".to_owned()
+            }),
             Self::Yaml(source) => {
-                serde_saphyr::from_str_with_options(&source.source, skill_yaml_options())
-                    .map_err(|error| format!("invalid YAML frontmatter: {error}"))
+                serde_saphyr::from_str_with_options(&source.source, skill_yaml_options()).map_err(
+                    |_| "YAML frontmatter does not match the expected metadata schema".to_owned(),
+                )
             }
             Self::Invalid(error) => Err(error.clone()),
         }
@@ -141,9 +141,7 @@ pub fn parse_skill(content: &str) -> Parsed {
                     Ok(_) => {
                         FrontmatterData::Yaml(SkillYamlFrontmatter { source: source.to_owned() })
                     }
-                    Err(error) => {
-                        FrontmatterData::Invalid(format!("invalid YAML frontmatter: {error}"))
-                    }
+                    Err(_) => FrontmatterData::Invalid("invalid YAML frontmatter".into()),
                 }
             },
         )
@@ -358,6 +356,30 @@ mod tests {
         assert!(error.contains("line"), "{error}");
         assert!(error.contains("column"), "{error}");
         assert!(!error.contains(SECRET), "diagnostic exposed source text: {error}");
+    }
+
+    #[test]
+    fn toml_type_errors_do_not_echo_source_values() {
+        const SECRET: &str = "frontmatter-secret-sentinel";
+        let parsed = parse_toml(&format!("+++\nautoinvoke = '{SECRET}'\n+++\nBody"));
+        let error = parsed.data.deserialize::<crate::skill::SkillMeta>().unwrap_err();
+        assert!(error.contains("schema"), "{error}");
+        assert!(!error.contains(SECRET), "diagnostic exposed source value: {error}");
+    }
+
+    #[test]
+    fn yaml_frontmatter_errors_do_not_echo_source_values() {
+        const SECRET: &str = "frontmatter-secret-sentinel";
+        let malformed = parse_skill(&format!("---\nname: [{SECRET}\n---\nBody"));
+        let FrontmatterData::Invalid(error) = malformed.data else {
+            panic!("malformed YAML must be rejected");
+        };
+        assert!(!error.contains(SECRET), "diagnostic exposed source value: {error}");
+
+        let wrong_type = parse_skill(&format!("---\nautoinvoke: '{SECRET}'\n---\nBody"));
+        let error = wrong_type.data.deserialize::<crate::skill::SkillMeta>().unwrap_err();
+        assert!(error.contains("schema"), "{error}");
+        assert!(!error.contains(SECRET), "diagnostic exposed source value: {error}");
     }
 
     #[test]

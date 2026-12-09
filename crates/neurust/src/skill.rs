@@ -297,11 +297,9 @@ pub fn load_one(directory: &Path) -> Option<Skill> {
 
 fn deserialize_meta(data: &markdown::FrontmatterData) -> Result<SkillMeta, String> {
     match data {
-        markdown::FrontmatterData::Toml(value) => {
-            value.clone().try_into::<TomlSkillMeta>().map(SkillMeta::from).map_err(
-                |error: toml::de::Error| format!("invalid TOML skill frontmatter: {error}"),
-            )
-        }
+        markdown::FrontmatterData::Toml(value) => markdown::FrontmatterData::Toml(value.clone())
+            .deserialize::<TomlSkillMeta>()
+            .map(SkillMeta::from),
         markdown::FrontmatterData::Yaml(_) | markdown::FrontmatterData::Invalid(_) => {
             data.deserialize()
         }

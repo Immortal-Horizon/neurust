@@ -1857,6 +1857,101 @@ mod tests {
         assert!(!bus.is_durable(), "the bus still says it is not durable");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn manager_admission_keeps_its_policy_snapshot_during_mode_changes() {
+        use crate::permission::Mode;
+        use std::sync::{Arc, Barrier};
+
+        const SUBMITTERS: usize = 3;
+        const PROMPTS_PER_SUBMITTER: usize = 20;
+        const MODE_CHANGES: usize = 40;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::new(16);
+        let identity = Arc::new(crate::identity::Identity::anonymous());
+        let manager = Arc::new(SessionManager::new(
+            Arc::new(config.clone()),
+            Arc::clone(&storage),
+            bus.clone(),
+            Arc::new(crate::provider::registry::Registry::build(
+                &config,
+                crate::catalog::Catalog::bundled(),
+                &identity,
+            )),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            Arc::new(crate::permission::Permissions::new(
+                &config,
+                "prj",
+                &dir.path().to_string_lossy(),
+                Mode::DenyAll,
+                bus,
+                storage.state().clone(),
+            )),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            identity,
+        ));
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        let barrier = Arc::new(Barrier::new(SUBMITTERS + 1));
+        let runtime = tokio::runtime::Handle::current();
+
+        std::thread::scope(|scope| {
+            for submitter in 0..SUBMITTERS {
+                let manager = Arc::clone(&manager);
+                let barrier = Arc::clone(&barrier);
+                let session_id = session.id.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for prompt in 0..PROMPTS_PER_SUBMITTER {
+                        let id = format!("manager_{submitter}_{prompt}");
+                        let input = PromptInput {
+                            id: Some(id),
+                            text: "hello".into(),
+                            ..Default::default()
+                        };
+                        assert!(
+                            manager.admit(&session_id, &input, Delivery::Queue).unwrap().is_some()
+                        );
+                    }
+                });
+            }
+
+            let manager = Arc::clone(&manager);
+            let barrier = Arc::clone(&barrier);
+            let session_id = session.id.clone();
+            scope.spawn(move || {
+                barrier.wait();
+                for change in 0..MODE_CHANGES {
+                    let mode = if change % 2 == 0 { Mode::Prompt } else { Mode::AutoAccept };
+                    runtime.block_on(manager.set_mode(&session_id, mode)).unwrap();
+                }
+            });
+        });
+
+        let items = storage.inbox().items(&session.id).unwrap();
+        assert_eq!(items.len(), SUBMITTERS * PROMPTS_PER_SUBMITTER);
+        for item in items {
+            let prompt: PromptInput = serde_json::from_str(&item.payload).unwrap();
+            let mode = prompt.permission_mode.expect("admitted permission mode");
+            let generation = prompt.policy_generation.expect("admitted policy generation");
+            let expected_mode = match generation {
+                0 => Mode::DenyAll,
+                generation if generation % 2 == 1 => Mode::Prompt,
+                _ => Mode::AutoAccept,
+            };
+            assert_eq!(mode, expected_mode, "mode and generation must come from one snapshot");
+            assert!(generation <= MODE_CHANGES as u64);
+        }
+
+        let final_session = manager.get(&session.id).await.unwrap();
+        assert_eq!(final_session.permission_mode, Mode::AutoAccept);
+        assert_eq!(final_session.policy_generation, MODE_CHANGES as u64);
+        manager.shutdown().await;
+    }
+
     #[tokio::test]
     async fn host_instruction_overrides_are_scoped_to_the_session() {
         let dir = tempfile::tempdir().unwrap();

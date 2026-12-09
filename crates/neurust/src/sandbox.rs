@@ -368,6 +368,29 @@ pub struct SandboxWorkerLease {
     closed: bool,
 }
 
+struct AbortOnDrop<'a> {
+    worker: &'a mut dyn SandboxedWorker,
+    armed: bool,
+}
+
+impl AbortOnDrop<'_> {
+    fn abort(&mut self) -> Result<(), String> {
+        if !self.armed {
+            return Ok(());
+        }
+        self.armed = false;
+        self.worker.abort()
+    }
+}
+
+impl Drop for AbortOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.abort() {
+            tracing::error!(target: "neurust::sandbox", %error, "sandbox worker abort failed after stop was cancelled or failed");
+        }
+    }
+}
+
 impl SandboxWorkerLease {
     /// Verify a backend's launched worker before exposing it to the host.
     pub async fn establish(
@@ -485,10 +508,25 @@ impl SandboxWorkerLease {
     /// Close the lease, then stop and reap the backend worker.
     ///
     /// The lease rejects further calls as soon as this method is invoked,
-    /// including when backend cleanup fails or its future is cancelled.
+    /// including when backend cleanup fails or its future is cancelled. A
+    /// cancelled or failed stop invokes the backend's immediate abort hook.
     pub fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
         self.closed = true;
-        self.worker.stop()
+        Box::pin(async move {
+            let mut guard = AbortOnDrop { worker: self.worker.as_mut(), armed: true };
+            match guard.worker.stop().await {
+                Ok(()) => {
+                    guard.armed = false;
+                    Ok(())
+                }
+                Err(error) => match guard.abort() {
+                    Ok(()) => Err(error),
+                    Err(abort_error) => Err(format!(
+                        "{error}; sandbox worker abort failed after stop error: {abort_error}"
+                    )),
+                },
+            }
+        })
     }
 }
 

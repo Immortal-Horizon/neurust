@@ -22,6 +22,7 @@ struct HostBackend {
     started: Arc<AtomicBool>,
     stop_started: Option<Arc<tokio::sync::Notify>>,
     stop_gate: Option<Arc<tokio::sync::Notify>>,
+    stop_error: bool,
     reject_preflight: bool,
     attested_backend: &'static str,
 }
@@ -66,6 +67,7 @@ impl SandboxBackend for HostBackend {
                 stopped: Arc::clone(&self.stopped),
                 stop_started: self.stop_started.clone(),
                 stop_gate: self.stop_gate.clone(),
+                stop_error: self.stop_error,
             });
             Ok(worker)
         })
@@ -77,6 +79,7 @@ struct EchoWorker {
     stopped: Arc<AtomicBool>,
     stop_started: Option<Arc<tokio::sync::Notify>>,
     stop_gate: Option<Arc<tokio::sync::Notify>>,
+    stop_error: bool,
 }
 
 impl SandboxedWorker for EchoWorker {
@@ -167,6 +170,10 @@ impl SandboxedWorker for EchoWorker {
             if let Some(stop_gate) = stop_gate {
                 stop_gate.notified().await;
             }
+            if self.stop_error {
+                return Err("host backend stop failed".to_owned());
+            }
+            self.stopped.store(true, Ordering::SeqCst);
             Ok(())
         })
     }
@@ -235,6 +242,7 @@ fn backend(
         started,
         stop_started: None,
         stop_gate: None,
+        stop_error: false,
         reject_preflight: false,
         attested_backend: BACKEND_ID,
     }
@@ -286,7 +294,7 @@ async fn cancelling_backend_stop_still_closes_the_sdk_lease() {
     let started = Arc::new(AtomicBool::new(false));
     let stop_started = Arc::new(tokio::sync::Notify::new());
     let stop_gate = Arc::new(tokio::sync::Notify::new());
-    let mut backend = backend(stopped, verified, started);
+    let mut backend = backend(Arc::clone(&stopped), verified, started);
     backend.stop_started = Some(Arc::clone(&stop_started));
     backend.stop_gate = Some(Arc::clone(&stop_gate));
     let mut lease =
@@ -298,6 +306,7 @@ async fn cancelling_backend_stop_still_closes_the_sdk_lease() {
         () = stop_started.notified() => {}
     }
     drop(stop);
+    assert!(stopped.load(Ordering::SeqCst), "cancelled stop invokes immediate abort");
 
     let call = SandboxCallRequirements::for_worker(&request, Vec::new());
     let error = lease
@@ -306,6 +315,29 @@ async fn cancelling_backend_stop_still_closes_the_sdk_lease() {
         .expect_err("cancelling backend cleanup must not reopen the SDK lease");
     assert_eq!(error, "sandbox worker lease has been stopped");
     stop_gate.notify_one();
+}
+
+#[tokio::test]
+async fn failed_backend_stop_aborts_and_keeps_the_lease_closed() {
+    let request = request();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let verified = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let mut backend = backend(Arc::clone(&stopped), verified, started);
+    backend.stop_error = true;
+    let mut lease =
+        backend.launch(launch_spec(&request)).await.expect("verified custom worker lease");
+
+    let error = lease.stop().await.expect_err("backend stop failure is returned");
+    assert_eq!(error, "host backend stop failed");
+    assert!(stopped.load(Ordering::SeqCst), "failed stop invokes immediate abort");
+
+    let call = SandboxCallRequirements::for_worker(&request, Vec::new());
+    let error = lease
+        .execute(&request, &call, &|attestation| call.verify(attestation))
+        .await
+        .expect_err("a failed stop must not reopen the SDK lease");
+    assert_eq!(error, "sandbox worker lease has been stopped");
 }
 
 #[tokio::test]

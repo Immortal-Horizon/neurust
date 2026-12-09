@@ -387,6 +387,54 @@ pub struct AgentConfig {
     pub source: Option<PathBuf>,
 }
 
+impl AgentConfig {
+    /// Apply fields from a host or user override to these agent defaults.
+    ///
+    /// Present optional fields replace their defaults, and tool flags merge by
+    /// name. `hidden` and `disabled` are additive because their config shape
+    /// cannot distinguish an omitted `false` from an explicitly written one.
+    #[must_use]
+    pub fn with_overrides(mut self, overrides: Self) -> Self {
+        if overrides.model.is_some() {
+            self.model = overrides.model;
+        }
+        if overrides.description.is_some() {
+            self.description = overrides.description;
+        }
+        if overrides.mode.is_some() {
+            self.mode = overrides.mode;
+        }
+        self.hidden |= overrides.hidden;
+        if overrides.color.is_some() {
+            self.color = overrides.color;
+        }
+        if overrides.steps.is_some() {
+            self.steps = overrides.steps;
+        }
+        if overrides.temperature.is_some() {
+            self.temperature = overrides.temperature;
+        }
+        if overrides.top_p.is_some() {
+            self.top_p = overrides.top_p;
+        }
+        if overrides.reasoning_effort.is_some() {
+            self.reasoning_effort = overrides.reasoning_effort;
+        }
+        self.disabled |= overrides.disabled;
+        if overrides.permissions.is_some() {
+            self.permissions = overrides.permissions;
+        }
+        if overrides.system.is_some() {
+            self.system = overrides.system;
+        }
+        self.tools.extend(overrides.tools);
+        if overrides.source.is_some() {
+            self.source = overrides.source;
+        }
+        self
+    }
+}
+
 // MCP
 
 /// Default cgroup memory ceiling for a persistent MCP server when its config
@@ -1296,6 +1344,32 @@ pub fn merge_into(base: &mut Table, overlay: TomlValue) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_overrides_replace_present_fields_and_preserve_defaults() {
+        let defaults = AgentConfig {
+            description: Some("default description".into()),
+            mode: Some(AgentMode::Primary),
+            system: Some("default system prompt".into()),
+            tools: HashMap::from([("read".into(), true), ("write".into(), false)]),
+            ..AgentConfig::default()
+        };
+        let overrides = AgentConfig {
+            description: Some("host description".into()),
+            disabled: true,
+            tools: HashMap::from([("write".into(), true)]),
+            ..AgentConfig::default()
+        };
+
+        let merged = defaults.with_overrides(overrides);
+
+        assert_eq!(merged.description.as_deref(), Some("host description"));
+        assert_eq!(merged.mode, Some(AgentMode::Primary));
+        assert_eq!(merged.system.as_deref(), Some("default system prompt"));
+        assert!(merged.disabled);
+        assert_eq!(merged.tools.get("read"), Some(&true));
+        assert_eq!(merged.tools.get("write"), Some(&true));
+    }
 
     #[test]
     fn mcp_egress_is_keyed_by_remote_tool_name() {

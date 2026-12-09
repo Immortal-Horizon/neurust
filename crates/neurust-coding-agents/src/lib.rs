@@ -69,7 +69,11 @@ pub fn profiles() -> Vec<(&'static str, AgentConfig)> {
 /// the resulting configuration.
 pub fn install(config: &mut Config) {
     for (id, profile) in profiles() {
-        config.agent.entry(id.to_owned()).or_insert(profile);
+        let profile = match config.agent.remove(id) {
+            Some(overrides) => profile.with_overrides(overrides),
+            None => profile,
+        };
+        config.agent.insert(id.to_owned(), profile);
     }
     if config.default_agent.is_none() {
         config.default_agent = Some(CODING_AGENT_ID.to_owned());
@@ -164,7 +168,9 @@ mod tests {
         assert_eq!(config.default_agent.as_deref(), Some("host_agent"));
         assert_eq!(config.default_subagent.as_deref(), Some("host_subagent"));
         assert_eq!(config.agent[CODING_AGENT_ID].description.as_deref(), Some("host override"));
+        assert_eq!(config.agent[CODING_AGENT_ID].system.as_deref(), Some(CODING_PROMPT));
         assert!(config.agent[PLANNING_AGENT_ID].disabled);
+        assert_eq!(config.agent[PLANNING_AGENT_ID].system.as_deref(), Some(PLANNING_PROMPT));
         assert!(config.agent.contains_key(REVIEW_AGENT_ID));
     }
 }

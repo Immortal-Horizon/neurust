@@ -2569,8 +2569,9 @@ mod tests {
         std::fs::hard_link(&target, outside.path().join("outside.txt"))
             .expect("external hard link created");
 
-        let found = hardlinked_workspace_files_in_grants(workspace.path(), &[target.clone()])
-            .expect("workspace and approved external file scans succeed");
+        let found =
+            hardlinked_workspace_files_in_grants(workspace.path(), std::slice::from_ref(&target))
+                .expect("workspace and approved external file scans succeed");
 
         assert_eq!(found, vec![target]);
     }

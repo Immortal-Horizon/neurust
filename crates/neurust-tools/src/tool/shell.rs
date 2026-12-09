@@ -53,8 +53,8 @@ impl Tool for ShellTool {
 
     fn description(&self) -> &'static str {
         "Run a shell command. Output beyond the tail is written to a file.\n\n\
-         Set `background: true` for anything long — a build, a test suite, a \
-         server. The call returns straight away with an id and the work carries \
+         Set `background: true` for work that should continue without keeping \
+         this call open, such as a long-running command or service. The call returns with an id and the work carries \
          on. When it finishes you are told, with its exit code and the tail of \
          its output.\n\n\
          To read a background job's output, call this again with `id` and no \
@@ -89,9 +89,8 @@ impl Tool for ShellTool {
     }
 
     fn guidance(&self) -> &'static str {
-        "Run a shell command. Set `background: true` for anything that takes \
-         more than a minute - a build, a test suite, a dev server - and carry \
-         on with something else. You will be told when it finishes. Read its \
+        "Run a shell command. Set `background: true` when work should continue \
+         without keeping this call open. You will be told when it finishes. Read its \
          output with the id it returned."
     }
 

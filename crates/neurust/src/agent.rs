@@ -1,5 +1,4 @@
-//! Agents: the built-in set, plus agents defined in markdown files and in the
-//! `agent` section of the configuration.
+//! Agent profiles supplied through host configuration and Markdown files.
 
 use crate::config::{AgentConfig, AgentMode, Config, PermissionSpec};
 use serde::Serialize;

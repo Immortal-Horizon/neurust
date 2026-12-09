@@ -38,10 +38,9 @@ pub struct Environment<'a> {
 /// The system prompt, split so that only the part that rarely changes can be
 /// cached.
 ///
-/// `stable` is everything that is a property of how the harness works and what
-/// this project is: the harness rules, the tool guidance, the instruction files,
-/// the agent's own prompt. It changes when the user edits a tool, an
-/// `AGENTS.md`, or their agent config, not when the clock ticks.
+/// `stable` is everything that describes the host's rules, available tools,
+/// instruction files and selected agent. It changes when those inputs change,
+/// not when the clock ticks.
 ///
 /// `volatile` changes turn to turn: the date, the working directory, and the git
 /// summary naming the files the model just edited.

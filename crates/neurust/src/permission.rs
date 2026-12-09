@@ -1535,22 +1535,40 @@ mod tests {
             project_id: "prj_t".into(),
             workspace_root: "/w".into(),
         };
-        permissions.set_system_tool_ceiling(SystemToolCeiling {
+        let original_ceiling = SystemToolCeiling {
             allowed_tools: Some(vec!["read".into(), "shell".into()]),
-            ..Default::default()
-        });
+            egress: Some(vec![EgressGrant {
+                tool: "webfetch".into(),
+                host: "docs.example.com".into(),
+                ports: vec![443],
+            }]),
+            max_memory_bytes: Some(512 * 1024 * 1024),
+            max_process_count: Some(4),
+            require_strong_sandbox: false,
+        };
+        permissions.set_system_tool_ceiling(original_ceiling.clone());
         let active_turn = Permissions::scoped(&permissions, session_policy.clone());
         assert!(active_turn.check_tool_access("shell", &["pwd".into()]).is_ok());
 
-        permissions.set_system_tool_ceiling(SystemToolCeiling {
+        let reloaded_ceiling = SystemToolCeiling {
             allowed_tools: Some(vec!["read".into()]),
-            ..Default::default()
-        });
+            egress: Some(vec![EgressGrant {
+                tool: "webfetch".into(),
+                host: "api.example.com".into(),
+                ports: vec![443],
+            }]),
+            max_memory_bytes: Some(128 * 1024 * 1024),
+            max_process_count: Some(1),
+            require_strong_sandbox: true,
+        };
+        permissions.set_system_tool_ceiling(reloaded_ceiling.clone());
 
         assert!(active_turn.check_tool_access("shell", &["pwd".into()]).is_ok());
+        assert_eq!(active_turn.system_tool_ceiling().as_ref(), &original_ceiling);
         let next_turn = Permissions::scoped(&permissions, session_policy);
         assert!(next_turn.check_tool_access("read", &["src/main.rs".into()]).is_ok());
         assert!(next_turn.check_tool_access("shell", &["pwd".into()]).is_err());
+        assert_eq!(next_turn.system_tool_ceiling().as_ref(), &reloaded_ceiling);
     }
 
     #[test]

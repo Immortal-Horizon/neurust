@@ -794,6 +794,28 @@ pub trait Inbox: Send + Sync {
         at: i64,
     ) -> Result<bool>;
 
+    /// Changes a session's mode and admits its prompt as one operation.
+    ///
+    /// Implementations serialize this with other mode changes and prompt
+    /// admissions. A duplicate id returns `None` and must not change the
+    /// session mode; a newly admitted prompt returns the policy generation
+    /// captured in its payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session mode or prompt could not be persisted.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_prompt_with_mode(
+        &self,
+        id: &str,
+        session_id: &str,
+        payload: &str,
+        meta: Option<&str>,
+        delivery: Delivery,
+        mode: crate::permission::Mode,
+        at: i64,
+    ) -> Result<Option<u64>>;
+
     /// The queue for a session.
     ///
     /// # Errors

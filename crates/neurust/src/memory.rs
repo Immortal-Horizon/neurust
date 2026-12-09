@@ -510,6 +510,55 @@ impl Inbox for Memory {
         Ok(true)
     }
 
+    fn admit_prompt_with_mode(
+        &self,
+        id: &str,
+        session_id: &str,
+        payload: &str,
+        _meta: Option<&str>,
+        delivery: Delivery,
+        mode: crate::permission::Mode,
+        at: i64,
+    ) -> Result<Option<u64>> {
+        let mut payload: serde_json::Value = serde_json::from_str(payload)?;
+        let object = payload
+            .as_object_mut()
+            .ok_or_else(|| crate::error::Error::msg("prompt payload must be a JSON object"))?;
+        let mut sessions = lock(&self.sessions);
+        let mut items = lock(&self.inbox);
+        if items.iter().any(|(_, item)| item.id == id) {
+            return Ok(None);
+        }
+        let session = sessions
+            .iter_mut()
+            .find(|session| session.id == session_id)
+            .ok_or_else(|| crate::error::Error::SessionNotFound { session: session_id.into() })?;
+        if session.permission_mode != mode {
+            session.policy_generation = session
+                .policy_generation
+                .checked_add(1)
+                .ok_or_else(|| crate::error::Error::msg("session policy generation exhausted"))?;
+            session.permission_mode = mode;
+        }
+        let generation = session.policy_generation;
+        object
+            .insert("permission_mode".into(), serde_json::Value::String(mode.as_str().to_string()));
+        object.insert("policy_generation".into(), serde_json::json!(generation));
+        items.push((
+            session_id.to_string(),
+            InboxItem {
+                id: id.to_string(),
+                kind: "prompt".into(),
+                payload: serde_json::to_string(&payload)?,
+                delivery,
+                enqueued_at: at,
+                delivered_at: None,
+                cancelled_at: None,
+            },
+        ));
+        Ok(Some(generation))
+    }
+
     fn items(&self, session_id: &str) -> Result<Vec<InboxItem>> {
         Ok(lock(&self.inbox)
             .iter()

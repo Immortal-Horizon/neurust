@@ -1641,9 +1641,9 @@ search = [{ host = "api.example.test", port = 443 }]
         const SECRET: &str = "config-secret-sentinel";
         let document = parse_document(&format!("[provider.example]\ntimeout_ms = '{SECRET}'"))
             .expect("TOML syntax is valid");
-        let error = validate_config_document(&document, Path::new("picogent.toml"))
+        let error = validate_config_document(&document, Path::new("host.toml"))
             .expect_err("timeout_ms must be an integer");
-        assert!(error.contains("picogent.toml"), "{error}");
+        assert!(error.contains("host.toml"), "{error}");
         assert!(error.contains("schema"), "{error}");
         assert!(!error.contains(SECRET), "diagnostic exposed source value: {error}");
     }

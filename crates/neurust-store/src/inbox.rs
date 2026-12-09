@@ -82,6 +82,67 @@ impl Store {
         })
     }
 
+    /// Atomically changes the session's permission mode and admits one prompt
+    /// under the resulting mode and generation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_prompt_inbox_with_mode(
+        &self,
+        id: &str,
+        session_id: &str,
+        payload: &str,
+        meta: Option<&str>,
+        delivery: Delivery,
+        mode: neurust::permission::Mode,
+        enqueued_at: i64,
+    ) -> Result<Option<u64>> {
+        let id = id.to_string();
+        let session_id = session_id.to_string();
+        let mut payload: serde_json::Value = serde_json::from_str(payload)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let meta = meta.unwrap_or("{}").to_string();
+        let delivery = delivery.as_str().to_string();
+        self.transaction(move |connection| {
+            let exists = connection
+                .query_row("SELECT 1 FROM session_inbox WHERE id = ?1", [&id], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if exists {
+                return Ok(None);
+            }
+
+            let current: String = connection.query_row(
+                "SELECT permission_mode FROM session WHERE id = ?1",
+                [&session_id],
+                |row| row.get(0),
+            )?;
+            if current != mode.as_str() {
+                let updated = connection.execute(
+                    "UPDATE session SET permission_mode = ?2, policy_generation = policy_generation + 1, updated_at = ?3 WHERE id = ?1 AND policy_generation < 9223372036854775807",
+                    rusqlite::params![session_id, mode.as_str(), crate::store::now_ms()],
+                )?;
+                if updated == 0 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
+            }
+            let (stored_mode, generation): (String, u64) = connection.query_row(
+                "SELECT permission_mode, policy_generation FROM session WHERE id = ?1",
+                [&session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let object = payload.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
+            object.insert("permission_mode".into(), serde_json::Value::String(stored_mode));
+            object.insert("policy_generation".into(), serde_json::json!(generation));
+            let payload = serde_json::to_string(&payload)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            connection.execute(
+                "INSERT INTO session_inbox (id, session_id, type, payload, metadata, delivery, enqueued_at)
+                 VALUES (?1, ?2, 'prompt', ?3, ?4, ?5, ?6)",
+                rusqlite::params![id, session_id, payload, meta, delivery, enqueued_at],
+            )?;
+            Ok(Some(generation))
+        })
+    }
+
     /// Admits an item. Idempotent: re-submitting an id that already exists is a
     /// no-op that returns `false`, so a retried submission cannot turn one prompt
     /// into two.
@@ -468,6 +529,51 @@ mod tests {
         let session = store.session(&session_id).unwrap().unwrap();
         assert_eq!(session.permission_mode, Mode::AutoAccept);
         assert_eq!(session.policy_generation, MODE_CHANGES as u64);
+    }
+
+    #[test]
+    fn atomic_mode_admission_deduplicates_before_changing_policy() {
+        use neurust::permission::Mode;
+
+        let store = Store::memory().unwrap();
+        let session_id = session(&store);
+        assert_eq!(
+            store
+                .admit_prompt_inbox_with_mode(
+                    "atomic_1",
+                    &session_id,
+                    r#"{"text":"first"}"#,
+                    None,
+                    Delivery::Queue,
+                    Mode::Prompt,
+                    now_ms(),
+                )
+                .unwrap(),
+            Some(1),
+        );
+        assert_eq!(
+            store
+                .admit_prompt_inbox_with_mode(
+                    "atomic_1",
+                    &session_id,
+                    r#"{"text":"retry"}"#,
+                    None,
+                    Delivery::Queue,
+                    Mode::Bypass,
+                    now_ms(),
+                )
+                .unwrap(),
+            None,
+        );
+
+        let session = store.session(&session_id).unwrap().unwrap();
+        assert_eq!(session.permission_mode, Mode::Prompt);
+        assert_eq!(session.policy_generation, 1);
+        let items = store.inbox_items(&session_id).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].payload.contains(r#""text":"first""#));
+        assert!(items[0].payload.contains(r#""permission_mode":"prompt""#));
+        assert!(items[0].payload.contains(r#""policy_generation":1"#));
     }
 
     #[test]

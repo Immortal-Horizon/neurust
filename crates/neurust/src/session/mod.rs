@@ -677,6 +677,42 @@ impl SessionManager {
         self.submit(session_id, &input, Delivery::Queue).await
     }
 
+    /// Changes a session's mode and admits a prompt under that same policy snapshot.
+    ///
+    /// The inbox implementation must provide atomic mode-and-prompt admission.
+    /// This is for hosts whose request selects the durable mode as part of
+    /// submitting a prompt; it prevents concurrent requests from borrowing
+    /// each other's permission mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error`] if the policy snapshot or prompt could
+    /// not be admitted, or the session could not be resumed.
+    pub async fn prompt_with_mode(
+        &self,
+        session_id: &str,
+        input: PromptInput,
+        mode: crate::permission::Mode,
+    ) -> Result<()> {
+        let delivery = input.delivery;
+        self.submit_with_mode(session_id, &input, delivery, mode).await
+    }
+
+    /// Queues a prompt and changes the session mode in the same admission operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error`] if the policy snapshot or prompt could
+    /// not be admitted, or the session could not be resumed.
+    pub async fn queue_with_mode(
+        &self,
+        session_id: &str,
+        input: PromptInput,
+        mode: crate::permission::Mode,
+    ) -> Result<()> {
+        self.submit_with_mode(session_id, &input, Delivery::Queue, mode).await
+    }
+
     async fn submit(
         &self,
         session_id: &str,
@@ -685,6 +721,53 @@ impl SessionManager {
     ) -> Result<()> {
         self.admit(session_id, input, delivery)?;
         self.resume(session_id).await
+    }
+
+    async fn submit_with_mode(
+        &self,
+        session_id: &str,
+        input: &PromptInput,
+        delivery: Delivery,
+        mode: crate::permission::Mode,
+    ) -> Result<()> {
+        if let Some(generation) = self.admit_with_mode(session_id, input, delivery, mode)? {
+            let handle = self.actor(session_id).await?;
+            handle
+                .tx
+                .send(Command::SetMode(mode, generation))
+                .map_err(|_| Error::msg("session is no longer running"))?;
+        }
+        self.resume(session_id).await
+    }
+
+    fn admit_with_mode(
+        &self,
+        session_id: &str,
+        input: &PromptInput,
+        delivery: Delivery,
+        mode: crate::permission::Mode,
+    ) -> Result<Option<u64>> {
+        let id = input.id.clone().unwrap_or_else(crate::id::inbox);
+        let mut record = input.clone();
+        record.id = Some(id.clone());
+        let payload = serde_json::to_string(&record)?;
+        let generation = self.storage.inbox().admit_prompt_with_mode(
+            &id,
+            session_id,
+            &payload,
+            None,
+            delivery,
+            mode,
+            crate::time::now_ms_i64(),
+        )?;
+        if generation.is_some() {
+            self.bus.publish(
+                kind::SESSION_INBOX_ENQUEUED,
+                Some(session_id),
+                json!({"inbox_id": id, "type": "prompt", "delivery": delivery.as_str()}),
+            );
+        }
+        Ok(generation)
     }
 
     /// Admits a prompt without starting a turn. Useful for batch submission.
@@ -1703,8 +1786,10 @@ impl SessionActor<'_> {
                                     turn.runtime.reload_configuration(config, providers);
                                 }
                                 Command::SetMode(mode, generation) => {
-                                    turn.session.permission_mode = mode;
-                                    turn.session.policy_generation = generation;
+                                    if generation > turn.session.policy_generation {
+                                        turn.session.permission_mode = mode;
+                                        turn.session.policy_generation = generation;
+                                    }
                                 }
                                 Command::PreflightShell { command, reply } => {
                                     let result = turn.preflight_shell(&command).await;
@@ -1734,8 +1819,10 @@ impl SessionActor<'_> {
                     self.runtime.reload_configuration(config, providers);
                 }
                 Command::SetMode(mode, generation) => {
-                    self.session.permission_mode = mode;
-                    self.session.policy_generation = generation;
+                    if generation > self.session.policy_generation {
+                        self.session.permission_mode = mode;
+                        self.session.policy_generation = generation;
+                    }
                 }
                 Command::PreflightShell { command, reply } => {
                     let result = self.preflight_shell(&command).await;
@@ -1949,6 +2036,94 @@ mod tests {
         let final_session = manager.get(&session.id).await.unwrap();
         assert_eq!(final_session.permission_mode, Mode::AutoAccept);
         assert_eq!(final_session.policy_generation, MODE_CHANGES as u64);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_mode_selected_prompts_keep_their_requested_mode() {
+        use crate::permission::Mode;
+        use std::sync::{Arc, Barrier};
+
+        const PROMPTS_PER_MODE: usize = 15;
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::new(16);
+        let identity = Arc::new(crate::identity::Identity::anonymous());
+        let manager = Arc::new(SessionManager::new(
+            Arc::new(config.clone()),
+            Arc::clone(&storage),
+            bus.clone(),
+            Arc::new(crate::provider::registry::Registry::build(
+                &config,
+                crate::catalog::Catalog::bundled(),
+                &identity,
+            )),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            Arc::new(crate::permission::Permissions::new(
+                &config,
+                "prj",
+                &dir.path().to_string_lossy(),
+                Mode::DenyAll,
+                bus,
+                storage.state().clone(),
+            )),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            identity,
+        ));
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+        let runtime = tokio::runtime::Handle::current();
+
+        std::thread::scope(|scope| {
+            for mode in [Mode::Prompt, Mode::AutoAccept, Mode::Bypass] {
+                let manager = Arc::clone(&manager);
+                let barrier = Arc::clone(&barrier);
+                let session_id = session.id.clone();
+                let runtime = runtime.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for prompt in 0..PROMPTS_PER_MODE {
+                        let id = format!("{}_{prompt}", mode.as_str());
+                        let input = PromptInput {
+                            id: Some(id),
+                            text: "hello".into(),
+                            ..Default::default()
+                        };
+                        runtime
+                            .block_on(manager.queue_with_mode(&session_id, input, mode))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+
+        let items = storage.inbox().items(&session.id).unwrap();
+        assert_eq!(items.len(), PROMPTS_PER_MODE * 3);
+        let mut newest_snapshot = None;
+        for item in items {
+            let prompt: PromptInput = serde_json::from_str(&item.payload).unwrap();
+            let expected_mode = match prompt.id.as_deref().unwrap().split('_').next().unwrap() {
+                "prompt" => Mode::Prompt,
+                "auto" => Mode::AutoAccept,
+                "bypass" => Mode::Bypass,
+                other => panic!("unexpected test prompt id prefix {other}"),
+            };
+            let mode = prompt.permission_mode.expect("admitted permission mode");
+            let generation = prompt.policy_generation.expect("admitted policy generation");
+            assert_eq!(mode, expected_mode, "a concurrent request used another request's mode");
+            if newest_snapshot.is_none_or(|(newest, _)| generation > newest) {
+                newest_snapshot = Some((generation, mode));
+            }
+        }
+
+        let final_session = manager.get(&session.id).await.unwrap();
+        assert_eq!(
+            newest_snapshot,
+            Some((final_session.policy_generation, final_session.permission_mode))
+        );
         manager.shutdown().await;
     }
 

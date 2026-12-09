@@ -1562,6 +1562,9 @@ search = [{ host = "api.example.test", port = 443 }]
                 image = "alpine"
                 language = "sh"
 
+                [limits]
+                cache_breakpoints = 0
+
                 [provider.a]
                 [agent.build]
                 [tui]

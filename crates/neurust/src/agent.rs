@@ -6,9 +6,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-pub const BUILD: &str = "build";
-pub const PLAN: &str = "plan";
-pub const GENERAL: &str = "general";
+pub const FALLBACK_ID: &str = "assistant";
 
 const AGENT_DIRS: &[&str] = &["agent", "agents", "mode", "modes"];
 
@@ -47,8 +45,8 @@ impl Agent {
     #[must_use]
     pub fn fallback() -> Self {
         Agent {
-            id: BUILD.to_string(),
-            name: "Build".to_string(),
+            id: FALLBACK_ID.to_string(),
+            name: "Assistant".to_string(),
             model: None,
             description: None,
             mode: AgentMode::Primary,
@@ -67,11 +65,11 @@ impl Agent {
     }
 }
 
-/// Collects every agent that applies, in increasing precedence order:
-/// built-ins, TOML configuration, then markdown files.
+/// Collects configured agents, then Markdown agents in increasing precedence
+/// order. Host applications may add their own built-in profiles to the config.
 #[must_use]
-pub fn load(config: &Config, identity: &crate::identity::Identity) -> Vec<Agent> {
-    let mut agents: Vec<Agent> = builtins(identity);
+pub fn load(config: &Config) -> Vec<Agent> {
+    let mut agents: Vec<Agent> = Vec::new();
     let mut index: HashMap<String, usize> =
         agents.iter().enumerate().map(|(i, a)| (a.id.clone(), i)).collect();
 
@@ -221,14 +219,11 @@ pub fn default_id(config: &Config, agents: &[Agent]) -> String {
     {
         return id.clone();
     }
-    if get(agents, BUILD).is_some_and(|agent| agent.is_selectable()) {
-        return BUILD.to_string();
-    }
     agents
         .iter()
         .find(|agent| agent.is_selectable())
         .map(|agent| agent.id.clone())
-        .unwrap_or_else(|| BUILD.to_string())
+        .unwrap_or_else(|| FALLBACK_ID.to_string())
 }
 
 fn collect_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -253,132 +248,35 @@ fn title_case(id: &str) -> String {
     }
 }
 
-#[must_use]
-pub fn builtins(identity: &crate::identity::Identity) -> Vec<Agent> {
-    vec![
-        Agent {
-            id: BUILD.to_string(),
-            name: "Build".to_string(),
-            model: None,
-            description: Some("The default agent. Executes tools based on configured permissions.".to_string()),
-            mode: AgentMode::Primary,
-            hidden: false,
-            color: None,
-            steps: None,
-            temperature: None,
-            top_p: None,
-            reasoning_effort: None,
-            system: None,
-            // No rules of its own: the configured ruleset governs, and `ask`
-            // (the default) prompts the user.
-            permissions: None,
-            tools: HashMap::new(),
-            builtin: true,
-            source: None,
-        },
-        Agent {
-            id: PLAN.to_string(),
-            name: "Plan".to_string(),
-            model: None,
-            description: Some(
-                "Read-only agent for exploring the codebase and planning work before implementation.".to_string(),
-            ),
-            mode: AgentMode::Primary,
-            hidden: false,
-            color: None,
-            steps: None,
-            temperature: None,
-            top_p: None,
-            reasoning_effort: None,
-            system: Some(PLAN_PROMPT.to_string()),
-            permissions: Some(PermissionSpec(vec![
-                crate::config::PermissionRule {
-                    action: "edit".to_string(),
-                    resource: "*".to_string(),
-                    effect: crate::config::Effect::Deny,
-                },
-                crate::config::PermissionRule {
-                    action: "edit".to_string(),
-                    resource: format!(
-                        "{}*",
-                        identity.paths().config_dir.join("plan").join("").to_string_lossy()
-                    ),
-                    effect: crate::config::Effect::Allow,
-                },
-            ])),
-            tools: HashMap::new(),
-            builtin: true,
-            source: None,
-        },
-        Agent {
-            id: GENERAL.to_string(),
-            name: "General".to_string(),
-            model: None,
-            description: Some(
-                "General-purpose agent for researching complex questions and executing multi-step tasks."
-                    .to_string(),
-            ),
-            mode: AgentMode::Subagent,
-            hidden: false,
-            color: None,
-            steps: None,
-            temperature: None,
-            top_p: None,
-            reasoning_effort: None,
-            system: None,
-            permissions: None,
-            tools: HashMap::new(),
-            builtin: true,
-            source: None,
-        },
-    ]
-}
-
-const PLAN_PROMPT: &str = r#"You are the planning agent. You are read-only: you may inspect the codebase, run read-only commands and think out loud, but you must not create, modify or delete any file.
-
-Your job is to turn the user's request into a concrete, actionable plan.
-
-- Investigate before answering; quote real file paths and line numbers.
-- Present the plan as a short numbered list of steps, each naming the files it touches.
-- Call out risks, unknowns and decisions the user needs to make.
-- Do not write code or make edits; hand implementation back to the user.
-- When the user asks you to implement, explain that they should switch to the build agent."#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn builtins_are_present_and_selectable() {
-        let agents = builtins(&crate::identity::Identity::anonymous());
-        assert_eq!(agents.len(), 3);
-        assert!(
-            agents.iter().all(|agent| agent.is_selectable() || agent.mode == AgentMode::Subagent)
-        );
-        assert!(get(&agents, BUILD).is_some());
-    }
-
-    #[test]
-    fn plan_agent_denies_edits() {
-        let agents = builtins(&crate::identity::Identity::anonymous());
-        let plan = get(&agents, PLAN).unwrap();
-        let rules = plan.permissions.as_ref().unwrap().rules();
-        assert!(
-            rules
-                .iter()
-                .any(|rule| rule.action == "edit" && rule.effect == crate::config::Effect::Deny)
-        );
-    }
-
-    #[test]
-    fn config_overrides_builtins() {
+    fn configured_agents_are_loaded_without_host_defaults() {
         let mut config = Config::default();
         config.agent.insert(
-            BUILD.to_string(),
+            "writer".to_string(),
             AgentConfig { model: Some("openai/gpt-5".to_string()), ..Default::default() },
         );
-        let agents = load(&config, &crate::identity::Identity::anonymous());
-        assert_eq!(get(&agents, BUILD).unwrap().model.as_deref(), Some("openai/gpt-5"));
+        let agents = load(&config);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(get(&agents, "writer").unwrap().model.as_deref(), Some("openai/gpt-5"));
+        assert!(get(&agents, "build").is_none());
+    }
+
+    #[test]
+    fn default_id_uses_config_then_first_selectable_then_neutral_fallback() {
+        let mut config = Config::default();
+        config.agent.insert("writer".into(), AgentConfig::default());
+        let agents = load(&config);
+        assert_eq!(default_id(&config, &agents), "writer");
+
+        config.default_agent = Some("missing".into());
+        assert_eq!(default_id(&config, &agents), "writer");
+
+        let config = Config::default();
+        assert_eq!(default_id(&config, &[]), FALLBACK_ID);
     }
 
     #[test]
@@ -392,7 +290,7 @@ mod tests {
         )
         .unwrap();
         let config = Config { dirs: vec![dir.path().to_path_buf()], ..Config::default() };
-        let agents = load(&config, &crate::identity::Identity::anonymous());
+        let agents = load(&config);
         let reviewer = agents.iter().find(|agent| agent.id == "reviewer").unwrap();
         assert_eq!(reviewer.mode, AgentMode::Subagent);
         assert_eq!(reviewer.system.as_deref(), Some("You review code."));

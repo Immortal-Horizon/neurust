@@ -225,8 +225,8 @@ mod tests {
 
     fn agent() -> Agent {
         Agent {
-            id: "build".to_string(),
-            name: "Build".to_string(),
+            id: "assistant".to_string(),
+            name: "Assistant".to_string(),
             model: None,
             description: None,
             mode: crate::config::AgentMode::Primary,
@@ -276,7 +276,7 @@ mod tests {
             prompt.text().contains("Current branch: main")
                 || prompt.text().contains("branch `main`")
         );
-        assert!(prompt.text().contains("Available agents: build"));
+        assert!(prompt.text().contains("Available agents: assistant"));
     }
 
     /// The model has to be able to tell a clean tree from an unreadable one.

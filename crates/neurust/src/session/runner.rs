@@ -796,7 +796,7 @@ impl SessionActor<'_> {
             username: config.username.as_deref(),
             git: Some(&self.repo),
             instructions: &instructions,
-            agents: &crate::agent::load(&config, &self.runtime.identity),
+            agents: &crate::agent::load(&config),
         };
         let guidance = self.runtime.tools.guidance(agent);
         let skills = self.runtime.skills();
@@ -840,13 +840,13 @@ impl SessionActor<'_> {
     }
 
     fn current_agent(&self) -> Agent {
-        let agents = crate::agent::load(&self.runtime.config(), &self.runtime.identity);
+        let agents = crate::agent::load(&self.runtime.config());
         let mut agent = crate::agent::get(&agents, &self.agent_id)
             .cloned()
             .or_else(|| agents.first().cloned())
             .unwrap_or_else(Agent::fallback);
         // This actor's own switches win over the agent's: the subagent depth
-        // bound lives here, and it has to beat a `general` agent that leaves
+        // bound lives here, and it has to beat a subagent profile that leaves
         // every tool enabled.
         for (tool, enabled) in &self.tool_restrictions {
             agent.tools.insert(tool.clone(), *enabled);
@@ -930,7 +930,7 @@ impl SessionActor<'_> {
     }
 
     pub async fn switch_agent(&mut self, agent_id: &str) {
-        let agents = crate::agent::load(&self.runtime.config(), &self.runtime.identity);
+        let agents = crate::agent::load(&self.runtime.config());
         if crate::agent::get(&agents, agent_id).is_none() {
             return;
         }

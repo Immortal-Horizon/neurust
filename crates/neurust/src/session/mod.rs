@@ -534,7 +534,7 @@ impl SessionManager {
         let configuration =
             self.configuration.read().unwrap_or_else(|error| error.into_inner()).clone();
         let config = &configuration.config;
-        let agents = crate::agent::load(config, &self.identity);
+        let agents = crate::agent::load(config);
         let project_id = self.storage.transcript().ensure_project(&self.cwd.to_string_lossy())?;
         let agent_id = options
             .agent
@@ -1122,7 +1122,7 @@ impl SessionManager {
     pub fn agents(&self) -> Vec<Agent> {
         let configuration =
             self.configuration.read().unwrap_or_else(|error| error.into_inner()).clone();
-        crate::agent::load(&configuration.config, &self.identity)
+        crate::agent::load(&configuration.config)
     }
 
     async fn actor(&self, session_id: &str) -> Result<SessionHandle> {
@@ -1479,7 +1479,7 @@ impl SessionRuntime {
     ) -> SessionActor<'_> {
         let config = self.config();
         let providers = self.providers();
-        let agents = crate::agent::load(&config, &self.identity);
+        let agents = crate::agent::load(&config);
         let agent_id = session
             .agent_id
             .clone()

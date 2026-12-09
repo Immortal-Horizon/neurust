@@ -520,7 +520,7 @@ mod tests {
             session_id: "ses_patch".into(),
             message_id: "msg_patch".into(),
             call_id: "call_patch".into(),
-            agent: neurust::agent::builtins(&identity).into_iter().next().expect("agent"),
+            agent: neurust::agent::Agent::fallback(),
             cwd: root.to_path_buf(),
             workspace_root: root.to_path_buf(),
             workspace_fs: None,

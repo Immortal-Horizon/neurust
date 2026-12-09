@@ -41,7 +41,7 @@ impl Tool for TaskTool {
                 },
                 "subagent_type": {
                     "type": "string",
-                    "description": "Which subagent to use. Defaults to `general`.",
+                    "description": "Which configured subagent to use. If omitted, the first available subagent is selected.",
                 },
             }),
             &["description", "prompt"],
@@ -156,7 +156,28 @@ mod tests {
     fn services(dir: &std::path::Path) -> Arc<neurust::session::SessionServices> {
         let memory = Arc::new(Memory::new());
         let storage = neurust::memory::storage(&memory);
-        let config = neurust::Config::default();
+        let mut config = neurust::Config::default();
+        config.agent.insert(
+            "primary_one".into(),
+            neurust::config::AgentConfig {
+                mode: Some(neurust::config::AgentMode::Primary),
+                ..Default::default()
+            },
+        );
+        config.agent.insert(
+            "primary_two".into(),
+            neurust::config::AgentConfig {
+                mode: Some(neurust::config::AgentMode::Primary),
+                ..Default::default()
+            },
+        );
+        config.agent.insert(
+            "researcher".into(),
+            neurust::config::AgentConfig {
+                mode: Some(neurust::config::AgentMode::Subagent),
+                ..Default::default()
+            },
+        );
         let bus = neurust::bus::Bus::new(8);
         let identity = Arc::new(neurust::identity::Identity::anonymous());
         let providers = Arc::new(neurust::provider::registry::Registry::build(
@@ -264,7 +285,7 @@ mod tests {
         assert!(blank.to_string().contains("prompt"), "{blank}");
     }
 
-    /// A subagent must be a subagent. `build` is a mode the user drives; a model
+    /// A subagent must be a subagent. A primary agent is a mode the user drives; a model
     /// that could summon it would hand its own session to something that writes
     /// files and back out whatever it reported.
     #[tokio::test]
@@ -277,7 +298,7 @@ mod tests {
             Vec::new(),
         );
 
-        for primary in [neurust::agent::BUILD, neurust::agent::PLAN] {
+        for primary in ["primary_one", "primary_two"] {
             let error = host
                 .spawn(SubagentSpec {
                     description: "d".into(),
@@ -290,10 +311,10 @@ mod tests {
         }
     }
 
-    /// An unknown name falls back to `general` rather than failing the turn. A
+    /// An unknown name falls back to the first available subagent rather than failing the turn. A
     /// model that misspells `subagent_type` should still get its work done.
     #[tokio::test]
-    async fn an_unknown_agent_name_falls_back_to_general() {
+    async fn an_unknown_agent_name_falls_back_to_the_first_subagent() {
         let dir = tempfile::tempdir().unwrap();
         let host = SubagentHost::new(
             services_with_parent(dir.path()),
@@ -313,7 +334,7 @@ mod tests {
         {
             assert!(
                 !err.to_string().contains("not a known agent"),
-                "an unknown name should have fallen back to general: {err}"
+                "an unknown name should have fallen back to the first configured subagent: {err}"
             );
         }
     }

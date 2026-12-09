@@ -51,7 +51,8 @@ pub struct SubagentSpec {
     /// here. Saying so in the guidance below is cheaper than letting a model
     /// discover it.
     pub prompt: String,
-    /// Which subagent to use. Defaults to `general`.
+    /// Which configured subagent to use. If omitted or unknown, the first
+    /// available subagent is selected.
     #[serde(default)]
     pub agent: Option<String>,
 }
@@ -141,22 +142,23 @@ impl SubagentHost {
             .ok_or_else(|| Error::msg(format!("session {} no longer exists", self.parent)))?;
 
         let config = self.services.config_snapshot();
-        let agents = crate::agent::load(&config, &self.services.identity);
-        let agent_id = spec
-            .agent
-            .as_deref()
-            .filter(|id| crate::agent::get(&agents, id).is_some())
-            .unwrap_or(crate::agent::GENERAL);
-        let agent = crate::agent::get(&agents, agent_id).cloned().ok_or_else(|| {
-            Error::msg(format!("`{agent_id}` is not a known agent, so it cannot be a subagent"))
-        })?;
-        // A hidden or primary agent is a mode the user drives, not one a model
-        // may summon. `general` is reserved precisely for this.
-        if agent.mode != crate::config::AgentMode::Subagent {
+        let agents = crate::agent::load(&config);
+        let requested = spec.agent.as_deref().and_then(|id| crate::agent::get(&agents, id));
+        if let Some(agent) = requested
+            && agent.mode != crate::config::AgentMode::Subagent
+        {
             return Err(Error::msg(format!(
-                "`{agent_id}` is not a subagent; only a subagent can be run as one"
+                "`{}` is not a subagent; only a subagent can be run as one",
+                agent.id
             )));
         }
+        let agent = requested
+            .or_else(|| {
+                agents.iter().find(|agent| agent.mode == crate::config::AgentMode::Subagent)
+            })
+            .ok_or_else(|| Error::msg("no subagent agent is configured"))?;
+        let agent_id = agent.id.as_str();
+        let agent = agent.clone();
 
         let now = crate::time::now_ms_i64();
         let child = Session {

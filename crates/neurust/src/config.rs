@@ -846,6 +846,7 @@ pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
             "default_max_output_tokens",
             "max_output_tokens",
             "history_page_size",
+            "cache_breakpoints",
         ],
     ),
     ("retry", &["max_attempts", "base_backoff_ms", "max_backoff_ms"]),

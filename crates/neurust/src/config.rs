@@ -1804,6 +1804,7 @@ base_url = "https://x/v1"
             "smallModel = 'provider/model'",
             "defaultAgent = 'primary'",
             "[tui]\nshowThiniking = false",
+            "[tui]\nthinkingExpanded = true",
             "[tui]\nthemeMode = 'dark'",
             "[shell]\ntimeoutMs = 1000",
             "[provider.example]\napiKey = 'secret'",
@@ -1834,6 +1835,7 @@ base_url = "https://x/v1"
         for (document, expected) in [
             ("modle = 'provider/model'", "modle"),
             ("[tui]\nshowThiniking = false", "tui.showThiniking"),
+            ("[tui]\nthinkingExpanded = true", "tui.thinkingExpanded"),
             ("[provider.example]\nunknownOption = true", "unknownOption"),
             ("autoupdate = true", "removed"),
         ] {

@@ -1224,17 +1224,17 @@ fn worker_context_with_preopened_roots(
                 .ok_or_else(|| "worker request is missing its workspace identity".to_owned())?;
             let workspace_fs = match workspace_fs_override {
                 Some(filesystem) => filesystem,
-                None => open_request_workspace_fs(
-                    &path,
-                    workspace_origin,
-                    request.capabilities.workspace,
-                    None,
-                    sensitive_read_paths.clone(),
-                    request.capabilities.external_workspace_roots.clone(),
-                    request.capabilities.allow_hardlink_writes,
+                None => open_request_workspace_fs(WorkspaceFsOpenRequest {
+                    root: &path,
+                    origin: workspace_origin,
+                    access: request.capabilities.workspace,
+                    target: None,
+                    sensitive_read_paths: sensitive_read_paths.clone(),
+                    external_roots: request.capabilities.external_workspace_roots.clone(),
+                    allow_hardlink_writes: request.capabilities.allow_hardlink_writes,
                     preopened_root,
                     preopened_external_roots,
-                )
+                })
                 .map_err(|error| format!("cannot open descriptor-backed workspace: {error}"))?,
             };
             (path, Some(workspace_fs))
@@ -1256,17 +1256,17 @@ fn worker_context_with_preopened_roots(
                 })?;
             let workspace_fs = match workspace_fs_override {
                 Some(filesystem) => filesystem,
-                None => open_request_workspace_fs(
-                    &path,
-                    workspace_origin,
-                    WorkspaceAccess::TargetWrite,
-                    Some(target),
+                None => open_request_workspace_fs(WorkspaceFsOpenRequest {
+                    root: &path,
+                    origin: workspace_origin,
+                    access: WorkspaceAccess::TargetWrite,
+                    target: Some(target),
                     sensitive_read_paths,
-                    request.capabilities.external_workspace_roots.clone(),
-                    request.capabilities.allow_hardlink_writes,
+                    external_roots: request.capabilities.external_workspace_roots.clone(),
+                    allow_hardlink_writes: request.capabilities.allow_hardlink_writes,
                     preopened_root,
                     preopened_external_roots,
-                )
+                })
                 .map_err(|error| {
                     format!("cannot open descriptor-backed formatter workspace: {error}")
                 })?,
@@ -1296,9 +1296,9 @@ fn worker_filesystem_is_confined(value: Option<&std::ffi::OsStr>) -> bool {
     value == Some(std::ffi::OsStr::new("1"))
 }
 
-fn open_request_workspace_fs(
-    root: &std::path::Path,
-    origin: &std::path::Path,
+struct WorkspaceFsOpenRequest<'a> {
+    root: &'a std::path::Path,
+    origin: &'a std::path::Path,
     access: WorkspaceAccess,
     target: Option<neurust::tool::WorkspacePath>,
     sensitive_read_paths: Vec<neurust::tool::WorkspacePath>,
@@ -1306,19 +1306,36 @@ fn open_request_workspace_fs(
     allow_hardlink_writes: bool,
     preopened_root: Option<std::fs::File>,
     preopened_external_roots: PreopenedExternalRoots,
+}
+
+fn open_request_workspace_fs(
+    request: WorkspaceFsOpenRequest<'_>,
 ) -> std::io::Result<Arc<dyn neurust::tool::WorkspaceFs>> {
+    let WorkspaceFsOpenRequest {
+        root,
+        origin,
+        access,
+        target,
+        sensitive_read_paths,
+        external_roots,
+        allow_hardlink_writes,
+        preopened_root,
+        preopened_external_roots,
+    } = request;
     #[cfg(unix)]
     {
-        let _ = allow_hardlink_writes;
         if let Some(root_descriptor) = preopened_root {
-            return crate::tool::workspace_fs_from_open_roots(
+            return crate::tool::workspace_fs_from_open_roots_with_policy(
                 root_descriptor,
                 root,
                 origin,
-                access,
-                target,
-                sensitive_read_paths,
-                preopened_external_roots,
+                crate::tool::WorkspaceFsGrant {
+                    access,
+                    target,
+                    sensitive_read_paths,
+                    external_roots: preopened_external_roots,
+                    allow_hardlink_writes,
+                },
             );
         }
         if !preopened_external_roots.is_empty() {
@@ -1346,12 +1363,13 @@ fn open_request_workspace_fs(
                 ));
             }
         };
-        super::tool::workspace_fs::open_with_roots(
+        super::tool::workspace_fs::open_with_roots_policy(
             root,
             origin,
             rights,
             sensitive_read_paths,
             external_roots,
+            allow_hardlink_writes,
         )
     }
     #[cfg(windows)]
@@ -1616,17 +1634,17 @@ mod tests {
         let directory = tempfile::tempdir().expect("workspace directory");
         let origin = directory.path().canonicalize().expect("canonical workspace");
         std::fs::write(origin.join("input.txt"), b"readable").expect("workspace file");
-        let workspace = open_request_workspace_fs(
-            &origin,
-            &origin,
-            WorkspaceAccess::ReadOnly,
-            None,
-            Vec::new(),
-            Vec::new(),
-            false,
-            None,
-            Vec::new(),
-        )
+        let workspace = open_request_workspace_fs(WorkspaceFsOpenRequest {
+            root: &origin,
+            origin: &origin,
+            access: WorkspaceAccess::ReadOnly,
+            target: None,
+            sensitive_read_paths: Vec::new(),
+            external_roots: Vec::new(),
+            allow_hardlink_writes: false,
+            preopened_root: None,
+            preopened_external_roots: Vec::new(),
+        })
         .expect("read-only workspace capability");
         let input = WorkspacePath::new("input.txt").expect("workspace-relative path");
 

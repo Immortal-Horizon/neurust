@@ -38,6 +38,7 @@ mod unix {
         rights: Rights,
         sensitive_read_paths: Vec<WorkspacePath>,
         external_roots: Vec<ExternalRootHandle>,
+        allow_hardlink_writes: bool,
     }
 
     struct ExternalRootHandle {
@@ -104,6 +105,7 @@ mod unix {
             rights: Rights,
             sensitive_read_paths: Vec<WorkspacePath>,
             external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+            allow_hardlink_writes: bool,
         ) -> io::Result<Self> {
             let visible_root = root.to_path_buf();
             let root = File::from(fs::open(
@@ -121,6 +123,7 @@ mod unix {
                     .into_iter()
                     .map(|root| ExternalRootHandle { root, descriptor: None })
                     .collect(),
+                allow_hardlink_writes,
             )
         }
 
@@ -131,6 +134,7 @@ mod unix {
             rights: Rights,
             sensitive_read_paths: Vec<WorkspacePath>,
             mut external_roots: Vec<ExternalRootHandle>,
+            allow_hardlink_writes: bool,
         ) -> io::Result<Self> {
             if !root.metadata()?.is_dir() {
                 return Err(io::Error::new(
@@ -156,7 +160,20 @@ mod unix {
                 rights,
                 sensitive_read_paths,
                 external_roots,
+                allow_hardlink_writes,
             })
+        }
+
+        fn check_hardlink_write(&self, file: &File) -> io::Result<()> {
+            use std::os::unix::fs::MetadataExt;
+
+            if !self.allow_hardlink_writes && file.metadata()?.nlink() > 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "workspace capability blocks writes to hard-linked files",
+                ));
+            }
+            Ok(())
         }
 
         fn check_read(&self, path: &WorkspacePath) -> io::Result<()> {
@@ -823,6 +840,7 @@ mod unix {
                         "external target is not a regular file",
                     ));
                 }
+                self.check_hardlink_write(file)?;
                 file.set_len(0)?;
                 let mut offset = 0_u64;
                 while offset < bytes.len() as u64 {
@@ -856,6 +874,7 @@ mod unix {
                         "external target is not a regular file",
                     ));
                 }
+                self.check_hardlink_write(&file)?;
                 file.set_len(0)?;
                 file.write_all(bytes)?;
                 return file.sync_all();
@@ -948,6 +967,7 @@ mod unix {
         open_with_roots(root, workspace_origin, rights, sensitive_read_paths, Vec::new())
     }
 
+    #[cfg(test)]
     pub(crate) fn open_with_roots(
         root: &Path,
         workspace_origin: &Path,
@@ -955,22 +975,42 @@ mod unix {
         sensitive_read_paths: Vec<WorkspacePath>,
         external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
     ) -> io::Result<Arc<dyn WorkspaceFs>> {
+        open_with_roots_policy(
+            root,
+            workspace_origin,
+            rights,
+            sensitive_read_paths,
+            external_roots,
+            false,
+        )
+    }
+
+    pub(crate) fn open_with_roots_policy(
+        root: &Path,
+        workspace_origin: &Path,
+        rights: Rights,
+        sensitive_read_paths: Vec<WorkspacePath>,
+        external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+        allow_hardlink_writes: bool,
+    ) -> io::Result<Arc<dyn WorkspaceFs>> {
         Ok(Arc::new(DirectoryWorkspaceFs::open(
             root,
             workspace_origin,
             rights,
             sensitive_read_paths,
             external_roots,
+            allow_hardlink_writes,
         )?))
     }
 
-    pub(crate) fn from_open_roots(
+    pub(crate) fn from_open_roots_policy(
         root: std::fs::File,
         visible_root: &Path,
         workspace_origin: &Path,
         rights: Rights,
         sensitive_read_paths: Vec<WorkspacePath>,
         external_roots: Vec<crate::tool::OpenedWorkspaceRoot>,
+        allow_hardlink_writes: bool,
     ) -> io::Result<Arc<dyn WorkspaceFs>> {
         Ok(Arc::new(DirectoryWorkspaceFs::from_open_root(
             root,
@@ -985,6 +1025,7 @@ mod unix {
                     descriptor: Some(root.descriptor),
                 })
                 .collect(),
+            allow_hardlink_writes,
         )?))
     }
 }
@@ -1003,12 +1044,16 @@ pub fn open_read_only_workspace_fs(root: &Path) -> io::Result<Arc<dyn WorkspaceF
         Rights::ReadOnly,
         Vec::new(),
         Vec::new(),
+        false,
     )?;
     Ok(Arc::new(filesystem))
 }
 
 #[cfg(unix)]
-pub(crate) use unix::{from_open_roots, open_with_roots};
+pub(crate) use unix::{from_open_roots_policy, open_with_roots_policy};
+
+#[cfg(all(test, unix))]
+pub(crate) use unix::open_with_roots;
 
 #[cfg(all(test, unix))]
 pub(crate) use unix::open;
@@ -1154,7 +1199,11 @@ mod tests {
             None,
             Vec::new(),
             vec![crate::tool::OpenedWorkspaceRoot {
-                descriptor: std::fs::File::open(&origin).expect("external file descriptor"),
+                descriptor: std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&origin)
+                    .expect("external file descriptor"),
                 root: neurust::tool::worker::ExternalWorkspaceRoot {
                     origin: origin.clone(),
                     alias: Path::new(".external/approved.txt").to_path_buf(),
@@ -1183,6 +1232,61 @@ mod tests {
             fs.rename(&alias, &path("moved.txt")).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_file_root_rechecks_hardlinks_on_the_open_descriptor() {
+        let parent = tempfile::tempdir().expect("parent");
+        let workspace = parent.path().join("workspace");
+        let external = parent.path().join("external");
+        std::fs::create_dir(&workspace).expect("workspace");
+        std::fs::create_dir(&external).expect("external root");
+        let origin = external.join("approved.txt");
+        let outside_link = parent.path().join("outside-link.txt");
+        std::fs::write(&origin, b"before").expect("approved file");
+        let root = neurust::tool::worker::ExternalWorkspaceRoot {
+            origin: origin.clone(),
+            alias: Path::new(".external/approved.txt").to_path_buf(),
+            exact_file: true,
+        };
+        let open_capability = |allow_hardlink_writes| {
+            crate::tool::workspace_fs_from_open_roots_with_policy(
+                std::fs::File::open(&workspace).expect("workspace descriptor"),
+                &workspace,
+                &workspace,
+                crate::tool::WorkspaceFsGrant {
+                    access: neurust::tool::worker::WorkspaceAccess::ReadWrite,
+                    target: None,
+                    sensitive_read_paths: Vec::new(),
+                    external_roots: vec![crate::tool::OpenedWorkspaceRoot {
+                        descriptor: std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&origin)
+                            .expect("external file descriptor"),
+                        root: root.clone(),
+                    }],
+                    allow_hardlink_writes,
+                },
+            )
+            .expect("exact-file workspace capability")
+        };
+
+        let denied = open_capability(false);
+        std::fs::hard_link(&origin, &outside_link).expect("add a hard link after admission");
+        assert_eq!(
+            denied.write_atomic(&path(".external/approved.txt"), b"denied").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&outside_link).unwrap(), b"before");
+
+        let approved = open_capability(true);
+        approved
+            .write_atomic(&path(".external/approved.txt"), b"approved")
+            .expect("explicit override allows the approved in-place write");
+        assert_eq!(std::fs::read(&origin).unwrap(), b"approved");
+        assert_eq!(std::fs::read(&outside_link).unwrap(), b"approved");
     }
 
     #[cfg(unix)]

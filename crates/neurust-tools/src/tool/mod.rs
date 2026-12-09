@@ -72,6 +72,16 @@ pub struct OpenedWorkspaceRoot {
     pub root: neurust::tool::worker::ExternalWorkspaceRoot,
 }
 
+/// Filesystem rights and policy installed in a worker's workspace capability.
+#[cfg(unix)]
+pub struct WorkspaceFsGrant {
+    pub access: neurust::tool::worker::WorkspaceAccess,
+    pub target: Option<neurust::tool::WorkspacePath>,
+    pub sensitive_read_paths: Vec<neurust::tool::WorkspacePath>,
+    pub external_roots: Vec<OpenedWorkspaceRoot>,
+    pub allow_hardlink_writes: bool,
+}
+
 /// Builds a workspace filesystem capability from a directory descriptor that
 /// a trusted sandbox launcher opened before restricting the worker.
 ///
@@ -114,6 +124,37 @@ pub fn workspace_fs_from_open_roots(
     sensitive_read_paths: Vec<neurust::tool::WorkspacePath>,
     external_roots: Vec<OpenedWorkspaceRoot>,
 ) -> std::io::Result<std::sync::Arc<dyn neurust::tool::WorkspaceFs>> {
+    workspace_fs_from_open_roots_with_policy(
+        root,
+        visible_root,
+        workspace_origin,
+        WorkspaceFsGrant {
+            access,
+            target,
+            sensitive_read_paths,
+            external_roots,
+            allow_hardlink_writes: false,
+        },
+    )
+}
+
+/// Builds a descriptor-backed workspace capability with an explicit
+/// hard-link write decision. The default constructor denies in-place writes to
+/// multiply linked exact-file roots.
+#[cfg(unix)]
+pub fn workspace_fs_from_open_roots_with_policy(
+    root: std::fs::File,
+    visible_root: &std::path::Path,
+    workspace_origin: &std::path::Path,
+    grant: WorkspaceFsGrant,
+) -> std::io::Result<std::sync::Arc<dyn neurust::tool::WorkspaceFs>> {
+    let WorkspaceFsGrant {
+        access,
+        target,
+        sensitive_read_paths,
+        external_roots,
+        allow_hardlink_writes,
+    } = grant;
     let rights = match (access, target) {
         (neurust::tool::worker::WorkspaceAccess::None, _) => {
             return Err(std::io::Error::new(
@@ -142,13 +183,14 @@ pub fn workspace_fs_from_open_roots(
         }
     };
 
-    workspace_fs::from_open_roots(
+    workspace_fs::from_open_roots_policy(
         root,
         visible_root,
         workspace_origin,
         rights,
         sensitive_read_paths,
         external_roots,
+        allow_hardlink_writes,
     )
 }
 

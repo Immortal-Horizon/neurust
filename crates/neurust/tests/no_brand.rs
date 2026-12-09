@@ -1,4 +1,4 @@
-//! The engine does not know its own name.
+//! The SDK does not know its host product's name.
 //!
 //! ## Why this needs a test
 //!
@@ -8,7 +8,7 @@
 //! same, and a configuration loader looking for one product's files. Together
 //! they meant a second user of the engine got the first user's names.
 //!
-//! So the check is mechanical: the engine's source is read, its comments are
+//! So the check is mechanical: the SDK crates' source is read, their comments are
 //! stripped, and anything left that names a product is a failure.
 //!
 //! ## What counts as a comment
@@ -20,45 +20,53 @@
 //!
 //! ## Where it looks
 //!
-//! Only the engine. The product is supposed to say "picogent"; the store is
-//! Picogent's storage.
+//! Every implementation crate under this SDK workspace is included, including
+//! the default store and optional coding-agent profiles. Product configuration
+//! and UI code belong in the embedding host.
 
 use std::path::{Path, PathBuf};
 
 /// The name the engine must not use.
 const PRODUCT: &str = "picogent";
 
-/// The engine's source directory.
-fn engine_src() -> PathBuf {
+/// Source directories for every implementation crate in the SDK workspace.
+fn sdk_src_dirs() -> Vec<PathBuf> {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set for tests"));
-    // `crates/neurust`, found from wherever this test file lives.
     let mut path: &Path = &manifest_dir;
     loop {
-        if path.join("src").join("lib.rs").is_file() && path.join("Cargo.toml").is_file() {
-            let manifest = std::fs::read_to_string(path.join("Cargo.toml")).expect("manifest");
-            if manifest.contains("name = \"neurust\"") {
-                return path.join("src");
-            }
+        let crates = path.join("crates");
+        if crates.join("neurust").join("Cargo.toml").is_file() {
+            let mut dirs = std::fs::read_dir(&crates)
+                .expect("SDK crate directory")
+                .filter_map(std::result::Result::ok)
+                .map(|entry| entry.path().join("src"))
+                .filter(|dir| dir.is_dir())
+                .collect::<Vec<_>>();
+            dirs.sort();
+            assert!(!dirs.is_empty(), "no SDK source directories found under {}", crates.display());
+            return dirs;
         }
-        path = path.parent().unwrap_or_else(|| panic!("no engine above {manifest_dir:?}"));
+        path = path.parent().unwrap_or_else(|| panic!("no SDK workspace above {manifest_dir:?}"));
     }
 }
 
-/// Every `.rs` file under the engine's source.
-fn sources(dir: &Path) -> Vec<PathBuf> {
+/// Every `.rs` file under the SDK's source directories.
+fn sources(dirs: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
     let mut found = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        for entry in std::fs::read_dir(&current).expect("directory") {
-            let path = entry.expect("entry").path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().and_then(std::ffi::OsStr::to_str) == Some("rs") {
-                found.push(path);
+    for root in dirs {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            for entry in std::fs::read_dir(&current).expect("directory") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(std::ffi::OsStr::to_str) == Some("rs") {
+                    found.push((root.clone(), path));
+                }
             }
         }
     }
-    found.sort();
+    found.sort_by(|left, right| left.1.cmp(&right.1));
     found
 }
 
@@ -189,30 +197,28 @@ fn without_comments(source: &str) -> String {
     out
 }
 
-/// The engine must not name a product in its code.
+/// No SDK implementation crate may name a host product in its code.
 ///
 /// The check is on the code, not on the comments: a doc comment may use a
 /// product's name as an example, but a string literal may not, because a
 /// string literal is what the engine says at runtime.
 #[test]
-fn the_engine_does_not_name_a_product() {
-    let src = engine_src();
-    let files = sources(&src);
-    assert!(!files.is_empty(), "no source files found under {}", src.display());
+fn sdk_implementation_does_not_name_a_product() {
+    let files = sources(&sdk_src_dirs());
+    assert!(!files.is_empty(), "no source files found in the SDK workspace");
 
     let mut offenders = Vec::new();
-    for file in files {
+    for (root, file) in files {
         let source = std::fs::read_to_string(&file).expect("source");
         let stripped = without_comments(&source);
         for (number, line) in stripped.lines().enumerate() {
-            // The name of a *dependency* is not the engine naming itself. The
-            // store is Picogent's, and the engine reaching for it is a coupling
-            // to remove rather than a brand to remove.
+            // Crate identifiers describe SDK dependencies and are not product
+            // names, so remove them before checking executable strings.
             let line = line.replace("neurust_store::", "").replace("neurust::", "").to_lowercase();
             if line.contains(PRODUCT) {
                 offenders.push(format!(
                     "{}:{}: {}",
-                    file.strip_prefix(&src).unwrap_or(&file).display(),
+                    file.strip_prefix(&root).unwrap_or(&file).display(),
                     number + 1,
                     line.trim()
                 ));
@@ -221,30 +227,30 @@ fn the_engine_does_not_name_a_product() {
     }
     assert!(
         offenders.is_empty(),
-        "the engine names a product, which it must not:\n  {}\n\n\
-         An engine that names itself cannot be given a different name. The host \
+        "the Neurust SDK names a product, which it must not:\n  {}\n\n\
+         An SDK that names itself cannot be used unchanged by another host. The host \
          says who it is; the engine asks.",
         offenders.join("\n  ")
     );
 }
 
-/// The engine must not read a product's file layout either.
+/// The SDK must not read a product's file layout either.
 ///
 /// The names of the configuration files and of the directories they live in
 /// are the host's. A literal in the engine that says `picogent.toml` is the
 /// same mistake as a literal that says `picogent`, and the test above catches
 /// it. This one says so explicitly, so the failure names the reason.
 #[test]
-fn the_engine_names_no_files_on_disk() {
-    let src = engine_src();
+fn sdk_names_no_product_files_on_disk() {
+    let dirs = sdk_src_dirs();
     let mut offenders = Vec::new();
-    for file in sources(&src) {
+    for (root, file) in sources(&dirs) {
         let source = std::fs::read_to_string(&file).expect("source");
         for (number, line) in without_comments(&source).lines().enumerate() {
             if line.contains("PICOGENT_") {
                 offenders.push(format!(
                     "{}:{}: {}",
-                    file.strip_prefix(&src).unwrap_or(&file).display(),
+                    file.strip_prefix(&root).unwrap_or(&file).display(),
                     number + 1,
                     line.trim()
                 ));
@@ -253,7 +259,7 @@ fn the_engine_names_no_files_on_disk() {
     }
     assert!(
         offenders.is_empty(),
-        "the engine reads a product's environment variables:\n  {}",
+        "the Neurust SDK reads a product's environment variables:\n  {}",
         offenders.join("\n  ")
     );
 }

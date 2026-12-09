@@ -112,6 +112,11 @@ impl SandboxedWorker for EchoWorker {
         })
     }
 
+    fn abort(&mut self) -> Result<(), String> {
+        self.stopped.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             self.stopped.store(true, Ordering::SeqCst);

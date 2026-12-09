@@ -1079,10 +1079,10 @@ impl Config {
         if !problems.is_empty() {
             return Err(format!("invalid configuration:\n{}", problems.join("\n")));
         }
-        let mut config: Config = document
-            .clone()
-            .try_into()
-            .map_err(|_| "invalid configuration: values do not match the expected schema")?;
+        let mut config: Config =
+            document.clone().try_into().map_err(|error: toml::de::Error| {
+                format!("invalid configuration: {}", safe_config_schema_error(error))
+            })?;
         config.document = document;
         config.sources = sources;
         // The directories agents and instruction files are searched in. This
@@ -1272,13 +1272,27 @@ fn validate_config_document(document: &TomlValue, path: &Path) -> Result<(), Str
     if !problems.is_empty() {
         return Err(format!("{}: invalid configuration:\n{}", path.display(), problems.join("\n")));
     }
-    let _: Config = document.clone().try_into().map_err(|_| {
-        format!(
-            "{}: invalid configuration: values do not match the expected schema",
-            path.display()
-        )
+    let _: Config = document.clone().try_into().map_err(|error: toml::de::Error| {
+        format!("{}: invalid configuration: {}", path.display(), safe_config_schema_error(error))
     })?;
     Ok(())
+}
+
+fn safe_config_schema_error(error: toml::de::Error) -> String {
+    let message = error.message();
+    for (prefix, label) in [
+        ("unknown field `", "unknown field"),
+        ("missing field `", "missing field"),
+        ("duplicate field `", "duplicate field"),
+    ] {
+        if let Some(field) = message
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.split_once('`').map(|(field, _)| field))
+        {
+            return format!("{label} `{field}`");
+        }
+    }
+    "values do not match the expected schema".into()
 }
 
 /// Parse configuration without including potentially secret source text in diagnostics.

@@ -1079,8 +1079,10 @@ impl Config {
         if !problems.is_empty() {
             return Err(format!("invalid configuration:\n{}", problems.join("\n")));
         }
-        let mut config: Config =
-            document.clone().try_into().map_err(|err| format!("invalid configuration: {err}"))?;
+        let mut config: Config = document
+            .clone()
+            .try_into()
+            .map_err(|_| "invalid configuration: values do not match the expected schema")?;
         config.document = document;
         config.sources = sources;
         // The directories agents and instruction files are searched in. This
@@ -1270,10 +1272,12 @@ fn validate_config_document(document: &TomlValue, path: &Path) -> Result<(), Str
     if !problems.is_empty() {
         return Err(format!("{}: invalid configuration:\n{}", path.display(), problems.join("\n")));
     }
-    let _: Config = document
-        .clone()
-        .try_into()
-        .map_err(|error| format!("{}: invalid configuration: {error}", path.display()))?;
+    let _: Config = document.clone().try_into().map_err(|_| {
+        format!(
+            "{}: invalid configuration: values do not match the expected schema",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -1644,6 +1648,18 @@ search = [{ host = "api.example.test", port = 443 }]
 
     fn config_from(text: &str) -> Config {
         toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn typed_config_errors_do_not_echo_source_values() {
+        const SECRET: &str = "config-secret-sentinel";
+        let document = parse_document(&format!("[provider.example]\ntimeout_ms = '{SECRET}'"))
+            .expect("TOML syntax is valid");
+        let error = validate_config_document(&document, Path::new("picogent.toml"))
+            .expect_err("timeout_ms must be an integer");
+        assert!(error.contains("picogent.toml"), "{error}");
+        assert!(error.contains("schema"), "{error}");
+        assert!(!error.contains(SECRET), "diagnostic exposed source value: {error}");
     }
 
     #[test]

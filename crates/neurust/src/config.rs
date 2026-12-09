@@ -498,62 +498,6 @@ impl Default for SandboxConfig {
     }
 }
 
-// TUI
-
-/// Interface preferences.
-///
-/// Every field here was parsed, validated, serialised and then discarded: the
-/// TUI loaded the config, wired the store and MCP servers from it, and let it
-/// go. A user who set `tui.show_thinking: false` got a file that read back
-/// correctly and a UI that ignored it.
-///
-/// `sidebar` and `theme`/`theme_mode` are strings because they have more than
-/// one meaningful value; an unrecognised one is reported rather than silently
-/// defaulted, so a typo is visible instead of inert.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct TuiConfig {
-    /// `"dark"` or `"light"`. Overridden by `theme_mode`, and by the top-level
-    /// `theme` if this is unset.
-    pub theme: Option<String>,
-    /// `"dark"`, `"light"`, or `"auto"` to defer to `theme`. The more explicit
-    /// of the two, so it wins.
-    pub theme_mode: Option<String>,
-    /// Capture mouse events.
-    pub mouse: bool,
-    /// `"auto"` to open the session panel on demand, `"hidden"` to remove it.
-    pub sidebar: String,
-    /// Diff presentation. **Not implemented**, no diff view exists in the TUI
-    /// yet, so any value here currently does nothing.
-    pub diff_view: String,
-    /// Show the model's reasoning blocks in the transcript.
-    pub show_thinking: bool,
-    /// Begin reasoning blocks expanded in the transcript.
-    pub thinking_expanded: bool,
-    /// Motion that marks state changes. **Implemented**, and narrowly: a row that has
-    /// just arrived is marked for a moment, and the working indicator turns.
-    /// Nothing else moves. With this off both are still correct, just still.
-    pub animations: bool,
-    /// How many recent sessions the sidebar lists.
-    pub sessions: usize,
-}
-
-impl Default for TuiConfig {
-    fn default() -> Self {
-        TuiConfig {
-            theme: None,
-            theme_mode: None,
-            mouse: true,
-            sidebar: "auto".to_string(),
-            diff_view: "auto".to_string(),
-            show_thinking: true,
-            thinking_expanded: false,
-            animations: true,
-            sessions: 20,
-        }
-    }
-}
-
 // Limits
 
 /// Turn, context and output budgets.
@@ -798,7 +742,6 @@ pub const STABLE_KEYS: &[&str] = &[
     "model",
     "small_model",
     "default_agent",
-    "theme",
     "username",
     "instructions",
     "disabled_providers",
@@ -813,27 +756,13 @@ pub const STABLE_KEYS: &[&str] = &[
     "retry",
     "tools",
     "mcp",
-    "tui",
+    "extensions",
     "experimental",
 ];
 
 /// Nested one level, because the sub-structs are where the real settings live and
 /// where a typo is most likely.
 pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
-    (
-        "tui",
-        &[
-            "theme",
-            "theme_mode",
-            "mouse",
-            "sidebar",
-            "diff_view",
-            "show_thinking",
-            "thinking_expanded",
-            "animations",
-            "sessions",
-        ],
-    ),
     ("shell", &["path", "args", "timeout_ms"]),
     ("websearch", &["provider", "providers", "consent"]),
     (
@@ -862,7 +791,7 @@ pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
 /// would send a user looking for a typo instead of at a version note. Frozen,
 /// a key that lands here has been live in someone's config, and removing it
 /// silently is the one failure mode a stability promise has to rule out.
-pub const REMOVED_KEYS: &[&str] = &["autoupdate", "share"];
+pub const REMOVED_KEYS: &[&str] = &["autoupdate", "share", "theme", "tui"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -872,7 +801,6 @@ pub struct Config {
     pub model: Option<String>,
     pub small_model: Option<String>,
     pub default_agent: Option<String>,
-    pub theme: Option<String>,
     pub username: Option<String>,
     pub instructions: Vec<String>,
     pub disabled_providers: Vec<String>,
@@ -895,14 +823,18 @@ pub struct Config {
     pub agent: HashMap<String, AgentConfig>,
     pub permissions: PermissionSpec,
     pub mcp: HashMap<String, McpServerConfig>,
-    pub tui: TuiConfig,
+    /// Host-owned configuration tables keyed by host ID.
+    ///
+    /// Neurust preserves these bounded TOML values but does not interpret them.
+    /// Each host is responsible for validating its own namespace.
+    pub extensions: HashMap<String, TomlValue>,
     pub experimental: HashMap<String, TomlValue>,
 
     #[serde(skip)]
     pub document: TomlValue,
     #[serde(skip)]
     pub sources: Vec<PathBuf>,
-    /// Directories searched for markdown agents, commands, skills and themes.
+    /// Directories searched for markdown agents, commands and skills.
     #[serde(skip)]
     pub dirs: Vec<PathBuf>,
 }
@@ -914,7 +846,6 @@ impl Default for Config {
             model: None,
             small_model: None,
             default_agent: None,
-            theme: None,
             username: None,
             instructions: Vec::new(),
             disabled_providers: Vec::new(),
@@ -929,7 +860,7 @@ impl Default for Config {
             retry: RetryConfig::default(),
             tools: ToolsConfig::default(),
             mcp: HashMap::new(),
-            tui: TuiConfig::default(),
+            extensions: HashMap::new(),
             experimental: HashMap::new(),
             document: TomlValue::Table(Table::new()),
             sources: Vec::new(),
@@ -1131,8 +1062,13 @@ impl Config {
 
         for key in document.keys() {
             if REMOVED_KEYS.contains(&key.as_str()) {
+                let migration = if matches!(key.as_str(), "theme" | "tui") {
+                    " Host-specific settings now belong under `[extensions.<host>]`."
+                } else {
+                    " Delete it."
+                };
                 problems
-                    .push(format!("config: `{key}` has been removed and does nothing. Delete it."));
+                    .push(format!("config: `{key}` has been removed and does nothing.{migration}"));
             } else if !STABLE_KEYS.contains(&key.as_str()) {
                 problems.push(format!(
                     "config: `{key}` is not a setting anything reads. It looks like a typo."
@@ -1148,6 +1084,15 @@ impl Config {
                         "config: `{section}.{key}` is not a setting anything reads. \
                          It looks like a typo."
                     ));
+                }
+            }
+        }
+
+        if let Some(TomlValue::Table(extensions)) = document.get("extensions") {
+            for (host, value) in extensions {
+                if host.trim().is_empty() || !value.is_table() {
+                    problems
+                        .push(format!("config: `extensions.{host}` must be a named host table."));
                 }
             }
         }
@@ -1176,6 +1121,12 @@ impl Config {
     #[must_use]
     pub fn provider(&self, id: &str) -> Option<&ProviderConfig> {
         self.provider.get(id).filter(|config| !config.disabled)
+    }
+
+    /// Host-owned settings preserved under `[extensions.<host>]`.
+    #[must_use]
+    pub fn extension(&self, host: &str) -> Option<&TomlValue> {
+        self.extensions.get(host)
     }
 }
 
@@ -1507,15 +1458,14 @@ search = [{ host = "api.example.test", port = 443 }]
 
     /// A key nothing reads is the failure mode this file has produced repeatedly.
     ///
-    /// `autoupdate`, `share` and all seven `tui.*` fields parsed, validated and
-    /// did nothing. A user who typed `"showThiniking": false` has no way to tell
-    /// that from one who typed it correctly.
+    /// A typo inside a core section must be reported rather than silently
+    /// turning a setting into a no-op.
     #[test]
     fn a_typo_is_reported_rather_than_ignored() {
-        let config = with_document("model = 'a/b'\n[tui]\nshowThiniking = false");
+        let config = with_document("model = 'a/b'\n[shell]\ntimeout_mss = 100");
         let problems = config.unrecognised_keys();
         assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("tui.showThiniking"), "{problems:?}");
+        assert!(problems[0].contains("shell.timeout_mss"), "{problems:?}");
     }
 
     /// A removed key gets different words from a typo.
@@ -1524,15 +1474,24 @@ search = [{ host = "api.example.test", port = 443 }]
     /// real answer is that they have a setting from an older version.
     #[test]
     fn a_removed_key_says_it_was_removed() {
-        let config = with_document("autoupdate = true\nshare = true");
+        let config =
+            with_document("autoupdate = true\nshare = true\ntheme = 'dark'\ntui.mouse = true");
         let problems = config.unrecognised_keys();
-        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems.len(), 4, "{problems:?}");
         assert!(
             problems.iter().any(|p| p.contains("`autoupdate`") && p.contains("removed")),
             "{problems:?}"
         );
         assert!(
             problems.iter().any(|p| p.contains("`share`") && p.contains("removed")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("`theme`") && p.contains("extensions.<host>")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("`tui`") && p.contains("extensions.<host>")),
             "{problems:?}"
         );
     }
@@ -1549,7 +1508,6 @@ search = [{ host = "api.example.test", port = 443 }]
                 model = "a/b"
                 small_model = "a/c"
                 default_agent = "build"
-                theme = "dark"
                 username = "sam"
                 instructions = ["docs/STYLE.md"]
                 disabled_providers = ["x"]
@@ -1571,13 +1529,14 @@ search = [{ host = "api.example.test", port = 443 }]
 
                 [provider.a]
                 [agent.build]
-                [tui]
+                [extensions.example_host.ui]
                 theme = "light"
                 theme_mode = "auto"
                 mouse = true
                 sidebar = "auto"
                 diff_view = "auto"
                 show_thinking = true
+                thinking_expanded = false
                 animations = true
                 sessions = 5
 
@@ -1593,11 +1552,11 @@ search = [{ host = "api.example.test", port = 443 }]
     }
 
     /// A section that is not a table is serde's error to report, not ours.
-    /// `tui = "dark"` fails to deserialize with a message naming the field.
+    /// `shell = "bash"` fails to deserialize with a message naming the field.
     #[test]
     fn a_non_object_section_is_rejected_by_serde_not_reported_here() {
-        let err = toml::from_str::<Config>(r#"tui = "dark""#).expect_err("must not parse");
-        assert!(err.to_string().contains("TuiConfig"), "the error should name the type: {err}");
+        let err = toml::from_str::<Config>(r#"shell = "bash""#).expect_err("must not parse");
+        assert!(err.to_string().contains("ShellConfig"), "the error should name the type: {err}");
     }
 
     use tempfile::tempdir;
@@ -1722,7 +1681,7 @@ base_url = "https://x/v1"
 
         std::fs::write(
             identity.paths().config_dir.join(&global_file),
-            "model = 'a/b'\ntheme = 'nord'",
+            "model = 'a/b'\n[extensions.host]\ncolor = 'nord'",
         )
         .unwrap();
         std::fs::write(project.join(&compat).join(&project_file), "model = 'c/d' # comment")
@@ -1730,7 +1689,7 @@ base_url = "https://x/v1"
 
         let config = Config::load_with_global(&identity, &project).unwrap();
         assert_eq!(config.model.as_deref(), Some("c/d"));
-        assert_eq!(config.theme.as_deref(), Some("nord"));
+        assert_eq!(config.extension("host").unwrap()["color"].as_str(), Some("nord"));
         assert_eq!(config.sources.len(), 2);
     }
 
@@ -1746,15 +1705,15 @@ base_url = "https://x/v1"
 
         let identity = crate::identity::Identity::under("host", "0.0.0", &user, dir.path());
         let name = &identity.config_files()[0];
-        std::fs::write(system.join(name), "model = 'system/model'\ntheme = 'system-theme'")
+        std::fs::write(system.join(name), "model = 'system/model'").unwrap();
+        std::fs::write(user.join("config").join(name), "[extensions.host]\ncolor = 'user-theme'")
             .unwrap();
-        std::fs::write(user.join("config").join(name), "theme = 'user-theme'").unwrap();
         std::fs::write(project.join(name), "model = 'project/model'").unwrap();
 
         let config = Config::load_with_system_dir(&identity, &project, &system).unwrap();
 
         assert_eq!(config.model.as_deref(), Some("project/model"));
-        assert_eq!(config.theme.as_deref(), Some("user-theme"));
+        assert_eq!(config.extension("host").unwrap()["color"].as_str(), Some("user-theme"));
         assert_eq!(
             config.sources,
             vec![system.join(name), user.join("config").join(name), project.join(name)]
@@ -1834,8 +1793,9 @@ base_url = "https://x/v1"
     fn config_loading_fails_on_unrecognised_and_removed_keys() {
         for (document, expected) in [
             ("modle = 'provider/model'", "modle"),
-            ("[tui]\nshowThiniking = false", "tui.showThiniking"),
-            ("[tui]\nthinkingExpanded = true", "tui.thinkingExpanded"),
+            ("[tui]\nshowThiniking = false", "tui"),
+            ("theme = 'dark'", "theme"),
+            ("extensions.host = 'red'", "extensions.host"),
             ("[provider.example]\nunknownOption = true", "unknownOption"),
             ("autoupdate = true", "removed"),
         ] {

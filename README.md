@@ -503,14 +503,20 @@ and reports keys that nothing reads. A key that was removed gets a different
 message from a key that never existed, because "this was removed" and "this is
 a typo" send the reader to different places.
 
-The TOML-native stable key set is frozen at 2.0.0:
+The TOML-native engine key set is frozen at 2.0.0. The former host-specific
+top-level `theme` and `[tui]` settings were retired from the SDK surface and
+now live in the host's extension table.
 
-`$schema`, `model`, `small_model`, `default_agent`, `theme`, `username`,
+`$schema`, `model`, `small_model`, `default_agent`, `username`,
 `instructions`, `disabled_providers`, `shell`, `formatter`, `websearch`,
 `sandbox`, `provider`, `agent`, `permissions`, `limits`, `retry`, `tools`, `mcp`,
-`tui`, `experimental`.
+`extensions`, `experimental`.
 
-Nested stable sections are `tui`, `shell`, `websearch`, `sandbox`, `tools`, `limits` and `retry`.
+Nested stable sections are `shell`, `websearch`, `sandbox`, `tools`, `limits`
+and `retry`. `[extensions.<host>]` is preserved as a host-owned TOML table;
+Neurust validates that each host entry is a table but leaves its inner schema to
+that host. For example, a frontend can use `[extensions.my_frontend.ui]`
+without adding frontend-specific fields to Neurust's public `Config` type.
 
 ### Permissions
 

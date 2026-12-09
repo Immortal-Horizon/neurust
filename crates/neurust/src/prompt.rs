@@ -79,37 +79,46 @@ pub fn system(
     skills: &[crate::skill::Skill],
     identity: &crate::identity::Identity,
 ) -> PromptSections {
+    system_with_host_instructions(agent, tools, env, skills, identity, "")
+}
+
+/// Builds the system prompt with policy supplied by the embedding host.
+///
+/// Neurust provides the agent, available tools, environment, discovered
+/// instructions and skills. Product-specific guidance belongs to the host and
+/// is included here so it remains part of the stable, cacheable prompt.
+#[must_use]
+pub fn system_with_host_instructions(
+    agent: &Agent,
+    tools: &[ToolGuidance],
+    env: &Environment<'_>,
+    skills: &[crate::skill::Skill],
+    identity: &crate::identity::Identity,
+    host_instructions: &str,
+) -> PromptSections {
     let mut out = String::with_capacity(4096);
 
     // The assistant introduces itself as whoever is running it. A harness that
     // says a fixed name cannot be given a different one.
     write!(
         out,
-        "You are {}, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n",
+        "You are {}, an AI assistant. Help the user accomplish their goals using the tools available.\n\n",
         identity.name(),
     )
     .ok();
 
-    out.push_str("# Harness\n");
-    out.push_str("- Responses are rendered as GitHub-flavored Markdown in a terminal.\n");
-    out.push_str("- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\n");
-    out.push_str("- Prefer parallelizing independent tool calls.\n");
     if !tools.is_empty() {
-        out.push_str("\n## Tools\n");
+        out.push_str("# Available tools\n");
         for tool in tools {
             writeln!(out, "- `{}`: {}", tool.name, tool.line).ok();
         }
     }
 
-    out.push_str("\n# Communication\n");
-    out.push_str("- Use clear file paths when referring to files.\n");
-    out.push_str("- Keep responses clear and concise, and avoid unnecessary technical jargon.\n");
-    out.push_str("- Do not use emojis.\n");
-
-    out.push_str("\n# Working in codebases\n");
-    out.push_str("- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\n");
-    out.push_str("- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n");
-    out.push_str("- Never commit changes unless the user explicitly asks.\n");
+    if !host_instructions.trim().is_empty() {
+        out.push_str("\n# Host instructions\n");
+        out.push_str(host_instructions.trim());
+        out.push('\n');
+    }
 
     // The cut comes at the end: instruction files, the agent's prompt and the
     // skill catalog are stable and belong in the cached prefix. The environment
@@ -413,15 +422,12 @@ mod tests {
         let repo = dirty_repo("main");
         let sections =
             system(&agent(), &[], &env_with(&repo), &[], &crate::identity::Identity::anonymous());
-        assert!(
-            !sections.volatile.contains("# Harness"),
-            "the harness rules are stable and must stay in the cached half"
-        );
+        assert!(!sections.volatile.contains("# Available tools"));
         assert!(
             !sections.stable.contains("Working directory:"),
             "the environment facts belong to the volatile half"
         );
-        assert!(sections.stable.contains("# Harness"), "the stable half is empty");
+        assert!(sections.stable.contains("You are "), "the stable half is empty");
         assert!(
             !sections.volatile.is_empty(),
             "an empty volatile half means the split put everything in the cache"
@@ -472,12 +478,40 @@ mod tests {
             system(&agent(), &[], &env_with(&repo), &[], &crate::identity::Identity::anonymous());
         assert_eq!(sections.text(), format!("{}{}", sections.stable, sections.volatile));
         let whole = sections.text();
-        let harness_at = whole.find("# Harness").expect("harness rules");
+        let prompt_at = whole.find("You are ").expect("assistant introduction");
         let environment_at = whole.find("# Environment").expect("environment facts");
-        assert!(
-            harness_at < environment_at,
-            "the environment must come after the rules it qualifies"
+        assert!(prompt_at < environment_at, "the environment must follow the stable prompt");
+    }
+
+    #[test]
+    fn baseline_prompt_is_host_neutral() {
+        let sections = system(
+            &agent(),
+            &[],
+            &env_with(&dirty_repo("main")),
+            &[],
+            &crate::identity::Identity::anonymous(),
         );
+        assert!(sections.stable.contains("an AI assistant"));
+        assert!(!sections.stable.contains("coding agent harness"));
+        assert!(!sections.stable.contains("GitHub-flavored Markdown"));
+        assert!(!sections.stable.contains("Never commit"));
+    }
+
+    #[test]
+    fn host_instructions_are_in_the_stable_prompt() {
+        let sections = system_with_host_instructions(
+            &agent(),
+            &[],
+            &env_with(&dirty_repo("main")),
+            &[],
+            &crate::identity::Identity::anonymous(),
+            "Render responses as terminal Markdown.\nDo not commit without permission.",
+        );
+        assert!(sections.stable.contains("# Host instructions"));
+        assert!(sections.stable.contains("Render responses as terminal Markdown."));
+        assert!(sections.stable.contains("Do not commit without permission."));
+        assert!(!sections.volatile.contains("# Host instructions"));
     }
 
     #[test]

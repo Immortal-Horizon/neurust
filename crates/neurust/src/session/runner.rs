@@ -800,8 +800,14 @@ impl SessionActor<'_> {
         };
         let guidance = self.runtime.tools.guidance(agent);
         let skills = self.runtime.skills();
-        let sections =
-            prompt::system(agent, &guidance, &environment, &skills, &self.runtime.identity);
+        let sections = prompt::system_with_host_instructions(
+            agent,
+            &guidance,
+            &environment,
+            &skills,
+            &self.runtime.identity,
+            &self.runtime.host_prompt_instructions,
+        );
         // Two blocks: the stable half ends at a cache breakpoint, and the date,
         // cwd and git summary follow uncached, or the branch name alone would
         // invalidate the prefix.

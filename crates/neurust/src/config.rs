@@ -135,7 +135,7 @@ impl Default for SearchProviderConfig {
             url: None,
             categories: String::new(),
             language: String::new(),
-            // Moderate by default. A build agent that fetches arbitrary URLs
+            // Moderate by default. An agent that fetches arbitrary URLs
             // should not be able to opt into an unrestricted index by editing
             // one field, and strict breaks legitimate technical queries.
             safesearch: 1,

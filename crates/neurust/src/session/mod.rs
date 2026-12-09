@@ -248,6 +248,7 @@ pub struct SessionManager {
     /// launch policy into the session engine.
     repo_state_provider: Arc<dyn crate::vcs::RepoStateProvider>,
     instruction_workspace_fs: Option<Arc<dyn crate::tool::WorkspaceFs>>,
+    host_prompt_instructions: Arc<str>,
     session_instruction_overrides:
         Arc<std::sync::RwLock<HashMap<String, Vec<crate::instructions::Instruction>>>>,
     pub permissions: Arc<Permissions>,
@@ -420,6 +421,7 @@ impl SessionManager {
             tool_executor: Arc::new(InProcessToolExecutor),
             repo_state_provider: Arc::new(crate::vcs::ProcessRepoStateProvider),
             instruction_workspace_fs: None,
+            host_prompt_instructions: Arc::from(""),
             session_instruction_overrides: Arc::new(std::sync::RwLock::new(HashMap::new())),
             permissions,
             interaction,
@@ -452,6 +454,7 @@ impl SessionManager {
             tool_executor: Arc::clone(&self.tool_executor),
             repo_state_provider: Arc::clone(&self.repo_state_provider),
             instruction_workspace_fs: self.instruction_workspace_fs.clone(),
+            host_prompt_instructions: Arc::clone(&self.host_prompt_instructions),
             session_instruction_overrides: Arc::clone(&self.session_instruction_overrides),
             permissions: Arc::clone(&self.permissions),
             interaction: Arc::clone(&self.interaction),
@@ -493,6 +496,14 @@ impl SessionManager {
         workspace_fs: Arc<dyn crate::tool::WorkspaceFs>,
     ) -> Self {
         self.instruction_workspace_fs = Some(workspace_fs);
+        self
+    }
+
+    /// Adds product-specific instructions supplied by the embedding host to
+    /// the stable system prompt for sessions created by this manager.
+    #[must_use]
+    pub fn with_host_prompt_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.host_prompt_instructions = Arc::from(instructions.into());
         self
     }
 
@@ -1196,6 +1207,7 @@ impl SessionManager {
                 tool_executor: Arc::clone(&self.tool_executor),
                 repo_state_provider: Arc::clone(&self.repo_state_provider),
                 instruction_workspace_fs: self.instruction_workspace_fs.clone(),
+                host_prompt_instructions: Arc::clone(&self.host_prompt_instructions),
                 session_instruction_overrides: Arc::clone(&self.session_instruction_overrides),
                 permissions: Arc::clone(&self.permissions),
                 interaction: Arc::clone(&self.interaction),
@@ -1332,6 +1344,8 @@ pub struct SessionServices {
     /// Descriptor-backed workspace capability for bounded project instruction
     /// discovery. Shared with child sessions.
     instruction_workspace_fs: Option<Arc<dyn crate::tool::WorkspaceFs>>,
+    /// Product-specific policy supplied by the embedding host.
+    host_prompt_instructions: Arc<str>,
     /// Host-snapshotted instruction files scoped to one durable session.
     session_instruction_overrides:
         Arc<std::sync::RwLock<HashMap<String, Vec<crate::instructions::Instruction>>>>,

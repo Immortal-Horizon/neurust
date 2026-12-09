@@ -168,6 +168,42 @@ pub fn from_status_output(start: &Path, stop: &Path, status: Option<&str>) -> Re
     }
 }
 
+/// Builds repository context from `git status --porcelain=v1 --branch -z`
+/// output produced by a host-owned query.
+///
+/// Unlike [`from_status_output`], this parser does not inspect `.git`, `HEAD`,
+/// or any other workspace path. A sandboxed host can therefore return only the
+/// bounded query output, without granting the engine access to repository
+/// metadata outside the sandbox. `None` means the host could not safely obtain
+/// the output, so repository context is omitted.
+#[must_use]
+pub fn from_porcelain_v1_status_output(status: Option<&str>) -> RepoState {
+    let Some(status) = status else { return RepoState::default() };
+    let mut records = split_porcelain(status);
+    let Some(header) = records.first().and_then(|record| parse_branch_header(record)) else {
+        return RepoState {
+            is_repo: true,
+            cleanliness: Cleanliness::Unknown,
+            ..Default::default()
+        };
+    };
+    let changes = records.drain(1..).collect::<Vec<_>>();
+    let changed_total = changes.len();
+    RepoState {
+        is_repo: true,
+        branch: header.0,
+        detached: header.1,
+        cleanliness: if changed_total == 0 {
+            Cleanliness::Clean
+        } else {
+            Cleanliness::Dirty { truncated: changed_total > CHANGE_LIMIT }
+        },
+        changes: changes.into_iter().take(CHANGE_LIMIT).map(|line| parse_line(&line)).collect(),
+        changed_total,
+        git_missing: false,
+    }
+}
+
 fn read_at_with_status(root: &Path, lines: Option<Vec<String>>) -> RepoState {
     let Some(git_dir) = git_dir(root) else {
         return RepoState {
@@ -298,6 +334,20 @@ fn split_porcelain(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+fn parse_branch_header(record: &str) -> Option<(Option<String>, bool)> {
+    let header = record.strip_prefix("## ")?;
+    if header == "HEAD (no branch)" {
+        return Some((None, true));
+    }
+    let header = header.strip_prefix("No commits yet on ").unwrap_or(header);
+    let branch = header.split_once("...").map_or(header, |(branch, _)| branch);
+    let branch = branch.split_once(" [").map_or(branch, |(branch, _)| branch);
+    if branch.is_empty() {
+        return None;
+    }
+    Some((Some(branch.to_owned()), false))
 }
 
 /// Parses one porcelain record. `XY path`, or `XY new\0old` for a rename.
@@ -433,6 +483,42 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(path, text).expect("write");
+    }
+
+    #[test]
+    fn parses_sandbox_status_and_branch_without_reading_workspace_metadata() {
+        let state = from_porcelain_v1_status_output(Some(
+            "## feature/topic...origin/feature/topic [ahead 2, behind 1]\0 M src/main.rs\0?? notes.txt\0",
+        ));
+
+        assert!(state.is_repo);
+        assert_eq!(state.branch.as_deref(), Some("feature/topic"));
+        assert!(!state.detached);
+        assert_eq!(state.changed_total, 2);
+        assert_eq!(state.changes[0], Change::Modified("src/main.rs".into()));
+        assert_eq!(state.changes[1], Change::Untracked("notes.txt".into()));
+    }
+
+    #[test]
+    fn parses_unborn_and_detached_branch_headers_from_sandbox_status() {
+        let unborn = from_porcelain_v1_status_output(Some("## No commits yet on initial\0"));
+        assert_eq!(unborn.branch.as_deref(), Some("initial"));
+        assert!(!unborn.detached);
+
+        let detached = from_porcelain_v1_status_output(Some("## HEAD (no branch)\0"));
+        assert_eq!(detached.branch, None);
+        assert!(detached.detached);
+    }
+
+    #[test]
+    fn unavailable_or_malformed_sandbox_status_never_reports_a_clean_repository() {
+        let unavailable = from_porcelain_v1_status_output(None);
+        assert_eq!(unavailable.summary(5), None);
+
+        let malformed = from_porcelain_v1_status_output(Some(" M file.rs\0"));
+        assert!(malformed.is_repo);
+        assert_eq!(malformed.cleanliness, Cleanliness::Unknown);
+        assert!(malformed.summary(5).expect("unknown repository summary").contains("UNKNOWN"));
     }
 
     /// A normal repository: `.git` is a directory.

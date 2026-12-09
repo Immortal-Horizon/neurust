@@ -1255,6 +1255,32 @@ mod tests {
     }
 
     #[test]
+    fn permission_rule_effects_do_not_include_tool_specific_policy_by_default() {
+        let config = Config {
+            permissions: crate::config::PermissionSpec(vec![PermissionRule {
+                action: "shell".into(),
+                resource: "*".into(),
+                effect: Effect::Allow,
+            }]),
+            ..Config::default()
+        };
+        let permissions =
+            Arc::new(Permissions::new(&config, "prj_t", "/w", Mode::Prompt, Bus::new(8), memory()));
+        let session = Permissions::scoped(
+            &permissions,
+            SessionPolicy {
+                agent_id: "host-agent".into(),
+                agent_mode: AgentMode::Primary,
+                rules: Vec::new(),
+                project_id: "prj_t".into(),
+                workspace_root: "/w".into(),
+            },
+        );
+
+        assert_eq!(session.effect("shell", "git status && rm -rf ~"), Effect::Allow);
+    }
+
+    #[test]
     fn deny_short_circuits_ask() {
         let rules = rules(&[("*", "*", Effect::Allow), ("shell", "rm *", Effect::Deny)]);
         let resources = ["rm -rf /".to_string()];

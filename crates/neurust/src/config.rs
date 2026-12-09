@@ -1260,8 +1260,6 @@ fn read_document(path: &Path) -> Result<Option<TomlValue>, String> {
     let text = String::from_utf8(bytes)
         .map_err(|err| format!("{}: configuration is not UTF-8: {err}", path.display()))?;
     let value = parse_document(&text).map_err(|error| format!("{}: {error}", path.display()))?;
-    reject_legacy_provider_fields(&value)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
     validate_config_document(&value, path)?;
     Ok(Some(value))
 }
@@ -1314,32 +1312,6 @@ pub fn parse_document(text: &str) -> Result<TomlValue, String> {
         return Err("configuration must be a TOML table".into());
     };
     Ok(value)
-}
-
-fn reject_legacy_provider_fields(document: &TomlValue) -> Result<(), String> {
-    let Some(providers) = document.get("provider").and_then(TomlValue::as_table) else {
-        return Ok(());
-    };
-    for (provider, value) in providers {
-        let Some(fields) = value.as_table() else { continue };
-        for field in ["options", "npm"] {
-            if fields.contains_key(field) {
-                return Err(format!(
-                    "provider.{provider}.{field} is an unsupported legacy provider field"
-                ));
-            }
-        }
-        if let Some(models) = fields.get("models").and_then(TomlValue::as_table) {
-            for (model, value) in models {
-                if value.as_table().is_some_and(|fields| fields.contains_key("options")) {
-                    return Err(format!(
-                        "provider.{provider}.models.{model}.options is an unsupported legacy provider field"
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Merge two TOML configuration layers, replacing arrays and scalar values.
@@ -1959,7 +1931,7 @@ base_url = "https://x/v1"
     }
 
     #[test]
-    fn rejects_removed_opencode_provider_fields() {
+    fn unknown_provider_fields_use_safe_schema_diagnostics() {
         let dir = tempdir().unwrap();
         let identity = crate::identity::Identity::under("host", "0.0.0", dir.path(), dir.path());
         let name = identity.config_files()[0].clone();
@@ -1970,7 +1942,7 @@ base_url = "https://x/v1"
         )
         .unwrap();
         let err = Config::load_with_global(&identity, dir.path()).unwrap_err();
-        assert!(err.contains("provider.example.options"), "{err}");
-        assert!(err.contains("legacy provider field"), "{err}");
+        assert!(err.contains("unknown field `options`"), "{err}");
+        assert!(!err.contains("legacy-secret"), "secret values stay out of diagnostics: {err}");
     }
 }

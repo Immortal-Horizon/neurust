@@ -1821,7 +1821,11 @@ mod tests {
             &request,
             Some(root),
             vec![crate::tool::OpenedWorkspaceRoot {
-                descriptor: std::fs::File::open(&outside).expect("preopen external file"),
+                descriptor: std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&outside)
+                    .expect("preopen writable external file"),
                 root: external_root,
             }],
             None,

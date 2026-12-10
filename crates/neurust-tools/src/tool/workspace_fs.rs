@@ -1053,14 +1053,12 @@ pub fn open_read_only_workspace_fs(root: &Path) -> io::Result<Arc<dyn WorkspaceF
 pub(crate) use unix::{from_open_roots_policy, open_with_roots_policy};
 
 #[cfg(all(test, unix))]
-pub(crate) use unix::open_with_roots;
-
-#[cfg(all(test, unix))]
 pub(crate) use unix::open;
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::fs::File;
 
     fn path(path: &str) -> WorkspacePath {
         WorkspacePath::new(path).expect("normalized workspace path")
@@ -1462,12 +1460,21 @@ mod tests {
             alias: Path::new("external-alias.txt").to_path_buf(),
             exact_file: true,
         };
-        let fs = open_with_roots(
+        let fs = from_open_roots_policy(
+            File::open(&workspace_path).expect("workspace descriptor"),
             &workspace_path,
             &workspace_path,
             Rights::ReadWrite,
             Vec::new(),
-            vec![grant],
+            vec![crate::tool::OpenedWorkspaceRoot {
+                descriptor: std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&origin)
+                    .expect("writable external file descriptor"),
+                root: grant,
+            }],
+            false,
         )
         .expect("workspace with exact external file root");
 
@@ -1480,7 +1487,7 @@ mod tests {
         fs.write_atomic(&path("approved-link"), b"after")
             .expect("in-place write with inherited workspace rights");
         assert_eq!(std::fs::read(&origin).unwrap(), b"after");
-        assert!(fs.read_file(&path("../sibling.txt")).is_err());
+        assert!(WorkspacePath::new("../sibling.txt").is_err());
         assert_eq!(
             fs.remove_file(&path("approved-link")).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
@@ -1489,16 +1496,21 @@ mod tests {
             fs.rename(&path("approved-link"), &path("renamed.txt")).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
-        let read_only = open_with_roots(
+        let read_only = from_open_roots_policy(
+            File::open(&workspace_path).expect("workspace descriptor"),
             &workspace_path,
             &workspace_path,
             Rights::ReadOnly,
             Vec::new(),
-            vec![neurust::tool::worker::ExternalWorkspaceRoot {
-                origin,
-                alias: Path::new("external-alias.txt").to_path_buf(),
-                exact_file: true,
+            vec![crate::tool::OpenedWorkspaceRoot {
+                descriptor: File::open(&origin).expect("read-only external file descriptor"),
+                root: neurust::tool::worker::ExternalWorkspaceRoot {
+                    origin,
+                    alias: Path::new("external-alias.txt").to_path_buf(),
+                    exact_file: true,
+                },
             }],
+            false,
         )
         .expect("read-only external root");
         assert_eq!(

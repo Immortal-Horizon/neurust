@@ -466,6 +466,8 @@ pub struct McpServerConfig {
     /// access through the sandbox broker.
     pub tool_egress: HashMap<String, Vec<crate::tool::NetworkDestination>>,
     pub disabled: bool,
+    /// MCP servers are opt-in. The daemon starts an entry only when this is
+    /// explicitly `true` and `disabled` is false.
     pub enabled: Option<bool>,
     pub timeout_ms: Option<u64>,
     pub r#type: Option<String>,
@@ -474,10 +476,7 @@ pub struct McpServerConfig {
 impl McpServerConfig {
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        if let Some(enabled) = self.enabled {
-            return enabled && !self.disabled;
-        }
-        !self.disabled
+        self.enabled == Some(true) && !self.disabled
     }
 }
 
@@ -1385,6 +1384,23 @@ search = [{ host = "api.example.test", port = 443 }]
         assert_eq!(config.process_count, Some(8));
         assert_eq!(McpServerConfig::default().memory_bytes, None);
         assert_eq!(McpServerConfig::default().process_count, None);
+    }
+
+    #[test]
+    fn mcp_servers_require_explicit_enablement() {
+        let omitted = McpServerConfig::default();
+        assert!(!omitted.is_enabled());
+
+        let enabled: McpServerConfig = toml::from_str("enabled = true").expect("enabled config");
+        assert!(enabled.is_enabled());
+
+        let disabled: McpServerConfig =
+            toml::from_str("enabled = true\ndisabled = true").expect("disabled config");
+        assert!(!disabled.is_enabled());
+
+        let explicitly_disabled: McpServerConfig =
+            toml::from_str("enabled = false").expect("disabled config");
+        assert!(!explicitly_disabled.is_enabled());
     }
 
     /// A config that says nothing must resolve to exactly what the hardcoded

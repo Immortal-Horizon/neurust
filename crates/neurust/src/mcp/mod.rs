@@ -998,6 +998,7 @@ mod tests {
         servers.insert(
             "docs".to_owned(),
             McpServerConfig {
+                enabled: Some(true),
                 tool_egress: HashMap::from([(
                     "serach".to_owned(),
                     vec![NetworkDestination { host: "api.example.test".into(), port: 443 }],
@@ -1024,7 +1025,10 @@ mod tests {
     #[tokio::test]
     async fn failed_tool_discovery_closes_the_transport() {
         let mut servers = HashMap::new();
-        servers.insert("docs".to_owned(), McpServerConfig::default());
+        servers.insert(
+            "docs".to_owned(),
+            McpServerConfig { enabled: Some(true), ..Default::default() },
+        );
         let transport = Arc::new(FakeTransport::new(&[]));
         transport.fail_list.store(true, Ordering::SeqCst);
         let server_transport = Arc::clone(&transport);
@@ -1104,6 +1108,7 @@ mod tests {
         config.insert(
             "broken".to_string(),
             McpServerConfig {
+                enabled: Some(true),
                 command: Some(vec!["no-such-binary-xyz".into()]),
                 ..Default::default()
             },
@@ -1132,6 +1137,28 @@ mod tests {
         );
         let registry =
             McpRegistry::connect_all(&config, &crate::identity::Identity::anonymous()).await;
+        assert!(registry.failures().is_empty());
+        assert_eq!(registry.server_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_server_without_explicit_enablement_is_not_started() {
+        let config = HashMap::from([("opt_in".to_owned(), McpServerConfig::default())]);
+        let factory_called = Arc::new(AtomicBool::new(false));
+        let registry = McpRegistry::connect_all_with_transport_factory(
+            &config,
+            &crate::identity::Identity::anonymous(),
+            {
+                let factory_called = Arc::clone(&factory_called);
+                move |_, _| {
+                    factory_called.store(true, Ordering::SeqCst);
+                    Err("must not be called".to_owned())
+                }
+            },
+        )
+        .await;
+
+        assert!(!factory_called.load(Ordering::SeqCst));
         assert!(registry.failures().is_empty());
         assert_eq!(registry.server_count(), 0);
     }

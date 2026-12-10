@@ -336,7 +336,6 @@ async fn run(
             user_agent,
             "application/json",
             MAX_RESPONSE_BYTES,
-            false,
         )
         .await
         .map_err(|error| {
@@ -354,11 +353,11 @@ async fn run(
         }
         (response.status, headers, response.bytes)
     } else {
-        let mut client = reqwest::Client::builder();
+        let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         if let Some(proxy) = proxy {
             let proxy = reqwest::Proxy::all(proxy)
                 .map_err(|_| Failure::Malformed("worker proxy URL is invalid".to_owned()))?;
-            client = client.no_proxy().proxy(proxy).redirect(reqwest::redirect::Policy::none());
+            client = client.no_proxy().proxy(proxy);
         }
         let response = client
             .build()

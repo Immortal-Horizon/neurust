@@ -271,18 +271,18 @@ impl Tool for WebFetchTool {
                 None => self.default_timeout_ms(),
             };
 
-            let client = match &self.proxy {
-                Some(proxy) => reqwest::Client::builder()
-                    .no_proxy()
-                    .proxy(
-                        reqwest::Proxy::all(proxy)
-                            .map_err(|error| Error::tool("webfetch", error.to_string()))?,
-                    )
-                    .build()
-                    .map_err(|error| Error::tool("webfetch", error.to_string()))?,
-                None => reqwest::Client::new(),
-            };
-            let (status, content_type, challenged, base, bytes, over_limit) =
+            let mut client_builder =
+                reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+            if let Some(proxy) = &self.proxy {
+                client_builder = client_builder.no_proxy().proxy(
+                    reqwest::Proxy::all(proxy)
+                        .map_err(|error| Error::tool("webfetch", error.to_string()))?,
+                );
+            }
+            let client = client_builder
+                .build()
+                .map_err(|error| Error::tool("webfetch", error.to_string()))?;
+            let (status, content_type, challenged, base, redirect_url, bytes, over_limit) =
                 if let Some(egress) = &self.worker_egress {
                     crate::worker_http::worker_http_get(
                         egress,
@@ -291,7 +291,6 @@ impl Tool for WebFetchTool {
                         &self.user_agent,
                         accept_header(&format),
                         MAX_RESPONSE_BYTES,
-                        true,
                     )
                     .await
                     .map_err(|err| Error::tool("webfetch", format!("{url}: {err}")))?
@@ -313,11 +312,40 @@ impl Tool for WebFetchTool {
                         .and_then(|value| value.to_str().ok())
                         .is_some_and(|value| value.eq_ignore_ascii_case("challenge"));
                     let base = response.url().to_string();
+                    let redirect_url = response
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .filter(|_| matches!(status, 301 | 302 | 303 | 307 | 308))
+                        .map(|location| {
+                            let location = location.to_str().map_err(|error| error.to_string())?;
+                            let target =
+                                response.url().join(location).map_err(|error| error.to_string())?;
+                            if !matches!(target.scheme(), "http" | "https")
+                                || !target.username().is_empty()
+                                || target.password().is_some()
+                                || target.host_str().is_none()
+                            {
+                                return Err(
+                                    "redirect used an unsupported or credentialed URL".to_owned()
+                                );
+                            }
+                            Ok(target.to_string())
+                        })
+                        .transpose()
+                        .map_err(|error| Error::tool("webfetch", format!("{url}: {error}")))?;
                     let (bytes, over_limit) = read_capped(response, MAX_RESPONSE_BYTES)
                         .await
                         .map_err(|err| Error::tool("webfetch", format!("{url}: {err}")))?;
-                    (status, content_type, challenged, base, bytes, over_limit)
+                    (status, content_type, challenged, base, redirect_url, bytes, over_limit)
                 };
+            if let Some(redirect_url) = redirect_url {
+                return Err(Error::tool(
+                    "webfetch",
+                    format!(
+                        "{url}: redirected to {redirect_url}; call webfetch on that URL explicitly so its permission can be checked"
+                    ),
+                ));
+            }
             if let Verdict::Refuse(reason) = classify(status, &content_type, challenged) {
                 return Err(Error::tool("webfetch", format!("{url}: {reason}")));
             }
@@ -456,7 +484,7 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[tokio::test]
-    async fn worker_fetch_uses_one_fenced_broker_stream_per_redirect() {
+    async fn worker_fetch_returns_redirect_without_opening_an_unapproved_stream() {
         use futures_util::future::BoxFuture;
         use neurust::tool::worker::{
             EgressOpenResponse, EgressOpenStatus, PROTOCOL_VERSION, read_egress_open,
@@ -505,11 +533,7 @@ mod tests {
                             request.push(byte[0]);
                             assert!(request.len() < 16 * 1024, "HTTP headers are bounded");
                         }
-                        let response = if open.destination.host == "start.example" {
-                            b"HTTP/1.1 302 Found\r\nLocation: http://final.example/page\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
-                        } else {
-                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".as_slice()
-                        };
+                        let response = b"HTTP/1.1 302 Found\r\nLocation: http://final.example/page\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice();
                         broker.write_all(response).await.expect("HTTP response bytes");
                     });
                     Ok(Box::new(worker) as crate::worker_runtime::BoxedWorkerBrokerIo)
@@ -530,23 +554,54 @@ mod tests {
             "test-agent/1",
             "text/plain",
             MAX_RESPONSE_BYTES,
-            true,
         )
         .await
         .expect("brokered HTTP fetch");
 
-        assert_eq!(fetched.status, 200);
-        assert_eq!(fetched.content_type, "text/plain");
-        assert_eq!(fetched.final_url, "http://final.example/page");
-        assert_eq!(fetched.bytes, b"hello");
+        assert_eq!(fetched.status, 302);
+        assert_eq!(fetched.redirect_url.as_deref(), Some("http://final.example/page"));
+        assert_eq!(fetched.final_url, "http://start.example/first");
+        assert!(fetched.bytes.is_empty());
         assert!(!fetched.over_limit);
         assert_eq!(
             *destinations.lock().expect("destination lock"),
-            vec![
-                neurust::tool::NetworkDestination { host: "start.example".into(), port: 80 },
-                neurust::tool::NetworkDestination { host: "final.example".into(), port: 80 },
-            ]
+            vec![neurust::tool::NetworkDestination { host: "start.example".into(), port: 80 }]
         );
+    }
+
+    #[tokio::test]
+    async fn direct_fetch_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let mut request = Vec::new();
+            let mut byte = [0; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.expect("read request");
+                request.push(byte[0]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/second\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write redirect");
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("build client");
+        let response =
+            send(&client, &format!("http://{address}/first"), "text", 5_000, "test-agent/1")
+                .await
+                .expect("first response");
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(response.url().path(), "/first");
+        server.await.expect("server task");
     }
 
     /// The defect that started this: two advertised formats, one behaviour.

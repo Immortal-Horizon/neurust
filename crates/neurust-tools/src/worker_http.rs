@@ -27,26 +27,28 @@ pub(crate) struct BrokeredFetchResponse {
     pub(crate) content_type: String,
     pub(crate) challenged: bool,
     pub(crate) final_url: String,
+    pub(crate) redirect_url: Option<String>,
     pub(crate) retry_after: Option<String>,
     pub(crate) bytes: Vec<u8>,
     pub(crate) over_limit: bool,
 }
 
 impl BrokeredFetchResponse {
-    pub(crate) fn into_tuple(self) -> (u16, String, bool, String, Vec<u8>, bool) {
+    pub(crate) fn into_tuple(self) -> (u16, String, bool, String, Option<String>, Vec<u8>, bool) {
         (
             self.status,
             self.content_type,
             self.challenged,
             self.final_url,
+            self.redirect_url,
             self.bytes,
             self.over_limit,
         )
     }
 }
 
-/// Fetch through one daemon-authorized stream per destination. Redirects open
-/// a new stream, so the daemon checks every destination against the call fence.
+/// Fetch through one daemon-authorized stream. Redirects are returned to the
+/// host, which must authorize them as a separate tool call.
 #[cfg(any(unix, windows))]
 pub(crate) async fn worker_http_get(
     egress: &WorkerFetchEgress,
@@ -55,18 +57,10 @@ pub(crate) async fn worker_http_get(
     user_agent: &str,
     accept: &str,
     response_limit: usize,
-    follow_redirects: bool,
 ) -> std::result::Result<BrokeredFetchResponse, String> {
     let result = tokio::time::timeout(
         std::time::Duration::from_millis(timeout_ms),
-        worker_http_get_inner(
-            egress,
-            raw_url,
-            user_agent,
-            accept,
-            response_limit,
-            follow_redirects,
-        ),
+        worker_http_get_inner(egress, raw_url, user_agent, accept, response_limit),
     )
     .await
     .map_err(|_| "request timed out".to_owned())??;
@@ -80,7 +74,6 @@ async fn worker_http_get_inner(
     user_agent: &str,
     accept: &str,
     response_limit: usize,
-    follow_redirects: bool,
 ) -> std::result::Result<BrokeredFetchResponse, String> {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
@@ -92,7 +85,7 @@ async fn worker_http_get_inner(
     };
     use std::convert::TryFrom;
     use std::pin::Pin;
-    let mut current = reqwest::Url::parse(raw_url).map_err(|error| error.to_string())?;
+    let current = reqwest::Url::parse(raw_url).map_err(|error| error.to_string())?;
     if !matches!(current.scheme(), "http" | "https")
         || !current.username().is_empty()
         || current.password().is_some()
@@ -100,142 +93,142 @@ async fn worker_http_get_inner(
     {
         return Err("unsupported or credentialed URL".into());
     }
-    for redirect in 0..=10 {
-        let host = current.host_str().ok_or("URL has no host")?.to_owned();
-        let port = current.port_or_known_default().ok_or("URL has no port")?;
-        let mut stream = egress.connector.connect().await?;
-        let open = EgressOpenRequest {
-            protocol: PROTOCOL_VERSION,
-            execution_id: egress.execution_id.clone(),
-            fence_generation: egress.fence_generation,
-            request_id: format!("fetch_{}", neurust::id::ascending()),
-            destination: neurust::tool::NetworkDestination { host: host.clone(), port },
-        };
-        write_egress_open(&mut stream, &open).await?;
-        let decision = read_egress_open_response(&mut stream, &open).await?;
-        if decision.status != EgressOpenStatus::Connected {
-            return Err(format!("egress denied for {host}:{port}"));
-        }
-
-        let transport: BoxFetchIo = if current.scheme() == "https" {
-            let roots =
-                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let tls_config =
-                rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-            let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-                .map_err(|error| format!("invalid TLS server name: {error}"))?;
-            let tls = tokio_rustls::TlsConnector::from(Arc::new(tls_config))
-                .connect(server_name, stream)
-                .await
-                .map_err(|error| format!("TLS handshake failed: {error}"))?;
-            Box::new(tls)
-        } else {
-            Box::new(stream)
-        };
-        let io: Pin<Box<dyn FetchIo>> = Box::pin(transport);
-        let (mut sender, connection) = http1::handshake(TokioIo::new(io))
-            .await
-            .map_err(|error| format!("HTTP connection failed: {error}"))?;
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        let authority = current
-            .host_str()
-            .map(|host| match current.port() {
-                Some(port) => format!("{host}:{port}"),
-                None => host.to_owned(),
-            })
-            .ok_or("URL has no host")?;
-        let mut path = current.path().to_owned();
-        if path.is_empty() {
-            path.push('/');
-        }
-        if let Some(query) = current.query() {
-            path.push('?');
-            path.push_str(query);
-        }
-        let request = Request::builder()
-            .method("GET")
-            .uri(path)
-            .header("host", authority)
-            .header("user-agent", user_agent)
-            .header("accept", accept)
-            .header("accept-language", "en-US,en;q=0.9")
-            .header("accept-encoding", "identity")
-            .header("connection", "close")
-            .body(Full::new(Bytes::new()))
-            .map_err(|error| error.to_string())?;
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|error| format!("HTTP request failed: {error}"))?;
-        let status = response.status().as_u16();
-        if follow_redirects
-            && matches!(status, 301 | 302 | 303 | 307 | 308)
-            && let Some(location) = response.headers().get(hyper::header::LOCATION)
-        {
-            if redirect == 10 {
-                return Err("too many redirects".into());
-            }
-            let location = location.to_str().map_err(|error| error.to_string())?;
-            let next = current.join(location).map_err(|error| error.to_string())?;
-            if !matches!(next.scheme(), "http" | "https")
-                || !next.username().is_empty()
-                || next.password().is_some()
-            {
-                return Err("redirect used an unsupported or credentialed URL".into());
-            }
-            current = next;
-            continue;
-        }
-        let content_type = response
-            .headers()
-            .get(hyper::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .to_owned();
-        let challenged = response
-            .headers()
-            .get("cf-mitigated")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.eq_ignore_ascii_case("challenge"));
-        let retry_after = response
-            .headers()
-            .get(hyper::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        if response
-            .headers()
-            .get(hyper::header::CONTENT_ENCODING)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|encoding| !encoding.eq_ignore_ascii_case("identity"))
-        {
-            return Err("server ignored the identity encoding request".into());
-        }
-        let mut body = response.into_body();
-        let mut bytes = Vec::new();
-        let mut over_limit = false;
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|error| format!("HTTP body failed: {error}"))?;
-            if let Ok(data) = frame.into_data() {
-                if bytes.len().saturating_add(data.len()) > response_limit {
-                    let remaining = response_limit.saturating_sub(bytes.len());
-                    bytes.extend_from_slice(&data[..remaining]);
-                    over_limit = true;
-                    break;
-                }
-                bytes.extend_from_slice(&data);
-            }
-        }
-        return Ok(BrokeredFetchResponse {
-            status,
-            content_type,
-            challenged,
-            final_url: current.to_string(),
-            retry_after,
-            bytes,
-            over_limit,
-        });
+    let host = current.host_str().ok_or("URL has no host")?.to_owned();
+    let port = current.port_or_known_default().ok_or("URL has no port")?;
+    let mut stream = egress.connector.connect().await?;
+    let open = EgressOpenRequest {
+        protocol: PROTOCOL_VERSION,
+        execution_id: egress.execution_id.clone(),
+        fence_generation: egress.fence_generation,
+        request_id: format!("fetch_{}", neurust::id::ascending()),
+        destination: neurust::tool::NetworkDestination { host: host.clone(), port },
+    };
+    write_egress_open(&mut stream, &open).await?;
+    let decision = read_egress_open_response(&mut stream, &open).await?;
+    if decision.status != EgressOpenStatus::Connected {
+        return Err(format!("egress denied for {host}:{port}"));
     }
-    Err("too many redirects".into())
+
+    let transport: BoxFetchIo = if current.scheme() == "https" {
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_config =
+            rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+            .map_err(|error| format!("invalid TLS server name: {error}"))?;
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(tls_config))
+            .connect(server_name, stream)
+            .await
+            .map_err(|error| format!("TLS handshake failed: {error}"))?;
+        Box::new(tls)
+    } else {
+        Box::new(stream)
+    };
+    let io: Pin<Box<dyn FetchIo>> = Box::pin(transport);
+    let (mut sender, connection) = http1::handshake(TokioIo::new(io))
+        .await
+        .map_err(|error| format!("HTTP connection failed: {error}"))?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let authority = current
+        .host_str()
+        .map(|host| match current.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        })
+        .ok_or("URL has no host")?;
+    let mut path = current.path().to_owned();
+    if path.is_empty() {
+        path.push('/');
+    }
+    if let Some(query) = current.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let request = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", authority)
+        .header("user-agent", user_agent)
+        .header("accept", accept)
+        .header("accept-language", "en-US,en;q=0.9")
+        .header("accept-encoding", "identity")
+        .header("connection", "close")
+        .body(Full::new(Bytes::new()))
+        .map_err(|error| error.to_string())?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|error| format!("HTTP request failed: {error}"))?;
+    let status = response.status().as_u16();
+    let redirect_url = if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        response
+            .headers()
+            .get(hyper::header::LOCATION)
+            .map(|location| {
+                let location = location.to_str().map_err(|error| error.to_string())?;
+                let next = current.join(location).map_err(|error| error.to_string())?;
+                if !matches!(next.scheme(), "http" | "https")
+                    || !next.username().is_empty()
+                    || next.password().is_some()
+                    || next.host_str().is_none()
+                {
+                    return Err("redirect used an unsupported or credentialed URL".to_owned());
+                }
+                Ok(next.to_string())
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let content_type = response
+        .headers()
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let challenged = response
+        .headers()
+        .get("cf-mitigated")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("challenge"));
+    let retry_after = response
+        .headers()
+        .get(hyper::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    if response
+        .headers()
+        .get(hyper::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|encoding| !encoding.eq_ignore_ascii_case("identity"))
+    {
+        return Err("server ignored the identity encoding request".into());
+    }
+    let mut body = response.into_body();
+    let mut bytes = Vec::new();
+    let mut over_limit = false;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|error| format!("HTTP body failed: {error}"))?;
+        if let Ok(data) = frame.into_data() {
+            if bytes.len().saturating_add(data.len()) > response_limit {
+                let remaining = response_limit.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&data[..remaining]);
+                over_limit = true;
+                break;
+            }
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Ok(BrokeredFetchResponse {
+        status,
+        content_type,
+        challenged,
+        final_url: current.to_string(),
+        redirect_url,
+        retry_after,
+        bytes,
+        over_limit,
+    })
 }

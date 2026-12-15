@@ -32,6 +32,9 @@ pub struct WorkerCallIdentity {
 pub struct ToolExecutionCapabilities {
     pub network_access: NetworkAccess,
     pub task_policy: Option<Arc<ToolAccessPolicy>>,
+    /// Per-capability selections captured when the interactive prompt was
+    /// admitted. Task policy selections remain in `task_policy`.
+    pub sandbox_modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
     /// Administrator policy captured when this turn was admitted.
     pub system_tool_ceiling: Arc<SystemToolCeiling>,
     /// Host-configured interactive destinations for a tool that declares the
@@ -166,6 +169,7 @@ impl ToolExecutionCapabilities {
             .task_policy
             .as_ref()
             .and_then(|policy| policy.sandbox_modes.get(capability))
+            .or_else(|| self.sandbox_modes.get(capability))
             .copied()
             .unwrap_or(SandboxSelection::default());
         if selection.mode != SandboxMode::Secure && !selection.acknowledged {
@@ -473,6 +477,7 @@ mod tests {
                 port: 443,
             }]),
             task_policy: None,
+            sandbox_modes: BTreeMap::new(),
             system_tool_ceiling: Arc::new(SystemToolCeiling::default()),
             session_egress_allowlist: None,
             policy_generation: 0,
@@ -503,6 +508,7 @@ mod tests {
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::None,
             task_policy: Some(Arc::clone(&policy)),
+            sandbox_modes: BTreeMap::new(),
             system_tool_ceiling: Arc::new(SystemToolCeiling::default()),
             session_egress_allowlist: Some(vec![NetworkDestination {
                 host: "ignored.example".into(),
@@ -559,6 +565,7 @@ mod tests {
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::None,
             task_policy: Some(policy),
+            sandbox_modes: BTreeMap::new(),
             system_tool_ceiling: Arc::new(SystemToolCeiling::default()),
             session_egress_allowlist: None,
             policy_generation: 0,
@@ -629,6 +636,7 @@ mod tests {
                 port: 443,
             }]),
             task_policy: None,
+            sandbox_modes: BTreeMap::new(),
             system_tool_ceiling: Arc::new(SystemToolCeiling::default()),
             session_egress_allowlist: None,
             policy_generation: 3,
@@ -688,6 +696,7 @@ mod tests {
         );
         let capabilities = ToolExecutionCapabilities {
             task_policy: Some(Arc::new(access)),
+            sandbox_modes: BTreeMap::new(),
             system_tool_ceiling: Arc::new(SystemToolCeiling {
                 sandbox_mode_max: Some(BTreeMap::from([(
                     "fixture.fetch".into(),
@@ -712,6 +721,27 @@ mod tests {
             .expect("acknowledged task mode is admitted");
         assert_eq!(request.capabilities.sandbox_mode, SandboxMode::Minimal);
 
+        let interactive = ToolExecutionCapabilities {
+            sandbox_modes: BTreeMap::from([(
+                "fixture.fetch".into(),
+                SandboxSelection { mode: SandboxMode::Minimal, acknowledged: true },
+            )]),
+            ..ToolExecutionCapabilities::default()
+        }
+        .worker_request(
+            &tool,
+            serde_json::Value::Null,
+            WorkerCallIdentity {
+                execution_id: "exec_interactive_mode".into(),
+                fence_generation: 1,
+                session_id: "ses_mode".into(),
+                policy_generation: 3,
+                call_id: "call_interactive_mode".into(),
+            },
+        )
+        .expect("interactive turn snapshot is admitted");
+        assert_eq!(interactive.capabilities.sandbox_mode, SandboxMode::Minimal);
+
         let denied = ToolExecutionCapabilities {
             task_policy: Some(Arc::new(ToolAccessPolicy {
                 sandbox_modes: BTreeMap::from([(
@@ -720,6 +750,7 @@ mod tests {
                 )]),
                 ..ToolAccessPolicy::default()
             })),
+            sandbox_modes: BTreeMap::new(),
             system_tool_ceiling: Arc::new(SystemToolCeiling {
                 sandbox_mode_max: Some(BTreeMap::from([(
                     "fixture.fetch".into(),

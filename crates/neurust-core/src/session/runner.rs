@@ -2,7 +2,8 @@
 
 use super::stream::StreamCollector;
 use super::{
-    PromptInput, SessionActor, SessionRuntime, history, prompt_policy, session_permissions,
+    PromptInput, SessionActor, SessionRuntime, history, prompt_policy, prompt_sandbox_modes,
+    session_permissions,
 };
 use crate::agent::Agent;
 use crate::bus::kind;
@@ -92,12 +93,19 @@ impl SessionRuntime {
                             actor.session.permission_mode,
                             actor.session.policy_generation,
                         ) {
-                            Ok(policy) => {
-                                turn_policy = Some(policy);
-                                actor.session.permission_mode = policy.0;
-                                actor.session.policy_generation = policy.1;
-                                Some(item)
-                            }
+                            Ok(policy) => match prompt_sandbox_modes(&item) {
+                                Ok(sandbox_modes) => {
+                                    turn_policy = Some(policy);
+                                    actor.session.permission_mode = policy.0;
+                                    actor.session.policy_generation = policy.1;
+                                    actor.sandbox_modes = sandbox_modes;
+                                    Some(item)
+                                }
+                                Err(err) => {
+                                    drain_error = Some(err.to_string());
+                                    None
+                                }
+                            },
                             Err(err) => {
                                 drain_error = Some(err.to_string());
                                 None
@@ -373,6 +381,12 @@ impl SessionActor<'_> {
             ToolTurnState {
                 interrupt: Arc::clone(&self.interrupted),
                 policy_generation: self.session.policy_generation,
+                sandbox_modes: self
+                    .runtime
+                    .storage
+                    .inbox()
+                    .session_sandbox_modes(&self.session.id)
+                    .unwrap_or_default(),
             },
         )
         .await?;
@@ -924,7 +938,11 @@ impl SessionActor<'_> {
                 agent,
                 collector,
                 nesting.clone(),
-                ToolTurnState { interrupt: Arc::clone(&self.interrupted), policy_generation },
+                ToolTurnState {
+                    interrupt: Arc::clone(&self.interrupted),
+                    policy_generation,
+                    sandbox_modes: self.sandbox_modes.clone(),
+                },
             ));
         }
         for result in futures_util::future::join_all(futures).await {
@@ -1008,6 +1026,7 @@ struct Nesting {
 struct ToolTurnState {
     interrupt: Arc<AtomicBool>,
     policy_generation: u64,
+    sandbox_modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
 }
 
 async fn run_tool(
@@ -1021,7 +1040,7 @@ async fn run_tool(
 ) -> Result<()> {
     let ToolCallSite { tool, call, ordinal } = site;
     let Nesting { depth, ancestors } = nesting;
-    let ToolTurnState { interrupt, policy_generation } = turn;
+    let ToolTurnState { interrupt, policy_generation, sandbox_modes } = turn;
     let Some(tool) = tool else {
         let error = Error::tool(call.name.clone(), format!("unknown tool `{}`", call.name));
         collector.finish_tool(
@@ -1380,6 +1399,7 @@ async fn run_tool(
     let execution_capabilities = ToolExecutionCapabilities {
         network_access,
         task_policy,
+        sandbox_modes,
         system_tool_ceiling: permissions.system_tool_ceiling(),
         session_egress_allowlist,
         policy_generation,

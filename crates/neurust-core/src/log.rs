@@ -759,6 +759,24 @@ pub trait Transcript: Send + Sync {
 /// The engine's own implementation is [`crate::memory::Memory`], and what any
 /// implementation owes is checked by [`crate::conformance::inbox`].
 pub trait Inbox: Send + Sync {
+    /// Reads durable per-capability isolation selections for one session.
+    fn session_sandbox_modes(
+        &self,
+        _session_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, crate::permission::SandboxSelection>> {
+        Ok(std::collections::BTreeMap::new())
+    }
+
+    /// Replaces a session's isolation selections and advances the policy
+    /// generation when they change.
+    fn set_session_sandbox_modes(
+        &self,
+        _session_id: &str,
+        _modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
+    ) -> Result<u64> {
+        Err(crate::error::Error::msg("this inbox does not persist session sandbox selections"))
+    }
+
     /// Admits a prompt to the queue.
     ///
     /// Returns `false` when the id is already there, the same prompt admitted

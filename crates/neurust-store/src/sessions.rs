@@ -45,6 +45,92 @@ fn read_forked_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<String>>
 }
 
 impl Store {
+    /// Reads the durable per-capability sandbox selections for a session.
+    pub fn session_sandbox_modes(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, neurust_core::permission::SandboxSelection>>
+    {
+        let session_id = session_id.to_string();
+        self.exec(move |connection| {
+            let json: Option<String> = connection
+                .query_row(
+                    "SELECT modes_json FROM session_sandbox_modes WHERE session_id = ?1",
+                    [&session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match json {
+                Some(json) => serde_json::from_str(&json).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                }),
+                None => Ok(std::collections::BTreeMap::new()),
+            }
+        })
+    }
+
+    /// Replaces durable per-capability selections and advances the policy
+    /// generation atomically so already admitted turns retain their snapshot.
+    pub fn set_session_sandbox_modes(
+        &self,
+        session_id: &str,
+        modes: std::collections::BTreeMap<String, neurust_core::permission::SandboxSelection>,
+    ) -> Result<u64> {
+        use neurust_core::permission::SandboxMode;
+
+        if modes
+            .values()
+            .any(|selection| selection.mode != SandboxMode::Secure && !selection.acknowledged)
+        {
+            return Err(crate::Error::Sqlite(rusqlite::Error::InvalidQuery));
+        }
+        let session_id = session_id.to_string();
+        let serialized = serde_json::to_string(&modes).map_err(|error| {
+            crate::Error::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+        })?;
+        self.transaction(move |connection| {
+            let generation: u64 = connection.query_row(
+                "SELECT policy_generation FROM session WHERE id = ?1",
+                [&session_id],
+                |row| row.get(0),
+            )?;
+            let current_json: Option<String> = connection
+                .query_row(
+                    "SELECT modes_json FROM session_sandbox_modes WHERE session_id = ?1",
+                    [&session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if current_json.as_deref() == Some(serialized.as_str())
+                || (current_json.is_none() && modes.is_empty())
+            {
+                return Ok(generation);
+            }
+            let next = generation.checked_add(1).ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            connection.execute(
+                "UPDATE session SET policy_generation = ?2, updated_at = ?3 WHERE id = ?1",
+                rusqlite::params![session_id, next, now_ms()],
+            )?;
+            if modes.is_empty() {
+                connection.execute(
+                    "DELETE FROM session_sandbox_modes WHERE session_id = ?1",
+                    [&session_id],
+                )?;
+            } else {
+                connection.execute(
+                    "INSERT INTO session_sandbox_modes (session_id, modes_json) VALUES (?1, ?2)
+                     ON CONFLICT(session_id) DO UPDATE SET modes_json = excluded.modes_json",
+                    rusqlite::params![session_id, serialized],
+                )?;
+            }
+            Ok(next)
+        })
+    }
+
     /// Reads the interactive session egress allowlist.
     pub fn session_egress_allowlist(
         &self,

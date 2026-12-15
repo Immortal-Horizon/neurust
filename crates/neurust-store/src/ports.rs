@@ -311,6 +311,23 @@ impl Transcript for Store {
 }
 
 impl Inbox for Store {
+    fn session_sandbox_modes(
+        &self,
+        session_id: &str,
+    ) -> neurust_core::Result<
+        std::collections::BTreeMap<String, neurust_core::permission::SandboxSelection>,
+    > {
+        self.session_sandbox_modes(session_id).map_err(engine_error)
+    }
+
+    fn set_session_sandbox_modes(
+        &self,
+        session_id: &str,
+        modes: std::collections::BTreeMap<String, neurust_core::permission::SandboxSelection>,
+    ) -> neurust_core::Result<u64> {
+        self.set_session_sandbox_modes(session_id, modes).map_err(engine_error)
+    }
+
     fn admit(
         &self,
         id: &str,

@@ -116,7 +116,15 @@ const MIGRATIONS_V13: &str = r##"
 ALTER TABLE session_shell_egress RENAME TO session_egress_allowlist;
 "##;
 
-pub const VERSION: u32 = 13;
+/// Durable per-capability isolation selections for interactive sessions.
+const MIGRATIONS_V14: &str = r##"
+CREATE TABLE session_sandbox_modes (
+    session_id TEXT PRIMARY KEY REFERENCES session(id) ON DELETE CASCADE,
+    modes_json TEXT NOT NULL
+);
+"##;
+
+pub const VERSION: u32 = 14;
 
 /// The initial schema. Frozen at version 1: never edit this again.
 const BASE: &str = r#"
@@ -329,6 +337,7 @@ const STEPS: &[&str] = &[
     MIGRATIONS_V11,
     MIGRATIONS_V12,
     MIGRATIONS_V13,
+    MIGRATIONS_V14,
 ];
 
 /// Applies every migration that has not run yet, in order, each in its own
@@ -402,6 +411,7 @@ mod tests {
             "scheduled_task_run",
             "session_egress_allowlist",
             "session_instruction_grant",
+            "session_sandbox_modes",
         ] {
             let exists: i64 = connection
                 .query_row(

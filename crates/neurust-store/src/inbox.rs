@@ -68,9 +68,29 @@ impl Store {
                 [&session_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+            let sandbox_modes_json: Option<String> = connection
+                .query_row(
+                    "SELECT modes_json FROM session_sandbox_modes WHERE session_id = ?1",
+                    [&session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let sandbox_modes = sandbox_modes_json
+                .map(|json| {
+                    serde_json::from_str::<
+                        std::collections::BTreeMap<
+                            String,
+                            neurust_core::permission::SandboxSelection,
+                        >,
+                    >(&json)
+                })
+                .transpose()
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
+                .unwrap_or_default();
             let object = payload.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
             object.insert("permission_mode".into(), serde_json::Value::String(mode));
             object.insert("policy_generation".into(), serde_json::json!(generation));
+            object.insert("sandbox_modes".into(), serde_json::json!(sandbox_modes));
             let payload = serde_json::to_string(&payload)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             connection.execute(
@@ -129,9 +149,29 @@ impl Store {
                 [&session_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+            let sandbox_modes_json: Option<String> = connection
+                .query_row(
+                    "SELECT modes_json FROM session_sandbox_modes WHERE session_id = ?1",
+                    [&session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let sandbox_modes = sandbox_modes_json
+                .map(|json| {
+                    serde_json::from_str::<
+                        std::collections::BTreeMap<
+                            String,
+                            neurust_core::permission::SandboxSelection,
+                        >,
+                    >(&json)
+                })
+                .transpose()
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
+                .unwrap_or_default();
             let object = payload.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
             object.insert("permission_mode".into(), serde_json::Value::String(stored_mode));
             object.insert("policy_generation".into(), serde_json::json!(generation));
+            object.insert("sandbox_modes".into(), serde_json::json!(sandbox_modes));
             let payload = serde_json::to_string(&payload)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             connection.execute(
@@ -574,6 +614,58 @@ mod tests {
         assert!(items[0].payload.contains(r#""text":"first""#));
         assert!(items[0].payload.contains(r#""permission_mode":"prompt""#));
         assert!(items[0].payload.contains(r#""policy_generation":1"#));
+    }
+
+    #[test]
+    fn prompt_admission_captures_durable_sandbox_modes_and_generation() {
+        use neurust_core::permission::{SandboxMode, SandboxSelection};
+        use std::collections::BTreeMap;
+
+        let store = Store::memory().unwrap();
+        let session_id = session(&store);
+        let mut modes = BTreeMap::new();
+        modes.insert(
+            "shell".to_owned(),
+            SandboxSelection { mode: SandboxMode::Minimal, acknowledged: true },
+        );
+        let generation = store.set_session_sandbox_modes(&session_id, modes).unwrap();
+        assert_eq!(generation, 1);
+        assert!(
+            store
+                .admit_prompt_inbox(
+                    "sandbox_snapshot_1",
+                    &session_id,
+                    r#"{"text":"first"}"#,
+                    None,
+                    Delivery::Queue,
+                    now_ms(),
+                )
+                .unwrap()
+        );
+        let first: serde_json::Value =
+            serde_json::from_str(&store.inbox_items(&session_id).unwrap()[0].payload).unwrap();
+        assert_eq!(first["policy_generation"], generation);
+        assert_eq!(first["sandbox_modes"]["shell"]["mode"], "minimal");
+        assert_eq!(first["sandbox_modes"]["shell"]["acknowledged"], true);
+
+        store.set_session_sandbox_modes(&session_id, BTreeMap::new()).unwrap();
+        assert!(
+            store
+                .admit_prompt_inbox(
+                    "sandbox_snapshot_2",
+                    &session_id,
+                    r#"{"text":"second"}"#,
+                    None,
+                    Delivery::Queue,
+                    now_ms(),
+                )
+                .unwrap()
+        );
+        let items = store.inbox_items(&session_id).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&items[1].payload).unwrap();
+        assert_eq!(second["policy_generation"], 2);
+        assert_eq!(second["sandbox_modes"], serde_json::json!({}));
+        assert_eq!(first["sandbox_modes"]["shell"]["mode"], "minimal");
     }
 
     #[test]

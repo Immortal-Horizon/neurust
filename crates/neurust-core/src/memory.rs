@@ -59,6 +59,9 @@ pub struct Memory {
     instruction_grants: Mutex<HashMap<String, Vec<String>>>,
     instructions: Mutex<HashMap<String, InstructionState>>,
     sessions: Mutex<Vec<Session>>,
+    sandbox_modes: Mutex<
+        HashMap<String, std::collections::BTreeMap<String, crate::permission::SandboxSelection>>,
+    >,
     projects: Mutex<Vec<Project>>,
     /// The next sequence per session.
     sequences: Mutex<HashMap<String, i64>>,
@@ -439,6 +442,47 @@ impl Transcript for Memory {
 }
 
 impl Inbox for Memory {
+    fn session_sandbox_modes(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, crate::permission::SandboxSelection>> {
+        Ok(lock(&self.sandbox_modes).get(session_id).cloned().unwrap_or_default())
+    }
+
+    fn set_session_sandbox_modes(
+        &self,
+        session_id: &str,
+        modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
+    ) -> Result<u64> {
+        if modes.values().any(|selection| {
+            selection.mode != crate::permission::SandboxMode::Secure && !selection.acknowledged
+        }) {
+            return Err(crate::error::Error::msg(
+                "weaker sandbox selections require explicit acknowledgement",
+            ));
+        }
+        let mut sessions = lock(&self.sessions);
+        let session = sessions
+            .iter_mut()
+            .find(|session| session.id == session_id)
+            .ok_or_else(|| crate::error::Error::SessionNotFound { session: session_id.into() })?;
+        let mut stored = lock(&self.sandbox_modes);
+        let current = stored.get(session_id).cloned().unwrap_or_default();
+        if current == modes {
+            return Ok(session.policy_generation);
+        }
+        session.policy_generation = session
+            .policy_generation
+            .checked_add(1)
+            .ok_or_else(|| crate::error::Error::msg("session policy generation exhausted"))?;
+        if modes.is_empty() {
+            stored.remove(session_id);
+        } else {
+            stored.insert(session_id.to_owned(), modes);
+        }
+        Ok(session.policy_generation)
+    }
+
     fn admit(
         &self,
         id: &str,
@@ -495,6 +539,8 @@ impl Inbox for Memory {
             serde_json::Value::String(session.permission_mode.as_str().to_string()),
         );
         object.insert("policy_generation".into(), serde_json::json!(session.policy_generation));
+        let sandbox_modes = lock(&self.sandbox_modes).get(session_id).cloned().unwrap_or_default();
+        object.insert("sandbox_modes".into(), serde_json::json!(sandbox_modes));
         items.push((
             session_id.to_string(),
             InboxItem {
@@ -544,6 +590,8 @@ impl Inbox for Memory {
         object
             .insert("permission_mode".into(), serde_json::Value::String(mode.as_str().to_string()));
         object.insert("policy_generation".into(), serde_json::json!(generation));
+        let sandbox_modes = lock(&self.sandbox_modes).get(session_id).cloned().unwrap_or_default();
+        object.insert("sandbox_modes".into(), serde_json::json!(sandbox_modes));
         items.push((
             session_id.to_string(),
             InboxItem {

@@ -59,6 +59,10 @@ pub struct PromptInput {
     /// Policy generation captured with `permission_mode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_generation: Option<u64>,
+    /// Per-capability sandbox selections captured when the prompt is admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_modes:
+        Option<std::collections::BTreeMap<String, crate::permission::SandboxSelection>>,
 }
 
 impl PromptInput {
@@ -634,6 +638,31 @@ impl SessionManager {
         self.get(session_id).await?;
         self.permissions.set_session_egress_allowlist(session_id, destinations);
         Ok(())
+    }
+
+    /// Reads the durable per-capability sandbox selections for one session.
+    pub async fn session_sandbox_modes(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, crate::permission::SandboxSelection>> {
+        self.get(session_id).await?;
+        self.storage.inbox().session_sandbox_modes(session_id)
+    }
+
+    /// Replaces the durable per-capability sandbox selections for future turns.
+    pub async fn set_session_sandbox_modes(
+        &self,
+        session_id: &str,
+        modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
+    ) -> Result<u64> {
+        self.get(session_id).await?;
+        let generation = self.storage.inbox().set_session_sandbox_modes(session_id, modes)?;
+        self.bus.publish(
+            kind::SESSION_UPDATED,
+            Some(session_id),
+            json!({"policy_generation": generation}),
+        );
+        Ok(generation)
     }
 
     /// The sessions of this project, most recently updated first.
@@ -1595,6 +1624,8 @@ impl SessionRuntime {
                 variant: None,
             });
 
+        let sandbox_modes =
+            self.storage.inbox().session_sandbox_modes(&session.id).unwrap_or_default();
         SessionActor {
             runtime: self,
             session,
@@ -1611,6 +1642,7 @@ impl SessionRuntime {
             tool_restrictions: HashMap::new(),
             running: false,
             repo: crate::vcs::RepoState::default(),
+            sandbox_modes,
         }
     }
 }
@@ -1647,6 +1679,8 @@ pub struct SessionActor<'a> {
     /// exactly when the agent is dirtying it. Per-turn is the honest interval:
     /// it is fresh at the moment the turn begins, and stable for the rest of it.
     pub repo: crate::vcs::RepoState,
+    /// The sandbox policy captured by the first prompt of the current turn.
+    pub sandbox_modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
 }
 
 impl SessionActor<'_> {
@@ -1844,6 +1878,15 @@ pub(super) fn prompt_policy(
         input.permission_mode.unwrap_or(fallback_mode),
         input.policy_generation.unwrap_or(fallback_generation),
     ))
+}
+
+pub(super) fn prompt_sandbox_modes(
+    item: &InboxItem,
+) -> Result<std::collections::BTreeMap<String, crate::permission::SandboxSelection>> {
+    let input: PromptInput = serde_json::from_str(&item.payload).map_err(|err| {
+        Error::msg(format!("inbox item {} has an unreadable payload: {err}", item.id))
+    })?;
+    Ok(input.sandbox_modes.unwrap_or_default())
 }
 
 pub(crate) fn session_permissions(

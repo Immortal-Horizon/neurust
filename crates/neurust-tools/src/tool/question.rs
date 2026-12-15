@@ -22,8 +22,8 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 use super::{Tool, ToolContext, ToolOutput};
-use neurust::error::Result;
-use neurust::interaction::{Asked, Choice, Outcome, Prompt};
+use neurust_core::error::Result;
+use neurust_core::interaction::{Asked, Choice, Outcome, Prompt};
 
 /// How many questions one call may ask.
 ///
@@ -42,8 +42,12 @@ impl Tool for QuestionTool {
         true
     }
 
-    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
-        neurust::tool::NetworkAccess::None
+    fn network_access(
+        &self,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> neurust_core::tool::NetworkAccess {
+        neurust_core::tool::NetworkAccess::None
     }
 
     fn description(&self) -> &'static str {
@@ -141,7 +145,7 @@ fn say(text: String) -> Result<ToolOutput> {
 
 async fn run(ctx: &ToolContext, input: Value) -> Result<ToolOutput> {
     let questions =
-        parse(input).map_err(|message| neurust::error::Error::tool("question", message))?;
+        parse(input).map_err(|message| neurust_core::error::Error::tool("question", message))?;
 
     // Reported, never silently skipped. A model told "no questions here" can
     // say what it needed; a model told nothing at all invents an answer.
@@ -155,7 +159,7 @@ async fn run(ctx: &ToolContext, input: Value) -> Result<ToolOutput> {
     };
 
     let asked = Asked {
-        id: neurust::id::question(),
+        id: neurust_core::id::question(),
         session_id: ctx.session_id.clone(),
         call_id: ctx.call_id.clone(),
         message_id: ctx.message_id.clone(),

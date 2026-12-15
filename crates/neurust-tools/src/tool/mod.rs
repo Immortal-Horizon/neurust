@@ -7,7 +7,7 @@
 //! every path-taking tool shares, lives in the engine and is re-exported here so
 //! a tool file reads as one thing.
 //!
-//! [`Tool`]: neurust::tool::Tool
+//! [`Tool`]: neurust_core::tool::Tool
 
 pub mod edit;
 pub mod formatter;
@@ -35,7 +35,7 @@ pub mod write;
 #[cfg(any(unix, windows))]
 pub fn open_read_only_workspace_fs(
     root: &std::path::Path,
-) -> std::io::Result<std::sync::Arc<dyn neurust::tool::WorkspaceFs>> {
+) -> std::io::Result<std::sync::Arc<dyn neurust_core::tool::WorkspaceFs>> {
     workspace_fs::open_read_only_workspace_fs(root)
 }
 
@@ -46,12 +46,12 @@ pub fn open_read_only_workspace_fs(
 pub fn open_workspace_fs(
     root: &std::path::Path,
     workspace_origin: &std::path::Path,
-    access: neurust::tool::worker::WorkspaceAccess,
-    target: Option<neurust::tool::WorkspacePath>,
-    sensitive_read_paths: Vec<neurust::tool::WorkspacePath>,
-    external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+    access: neurust_core::tool::worker::WorkspaceAccess,
+    target: Option<neurust_core::tool::WorkspacePath>,
+    sensitive_read_paths: Vec<neurust_core::tool::WorkspacePath>,
+    external_roots: Vec<neurust_core::tool::worker::ExternalWorkspaceRoot>,
     allow_hardlink_writes: bool,
-) -> std::io::Result<std::sync::Arc<dyn neurust::tool::WorkspaceFs>> {
+) -> std::io::Result<std::sync::Arc<dyn neurust_core::tool::WorkspaceFs>> {
     workspace_fs::open_workspace_fs(
         root,
         workspace_origin,
@@ -69,15 +69,15 @@ pub fn open_workspace_fs(
 #[cfg(unix)]
 pub struct OpenedWorkspaceRoot {
     pub descriptor: std::fs::File,
-    pub root: neurust::tool::worker::ExternalWorkspaceRoot,
+    pub root: neurust_core::tool::worker::ExternalWorkspaceRoot,
 }
 
 /// Filesystem rights and policy installed in a worker's workspace capability.
 #[cfg(unix)]
 pub struct WorkspaceFsGrant {
-    pub access: neurust::tool::worker::WorkspaceAccess,
-    pub target: Option<neurust::tool::WorkspacePath>,
-    pub sensitive_read_paths: Vec<neurust::tool::WorkspacePath>,
+    pub access: neurust_core::tool::worker::WorkspaceAccess,
+    pub target: Option<neurust_core::tool::WorkspacePath>,
+    pub sensitive_read_paths: Vec<neurust_core::tool::WorkspacePath>,
     pub external_roots: Vec<OpenedWorkspaceRoot>,
     pub allow_hardlink_writes: bool,
 }
@@ -95,10 +95,10 @@ pub fn workspace_fs_from_open_root(
     root: std::fs::File,
     visible_root: &std::path::Path,
     workspace_origin: &std::path::Path,
-    access: neurust::tool::worker::WorkspaceAccess,
-    target: Option<neurust::tool::WorkspacePath>,
-    sensitive_read_paths: Vec<neurust::tool::WorkspacePath>,
-) -> std::io::Result<std::sync::Arc<dyn neurust::tool::WorkspaceFs>> {
+    access: neurust_core::tool::worker::WorkspaceAccess,
+    target: Option<neurust_core::tool::WorkspacePath>,
+    sensitive_read_paths: Vec<neurust_core::tool::WorkspacePath>,
+) -> std::io::Result<std::sync::Arc<dyn neurust_core::tool::WorkspaceFs>> {
     workspace_fs_from_open_roots(
         root,
         visible_root,
@@ -119,11 +119,11 @@ pub fn workspace_fs_from_open_roots(
     root: std::fs::File,
     visible_root: &std::path::Path,
     workspace_origin: &std::path::Path,
-    access: neurust::tool::worker::WorkspaceAccess,
-    target: Option<neurust::tool::WorkspacePath>,
-    sensitive_read_paths: Vec<neurust::tool::WorkspacePath>,
+    access: neurust_core::tool::worker::WorkspaceAccess,
+    target: Option<neurust_core::tool::WorkspacePath>,
+    sensitive_read_paths: Vec<neurust_core::tool::WorkspacePath>,
     external_roots: Vec<OpenedWorkspaceRoot>,
-) -> std::io::Result<std::sync::Arc<dyn neurust::tool::WorkspaceFs>> {
+) -> std::io::Result<std::sync::Arc<dyn neurust_core::tool::WorkspaceFs>> {
     workspace_fs_from_open_roots_with_policy(
         root,
         visible_root,
@@ -147,7 +147,7 @@ pub fn workspace_fs_from_open_roots_with_policy(
     visible_root: &std::path::Path,
     workspace_origin: &std::path::Path,
     grant: WorkspaceFsGrant,
-) -> std::io::Result<std::sync::Arc<dyn neurust::tool::WorkspaceFs>> {
+) -> std::io::Result<std::sync::Arc<dyn neurust_core::tool::WorkspaceFs>> {
     let WorkspaceFsGrant {
         access,
         target,
@@ -156,20 +156,22 @@ pub fn workspace_fs_from_open_roots_with_policy(
         allow_hardlink_writes,
     } = grant;
     let rights = match (access, target) {
-        (neurust::tool::worker::WorkspaceAccess::None, _) => {
+        (neurust_core::tool::worker::WorkspaceAccess::None, _) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "workspace access is disabled",
             ));
         }
-        (neurust::tool::worker::WorkspaceAccess::ReadOnly, None) => workspace_fs::Rights::ReadOnly,
-        (neurust::tool::worker::WorkspaceAccess::ReadWrite, None) => {
+        (neurust_core::tool::worker::WorkspaceAccess::ReadOnly, None) => {
+            workspace_fs::Rights::ReadOnly
+        }
+        (neurust_core::tool::worker::WorkspaceAccess::ReadWrite, None) => {
             workspace_fs::Rights::ReadWrite
         }
-        (neurust::tool::worker::WorkspaceAccess::TargetWrite, Some(target)) => {
+        (neurust_core::tool::worker::WorkspaceAccess::TargetWrite, Some(target)) => {
             workspace_fs::Rights::TargetWrite(target)
         }
-        (neurust::tool::worker::WorkspaceAccess::TargetWrite, None) => {
+        (neurust_core::tool::worker::WorkspaceAccess::TargetWrite, None) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "target-write access requires a target path",
@@ -194,7 +196,7 @@ pub fn workspace_fs_from_open_roots_with_policy(
     )
 }
 
-pub use neurust::tool::{
+pub use neurust_core::tool::{
     Attachment, AttachmentKind, CappedBuffer, Tool, ToolContext, ToolOutput, collect_capped,
     display_path, normalize, object_schema, ok, path_resource, required_param, resolve_path,
 };
@@ -203,9 +205,9 @@ pub(crate) fn workspace_capability_path(
     ctx: &ToolContext,
     path: &std::path::Path,
     tool: &'static str,
-) -> neurust::error::Result<neurust::tool::WorkspacePath> {
+) -> neurust_core::error::Result<neurust_core::tool::WorkspacePath> {
     let relative = path.strip_prefix(&ctx.workspace_root).map_err(|_| {
-        neurust::error::Error::tool(
+        neurust_core::error::Error::tool(
             tool,
             format!(
                 "{}: path is outside the workspace capability",
@@ -213,8 +215,8 @@ pub(crate) fn workspace_capability_path(
             ),
         )
     })?;
-    neurust::tool::WorkspacePath::new(relative).map_err(|err| {
-        neurust::error::Error::tool(
+    neurust_core::tool::WorkspacePath::new(relative).map_err(|err| {
+        neurust_core::error::Error::tool(
             tool,
             format!("{}: {err}", display_path(&ctx.workspace_root, path)),
         )

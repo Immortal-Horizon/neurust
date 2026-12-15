@@ -11,7 +11,7 @@ readme = "README.md"
 [dependencies]
 # The engine owns the vocabulary and the ports; the store implements them. The
 # dependency runs this way, not the other, which is the point of the ports.
-neurust.workspace = true
+neurust-core.workspace = true
 rand = "0.9"
 rusqlite = { version = "0.37", features = ["bundled", "modern_sqlite"] }
 serde.workspace = true

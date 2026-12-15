@@ -24,7 +24,7 @@
 //! one type whose fields cannot be read as the wrong one.
 
 use crate::store::{Result, Store, now_ms};
-pub use neurust::log::InstructionState;
+pub use neurust_core::log::InstructionState;
 use rusqlite::OptionalExtension;
 
 fn split_ids(raw: &str) -> Vec<String> {

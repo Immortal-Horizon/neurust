@@ -19,8 +19,8 @@
 
 use std::sync::Arc;
 
-use neurust::error::Result;
-use neurust::log::State;
+use neurust_core::error::Result;
+use neurust_core::log::State;
 
 /// Where a decision is remembered.
 ///
@@ -133,7 +133,7 @@ impl ConsentGate {
     ///
     /// # Errors
     ///
-    /// Returns [`neurust::error::Error::Storage`] if the durable write
+    /// Returns [`neurust_core::error::Error::Storage`] if the durable write
     /// failed. The session answer is recorded either way.
     pub fn record(&self, provider: &str, answer: Answer) -> Result<()> {
         let decided = if answer.granted { Consent::Granted } else { Consent::Denied };
@@ -172,7 +172,7 @@ impl ConsentGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neurust::memory::Memory;
+    use neurust_core::memory::Memory;
 
     fn gate(state: Option<Arc<dyn State>>, pregranted: bool) -> ConsentGate {
         ConsentGate::new(state, pregranted)
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn always_survives_a_new_process() {
         let memory = Arc::new(Memory::new());
-        gate(Some(neurust::memory::storage(&memory).state().clone()), false)
+        gate(Some(neurust_core::memory::storage(&memory).state().clone()), false)
             .record(provider(), Answer::always(true))
             .expect("record");
         assert_eq!(gate(Some(memory), false).state(provider()), Consent::Granted);
@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn a_refusal_can_also_be_made_durable() {
         let memory = Arc::new(Memory::new());
-        gate(Some(neurust::memory::storage(&memory).state().clone()), false)
+        gate(Some(neurust_core::memory::storage(&memory).state().clone()), false)
             .record(provider(), Answer::always(false))
             .expect("record");
         assert_eq!(gate(Some(memory), false).state(provider()), Consent::Denied);

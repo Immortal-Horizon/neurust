@@ -875,7 +875,7 @@ dependencies = [
 name = "neurust-coding-agents"
 version = "1.0.0"
 dependencies = [
- "neurust",
+ "neurust-core",
 ]
 
 [[package]]
@@ -914,7 +914,7 @@ dependencies = [
 name = "neurust-store"
 version = "1.0.0"
 dependencies = [
- "neurust",
+ "neurust-core",
  "rand 0.9.5",
  "rusqlite",
  "serde",
@@ -936,7 +936,8 @@ dependencies = [
  "hyper-util",
  "ignore",
  "libc",
- "neurust",
+ "neurust-core",
+ "neurust-providers",
  "regex",
  "reqwest",
  "rustix",

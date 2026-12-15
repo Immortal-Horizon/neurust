@@ -2,7 +2,7 @@
 //! runtime never blocks on a commit; callers just wait on a reply channel.
 
 use crate::schema;
-pub use neurust::log::UndoableRevert;
+pub use neurust_core::log::UndoableRevert;
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};

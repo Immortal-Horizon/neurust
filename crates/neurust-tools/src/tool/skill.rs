@@ -20,8 +20,8 @@
 
 use crate::tool::{Tool, ToolContext, ToolOutput, object_schema, required_param};
 use futures_util::future::BoxFuture;
-use neurust::error::{Error, Result};
-use neurust::skill::Skill;
+use neurust_core::error::{Error, Result};
+use neurust_core::skill::Skill;
 use serde_json::{Value, json};
 
 pub struct SkillTool {
@@ -60,8 +60,12 @@ impl Tool for SkillTool {
         true
     }
 
-    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
-        neurust::tool::NetworkAccess::None
+    fn network_access(
+        &self,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> neurust_core::tool::NetworkAccess {
+        neurust_core::tool::NetworkAccess::None
     }
 
     fn description(&self) -> &'static str {
@@ -143,14 +147,14 @@ mod tests {
     fn context(dir: &Path) -> ToolContext {
         ToolContext {
             workspace_fs: None,
-            identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(neurust_core::identity::Identity::anonymous()),
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_1".into(),
-            agent: neurust::agent::Agent::fallback(),
+            agent: neurust_core::agent::Agent::fallback(),
             cwd: dir.to_path_buf(),
             workspace_root: dir.to_path_buf(),
-            bus: neurust::bus::Bus::new(4),
+            bus: neurust_core::bus::Bus::new(4),
             permissions: None,
             subagent: None,
             interaction: None,
@@ -260,23 +264,23 @@ mod tests {
             )
             .unwrap();
         }
-        let skills = neurust::skill::load(dir.path());
+        let skills = neurust_core::skill::load(dir.path());
         let tool = crate::tool::skill::SkillTool::new(skills.clone());
-        let ctx = neurust::tool::ToolContext {
+        let ctx = neurust_core::tool::ToolContext {
             workspace_fs: None,
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),
-            agent: neurust::agent::Agent::fallback(),
+            agent: neurust_core::agent::Agent::fallback(),
             cwd: dir.path().to_path_buf(),
             workspace_root: dir.path().to_path_buf(),
-            bus: neurust::bus::Bus::new(8),
+            bus: neurust_core::bus::Bus::new(8),
             permissions: None,
             subagent: None,
             interaction: None,
             interrupt: None,
             shell: None,
-            identity: std::sync::Arc::new(neurust::Identity::anonymous()),
+            identity: std::sync::Arc::new(neurust_core::Identity::anonymous()),
         };
         for skill in &skills {
             let output = tool

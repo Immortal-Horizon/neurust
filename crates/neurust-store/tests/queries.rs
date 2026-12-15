@@ -19,7 +19,7 @@ fn session(id: &str, project: &str) -> Session {
         title: Some("Fix the build".to_string()),
         agent_id: Some("build".to_string()),
         model_ref: Some("anthropic/claude-sonnet-4-6".to_string()),
-        permission_mode: neurust::permission::Mode::DenyAll,
+        permission_mode: neurust_core::permission::Mode::DenyAll,
         policy_generation: 0,
         created_at: now(),
         updated_at: now(),
@@ -100,19 +100,19 @@ fn a_session_mode_change_is_durable_and_advances_its_generation() {
     let store = store();
     let project = store.ensure_project("/mode-test").unwrap();
     let mut session = session("ses_mode", &project);
-    session.permission_mode = neurust::permission::Mode::Prompt;
+    session.permission_mode = neurust_core::permission::Mode::Prompt;
     store.create_session(&session).unwrap();
 
     let generation =
-        store.set_session_mode("ses_mode", neurust::permission::Mode::AutoAccept).unwrap();
+        store.set_session_mode("ses_mode", neurust_core::permission::Mode::AutoAccept).unwrap();
     let stored = store.session("ses_mode").unwrap().unwrap();
 
     assert_eq!(generation, 1);
-    assert_eq!(stored.permission_mode, neurust::permission::Mode::AutoAccept);
+    assert_eq!(stored.permission_mode, neurust_core::permission::Mode::AutoAccept);
     assert_eq!(stored.policy_generation, generation);
 
     let unchanged =
-        store.set_session_mode("ses_mode", neurust::permission::Mode::AutoAccept).unwrap();
+        store.set_session_mode("ses_mode", neurust_core::permission::Mode::AutoAccept).unwrap();
     assert_eq!(unchanged, generation, "reselecting the current mode is not a policy change");
 }
 

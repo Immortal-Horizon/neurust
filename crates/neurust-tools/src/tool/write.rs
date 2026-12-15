@@ -4,7 +4,7 @@ use super::{
     Tool, ToolContext, ToolOutput, object_schema, resolve_path, workspace_capability_path,
 };
 use futures_util::future::BoxFuture;
-use neurust::error::{Error, Result};
+use neurust_core::error::{Error, Result};
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -35,11 +35,11 @@ impl Tool for WriteTool {
         "write"
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+    fn worker_spec(&self) -> Option<neurust_core::tool::worker::WorkerSpec> {
         Some(crate::worker::spec(
             crate::worker::WRITE,
             json!({"formatter": self.formatter}),
-            neurust::tool::worker::WorkspaceAccess::ReadWrite,
+            neurust_core::tool::worker::WorkspaceAccess::ReadWrite,
             512 * 1024 * 1024,
             16,
             2 * 1024 * 1024,
@@ -52,8 +52,12 @@ impl Tool for WriteTool {
         self.boundary_path(ctx, input).into_iter().collect()
     }
 
-    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
-        neurust::tool::NetworkAccess::None
+    fn network_access(
+        &self,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> neurust_core::tool::NetworkAccess {
+        neurust_core::tool::NetworkAccess::None
     }
 
     fn description(&self) -> &'static str {
@@ -108,7 +112,7 @@ impl Tool for WriteTool {
             {
                 match workspace_fs.metadata(workspace_path) {
                     Ok(metadata)
-                        if metadata.kind == neurust::tool::WorkspaceEntryKind::Directory =>
+                        if metadata.kind == neurust_core::tool::WorkspaceEntryKind::Directory =>
                     {
                         return Err(Error::tool(
                             "write",
@@ -162,7 +166,7 @@ impl Tool for WriteTool {
                 if let Some(parent) = workspace_path.as_path().parent()
                     && !parent.as_os_str().is_empty()
                 {
-                    let parent = neurust::tool::WorkspacePath::new(parent).map_err(|err| {
+                    let parent = neurust_core::tool::WorkspacePath::new(parent).map_err(|err| {
                         Error::tool(
                             "write",
                             format!(
@@ -309,7 +313,7 @@ mod tests {
     fn ctx(cwd: &Path) -> ToolContext {
         ToolContext {
             workspace_fs: None,
-            identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(neurust_core::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -317,10 +321,10 @@ mod tests {
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),
-            agent: neurust::agent::Agent::fallback(),
+            agent: neurust_core::agent::Agent::fallback(),
             cwd: cwd.to_path_buf(),
             workspace_root: cwd.to_path_buf(),
-            bus: neurust::bus::Bus::new(8),
+            bus: neurust_core::bus::Bus::new(8),
             permissions: None,
         }
     }

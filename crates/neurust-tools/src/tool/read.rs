@@ -2,7 +2,7 @@
 
 use super::{Tool, ToolContext, ToolOutput, display_path, object_schema, ok, resolve_path};
 use futures_util::future::BoxFuture;
-use neurust::error::{Error, Result};
+use neurust_core::error::{Error, Result};
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -18,11 +18,11 @@ impl Tool for ReadTool {
         "read"
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+    fn worker_spec(&self) -> Option<neurust_core::tool::worker::WorkerSpec> {
         Some(crate::worker::spec(
             crate::worker::READ,
             Value::Null,
-            neurust::tool::worker::WorkspaceAccess::ReadOnly,
+            neurust_core::tool::worker::WorkspaceAccess::ReadOnly,
             256 * 1024 * 1024,
             1,
             4 * 1024 * 1024,
@@ -31,8 +31,12 @@ impl Tool for ReadTool {
         ))
     }
 
-    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
-        neurust::tool::NetworkAccess::None
+    fn network_access(
+        &self,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> neurust_core::tool::NetworkAccess {
+        neurust_core::tool::NetworkAccess::None
     }
 
     fn description(&self) -> &'static str {
@@ -86,12 +90,12 @@ impl Tool for ReadTool {
                         format!("{relative}: path is outside the workspace capability"),
                     )
                 })?;
-                let workspace_path = neurust::tool::WorkspacePath::new(workspace_path)
+                let workspace_path = neurust_core::tool::WorkspacePath::new(workspace_path)
                     .map_err(|err| Error::tool("read", format!("{relative}: {err}")))?;
                 let metadata = workspace_fs
                     .metadata(&workspace_path)
                     .map_err(|err| Error::tool("read", format!("{relative}: {err}")))?;
-                if metadata.kind == neurust::tool::WorkspaceEntryKind::Directory {
+                if metadata.kind == neurust_core::tool::WorkspaceEntryKind::Directory {
                     return list_capability_directory(
                         ctx,
                         workspace_fs.as_ref(),
@@ -125,7 +129,7 @@ fn render_file(
     input: &Value,
     bytes: Vec<u8>,
 ) -> Result<ToolOutput> {
-    let kind = neurust::mime::kind_for(resolved, &bytes);
+    let kind = neurust_core::mime::kind_for(resolved, &bytes);
     if kind.is_binary() {
         if let Some(attachment) = attachment_for(resolved, &bytes, &kind) {
             // `kind` has to be carried on the attachment, not just named
@@ -194,18 +198,18 @@ fn render_file(
     })
 }
 
-fn attachment_text(relative: &str, kind: &neurust::mime::Kind) -> String {
+fn attachment_text(relative: &str, kind: &neurust_core::mime::Kind) -> String {
     format!("[{relative}: {} attached for the model to inspect]", kind.as_str())
 }
 
 fn attachment_for(
     path: &Path,
     bytes: &[u8],
-    kind: &neurust::mime::Kind,
+    kind: &neurust_core::mime::Kind,
 ) -> Option<super::Attachment> {
     let media_type = kind.media_type()?;
     if kind.is_binary() && (kind.is_image() || kind.is_pdf()) {
-        use neurust::base64_lite::encode_base64;
+        use neurust_core::base64_lite::encode_base64;
         Some(super::Attachment {
             kind: if kind.is_image() {
                 super::AttachmentKind::Image
@@ -234,7 +238,7 @@ fn list_directory(ctx: &ToolContext, path: &Path, relative: &str) -> Result<Tool
             if visited >= DEFAULT_DIR_LIMIT {
                 break;
             }
-            if neurust::tool::worker::is_sensitive_workspace_file(&ctx.workspace_root, &item) {
+            if neurust_core::tool::worker::is_sensitive_workspace_file(&ctx.workspace_root, &item) {
                 continue;
             }
             let Ok(metadata) = item.metadata() else { continue };
@@ -272,8 +276,8 @@ fn list_directory(ctx: &ToolContext, path: &Path, relative: &str) -> Result<Tool
 
 fn list_capability_directory(
     ctx: &ToolContext,
-    workspace_fs: &dyn neurust::tool::WorkspaceFs,
-    path: &neurust::tool::WorkspacePath,
+    workspace_fs: &dyn neurust_core::tool::WorkspaceFs,
+    path: &neurust_core::tool::WorkspacePath,
     relative: &str,
 ) -> Result<ToolOutput> {
     let mut entries: Vec<(String, bool, u64)> = Vec::new();
@@ -289,16 +293,16 @@ fn list_capability_directory(
             }
             let mut child = dir.as_path().to_path_buf();
             child.push(&item.name);
-            let Ok(child) = neurust::tool::WorkspacePath::new(child) else { continue };
+            let Ok(child) = neurust_core::tool::WorkspacePath::new(child) else { continue };
             let host_display = ctx.workspace_root.join(child.as_path());
-            if neurust::tool::worker::is_sensitive_workspace_file(
+            if neurust_core::tool::worker::is_sensitive_workspace_file(
                 &ctx.workspace_root,
                 &host_display,
             ) {
                 continue;
             }
             let name = item.name.to_string_lossy().into_owned();
-            let is_dir = item.metadata.kind == neurust::tool::WorkspaceEntryKind::Directory;
+            let is_dir = item.metadata.kind == neurust_core::tool::WorkspaceEntryKind::Directory;
             entries.push((name, is_dir, item.metadata.len));
             visited += 1;
             if is_dir && item.name != ".git" {
@@ -362,30 +366,30 @@ pub(crate) mod tests {
         }
     }
 
-    impl neurust::tool::WorkspaceFs for MemoryWorkspaceFs {
+    impl neurust_core::tool::WorkspaceFs for MemoryWorkspaceFs {
         fn metadata(
             &self,
-            path: &neurust::tool::WorkspacePath,
-        ) -> io::Result<neurust::tool::WorkspaceMetadata> {
+            path: &neurust_core::tool::WorkspacePath,
+        ) -> io::Result<neurust_core::tool::WorkspaceMetadata> {
             let files = self.lock()?;
             if let Some(bytes) = files.get(path.as_path()) {
-                return Ok(neurust::tool::WorkspaceMetadata {
-                    kind: neurust::tool::WorkspaceEntryKind::File,
+                return Ok(neurust_core::tool::WorkspaceMetadata {
+                    kind: neurust_core::tool::WorkspaceEntryKind::File,
                     len: bytes.len() as u64,
                 });
             }
             if path.as_path().as_os_str().is_empty()
                 || files.keys().any(|candidate| candidate.starts_with(path.as_path()))
             {
-                return Ok(neurust::tool::WorkspaceMetadata {
-                    kind: neurust::tool::WorkspaceEntryKind::Directory,
+                return Ok(neurust_core::tool::WorkspaceMetadata {
+                    kind: neurust_core::tool::WorkspaceEntryKind::Directory,
                     len: 0,
                 });
             }
             Err(io::Error::new(io::ErrorKind::NotFound, "not found in memory workspace"))
         }
 
-        fn read_file(&self, path: &neurust::tool::WorkspacePath) -> io::Result<Vec<u8>> {
+        fn read_file(&self, path: &neurust_core::tool::WorkspacePath) -> io::Result<Vec<u8>> {
             self.lock()?.get(path.as_path()).cloned().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "not found in memory workspace")
             })
@@ -393,8 +397,8 @@ pub(crate) mod tests {
 
         fn read_dir(
             &self,
-            path: &neurust::tool::WorkspacePath,
-        ) -> io::Result<Vec<neurust::tool::WorkspaceDirEntry>> {
+            path: &neurust_core::tool::WorkspacePath,
+        ) -> io::Result<Vec<neurust_core::tool::WorkspaceDirEntry>> {
             let files = self.lock()?;
             let mut entries = BTreeMap::new();
             for (candidate, bytes) in files.iter() {
@@ -402,43 +406,45 @@ pub(crate) mod tests {
                 let Some(name) = relative.components().next() else { continue };
                 let name = name.as_os_str().to_os_string();
                 let is_dir = relative.components().count() > 1;
-                entries.entry(name.clone()).or_insert_with(|| neurust::tool::WorkspaceDirEntry {
-                    name,
-                    metadata: neurust::tool::WorkspaceMetadata {
-                        kind: if is_dir {
-                            neurust::tool::WorkspaceEntryKind::Directory
-                        } else {
-                            neurust::tool::WorkspaceEntryKind::File
+                entries.entry(name.clone()).or_insert_with(|| {
+                    neurust_core::tool::WorkspaceDirEntry {
+                        name,
+                        metadata: neurust_core::tool::WorkspaceMetadata {
+                            kind: if is_dir {
+                                neurust_core::tool::WorkspaceEntryKind::Directory
+                            } else {
+                                neurust_core::tool::WorkspaceEntryKind::File
+                            },
+                            len: if is_dir { 0 } else { bytes.len() as u64 },
                         },
-                        len: if is_dir { 0 } else { bytes.len() as u64 },
-                    },
+                    }
                 });
             }
             Ok(entries.into_values().collect())
         }
 
-        fn create_dir_all(&self, _path: &neurust::tool::WorkspacePath) -> io::Result<()> {
+        fn create_dir_all(&self, _path: &neurust_core::tool::WorkspacePath) -> io::Result<()> {
             Ok(())
         }
 
         fn write_atomic(
             &self,
-            path: &neurust::tool::WorkspacePath,
+            path: &neurust_core::tool::WorkspacePath,
             bytes: &[u8],
         ) -> io::Result<()> {
             self.lock()?.insert(path.as_path().to_path_buf(), bytes.to_vec());
             Ok(())
         }
 
-        fn remove_file(&self, path: &neurust::tool::WorkspacePath) -> io::Result<()> {
+        fn remove_file(&self, path: &neurust_core::tool::WorkspacePath) -> io::Result<()> {
             self.lock()?.remove(path.as_path());
             Ok(())
         }
 
         fn rename(
             &self,
-            from: &neurust::tool::WorkspacePath,
-            to: &neurust::tool::WorkspacePath,
+            from: &neurust_core::tool::WorkspacePath,
+            to: &neurust_core::tool::WorkspacePath,
         ) -> io::Result<()> {
             let mut files = self.lock()?;
             let bytes = files.remove(from.as_path()).ok_or_else(|| {
@@ -453,7 +459,7 @@ pub(crate) mod tests {
         let root = cwd.to_path_buf();
         let context = ToolContext {
             workspace_fs: None,
-            identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(neurust_core::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -461,12 +467,12 @@ pub(crate) mod tests {
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),
-            agent: neurust::agent::Agent {
+            agent: neurust_core::agent::Agent {
                 id: "build".to_string(),
                 name: "Build".to_string(),
                 model: None,
                 description: None,
-                mode: neurust::config::AgentMode::Primary,
+                mode: neurust_core::config::AgentMode::Primary,
                 hidden: false,
                 color: None,
                 steps: None,
@@ -481,7 +487,7 @@ pub(crate) mod tests {
             },
             cwd: cwd.to_path_buf(),
             workspace_root: root.clone(),
-            bus: neurust::bus::Bus::new(8),
+            bus: neurust_core::bus::Bus::new(8),
             permissions: None,
         };
         (root, context)

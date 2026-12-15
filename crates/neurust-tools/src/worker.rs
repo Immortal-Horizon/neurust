@@ -4,7 +4,7 @@
 //! module owns the identifiers, nonsecret settings, and default limits for the
 //! concrete tools shipped by `neurust-tools`.
 
-use neurust::tool::worker::{DefaultResourceLimits, WorkerSpec, WorkspaceAccess};
+use neurust_core::tool::worker::{DefaultResourceLimits, WorkerSpec, WorkspaceAccess};
 use serde::{Deserialize, Serialize};
 
 pub const READ: &str = "neurust-tools.read";
@@ -24,21 +24,21 @@ pub const WEBSEARCH: &str = "neurust-tools.websearch";
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebSearchWorkerConfig {
-    pub provider: Option<neurust::config::WebSearchSelection>,
-    pub providers: std::collections::HashMap<String, neurust::config::SearchProviderConfig>,
+    pub provider: Option<neurust_core::config::WebSearchSelection>,
+    pub providers: std::collections::HashMap<String, neurust_core::config::SearchProviderConfig>,
     pub user_agent: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WrappedFormatterConfig {
-    pub formatter: neurust::config::FormatterConfig,
+    pub formatter: neurust_core::config::FormatterConfig,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WrappedShellConfig {
-    pub config: neurust::config::ShellConfig,
+    pub config: neurust_core::config::ShellConfig,
 }
 
 #[derive(Deserialize)]
@@ -51,7 +51,7 @@ pub(crate) struct WebFetchConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FormatterConfig {
-    pub config: neurust::config::FormatterConfig,
+    pub config: neurust_core::config::FormatterConfig,
 }
 
 /// Build a typed engine contract for one built-in tool.
@@ -80,8 +80,8 @@ pub fn spec(
 /// Validate the built-in toolbox's typed config and capability contract.
 /// Generic worker envelopes are validated by Neurust; every worker runtime
 /// must also validate the specific tool ID it compiles before dispatch.
-pub fn validate_request(request: &neurust::tool::worker::WorkerRequest) -> Result<(), String> {
-    use neurust::tool::worker::WorkspaceAccess;
+pub fn validate_request(request: &neurust_core::tool::worker::WorkerRequest) -> Result<(), String> {
+    use neurust_core::tool::worker::WorkspaceAccess;
 
     let config = &request.tool.config;
     let expected_workspace = match request.tool.id.as_str() {
@@ -214,11 +214,11 @@ fn parse_config<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neurust::tool::worker::{CapabilityManifest, WorkerRequest};
+    use neurust_core::tool::worker::{CapabilityManifest, WorkerRequest};
 
     fn request(id: &str, config: serde_json::Value, workspace: WorkspaceAccess) -> WorkerRequest {
         WorkerRequest {
-            protocol: neurust::tool::worker::PROTOCOL_VERSION,
+            protocol: neurust_core::tool::worker::PROTOCOL_VERSION,
             execution_id: "execution".into(),
             fence_generation: 1,
             session_id: "session".into(),

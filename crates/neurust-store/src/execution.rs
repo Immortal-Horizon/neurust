@@ -15,7 +15,7 @@ use rusqlite::OptionalExtension;
 /// One unreleased claim: the session and how many executions it has entered.
 ///
 /// The engine's type, because the engine asks for the claims.
-pub use neurust::log::{EventLog, ExecutionClaim};
+pub use neurust_core::log::{EventLog, ExecutionClaim};
 
 impl Store {
     /// Unreleased claims, oldest first.

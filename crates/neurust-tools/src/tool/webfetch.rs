@@ -6,7 +6,7 @@
 
 use super::{Tool, ToolContext, ToolOutput, object_schema};
 use futures_util::future::BoxFuture;
-use neurust::error::{Error, Result};
+use neurust_core::error::{Error, Result};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -205,18 +205,22 @@ impl Tool for WebFetchTool {
         "webfetch"
     }
 
-    fn network_access(&self, _ctx: &ToolContext, input: &Value) -> neurust::tool::NetworkAccess {
+    fn network_access(
+        &self,
+        _ctx: &ToolContext,
+        input: &Value,
+    ) -> neurust_core::tool::NetworkAccess {
         declared_destination(input)
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+    fn worker_spec(&self) -> Option<neurust_core::tool::worker::WorkerSpec> {
         Some(crate::worker::spec(
             crate::worker::WEBFETCH,
             serde_json::json!({
                 "default_timeout_ms": self.default_timeout_ms(),
                 "user_agent": self.user_agent,
             }),
-            neurust::tool::worker::WorkspaceAccess::None,
+            neurust_core::tool::worker::WorkspaceAccess::None,
             256 * 1024 * 1024,
             1,
             256 * 1024,
@@ -370,8 +374,8 @@ impl Tool for WebFetchTool {
                     }),
                 )
             } else {
-                let spilled = neurust::spill::bounded(
-                    &neurust::spill::root(&ctx.identity),
+                let spilled = neurust_core::spill::bounded(
+                    &neurust_core::spill::root(&ctx.identity),
                     &rendered,
                     MAX_TEXT_BYTES,
                     &ctx.session_id,
@@ -455,23 +459,23 @@ async fn read_capped(
     }
 }
 
-fn declared_destination(input: &Value) -> neurust::tool::NetworkAccess {
+fn declared_destination(input: &Value) -> neurust_core::tool::NetworkAccess {
     let Some(raw_url) = input.get("url").and_then(Value::as_str) else {
-        return neurust::tool::NetworkAccess::Unrestricted;
+        return neurust_core::tool::NetworkAccess::Unrestricted;
     };
     let Ok(url) = reqwest::Url::parse(raw_url) else {
-        return neurust::tool::NetworkAccess::Unrestricted;
+        return neurust_core::tool::NetworkAccess::Unrestricted;
     };
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
     {
-        return neurust::tool::NetworkAccess::Unrestricted;
+        return neurust_core::tool::NetworkAccess::Unrestricted;
     }
     let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
-        return neurust::tool::NetworkAccess::Unrestricted;
+        return neurust_core::tool::NetworkAccess::Unrestricted;
     };
-    neurust::tool::NetworkAccess::Destinations(vec![neurust::tool::NetworkDestination {
+    neurust_core::tool::NetworkAccess::Destinations(vec![neurust_core::tool::NetworkDestination {
         host: host.to_owned(),
         port,
     }])
@@ -486,7 +490,7 @@ mod tests {
     #[tokio::test]
     async fn worker_fetch_returns_redirect_without_opening_an_unapproved_stream() {
         use futures_util::future::BoxFuture;
-        use neurust::tool::worker::{
+        use neurust_core::tool::worker::{
             EgressOpenResponse, EgressOpenStatus, PROTOCOL_VERSION, read_egress_open,
             write_egress_open_response,
         };
@@ -494,7 +498,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         struct FakeBroker {
-            destinations: Arc<Mutex<Vec<neurust::tool::NetworkDestination>>>,
+            destinations: Arc<Mutex<Vec<neurust_core::tool::NetworkDestination>>>,
         }
 
         impl crate::worker_runtime::WorkerBrokerConnector for FakeBroker {
@@ -565,7 +569,7 @@ mod tests {
         assert!(!fetched.over_limit);
         assert_eq!(
             *destinations.lock().expect("destination lock"),
-            vec![neurust::tool::NetworkDestination { host: "start.example".into(), port: 80 }]
+            vec![neurust_core::tool::NetworkDestination { host: "start.example".into(), port: 80 }]
         );
     }
 
@@ -622,14 +626,14 @@ mod tests {
 
         assert_eq!(
             tool.worker_spec(),
-            Some(neurust::tool::worker::WorkerSpec::new(
+            Some(neurust_core::tool::worker::WorkerSpec::new(
                 crate::worker::WEBFETCH,
                 serde_json::json!({
                     "default_timeout_ms": DEFAULT_TIMEOUT_MS,
                     "user_agent": "test-agent/1",
                 }),
-                neurust::tool::worker::WorkspaceAccess::None,
-                neurust::tool::worker::DefaultResourceLimits {
+                neurust_core::tool::worker::WorkspaceAccess::None,
+                neurust_core::tool::worker::DefaultResourceLimits {
                     memory_bytes: 256 * 1024 * 1024,
                     process_count: 1,
                     output_bytes: 256 * 1024,
@@ -653,17 +657,18 @@ mod tests {
     fn network_access_declares_the_parsed_http_destination() {
         assert_eq!(
             declared_destination(&json!({ "url": "https://Docs.Example.com/path" })),
-            neurust::tool::NetworkAccess::Destinations(vec![neurust::tool::NetworkDestination {
-                host: "docs.example.com".into(),
-                port: 443,
-            }])
+            neurust_core::tool::NetworkAccess::Destinations(vec![
+                neurust_core::tool::NetworkDestination {
+                    host: "docs.example.com".into(),
+                    port: 443,
+                }
+            ])
         );
         assert_eq!(
             declared_destination(&json!({ "url": "http://127.0.0.1/status" })),
-            neurust::tool::NetworkAccess::Destinations(vec![neurust::tool::NetworkDestination {
-                host: "127.0.0.1".into(),
-                port: 80
-            }])
+            neurust_core::tool::NetworkAccess::Destinations(vec![
+                neurust_core::tool::NetworkDestination { host: "127.0.0.1".into(), port: 80 }
+            ])
         );
     }
 
@@ -672,7 +677,7 @@ mod tests {
         for url in ["file:///etc/passwd", "https://user:secret@example.com/", "not a URL"] {
             assert_eq!(
                 declared_destination(&json!({ "url": url })),
-                neurust::tool::NetworkAccess::Unrestricted,
+                neurust_core::tool::NetworkAccess::Unrestricted,
                 "{url}"
             );
         }

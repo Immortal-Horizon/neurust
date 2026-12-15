@@ -7,7 +7,7 @@
 //! A host that persists sessions its own way reads and writes these, and needs
 //! nothing else from the engine's storage layer.
 
-pub use neurust::model::{
+pub use neurust_core::model::{
     Message, MessageWithParts, Part, PartKind, Project, Role, SavedPermission, Session, Stats,
     TokenUsage, ToolStatus,
 };

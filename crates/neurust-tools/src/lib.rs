@@ -24,8 +24,8 @@
 //!
 //! ```
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use neurust::config::Config;
-//! use neurust::identity::Identity;
+//! use neurust_core::config::Config;
+//! use neurust_core::identity::Identity;
 //! use neurust_tools::toolbox;
 //!
 //! let config = Config::default();

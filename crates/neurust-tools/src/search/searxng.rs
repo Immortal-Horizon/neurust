@@ -32,7 +32,7 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 
 use super::{Failure, Hit, Provider, Query, Results};
-use neurust::config::SearchProviderConfig;
+use neurust_core::config::SearchProviderConfig;
 
 /// Seconds allowed before a query is abandoned. Generous by default: a
 /// meta-search fans out to several engines and is legitimately slow, and a
@@ -489,7 +489,7 @@ mod tests {
     #[tokio::test]
     async fn worker_search_uses_the_scoped_broker_stream_without_redirecting() {
         use futures_util::future::BoxFuture;
-        use neurust::tool::worker::{
+        use neurust_core::tool::worker::{
             EgressOpenResponse, EgressOpenStatus, PROTOCOL_VERSION, read_egress_open,
             write_egress_open_response,
         };
@@ -497,7 +497,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         struct FakeBroker {
-            opened: Arc<Mutex<Vec<neurust::tool::NetworkDestination>>>,
+            opened: Arc<Mutex<Vec<neurust_core::tool::NetworkDestination>>>,
         }
 
         impl crate::worker_runtime::WorkerBrokerConnector for FakeBroker {
@@ -575,7 +575,10 @@ mod tests {
         assert_eq!(results.hits[0].url, "https://docs.example/page");
         assert_eq!(
             *opened.lock().expect("opened lock"),
-            vec![neurust::tool::NetworkDestination { host: "search.example".into(), port: 80 }]
+            vec![neurust_core::tool::NetworkDestination {
+                host: "search.example".into(),
+                port: 80
+            }]
         );
     }
 

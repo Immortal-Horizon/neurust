@@ -19,7 +19,7 @@
 //! still running.
 
 use crate::store::{Result, Store};
-pub use neurust::log::{Delivery, InboxItem};
+pub use neurust_core::log::{Delivery, InboxItem};
 use rusqlite::OptionalExtension;
 
 const COLUMNS: &str = "id, type, payload, delivery, enqueued_at, delivered_at, cancelled_at";
@@ -92,7 +92,7 @@ impl Store {
         payload: &str,
         meta: Option<&str>,
         delivery: Delivery,
-        mode: neurust::permission::Mode,
+        mode: neurust_core::permission::Mode,
         enqueued_at: i64,
     ) -> Result<Option<u64>> {
         let id = id.to_string();
@@ -463,7 +463,7 @@ mod tests {
 
     #[test]
     fn concurrent_admission_and_mode_changes_keep_one_policy_snapshot() {
-        use neurust::permission::Mode;
+        use neurust_core::permission::Mode;
         use std::sync::{Arc, Barrier};
 
         const SUBMITTERS: usize = 4;
@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn atomic_mode_admission_deduplicates_before_changing_policy() {
-        use neurust::permission::Mode;
+        use neurust_core::permission::Mode;
 
         let store = Store::memory().unwrap();
         let session_id = session(&store);

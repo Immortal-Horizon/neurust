@@ -79,7 +79,7 @@ async fn worker_http_get_inner(
     use http_body_util::{BodyExt, Full};
     use hyper::{Request, client::conn::http1};
     use hyper_util::rt::TokioIo;
-    use neurust::tool::worker::{
+    use neurust_core::tool::worker::{
         EgressOpenRequest, EgressOpenStatus, PROTOCOL_VERSION, read_egress_open_response,
         write_egress_open,
     };
@@ -100,8 +100,8 @@ async fn worker_http_get_inner(
         protocol: PROTOCOL_VERSION,
         execution_id: egress.execution_id.clone(),
         fence_generation: egress.fence_generation,
-        request_id: format!("fetch_{}", neurust::id::ascending()),
-        destination: neurust::tool::NetworkDestination { host: host.clone(), port },
+        request_id: format!("fetch_{}", neurust_core::id::ascending()),
+        destination: neurust_core::tool::NetworkDestination { host: host.clone(), port },
     };
     write_egress_open(&mut stream, &open).await?;
     let decision = read_egress_open_response(&mut stream, &open).await?;

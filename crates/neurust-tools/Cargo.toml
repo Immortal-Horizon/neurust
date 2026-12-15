@@ -11,7 +11,7 @@ readme = "README.md"
 [dependencies]
 # Built on the engine's protocol (the `Tool` trait, the run context, the host's
 # config) and nothing else; the engine never depends on this crate.
-neurust.workspace = true
+neurust-core.workspace = true
 bytes = "1"
 futures-util.workspace = true
 globset = "0.4"
@@ -38,6 +38,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Stora
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
+neurust-providers = { path = "../neurust-providers", version = "1.0.0" }
 tempfile = "3"
 
 [lints]

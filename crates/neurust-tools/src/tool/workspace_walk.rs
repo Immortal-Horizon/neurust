@@ -1,7 +1,7 @@
 use super::{ToolContext, workspace_capability_path};
 use crate::util::GlobOptions;
-use neurust::error::{Error, Result};
-use neurust::tool::{WorkspaceEntryKind, WorkspacePath};
+use neurust_core::error::{Error, Result};
+use neurust_core::tool::{WorkspaceEntryKind, WorkspacePath};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -11,7 +11,7 @@ pub(crate) struct Entry {
 }
 
 fn append_ignore_sources(
-    workspace_fs: &dyn neurust::tool::WorkspaceFs,
+    workspace_fs: &dyn neurust_core::tool::WorkspaceFs,
     relative_dir: &Path,
     display_dir: &Path,
     sources: &mut Vec<(PathBuf, String)>,
@@ -41,7 +41,7 @@ pub(crate) fn enumerate(
     let root_metadata = workspace_fs
         .metadata(&relative_root)
         .map_err(|error| Error::tool(tool, format!("cannot inspect search root: {error}")))?;
-    if neurust::tool::worker::sensitive_workspace_path(relative_root.as_path()) {
+    if neurust_core::tool::worker::sensitive_workspace_path(relative_root.as_path()) {
         return Ok(Vec::new());
     }
     if root_metadata.kind != WorkspaceEntryKind::Directory {
@@ -97,7 +97,7 @@ pub(crate) fn enumerate(
             }
             let relative_path = relative_dir.as_path().join(&name);
             let display_path = display_dir.join(&name);
-            if neurust::tool::worker::sensitive_workspace_path(&relative_path) {
+            if neurust_core::tool::worker::sensitive_workspace_path(&relative_path) {
                 continue;
             }
             let kind = child.metadata.kind;

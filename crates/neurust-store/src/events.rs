@@ -11,7 +11,7 @@
 
 use crate::store::Result;
 use crate::store::Store;
-pub use neurust::log::{Event, EventPage};
+pub use neurust_core::log::{Event, EventPage};
 
 impl Store {
     /// Appends a durable event, allocating its sequence in the same transaction.
@@ -96,7 +96,7 @@ impl Store {
             )?;
             // Projection failure rolls the whole thing back.
             let projection =
-                neurust::log::project(&aggregate_id, &kind, &payload).map_err(|err| {
+                neurust_core::log::project(&aggregate_id, &kind, &payload).map_err(|err| {
                     rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
                         err.to_string(),
                     )))
@@ -133,12 +133,12 @@ impl Store {
             let mut applied = 0usize;
             for row in rows {
                 let (kind, payload) = row?;
-                let Some(projection) = neurust::log::project(&aggregate_id, &kind, &payload)
+                let Some(projection) = neurust_core::log::project(&aggregate_id, &kind, &payload)
                     .map_err(|err| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
-                            err.to_string(),
-                        )))
-                    })?
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                        err.to_string(),
+                    )))
+                })?
                 else {
                     continue;
                 };

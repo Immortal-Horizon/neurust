@@ -3,7 +3,7 @@
 use super::{Tool, ToolContext, object_schema, required_param};
 use crate::tool::ToolOutput as Output;
 use futures_util::future::BoxFuture;
-use neurust::session::subagent::{MAX_SUBAGENT_DEPTH, SubagentHost, SubagentSpec};
+use neurust_core::session::subagent::{MAX_SUBAGENT_DEPTH, SubagentHost, SubagentSpec};
 use serde_json::{Value, json};
 
 /// How much of a subagent's answer the parent sees.
@@ -58,10 +58,10 @@ impl Tool for TaskTool {
         &'a self,
         ctx: &'a ToolContext,
         input: Value,
-    ) -> BoxFuture<'a, neurust::Result<Output>> {
+    ) -> BoxFuture<'a, neurust_core::Result<Output>> {
         Box::pin(async move {
             let host = ctx.subagent.clone().ok_or_else(|| {
-                neurust::Error::tool(
+                neurust_core::Error::tool(
                     "task",
                     "no session to delegate from; a subagent can only be started from inside a turn",
                 )
@@ -71,12 +71,12 @@ impl Tool for TaskTool {
     }
 }
 
-async fn run(host: &SubagentHost, input: Value) -> neurust::Result<Output> {
+async fn run(host: &SubagentHost, input: Value) -> neurust_core::Result<Output> {
     // Checked here as well as by hiding the definition. The definition carries
     // the bound for every ordinary case; this is the backstop for a caller that
     // hands a host in directly, and it costs one comparison.
     if !host.may_spawn() {
-        return Err(neurust::Error::tool(
+        return Err(neurust_core::Error::tool(
             "task",
             format!("subagents may not nest deeper than {MAX_SUBAGENT_DEPTH}"),
         ));
@@ -119,8 +119,8 @@ async fn run(host: &SubagentHost, input: Value) -> neurust::Result<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neurust::memory::Memory;
-    use neurust::session::subagent::SubagentHost;
+    use neurust_core::memory::Memory;
+    use neurust_core::session::subagent::SubagentHost;
     use std::sync::Arc;
 
     /// The services a host needs, with a seeded parent session.
@@ -128,12 +128,12 @@ mod tests {
     /// Built here rather than shared: two of these tests exist to prove the tool
     /// *refuses* before it looks for a session, and a helper would have to decide
     /// what a valid parent looks like, which is the part under test elsewhere.
-    fn services_with_parent(dir: &std::path::Path) -> Arc<neurust::session::SessionServices> {
+    fn services_with_parent(dir: &std::path::Path) -> Arc<neurust_core::session::SessionServices> {
         let services = services(dir);
         services
             .storage
             .transcript()
-            .create_session(&neurust::model::Session {
+            .create_session(&neurust_core::model::Session {
                 id: "ses_parent".to_string(),
                 parent_id: None,
                 forked_from: None,
@@ -141,66 +141,66 @@ mod tests {
                 title: None,
                 agent_id: None,
                 model_ref: None,
-                permission_mode: neurust::permission::Mode::DenyAll,
+                permission_mode: neurust_core::permission::Mode::DenyAll,
                 policy_generation: 0,
                 created_at: 0,
                 updated_at: 0,
                 archived_at: None,
-                tokens: neurust::model::TokenUsage::default(),
+                tokens: neurust_core::model::TokenUsage::default(),
                 cost: 0.0,
             })
             .unwrap();
         services
     }
 
-    fn services(dir: &std::path::Path) -> Arc<neurust::session::SessionServices> {
+    fn services(dir: &std::path::Path) -> Arc<neurust_core::session::SessionServices> {
         let memory = Arc::new(Memory::new());
-        let storage = neurust::memory::storage(&memory);
-        let mut config = neurust::Config::default();
+        let storage = neurust_core::memory::storage(&memory);
+        let mut config = neurust_core::Config::default();
         config.agent.insert(
             "primary_one".into(),
-            neurust::config::AgentConfig {
-                mode: Some(neurust::config::AgentMode::Primary),
+            neurust_core::config::AgentConfig {
+                mode: Some(neurust_core::config::AgentMode::Primary),
                 ..Default::default()
             },
         );
         config.agent.insert(
             "primary_two".into(),
-            neurust::config::AgentConfig {
-                mode: Some(neurust::config::AgentMode::Primary),
+            neurust_core::config::AgentConfig {
+                mode: Some(neurust_core::config::AgentMode::Primary),
                 ..Default::default()
             },
         );
         config.agent.insert(
             "researcher".into(),
-            neurust::config::AgentConfig {
-                mode: Some(neurust::config::AgentMode::Subagent),
+            neurust_core::config::AgentConfig {
+                mode: Some(neurust_core::config::AgentMode::Subagent),
                 ..Default::default()
             },
         );
         config.default_subagent = Some("researcher".into());
-        let bus = neurust::bus::Bus::new(8);
-        let identity = Arc::new(neurust::identity::Identity::anonymous());
-        let providers = Arc::new(neurust::provider::registry::Registry::build(
+        let bus = neurust_core::bus::Bus::new(8);
+        let identity = Arc::new(neurust_core::identity::Identity::anonymous());
+        let providers = Arc::new(neurust_providers::provider::registry::Registry::build(
             &config,
-            neurust::catalog::Catalog::bundled(),
+            neurust_core::catalog::Catalog::bundled(),
             &identity,
         ));
         let cwd = dir.to_path_buf();
-        let permissions = Arc::new(neurust::permission::Permissions::new(
+        let permissions = Arc::new(neurust_core::permission::Permissions::new(
             &config,
             "prj",
             &dir.to_string_lossy(),
-            neurust::permission::Mode::DenyAll,
+            neurust_core::permission::Mode::DenyAll,
             bus.clone(),
             storage.state().clone(),
         ));
-        neurust::session::SessionManager::new(
+        neurust_core::session::SessionManager::new(
             Arc::new(config),
             storage,
             bus,
             providers,
-            Arc::new(neurust::tool::ToolRegistry::new(Vec::new())),
+            Arc::new(neurust_core::tool::ToolRegistry::new(Vec::new())),
             permissions,
             cwd.clone(),
             cwd,
@@ -228,7 +228,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext {
             workspace_fs: None,
-            identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(neurust_core::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -236,10 +236,10 @@ mod tests {
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_1".into(),
-            agent: neurust::agent::Agent::fallback(),
+            agent: neurust_core::agent::Agent::fallback(),
             cwd: dir.path().to_path_buf(),
             workspace_root: dir.path().to_path_buf(),
-            bus: neurust::bus::Bus::new(8),
+            bus: neurust_core::bus::Bus::new(8),
             permissions: None,
         };
         let error = TaskTool

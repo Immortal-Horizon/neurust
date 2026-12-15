@@ -6,8 +6,8 @@
 
 use super::{Tool, ToolContext, ToolOutput, object_schema};
 use futures_util::future::BoxFuture;
-use neurust::config::SandboxConfig;
-use neurust::error::{Error, Result};
+use neurust_core::config::SandboxConfig;
+use neurust_core::error::{Error, Result};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -66,7 +66,7 @@ impl SandboxTool {
 
     /// Resolves a model input into a closed request that the host can validate
     /// and execute through its own sandbox service.
-    pub fn run_request(&self, input: &Value) -> Result<neurust::tool::ContainerRunRequest> {
+    pub fn run_request(&self, input: &Value) -> Result<neurust_core::tool::ContainerRunRequest> {
         let code = super::required_param("sandbox", input, "code")?;
         if code.trim().is_empty() {
             return Err(Error::tool("sandbox", "`code` is empty; nothing to run"));
@@ -105,7 +105,7 @@ impl SandboxTool {
             .unwrap_or(self.config.timeout_ms)
             .clamp(1_000, 600_000);
 
-        Ok(neurust::tool::ContainerRunRequest {
+        Ok(neurust_core::tool::ContainerRunRequest {
             image: self.config.image.clone(),
             language,
             argv,
@@ -226,22 +226,26 @@ impl Tool for SandboxTool {
             .unwrap_or(self.config.limits().read_write)
     }
 
-    fn network_access(&self, _ctx: &ToolContext, input: &Value) -> neurust::tool::NetworkAccess {
+    fn network_access(
+        &self,
+        _ctx: &ToolContext,
+        input: &Value,
+    ) -> neurust_core::tool::NetworkAccess {
         match self.run_request(input) {
-            Ok(request) if request.network => neurust::tool::NetworkAccess::Unrestricted,
-            Ok(_) => neurust::tool::NetworkAccess::None,
-            Err(_) => neurust::tool::NetworkAccess::Unrestricted,
+            Ok(request) if request.network => neurust_core::tool::NetworkAccess::Unrestricted,
+            Ok(_) => neurust_core::tool::NetworkAccess::None,
+            Err(_) => neurust_core::tool::NetworkAccess::Unrestricted,
         }
     }
 
-    fn egress_policy_scope(&self) -> neurust::tool::EgressPolicyScope {
-        neurust::tool::EgressPolicyScope::BrokerAllowlist
+    fn egress_policy_scope(&self) -> neurust_core::tool::EgressPolicyScope {
+        neurust_core::tool::EgressPolicyScope::BrokerAllowlist
     }
 
     fn container_run_request(
         &self,
         input: &Value,
-    ) -> Option<std::result::Result<neurust::tool::ContainerRunRequest, String>> {
+    ) -> Option<std::result::Result<neurust_core::tool::ContainerRunRequest, String>> {
         Some(self.run_request(input).map_err(|error| error.to_string()))
     }
 
@@ -262,14 +266,14 @@ impl Tool for SandboxTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neurust::agent::Agent;
-    use neurust::bus::Bus;
+    use neurust_core::agent::Agent;
+    use neurust_core::bus::Bus;
     use std::path::Path;
 
     fn context(dir: &Path) -> ToolContext {
         ToolContext {
             workspace_fs: None,
-            identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(neurust_core::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -333,11 +337,11 @@ mod tests {
         let context = context(std::path::Path::new("."));
         assert_eq!(
             tool.network_access(&context, &json!({"code": "print(2)"})),
-            neurust::tool::NetworkAccess::None
+            neurust_core::tool::NetworkAccess::None
         );
         assert_eq!(
             tool.network_access(&context, &json!({"code": "print(2)", "network": true})),
-            neurust::tool::NetworkAccess::Unrestricted
+            neurust_core::tool::NetworkAccess::Unrestricted
         );
     }
 
@@ -354,17 +358,18 @@ mod tests {
 
         let read_only = json!({"code": "print(1)"});
         assert!(
-            neurust::tool::worker::hardlinked_write_targets(&tool, &context, &read_only)
+            neurust_core::tool::worker::hardlinked_write_targets(&tool, &context, &read_only)
                 .expect("read-only call has no write targets")
                 .is_empty()
         );
 
         let writable = json!({"code": "print(1)", "readWriteWorkspace": true});
-        let found = neurust::tool::worker::hardlinked_write_targets(&tool, &context, &writable)
-            .expect("writable call scans the full workspace");
+        let found =
+            neurust_core::tool::worker::hardlinked_write_targets(&tool, &context, &writable)
+                .expect("writable call scans the full workspace");
         assert_eq!(found, vec![alias, target]);
 
-        let approved = neurust::tool::worker::hardlinked_write_approval_snapshot(
+        let approved = neurust_core::tool::worker::hardlinked_write_approval_snapshot(
             &tool,
             &context,
             &writable,
@@ -441,9 +446,9 @@ mod tests {
     fn a_blanket_sandbox_allow_does_not_concede_the_escapes() {
         let tool = tool();
         let context = context(std::path::Path::new("/w"));
-        let rules = [("sandbox", "*", neurust::config::Effect::Allow)];
+        let rules = [("sandbox", "*", neurust_core::config::Effect::Allow)];
         let effect = |action: &str, resource: &str| {
-            let mut effect = neurust::config::Effect::Ask;
+            let mut effect = neurust_core::config::Effect::Ask;
             for (pattern_action, pattern_resource, rule_effect) in rules {
                 if crate::util::wildcard_match(action, pattern_action)
                     && crate::util::wildcard_match(resource, pattern_resource)
@@ -455,7 +460,7 @@ mod tests {
         };
 
         // The tool itself is allowed, and stays allowed, with no escalation asked for.
-        assert_eq!(effect("sandbox", "*"), neurust::config::Effect::Allow);
+        assert_eq!(effect("sandbox", "*"), neurust_core::config::Effect::Allow);
         let plain = tool.escalation_checks(&context, &json!({"code": "echo hi"}));
         assert!(plain.is_empty(), "a default run asks for no escalation");
 
@@ -466,7 +471,7 @@ mod tests {
         assert_eq!(action, ACTION_SANDBOX_NETWORK);
         assert_eq!(
             effect(action, &resources[0]),
-            neurust::config::Effect::Ask,
+            neurust_core::config::Effect::Ask,
             "`(\"sandbox\", \"*\", allow)` must not concede a network-enabled container"
         );
 
@@ -485,7 +490,7 @@ mod tests {
         assert_ne!(writable[0].0, network[0].0, "the two escalations must not share an action");
         assert_eq!(
             effect(&writable[0].0, &writable[0].1[0]),
-            neurust::config::Effect::Ask,
+            neurust_core::config::Effect::Ask,
             "a blanket allow must not concede a read-write workspace mount either"
         );
     }

@@ -4,7 +4,7 @@ use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::util::GlobOptions;
 use futures_util::future::BoxFuture;
 use ignore::WalkBuilder;
-use neurust::error::{Error, Result};
+use neurust_core::error::{Error, Result};
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -16,11 +16,11 @@ impl Tool for GrepTool {
         "grep"
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+    fn worker_spec(&self) -> Option<neurust_core::tool::worker::WorkerSpec> {
         Some(crate::worker::spec(
             crate::worker::GREP,
             Value::Null,
-            neurust::tool::worker::WorkspaceAccess::ReadOnly,
+            neurust_core::tool::worker::WorkspaceAccess::ReadOnly,
             512 * 1024 * 1024,
             1,
             4 * 1024 * 1024,
@@ -29,8 +29,12 @@ impl Tool for GrepTool {
         ))
     }
 
-    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
-        neurust::tool::NetworkAccess::None
+    fn network_access(
+        &self,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> neurust_core::tool::NetworkAccess {
+        neurust_core::tool::NetworkAccess::None
     }
 
     fn description(&self) -> &'static str {
@@ -126,7 +130,7 @@ impl Tool for GrepTool {
                 let mut files: Vec<_> =
                     super::workspace_walk::enumerate(ctx, &root, &options, "grep")?
                         .into_iter()
-                        .filter(|entry| entry.kind == neurust::tool::WorkspaceEntryKind::File)
+                        .filter(|entry| entry.kind == neurust_core::tool::WorkspaceEntryKind::File)
                         .filter(|path| {
                             include_regex
                                 .as_ref()
@@ -140,7 +144,10 @@ impl Tool for GrepTool {
                 files.sort();
                 files
             } else if root.is_file() {
-                if neurust::tool::worker::is_sensitive_workspace_file(&ctx.workspace_root, &root) {
+                if neurust_core::tool::worker::is_sensitive_workspace_file(
+                    &ctx.workspace_root,
+                    &root,
+                ) {
                     Vec::new()
                 } else {
                     vec![root.clone()]
@@ -163,7 +170,7 @@ impl Tool for GrepTool {
                     .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
                     .map(|entry| entry.path().to_path_buf())
                     .filter(|path| {
-                        !neurust::tool::worker::is_sensitive_workspace_file(
+                        !neurust_core::tool::worker::is_sensitive_workspace_file(
                             &ctx.workspace_root,
                             path,
                         )
@@ -234,7 +241,7 @@ mod tests {
     fn ctx(cwd: &std::path::Path) -> ToolContext {
         ToolContext {
             workspace_fs: None,
-            identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(neurust_core::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -242,10 +249,10 @@ mod tests {
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),
-            agent: neurust::agent::Agent::fallback(),
+            agent: neurust_core::agent::Agent::fallback(),
             cwd: cwd.to_path_buf(),
             workspace_root: cwd.to_path_buf(),
-            bus: neurust::bus::Bus::new(8),
+            bus: neurust_core::bus::Bus::new(8),
             permissions: None,
         }
     }

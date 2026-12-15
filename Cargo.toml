@@ -10,7 +10,7 @@ repository = "https://github.com/Immortal-Horizon/neurust.git"
 
 [workspace.dependencies]
 
-neurust = { path = "crates/neurust", version = "1.0.0" }
+neurust-core = { path = "crates/neurust-core", version = "1.0.0" }
 futures-util = "0.3"
 ignore = "0.4"
 serde = { version = "1", features = ["derive"] }

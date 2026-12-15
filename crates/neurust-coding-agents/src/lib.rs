@@ -5,7 +5,9 @@
 //! host's storage, UI, or sandbox. Hosts can use [`install`] as-is or take
 //! [`profiles`] and customize the roles before adding them to their config.
 
-use neurust::config::{AgentConfig, AgentMode, Config, Effect, PermissionRule, PermissionSpec};
+use neurust_core::config::{
+    AgentConfig, AgentMode, Config, Effect, PermissionRule, PermissionSpec,
+};
 
 /// ID of the primary software-development agent supplied by this crate.
 pub const CODING_AGENT_ID: &str = "coding";
@@ -122,10 +124,10 @@ mod tests {
             config.agent.get(REVIEW_AGENT_ID).and_then(|agent| agent.mode),
             Some(AgentMode::Subagent)
         );
-        let loaded = neurust::agent::load(&config);
-        assert_eq!(neurust::agent::default_id(&config, &loaded), CODING_AGENT_ID);
+        let loaded = neurust_core::agent::load(&config);
+        assert_eq!(neurust_core::agent::default_id(&config, &loaded), CODING_AGENT_ID);
         assert_eq!(
-            neurust::agent::default_subagent_id(&config, &loaded).as_deref(),
+            neurust_core::agent::default_subagent_id(&config, &loaded).as_deref(),
             Some(REVIEW_AGENT_ID)
         );
     }

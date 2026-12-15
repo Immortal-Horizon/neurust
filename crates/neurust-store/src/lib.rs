@@ -12,7 +12,7 @@
 //!
 //! ```
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use neurust::conformance;
+//! use neurust_core::conformance;
 //! use neurust_store::ports;
 //! use neurust_store::Store;
 //! use std::sync::Arc;

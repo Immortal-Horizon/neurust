@@ -21,7 +21,7 @@
 //! A wrong guess is worse than no formatter: it reformats a file with somebody
 //! else's rules and the diff becomes noise.
 
-pub use neurust::config::{FormatterConfig as Config, FormatterEntry as Entry};
+pub use neurust_core::config::{FormatterConfig as Config, FormatterEntry as Entry};
 use std::path::{Path, PathBuf};
 
 /// `formatter = true` runs every built-in; a map configures them by name.
@@ -339,7 +339,7 @@ mod tests {
         for (document, expected_off) in
             [("formatter = true", false), ("formatter = false", true), ("formatter = {}", false)]
         {
-            let value = neurust::config::parse_document(document).unwrap();
+            let value = neurust_core::config::parse_document(document).unwrap();
             let parsed: ConfigDocument = value.try_into().unwrap();
             assert_eq!(parsed.formatter.is_off(), expected_off, "unexpected value for {document}");
         }

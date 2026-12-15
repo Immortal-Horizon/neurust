@@ -5,8 +5,8 @@
 //! same tool-level rules as the Unix descriptor implementation; they are not a
 //! substitute for the host's OS sandbox boundary.
 
-use neurust::tool::worker::ExternalWorkspaceRoot;
-use neurust::tool::{
+use neurust_core::tool::worker::ExternalWorkspaceRoot;
+use neurust_core::tool::{
     WorkspaceDirEntry, WorkspaceEntryKind, WorkspaceFs, WorkspaceMetadata, WorkspacePath,
 };
 use std::fs::{self, File, OpenOptions};
@@ -112,8 +112,8 @@ impl DirectoryWorkspaceFs {
 
     fn check_read(&self, requested: &WorkspacePath, resolved: &Path) -> io::Result<()> {
         let actual = resolved.strip_prefix(&self.root).map_err(|_| outside_workspace())?;
-        let sensitive = neurust::tool::worker::sensitive_workspace_path(requested.as_path())
-            || neurust::tool::worker::sensitive_workspace_path(actual);
+        let sensitive = neurust_core::tool::worker::sensitive_workspace_path(requested.as_path())
+            || neurust_core::tool::worker::sensitive_workspace_path(actual);
         if sensitive && !self.sensitive_read_paths.iter().any(|approved| approved == requested) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -124,10 +124,10 @@ impl DirectoryWorkspaceFs {
     }
 
     fn check_not_sensitive_write(&self, path: &WorkspacePath, resolved: &Path) -> io::Result<()> {
-        let sensitive = neurust::tool::worker::sensitive_workspace_path(path.as_path())
+        let sensitive = neurust_core::tool::worker::sensitive_workspace_path(path.as_path())
             || resolved
                 .strip_prefix(&self.root)
-                .is_ok_and(neurust::tool::worker::sensitive_workspace_path);
+                .is_ok_and(neurust_core::tool::worker::sensitive_workspace_path);
         if sensitive {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -249,7 +249,7 @@ impl WorkspaceFs for DirectoryWorkspaceFs {
             let name = entry.file_name();
             let relative = path.as_path().join(&name);
             let relative = WorkspacePath::new(relative)?;
-            if neurust::tool::worker::sensitive_workspace_path(relative.as_path()) {
+            if neurust_core::tool::worker::sensitive_workspace_path(relative.as_path()) {
                 continue;
             }
             let metadata = fs::symlink_metadata(entry.path())?;
@@ -448,25 +448,25 @@ pub fn open_read_only_workspace_fs(root: &Path) -> io::Result<Arc<dyn WorkspaceF
 pub fn open_workspace_fs(
     root: &Path,
     workspace_origin: &Path,
-    access: neurust::tool::worker::WorkspaceAccess,
+    access: neurust_core::tool::worker::WorkspaceAccess,
     target: Option<WorkspacePath>,
     sensitive_read_paths: Vec<WorkspacePath>,
     external_roots: Vec<ExternalWorkspaceRoot>,
     allow_hardlink_writes: bool,
 ) -> io::Result<Arc<dyn WorkspaceFs>> {
     let rights = match (access, target) {
-        (neurust::tool::worker::WorkspaceAccess::None, _) => {
+        (neurust_core::tool::worker::WorkspaceAccess::None, _) => {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "workspace access is disabled",
             ));
         }
-        (neurust::tool::worker::WorkspaceAccess::ReadOnly, None) => Rights::ReadOnly,
-        (neurust::tool::worker::WorkspaceAccess::ReadWrite, None) => Rights::ReadWrite,
-        (neurust::tool::worker::WorkspaceAccess::TargetWrite, Some(target)) => {
+        (neurust_core::tool::worker::WorkspaceAccess::ReadOnly, None) => Rights::ReadOnly,
+        (neurust_core::tool::worker::WorkspaceAccess::ReadWrite, None) => Rights::ReadWrite,
+        (neurust_core::tool::worker::WorkspaceAccess::TargetWrite, Some(target)) => {
             Rights::TargetWrite(target)
         }
-        (neurust::tool::worker::WorkspaceAccess::TargetWrite, None) => {
+        (neurust_core::tool::worker::WorkspaceAccess::TargetWrite, None) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "target-write access requires a target path",

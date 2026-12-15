@@ -13,7 +13,7 @@
 //! projection, and [`Store::rolled_up_totals`] proves they agree: a total that
 //! does not match is drift between two aggregates nobody was watching.
 //!
-//! Days are UTC, matching `neurust::time::utc_date` and the rest of the store's
+//! Days are UTC, matching `neurust_core::time::utc_date` and the rest of the store's
 //! timestamps. A local-day boundary would put midnight in one report on one
 //! machine and two on another.
 

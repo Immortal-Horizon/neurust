@@ -27,8 +27,8 @@ use serde_json::{Value, json};
 use super::{Tool, ToolContext, ToolOutput, object_schema};
 use crate::search::consent::{Answer, Consent, ConsentGate};
 use crate::search::{Failure, Query, Registry, Selection};
-use neurust::error::{Error, Result};
-use neurust::interaction::{Asked, Choice, Outcome, Prompt};
+use neurust_core::error::{Error, Result};
+use neurust_core::interaction::{Asked, Choice, Outcome, Prompt};
 
 pub struct WebSearchTool {
     pub registry: Arc<Registry>,
@@ -58,11 +58,11 @@ impl Tool for WebSearchTool {
         "websearch"
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+    fn worker_spec(&self) -> Option<neurust_core::tool::worker::WorkerSpec> {
         Some(crate::worker::spec(
             crate::worker::WEBSEARCH,
             serde_json::to_value(self.registry.worker_config()?).ok()?,
-            neurust::tool::worker::WorkspaceAccess::None,
+            neurust_core::tool::worker::WorkspaceAccess::None,
             256 * 1024 * 1024,
             1,
             512 * 1024,
@@ -71,9 +71,13 @@ impl Tool for WebSearchTool {
         ))
     }
 
-    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
+    fn network_access(
+        &self,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> neurust_core::tool::NetworkAccess {
         let Some(config) = self.registry.worker_config() else {
-            return neurust::tool::NetworkAccess::Unrestricted;
+            return neurust_core::tool::NetworkAccess::Unrestricted;
         };
         let ids = match self.registry.selection().unwrap_or(&Selection::Any) {
             Selection::Any => self.registry.ids(),
@@ -86,7 +90,7 @@ impl Tool for WebSearchTool {
             .filter_map(|provider| provider.url.as_deref())
             .filter_map(|endpoint| reqwest::Url::parse(endpoint).ok())
             .filter_map(|url| {
-                Some(neurust::tool::NetworkDestination {
+                Some(neurust_core::tool::NetworkDestination {
                     host: url.host_str()?.to_owned(),
                     port: url.port_or_known_default()?,
                 })
@@ -96,14 +100,14 @@ impl Tool for WebSearchTool {
             left.host.cmp(&right.host).then_with(|| left.port.cmp(&right.port))
         });
         destinations.dedup();
-        neurust::tool::NetworkAccess::Destinations(destinations)
+        neurust_core::tool::NetworkAccess::Destinations(destinations)
     }
 
     fn prepare_worker<'a>(
         &'a self,
         ctx: &'a ToolContext,
         input: &'a Value,
-        capabilities: &'a neurust::tool::ToolExecutionCapabilities,
+        capabilities: &'a neurust_core::tool::ToolExecutionCapabilities,
     ) -> futures_util::future::BoxFuture<'a, Result<Option<ToolOutput>>> {
         Box::pin(async move {
             let query = super::required_param("websearch", input, "query")?;
@@ -274,7 +278,7 @@ impl WebSearchTool {
         gate.mark_asked_now(provider);
 
         let asked = Asked {
-            id: neurust::id::question(),
+            id: neurust_core::id::question(),
             session_id: ctx.session_id.clone(),
             call_id: ctx.call_id.clone(),
             message_id: ctx.message_id.clone(),
@@ -465,7 +469,7 @@ mod tests {
         let cwd = std::env::temp_dir();
         ToolContext {
             workspace_fs: None,
-            identity: Arc::new(neurust::identity::Identity::anonymous()),
+            identity: Arc::new(neurust_core::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -473,21 +477,21 @@ mod tests {
             session_id: "ses_search_test".into(),
             message_id: "msg_search_test".into(),
             call_id: "call_search_test".into(),
-            agent: neurust::agent::Agent::fallback(),
+            agent: neurust_core::agent::Agent::fallback(),
             cwd: cwd.clone(),
             workspace_root: cwd,
-            bus: neurust::bus::Bus::new(8),
+            bus: neurust_core::bus::Bus::new(8),
             permissions: None,
         }
     }
 
     #[test]
     fn configured_search_advertises_its_worker_contract_without_credentials() {
-        let config = neurust::config::WebSearchConfig {
-            provider: Some(neurust::config::WebSearchSelection::Provider("docs".into())),
+        let config = neurust_core::config::WebSearchConfig {
+            provider: Some(neurust_core::config::WebSearchSelection::Provider("docs".into())),
             providers: [(
                 "docs".to_owned(),
-                neurust::config::SearchProviderConfig {
+                neurust_core::config::SearchProviderConfig {
                     url: Some("https://search.example.test/searxng".into()),
                     ..Default::default()
                 },
@@ -511,11 +515,11 @@ mod tests {
 
     #[tokio::test]
     async fn scheduled_destination_policy_authorizes_search_without_interactive_consent() {
-        let config = neurust::config::WebSearchConfig {
-            provider: Some(neurust::config::WebSearchSelection::Provider("docs".into())),
+        let config = neurust_core::config::WebSearchConfig {
+            provider: Some(neurust_core::config::WebSearchSelection::Provider("docs".into())),
             providers: [(
                 "docs".to_owned(),
-                neurust::config::SearchProviderConfig {
+                neurust_core::config::SearchProviderConfig {
                     url: Some("https://search.example.test/searxng".into()),
                     ..Default::default()
                 },
@@ -528,10 +532,10 @@ mod tests {
             crate::search::from_config(&config, "agent-test/1"),
             Arc::new(crate::search::consent::ConsentGate::new(None, false)),
         );
-        let execution = neurust::tool::ToolExecutionCapabilities {
-            task_policy: Some(Arc::new(neurust::permission::ToolAccessPolicy {
+        let execution = neurust_core::tool::ToolExecutionCapabilities {
+            task_policy: Some(Arc::new(neurust_core::permission::ToolAccessPolicy {
                 tools: Vec::new(),
-                egress: vec![neurust::permission::EgressGrant {
+                egress: vec![neurust_core::permission::EgressGrant {
                     tool: "websearch".into(),
                     host: "search.example.test".into(),
                     ports: vec![443],

@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use neurust::tool::{
+use neurust_core::tool::{
     WorkspaceDirEntry, WorkspaceEntryKind, WorkspaceFs, WorkspaceMetadata, WorkspacePath,
 };
 #[cfg(unix)]
@@ -42,7 +42,7 @@ mod unix {
     }
 
     struct ExternalRootHandle {
-        root: neurust::tool::worker::ExternalWorkspaceRoot,
+        root: neurust_core::tool::worker::ExternalWorkspaceRoot,
         descriptor: Option<File>,
     }
 
@@ -104,7 +104,7 @@ mod unix {
             workspace_origin: &Path,
             rights: Rights,
             sensitive_read_paths: Vec<WorkspacePath>,
-            external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+            external_roots: Vec<neurust_core::tool::worker::ExternalWorkspaceRoot>,
             allow_hardlink_writes: bool,
         ) -> io::Result<Self> {
             let visible_root = root.to_path_buf();
@@ -177,9 +177,9 @@ mod unix {
         }
 
         fn check_read(&self, path: &WorkspacePath) -> io::Result<()> {
-            let sensitive = self
-                .origin_for_path(path)
-                .is_some_and(|origin| neurust::tool::worker::sensitive_workspace_path(&origin));
+            let sensitive = self.origin_for_path(path).is_some_and(|origin| {
+                neurust_core::tool::worker::sensitive_workspace_path(&origin)
+            });
             if sensitive && !self.sensitive_read_paths.iter().any(|approved| approved == path) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -192,7 +192,7 @@ mod unix {
         fn check_not_sensitive_write(&self, path: &WorkspacePath) -> io::Result<()> {
             if self
                 .origin_for_path(path)
-                .is_some_and(|origin| neurust::tool::worker::sensitive_workspace_path(&origin))
+                .is_some_and(|origin| neurust_core::tool::worker::sensitive_workspace_path(&origin))
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -722,7 +722,7 @@ mod unix {
                         let os_name = std::ffi::OsString::from_vec(name.to_bytes().to_vec());
                         let child_path = WorkspacePath::new(resolved.as_path().join(&os_name))?;
                         if self.origin_for_path(&child_path).is_some_and(|origin| {
-                            neurust::tool::worker::sensitive_workspace_path(&origin)
+                            neurust_core::tool::worker::sensitive_workspace_path(&origin)
                         }) {
                             continue;
                         }
@@ -758,10 +758,9 @@ mod unix {
                 let Some(Component::Normal(name)) = components.next() else { continue };
                 let name = name.to_os_string();
                 let child = WorkspacePath::new(resolved.as_path().join(&name))?;
-                if self
-                    .origin_for_path(&child)
-                    .is_some_and(|origin| neurust::tool::worker::sensitive_workspace_path(&origin))
-                {
+                if self.origin_for_path(&child).is_some_and(|origin| {
+                    neurust_core::tool::worker::sensitive_workspace_path(&origin)
+                }) {
                     continue;
                 }
                 let metadata = if components.next().is_some() {
@@ -973,7 +972,7 @@ mod unix {
         workspace_origin: &Path,
         rights: Rights,
         sensitive_read_paths: Vec<WorkspacePath>,
-        external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+        external_roots: Vec<neurust_core::tool::worker::ExternalWorkspaceRoot>,
     ) -> io::Result<Arc<dyn WorkspaceFs>> {
         open_with_roots_policy(
             root,
@@ -990,7 +989,7 @@ mod unix {
         workspace_origin: &Path,
         rights: Rights,
         sensitive_read_paths: Vec<WorkspacePath>,
-        external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+        external_roots: Vec<neurust_core::tool::worker::ExternalWorkspaceRoot>,
         allow_hardlink_writes: bool,
     ) -> io::Result<Arc<dyn WorkspaceFs>> {
         Ok(Arc::new(DirectoryWorkspaceFs::open(
@@ -1087,7 +1086,7 @@ mod tests {
         std::os::unix::fs::symlink("docs/AGENTS.md", workspace.join("AGENTS.md"))
             .expect("internal instruction link");
         let fs = open_read_only_workspace_fs(&workspace).expect("workspace capability");
-        let identity = neurust::identity::Identity::anonymous();
+        let identity = neurust_core::identity::Identity::anonymous();
 
         for secret in [
             ".gnupg/private-keys-v1.d/key",
@@ -1102,7 +1101,7 @@ mod tests {
         }
 
         let found =
-            neurust::instructions::discover_in_workspace(fs.as_ref(), &workspace, &identity);
+            neurust_core::instructions::discover_in_workspace(fs.as_ref(), &workspace, &identity);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].content, "workspace rules");
 
@@ -1110,7 +1109,7 @@ mod tests {
         std::os::unix::fs::symlink("../AGENTS.md", workspace.join("AGENTS.md"))
             .expect("external instruction link");
         let found =
-            neurust::instructions::discover_in_workspace(fs.as_ref(), &workspace, &identity);
+            neurust_core::instructions::discover_in_workspace(fs.as_ref(), &workspace, &identity);
         assert!(found.is_empty(), "parent instructions are outside the workspace capability");
     }
 
@@ -1160,7 +1159,7 @@ mod tests {
             root,
             &original,
             &original,
-            neurust::tool::worker::WorkspaceAccess::ReadOnly,
+            neurust_core::tool::worker::WorkspaceAccess::ReadOnly,
             None,
             Vec::new(),
         )
@@ -1193,7 +1192,7 @@ mod tests {
             std::fs::File::open(&workspace).expect("workspace descriptor"),
             &workspace,
             &workspace,
-            neurust::tool::worker::WorkspaceAccess::ReadWrite,
+            neurust_core::tool::worker::WorkspaceAccess::ReadWrite,
             None,
             Vec::new(),
             vec![crate::tool::OpenedWorkspaceRoot {
@@ -1202,7 +1201,7 @@ mod tests {
                     .write(true)
                     .open(&origin)
                     .expect("external file descriptor"),
-                root: neurust::tool::worker::ExternalWorkspaceRoot {
+                root: neurust_core::tool::worker::ExternalWorkspaceRoot {
                     origin: origin.clone(),
                     alias: Path::new(".external/approved.txt").to_path_buf(),
                     exact_file: true,
@@ -1243,7 +1242,7 @@ mod tests {
         let origin = external.join("approved.txt");
         let outside_link = parent.path().join("outside-link.txt");
         std::fs::write(&origin, b"before").expect("approved file");
-        let root = neurust::tool::worker::ExternalWorkspaceRoot {
+        let root = neurust_core::tool::worker::ExternalWorkspaceRoot {
             origin: origin.clone(),
             alias: Path::new(".external/approved.txt").to_path_buf(),
             exact_file: true,
@@ -1254,7 +1253,7 @@ mod tests {
                 &workspace,
                 &workspace,
                 crate::tool::WorkspaceFsGrant {
-                    access: neurust::tool::worker::WorkspaceAccess::ReadWrite,
+                    access: neurust_core::tool::worker::WorkspaceAccess::ReadWrite,
                     target: None,
                     sensitive_read_paths: Vec::new(),
                     external_roots: vec![crate::tool::OpenedWorkspaceRoot {
@@ -1308,12 +1307,12 @@ mod tests {
             std::fs::File::open(&workspace).expect("workspace descriptor"),
             &workspace,
             &workspace,
-            neurust::tool::worker::WorkspaceAccess::ReadWrite,
+            neurust_core::tool::worker::WorkspaceAccess::ReadWrite,
             None,
             Vec::new(),
             vec![crate::tool::OpenedWorkspaceRoot {
                 descriptor: std::fs::File::open(&external).expect("external directory descriptor"),
-                root: neurust::tool::worker::ExternalWorkspaceRoot {
+                root: neurust_core::tool::worker::ExternalWorkspaceRoot {
                     origin: external.clone(),
                     alias: Path::new(".external/docs").to_path_buf(),
                     exact_file: false,
@@ -1455,7 +1454,7 @@ mod tests {
         )
         .expect("unapproved sibling symlink");
 
-        let grant = neurust::tool::worker::ExternalWorkspaceRoot {
+        let grant = neurust_core::tool::worker::ExternalWorkspaceRoot {
             origin: origin.clone(),
             alias: Path::new("external-alias.txt").to_path_buf(),
             exact_file: true,
@@ -1504,7 +1503,7 @@ mod tests {
             Vec::new(),
             vec![crate::tool::OpenedWorkspaceRoot {
                 descriptor: File::open(&origin).expect("read-only external file descriptor"),
-                root: neurust::tool::worker::ExternalWorkspaceRoot {
+                root: neurust_core::tool::worker::ExternalWorkspaceRoot {
                     origin,
                     alias: Path::new("external-alias.txt").to_path_buf(),
                     exact_file: true,

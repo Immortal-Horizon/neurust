@@ -10,19 +10,19 @@ use crate::tool::{
     shell::ShellTool, webfetch::WebFetchTool, websearch::WebSearchTool, write::WriteTool,
 };
 use futures_util::future::BoxFuture;
-use neurust::tool::ToolContext;
-use neurust::tool::ToolOutput;
+use neurust_core::tool::ToolContext;
+use neurust_core::tool::ToolOutput;
 #[cfg(target_os = "linux")]
-use neurust::tool::worker::{
+use neurust_core::tool::worker::{
     McpWorkerOutcome, McpWorkerRequest, McpWorkerResponse, read_mcp_request_or_eof,
     write_mcp_response,
 };
-use neurust::tool::worker::{
+use neurust_core::tool::worker::{
     PROTOCOL_VERSION, WorkerFailureKind, WorkerOutcome, WorkerRequest, WorkerResponse,
     WorkspaceAccess, read_request_or_eof, write_response,
 };
 #[cfg(target_os = "linux")]
-use neurust::tool::worker::{ScopedSocks5Proxy, start_scoped_socks5_proxy};
+use neurust_core::tool::worker::{ScopedSocks5Proxy, start_scoped_socks5_proxy};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
@@ -76,7 +76,7 @@ pub trait WorkerRuntimeHost: Send + Sync {
     fn open_workspace_filesystem(
         &self,
         _request: &WorkspaceFsRequest,
-    ) -> Result<Option<Arc<dyn neurust::tool::WorkspaceFs>>, String> {
+    ) -> Result<Option<Arc<dyn neurust_core::tool::WorkspaceFs>>, String> {
         Ok(None)
     }
 
@@ -113,9 +113,9 @@ pub struct WorkspaceFsRequest {
     pub workspace_origin: std::path::PathBuf,
     pub access: WorkspaceAccess,
     /// Present only for `TargetWrite`; all other paths must remain read-only.
-    pub target: Option<neurust::tool::WorkspacePath>,
-    pub sensitive_read_paths: Vec<neurust::tool::WorkspacePath>,
-    pub external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+    pub target: Option<neurust_core::tool::WorkspacePath>,
+    pub sensitive_read_paths: Vec<neurust_core::tool::WorkspacePath>,
+    pub external_roots: Vec<neurust_core::tool::worker::ExternalWorkspaceRoot>,
     pub allow_hardlink_writes: bool,
 }
 
@@ -240,7 +240,7 @@ pub async fn run_mcp_stdio_with_broker_and_host(
 
 #[cfg(target_os = "linux")]
 struct McpService {
-    spec: neurust::tool::worker::McpServerSpec,
+    spec: neurust_core::tool::worker::McpServerSpec,
     _child: tokio::process::Child,
     input: tokio::process::ChildStdin,
     output: tokio::io::BufReader<tokio::process::ChildStdout>,
@@ -274,7 +274,7 @@ impl McpRequestResult {
 #[cfg(target_os = "linux")]
 impl McpService {
     async fn spawn(
-        spec: neurust::tool::worker::McpServerSpec,
+        spec: neurust_core::tool::worker::McpServerSpec,
         broker: Arc<dyn WorkerBrokerConnector>,
         host: Arc<dyn WorkerRuntimeHost>,
     ) -> Result<Self, String> {
@@ -454,7 +454,7 @@ pub async fn run_shell_job_stdio_with_broker_and_host(
     use tokio::process::Command;
 
     let mut input = stdin();
-    let request = neurust::tool::worker::read_request(&mut input).await?;
+    let request = neurust_core::tool::worker::read_request(&mut input).await?;
     validate_builtin_worker_request(&request)?;
     if request.tool.id != crate::worker::SHELL {
         return Err("shell job launcher received a non-shell request".into());
@@ -470,7 +470,7 @@ pub async fn run_shell_job_stdio_with_broker_and_host(
     let proxy = start_egress_proxy(&request, broker).await?;
     let context = worker_context(&request, host.as_ref())?;
     let shell_tool: Arc<dyn Tool> = Arc::new(ShellTool::new(config.config.clone()));
-    let hardlinked = neurust::tool::worker::hardlinked_write_targets(
+    let hardlinked = neurust_core::tool::worker::hardlinked_write_targets(
         shell_tool.as_ref(),
         &context,
         &request.input,
@@ -487,8 +487,9 @@ pub async fn run_shell_job_stdio_with_broker_and_host(
         .or_else(|| request.input.get("workdir"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or(".");
-    let cwd = neurust::tool::resolve_path(&context.cwd, context.identity.paths().home(), cwd_value);
-    if neurust::tool::normalize(&cwd).strip_prefix(&context.workspace_root).is_err() {
+    let cwd =
+        neurust_core::tool::resolve_path(&context.cwd, context.identity.paths().home(), cwd_value);
+    if neurust_core::tool::normalize(&cwd).strip_prefix(&context.workspace_root).is_err() {
         return Err("background shell cwd is outside the granted workspace".into());
     }
     let mut command = if let Some(executable) =
@@ -558,12 +559,15 @@ pub async fn run_shell_job_stdio_with_broker_and_host(
 }
 
 #[cfg(target_os = "linux")]
-fn neurust_tools_shell_program(config: &neurust::config::ShellConfig) -> String {
+fn neurust_tools_shell_program(config: &neurust_core::config::ShellConfig) -> String {
     crate::tool::shell::shell_program(config)
 }
 
 #[cfg(target_os = "linux")]
-fn neurust_tools_shell_args(config: &neurust::config::ShellConfig, command: &str) -> Vec<String> {
+fn neurust_tools_shell_args(
+    config: &neurust_core::config::ShellConfig,
+    command: &str,
+) -> Vec<String> {
     crate::tool::shell::shell_args(config, command)
 }
 
@@ -842,22 +846,24 @@ async fn run_request_with_proxy(
         && let Some(path) = request.input.get("path").and_then(serde_json::Value::as_str)
     {
         let resolved =
-            neurust::tool::resolve_path(&context.cwd, context.identity.paths().home(), path);
+            neurust_core::tool::resolve_path(&context.cwd, context.identity.paths().home(), path);
         let relative = resolved
             .canonicalize()
-            .unwrap_or_else(|_| neurust::tool::normalize(&resolved))
+            .unwrap_or_else(|_| neurust_core::tool::normalize(&resolved))
             .strip_prefix(
                 context
                     .workspace_root
                     .canonicalize()
-                    .unwrap_or_else(|_| neurust::tool::normalize(&context.workspace_root)),
+                    .unwrap_or_else(|_| neurust_core::tool::normalize(&context.workspace_root)),
             )
             .ok()
             .map(std::path::Path::to_path_buf);
-        if neurust::tool::worker::is_sensitive_workspace_file(&context.workspace_root, &resolved)
-            && !relative
-                .as_ref()
-                .is_some_and(|path| request.capabilities.sensitive_read_paths.contains(path))
+        if neurust_core::tool::worker::is_sensitive_workspace_file(
+            &context.workspace_root,
+            &resolved,
+        ) && !relative
+            .as_ref()
+            .is_some_and(|path| request.capabilities.sensitive_read_paths.contains(path))
         {
             return response(WorkerOutcome::Failed {
                 kind: WorkerFailureKind::Tool,
@@ -865,7 +871,7 @@ async fn run_request_with_proxy(
             });
         }
     }
-    let hardlinked = match neurust::tool::worker::hardlinked_write_targets(
+    let hardlinked = match neurust_core::tool::worker::hardlinked_write_targets(
         tool.as_ref(),
         &context,
         &request.input,
@@ -972,7 +978,7 @@ async fn start_egress_proxy(
             let broker = Arc::clone(&broker);
             tokio::spawn(async move {
                 let Ok(broker) = broker.connect().await else { return };
-                let _ = neurust::tool::worker::serve_socks5_connection(
+                let _ = neurust_core::tool::worker::serve_socks5_connection(
                     client,
                     broker,
                     &execution_id,
@@ -1059,7 +1065,7 @@ fn host_workspace_filesystem(
     request: &WorkerRequest,
     host: &dyn WorkerRuntimeHost,
     workspace_root: Option<&std::path::Path>,
-) -> Result<Option<Arc<dyn neurust::tool::WorkspaceFs>>, String> {
+) -> Result<Option<Arc<dyn neurust_core::tool::WorkspaceFs>>, String> {
     if request.capabilities.workspace == WorkspaceAccess::None {
         return Ok(None);
     }
@@ -1072,7 +1078,7 @@ fn host_workspace_filesystem(
         .ok_or_else(|| "worker request is missing its workspace identity".to_owned())?;
     let target = match request.capabilities.workspace {
         WorkspaceAccess::TargetWrite => Some(
-            neurust::tool::WorkspacePath::new(
+            neurust_core::tool::WorkspacePath::new(
                 request
                     .input
                     .get("path")
@@ -1087,7 +1093,7 @@ fn host_workspace_filesystem(
         .capabilities
         .sensitive_read_paths
         .iter()
-        .map(neurust::tool::WorkspacePath::new)
+        .map(neurust_core::tool::WorkspacePath::new)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("invalid sensitive workspace capability: {error}"))?;
     let capability = WorkspaceFsRequest {
@@ -1124,7 +1130,7 @@ fn worker_context_with_preopened_roots(
     preopened_external_roots: PreopenedExternalRoots,
     workspace_root_override: Option<std::path::PathBuf>,
     scratch_directory_override: Option<std::path::PathBuf>,
-    workspace_fs_override: Option<Arc<dyn neurust::tool::WorkspaceFs>>,
+    workspace_fs_override: Option<Arc<dyn neurust_core::tool::WorkspaceFs>>,
 ) -> Result<ToolContext, String> {
     if request.capabilities.workspace == WorkspaceAccess::None
         && (preopened_root.is_some()
@@ -1169,7 +1175,7 @@ fn worker_context_with_preopened_roots(
         .capabilities
         .sensitive_read_paths
         .iter()
-        .map(neurust::tool::WorkspacePath::new)
+        .map(neurust_core::tool::WorkspacePath::new)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("invalid sensitive workspace capability: {error}"))?;
     let filesystem_confined = worker_filesystem_is_confined(
@@ -1205,7 +1211,7 @@ fn worker_context_with_preopened_roots(
         std::fs::create_dir_all(&scratch)
             .map_err(|error| format!("cannot create private worker scratch directory: {error}"))?;
     }
-    let identity = neurust::identity::Identity::under(
+    let identity = neurust_core::identity::Identity::under(
         "neurust-worker",
         env!("CARGO_PKG_VERSION"),
         &scratch,
@@ -1248,7 +1254,7 @@ fn worker_context_with_preopened_roots(
                 .get("path")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| "the formatter target is missing".to_owned())?;
-            let target = neurust::tool::WorkspacePath::new(target)
+            let target = neurust_core::tool::WorkspacePath::new(target)
                 .map_err(|error| format!("invalid formatter target capability: {error}"))?;
             let workspace_origin =
                 request.capabilities.workspace_origin.as_deref().ok_or_else(|| {
@@ -1279,10 +1285,10 @@ fn worker_context_with_preopened_roots(
         session_id: request.session_id.clone(),
         message_id: request.call_id.clone(),
         call_id: request.call_id.clone(),
-        agent: neurust::agent::Agent::fallback(),
+        agent: neurust_core::agent::Agent::fallback(),
         cwd: workspace.clone(),
         workspace_root: workspace,
-        bus: neurust::bus::Bus::new(16),
+        bus: neurust_core::bus::Bus::new(16),
         permissions: None,
         subagent: None,
         interaction: None,
@@ -1300,9 +1306,9 @@ struct WorkspaceFsOpenRequest<'a> {
     root: &'a std::path::Path,
     origin: &'a std::path::Path,
     access: WorkspaceAccess,
-    target: Option<neurust::tool::WorkspacePath>,
-    sensitive_read_paths: Vec<neurust::tool::WorkspacePath>,
-    external_roots: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+    target: Option<neurust_core::tool::WorkspacePath>,
+    sensitive_read_paths: Vec<neurust_core::tool::WorkspacePath>,
+    external_roots: Vec<neurust_core::tool::worker::ExternalWorkspaceRoot>,
     allow_hardlink_writes: bool,
     preopened_root: Option<std::fs::File>,
     preopened_external_roots: PreopenedExternalRoots,
@@ -1310,7 +1316,7 @@ struct WorkspaceFsOpenRequest<'a> {
 
 fn open_request_workspace_fs(
     request: WorkspaceFsOpenRequest<'_>,
-) -> std::io::Result<Arc<dyn neurust::tool::WorkspaceFs>> {
+) -> std::io::Result<Arc<dyn neurust_core::tool::WorkspaceFs>> {
     let WorkspaceFsOpenRequest {
         root,
         origin,
@@ -1407,8 +1413,8 @@ fn bounded_error(mut message: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neurust::tool::NetworkDestination;
-    use neurust::tool::worker::{
+    use neurust_core::tool::NetworkDestination;
+    use neurust_core::tool::worker::{
         CapabilityManifest, DefaultResourceLimits, WorkerSpec, read_response, write_request,
     };
 
@@ -1473,7 +1479,7 @@ mod tests {
         fn open_workspace_filesystem(
             &self,
             request: &WorkspaceFsRequest,
-        ) -> Result<Option<Arc<dyn neurust::tool::WorkspaceFs>>, String> {
+        ) -> Result<Option<Arc<dyn neurust_core::tool::WorkspaceFs>>, String> {
             if request.access != WorkspaceAccess::ReadOnly || request.target.is_some() {
                 return Err("test host received an unexpected workspace scope".into());
             }
@@ -1515,13 +1521,13 @@ mod tests {
         let workspace_fs = context.workspace_fs.as_ref().expect("host filesystem capability");
         assert_eq!(
             workspace_fs
-                .read_file(&neurust::tool::WorkspacePath::new("visible.txt").unwrap())
+                .read_file(&neurust_core::tool::WorkspacePath::new("visible.txt").unwrap())
                 .expect("read through host filesystem capability"),
             b"visible"
         );
         assert_eq!(
             workspace_fs
-                .read_file(&neurust::tool::WorkspacePath::new(".env").unwrap())
+                .read_file(&neurust_core::tool::WorkspacePath::new(".env").unwrap())
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::PermissionDenied
@@ -1571,7 +1577,7 @@ mod tests {
         let mut request = request(WorkspaceAccess::ReadOnly);
         request.capabilities.workspace_origin = Some(workspace_root.clone());
         request.capabilities.external_workspace_roots.push(
-            neurust::tool::worker::ExternalWorkspaceRoot {
+            neurust_core::tool::worker::ExternalWorkspaceRoot {
                 origin: outside.path().canonicalize().expect("canonical external root"),
                 alias: ".external".into(),
                 exact_file: false,
@@ -1629,7 +1635,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_worker_workspace_fs_enforces_read_only_access() {
-        use neurust::tool::WorkspacePath;
+        use neurust_core::tool::WorkspacePath;
 
         let directory = tempfile::tempdir().expect("workspace directory");
         let origin = directory.path().canonicalize().expect("canonical workspace");
@@ -1741,13 +1747,13 @@ mod tests {
         let workspace_fs = context.workspace_fs.as_ref().expect("workspace capability");
         assert_eq!(
             workspace_fs
-                .read_file(&neurust::tool::WorkspacePath::new("absolute-link").unwrap())
+                .read_file(&neurust_core::tool::WorkspacePath::new("absolute-link").unwrap())
                 .unwrap(),
             b"pinned runtime root"
         );
         workspace_fs
             .write_atomic(
-                &neurust::tool::WorkspacePath::new("updated.txt").unwrap(),
+                &neurust_core::tool::WorkspacePath::new("updated.txt").unwrap(),
                 b"write through descriptor",
             )
             .expect("write through the preopened root");
@@ -1783,7 +1789,7 @@ mod tests {
         let mut request = request(WorkspaceAccess::ReadOnly);
         request.capabilities.workspace_origin = Some(workspace);
         request.capabilities.external_workspace_roots.push(
-            neurust::tool::worker::ExternalWorkspaceRoot {
+            neurust_core::tool::worker::ExternalWorkspaceRoot {
                 origin: outside,
                 alias: "approved".into(),
                 exact_file: false,
@@ -1810,7 +1816,7 @@ mod tests {
         let root = std::fs::File::open(&workspace).expect("preopen workspace directory");
         let mut request = request(WorkspaceAccess::ReadWrite);
         request.capabilities.workspace_origin = Some(workspace.clone());
-        let external_root = neurust::tool::worker::ExternalWorkspaceRoot {
+        let external_root = neurust_core::tool::worker::ExternalWorkspaceRoot {
             origin: outside.clone(),
             alias: ".external/approved.txt".into(),
             exact_file: true,
@@ -1834,11 +1840,12 @@ mod tests {
         )
         .expect("worker context with external root");
         let workspace_fs = context.workspace_fs.as_ref().expect("workspace capability");
-        let external_alias = neurust::tool::WorkspacePath::new(".external/approved.txt").unwrap();
+        let external_alias =
+            neurust_core::tool::WorkspacePath::new(".external/approved.txt").unwrap();
         assert_eq!(workspace_fs.read_file(&external_alias).unwrap(), b"external content");
         assert_eq!(
             workspace_fs
-                .read_file(&neurust::tool::WorkspacePath::new("external-link").unwrap())
+                .read_file(&neurust_core::tool::WorkspacePath::new("external-link").unwrap())
                 .unwrap(),
             b"external content"
         );

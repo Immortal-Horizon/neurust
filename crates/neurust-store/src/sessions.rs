@@ -49,14 +49,14 @@ impl Store {
     pub fn session_egress_allowlist(
         &self,
         session_id: &str,
-    ) -> Result<Vec<neurust::tool::NetworkDestination>> {
+    ) -> Result<Vec<neurust_core::tool::NetworkDestination>> {
         let session_id = session_id.to_string();
         self.exec(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT host, port FROM session_egress_allowlist WHERE session_id = ?1 ORDER BY host, port",
             )?;
             let rows = statement.query_map([session_id], |row| {
-                Ok(neurust::tool::NetworkDestination {
+                Ok(neurust_core::tool::NetworkDestination {
                     host: row.get(0)?,
                     port: row.get(1)?,
                 })
@@ -69,7 +69,7 @@ impl Store {
     pub fn set_session_egress_allowlist(
         &self,
         session_id: &str,
-        destinations: Vec<neurust::tool::NetworkDestination>,
+        destinations: Vec<neurust_core::tool::NetworkDestination>,
     ) -> Result<()> {
         let session_id = session_id.to_string();
         self.transaction(move |connection| {
@@ -209,7 +209,7 @@ impl Store {
     }
 
     /// Changes the permission mode and increments its durable generation.
-    pub fn set_session_mode(&self, id: &str, mode: neurust::permission::Mode) -> Result<u64> {
+    pub fn set_session_mode(&self, id: &str, mode: neurust_core::permission::Mode) -> Result<u64> {
         let id = id.to_string();
         self.exec(move |connection| {
             let current: String = connection.query_row(
@@ -412,11 +412,12 @@ mod usage_tests {
     fn session_egress_allowlist_round_trips_and_replaces_atomically() {
         let store = Store::memory().unwrap();
         let session_id = seeded_session(&store);
-        let first = neurust::tool::NetworkDestination { host: "example.test".into(), port: 443 };
+        let first =
+            neurust_core::tool::NetworkDestination { host: "example.test".into(), port: 443 };
         store.set_session_egress_allowlist(&session_id, vec![first.clone()]).unwrap();
         assert_eq!(store.session_egress_allowlist(&session_id).unwrap(), vec![first]);
         let second =
-            neurust::tool::NetworkDestination { host: "api.example.test".into(), port: 8443 };
+            neurust_core::tool::NetworkDestination { host: "api.example.test".into(), port: 8443 };
         store.set_session_egress_allowlist(&session_id, vec![second.clone()]).unwrap();
         assert_eq!(store.session_egress_allowlist(&session_id).unwrap(), vec![second]);
     }

@@ -8,13 +8,13 @@ struct InheritedWorkspaceRoot {
     file: std::fs::File,
     origin: std::path::PathBuf,
     external_roots: Vec<InheritedExternalRoot>,
-    external_specs: Vec<neurust::tool::worker::ExternalWorkspaceRoot>,
+    external_specs: Vec<neurust_core::tool::worker::ExternalWorkspaceRoot>,
 }
 
 #[cfg(unix)]
 struct InheritedExternalRoot {
     file: std::fs::File,
-    spec: neurust::tool::worker::ExternalWorkspaceRoot,
+    spec: neurust_core::tool::worker::ExternalWorkspaceRoot,
 }
 
 #[cfg(unix)]
@@ -27,7 +27,7 @@ static INHERITED_WORKSPACE_ROOT: OnceLock<Result<InheritedWorkspaceRoot, String>
 #[allow(unsafe_code)]
 pub(super) fn inherited_workspace_roots(
     origin: &std::path::Path,
-    external_specs: &[neurust::tool::worker::ExternalWorkspaceRoot],
+    external_specs: &[neurust_core::tool::worker::ExternalWorkspaceRoot],
 ) -> Result<Option<(std::fs::File, Vec<crate::tool::OpenedWorkspaceRoot>)>, String> {
     use std::os::fd::FromRawFd;
 
@@ -60,7 +60,7 @@ pub(super) fn inherited_workspace_roots(
 
     fn initialize(
         origin: &std::path::Path,
-        external_specs: &[neurust::tool::worker::ExternalWorkspaceRoot],
+        external_specs: &[neurust_core::tool::worker::ExternalWorkspaceRoot],
     ) -> Result<InheritedWorkspaceRoot, String> {
         let raw_fd = std::env::var("NEURUST_WORKSPACE_FD")
             .map_err(|_| "preopened workspace descriptor is unavailable".to_owned())?
@@ -131,7 +131,7 @@ pub(super) fn inherited_workspace_roots(
     fn duplicate_root(
         root: &Result<InheritedWorkspaceRoot, String>,
         expected_origin: &std::path::Path,
-        expected_external_specs: &[neurust::tool::worker::ExternalWorkspaceRoot],
+        expected_external_specs: &[neurust_core::tool::worker::ExternalWorkspaceRoot],
     ) -> Result<Option<(std::fs::File, Vec<crate::tool::OpenedWorkspaceRoot>)>, String> {
         match root {
             Ok(root)

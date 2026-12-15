@@ -28,7 +28,7 @@
 use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::util::patch::{self, Hunk};
 use futures_util::future::BoxFuture;
-use neurust::error::{Error, Result};
+use neurust_core::error::{Error, Result};
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -87,11 +87,11 @@ impl Tool for PatchTool {
         "patch"
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+    fn worker_spec(&self) -> Option<neurust_core::tool::worker::WorkerSpec> {
         Some(crate::worker::spec(
             crate::worker::PATCH,
             serde_json::json!({"formatter": self.formatter}),
-            neurust::tool::worker::WorkspaceAccess::ReadWrite,
+            neurust_core::tool::worker::WorkspaceAccess::ReadWrite,
             512 * 1024 * 1024,
             16,
             2 * 1024 * 1024,
@@ -104,8 +104,12 @@ impl Tool for PatchTool {
         self.boundary_paths(ctx, input)
     }
 
-    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
-        neurust::tool::NetworkAccess::None
+    fn network_access(
+        &self,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> neurust_core::tool::NetworkAccess {
+        neurust_core::tool::NetworkAccess::None
     }
 
     fn description(&self) -> &'static str {
@@ -332,7 +336,7 @@ impl Tool for PatchTool {
                             if let Some(parent) = destination.as_path().parent()
                                 && !parent.as_os_str().is_empty()
                             {
-                                let parent = neurust::tool::WorkspacePath::new(parent)
+                                let parent = neurust_core::tool::WorkspacePath::new(parent)
                                     .map_err(|err| Error::tool("patch", err.to_string()))?;
                                 landed(
                                     workspace_fs
@@ -515,16 +519,16 @@ mod tests {
     use super::*;
 
     fn context(root: &Path) -> ToolContext {
-        let identity = std::sync::Arc::new(neurust::identity::Identity::anonymous());
+        let identity = std::sync::Arc::new(neurust_core::identity::Identity::anonymous());
         ToolContext {
             session_id: "ses_patch".into(),
             message_id: "msg_patch".into(),
             call_id: "call_patch".into(),
-            agent: neurust::agent::Agent::fallback(),
+            agent: neurust_core::agent::Agent::fallback(),
             cwd: root.to_path_buf(),
             workspace_root: root.to_path_buf(),
             workspace_fs: None,
-            bus: neurust::bus::Bus::new(8),
+            bus: neurust_core::bus::Bus::new(8),
             permissions: None,
             subagent: None,
             interaction: None,

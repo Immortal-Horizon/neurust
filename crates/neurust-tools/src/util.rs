@@ -7,9 +7,9 @@
 
 pub mod patch;
 
-pub use neurust::util::bom;
-pub use neurust::util::glob;
-pub use neurust::util::{
+pub use neurust_core::util::bom;
+pub use neurust_core::util::glob;
+pub use neurust_core::util::{
     Bom, DiffLine, DiffOp, GlobOptions, LineDiff, collapse_middle, estimate_tokens,
     fold_typography, format_line_numbers, glob_files, glob_paths, preview, render_diff_text,
     truncate_bytes, truncate_lines, unified_diff, wildcard_match,

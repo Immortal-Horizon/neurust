@@ -8,10 +8,10 @@
 //! wants an agent talking to its own service does not, and gets an engine with
 //! no tools in it.
 
-use neurust::config::{Config, SandboxConfig, ShellConfig, ToolsConfig};
-use neurust::identity::Identity;
-use neurust::tool::Tool;
-use neurust::tool::ToolRegistry;
+use neurust_core::config::{Config, SandboxConfig, ShellConfig, ToolsConfig};
+use neurust_core::identity::Identity;
+use neurust_core::tool::Tool;
+use neurust_core::tool::ToolRegistry;
 use std::sync::Arc;
 
 use crate::search;
@@ -55,8 +55,8 @@ pub fn builtin() -> ToolRegistry {
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust::config::Config;
-/// use neurust::identity::Identity;
+/// use neurust_core::config::Config;
+/// use neurust_core::identity::Identity;
 /// use neurust_tools::toolbox;
 ///
 /// let config = Config::default();
@@ -108,7 +108,7 @@ pub fn builtin_with_search(search: search::Registry) -> ToolRegistry {
         SandboxConfig::default(),
         ShellConfig::default(),
         ToolsConfig::default(),
-        neurust::config::FormatterConfig::Disabled,
+        neurust_core::config::FormatterConfig::Disabled,
         &identity.user_agent(),
     )
 }
@@ -127,7 +127,7 @@ pub fn builtin_with_consent(
     sandbox: SandboxConfig,
     config_shell: ShellConfig,
     config_tools: ToolsConfig,
-    config_formatter: neurust::config::FormatterConfig,
+    config_formatter: neurust_core::config::FormatterConfig,
     user_agent: &str,
 ) -> ToolRegistry {
     let formatter = config_formatter;

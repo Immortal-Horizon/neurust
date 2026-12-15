@@ -8,12 +8,12 @@
 //!
 //! What a `message.updated` carries is a rule about what happened, so it belongs
 //! to the engine. The engine renders each fact as a typed [`Projection`] in
-//! [`neurust::log::project`]; this module writes that projection down and cannot
+//! [`neurust_core::log::project`]; this module writes that projection down and cannot
 //! invent a meaning the engine did not send.
 
 use crate::model::{Message, Part, PartKind};
 use crate::store::now_ms;
-use neurust::log::Projection;
+use neurust_core::log::Projection;
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// Writes one projection down.
@@ -103,19 +103,19 @@ fn project_session_updated(
     title: Option<&str>,
     agent: Option<&str>,
     model: Option<&str>,
-    archived: neurust::log::Archived,
+    archived: neurust_core::log::Archived,
 ) -> rusqlite::Result<()> {
     if title.is_none()
         && agent.is_none()
         && model.is_none()
-        && archived == neurust::log::Archived::Unchanged
+        && archived == neurust_core::log::Archived::Unchanged
     {
         return Ok(());
     }
     let archived = match archived {
-        neurust::log::Archived::Unchanged => None,
-        neurust::log::Archived::Set(false) => Some(None),
-        neurust::log::Archived::Set(true) => Some(Some(now_ms())),
+        neurust_core::log::Archived::Unchanged => None,
+        neurust_core::log::Archived::Set(false) => Some(None),
+        neurust_core::log::Archived::Set(true) => Some(Some(now_ms())),
     };
     connection.execute(
         "UPDATE session SET
@@ -222,7 +222,7 @@ fn project_revert_undone(
     let mut applied = 0usize;
     for row in rows {
         let (kind, payload) = row?;
-        let Some(projection) = neurust::log::project(session_id, &kind, &payload)
+        let Some(projection) = neurust_core::log::project(session_id, &kind, &payload)
             .map_err(|err| json_err_message(err.to_string()))?
         else {
             continue;

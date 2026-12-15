@@ -9,7 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
-neurust.workspace = true
+neurust-core.workspace = true
 
 [lints]
 workspace = true

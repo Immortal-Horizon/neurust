@@ -2,8 +2,8 @@
 
 use super::{Tool, ToolContext, ToolOutput, object_schema, path_resource, resolve_path};
 use futures_util::future::BoxFuture;
-use neurust::error::{Error, Result};
-use neurust::permission::CommandInvocation;
+use neurust_core::error::{Error, Result};
+use neurust_core::permission::CommandInvocation;
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::process::Stdio;
@@ -22,19 +22,19 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// platform default and no warning.
 #[derive(Default)]
 pub struct ShellTool {
-    config: neurust::config::ShellConfig,
+    config: neurust_core::config::ShellConfig,
     worker_proxy: Option<String>,
 }
 
 impl ShellTool {
     #[must_use]
-    pub fn new(config: neurust::config::ShellConfig) -> Self {
+    pub fn new(config: neurust_core::config::ShellConfig) -> Self {
         ShellTool { config, worker_proxy: None }
     }
 
     /// The configuration this tool was built with, for a registry test.
     #[must_use]
-    pub fn config(&self) -> &neurust::config::ShellConfig {
+    pub fn config(&self) -> &neurust_core::config::ShellConfig {
         &self.config
     }
 
@@ -65,11 +65,11 @@ impl Tool for ShellTool {
          result."
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+    fn worker_spec(&self) -> Option<neurust_core::tool::worker::WorkerSpec> {
         Some(crate::worker::spec(
             crate::worker::SHELL,
             serde_json::json!({"config": self.config}),
-            neurust::tool::worker::WorkspaceAccess::ReadWrite,
+            neurust_core::tool::worker::WorkspaceAccess::ReadWrite,
             4 * 1024 * 1024 * 1024,
             128,
             1024 * 1024,
@@ -149,16 +149,20 @@ impl Tool for ShellTool {
         Some(requested_cwd(ctx, input))
     }
 
-    fn network_access(&self, _ctx: &ToolContext, input: &Value) -> neurust::tool::NetworkAccess {
+    fn network_access(
+        &self,
+        _ctx: &ToolContext,
+        input: &Value,
+    ) -> neurust_core::tool::NetworkAccess {
         if self.runs_in_daemon_for_input(input) {
-            neurust::tool::NetworkAccess::None
+            neurust_core::tool::NetworkAccess::None
         } else {
-            neurust::tool::NetworkAccess::Unrestricted
+            neurust_core::tool::NetworkAccess::Unrestricted
         }
     }
 
-    fn egress_policy_scope(&self) -> neurust::tool::EgressPolicyScope {
-        neurust::tool::EgressPolicyScope::BrokerAllowlist
+    fn egress_policy_scope(&self) -> neurust_core::tool::EgressPolicyScope {
+        neurust_core::tool::EgressPolicyScope::BrokerAllowlist
     }
 
     fn execute<'a>(
@@ -362,7 +366,7 @@ pub fn shell_permission_resource(command: &str) -> String {
 }
 
 #[must_use]
-pub fn shell_program(config: &neurust::config::ShellConfig) -> String {
+pub fn shell_program(config: &neurust_core::config::ShellConfig) -> String {
     match &config.path {
         Some(path) if !path.trim().is_empty() => path.clone(),
         _ => default_shell_program().to_string(),
@@ -383,7 +387,7 @@ pub fn default_shell_program() -> &'static str {
 /// With no `args`, the style is chosen from the program name, so a configured
 /// `path` still gets correct flags rather than `sh -lc` for everything.
 #[must_use]
-pub fn shell_args(config: &neurust::config::ShellConfig, command: &str) -> Vec<String> {
+pub fn shell_args(config: &neurust_core::config::ShellConfig, command: &str) -> Vec<String> {
     if !config.args.is_empty() {
         let mut args = config.args.clone();
         args.push(command.to_string());
@@ -405,7 +409,7 @@ pub fn shell_args(config: &neurust::config::ShellConfig, command: &str) -> Vec<S
 /// than one that never started it.
 async fn start_background(
     ctx: &ToolContext,
-    config: &neurust::config::ShellConfig,
+    config: &neurust_core::config::ShellConfig,
     command: String,
     workdir: std::path::PathBuf,
     timeout: Option<&Value>,
@@ -427,7 +431,7 @@ async fn start_background(
     let program = shell_program(config);
     let args = shell_args(config, &command);
     let job = shell
-        .start(neurust::shell::Start {
+        .start(neurust_core::shell::Start {
             session_id: ctx.session_id.clone(),
             command: command.clone(),
             workdir,
@@ -480,9 +484,10 @@ async fn read_background(ctx: &ToolContext, input: &Value) -> Result<ToolOutput>
             )
         })?;
     let cursor = input.get("cursor").and_then(Value::as_u64).unwrap_or(0);
-    let limit =
-        input.get("limit").and_then(Value::as_u64).unwrap_or(neurust::shell::READ_LIMIT as u64)
-            as usize;
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(neurust_core::shell::READ_LIMIT as u64) as usize;
 
     let chunk = shell.output(id, cursor, limit).await.map_err(|err| Error::tool("shell", err))?;
     let job = shell
@@ -511,7 +516,7 @@ mod tests {
     fn ctx(cwd: &std::path::Path) -> ToolContext {
         ToolContext {
             workspace_fs: None,
-            identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(neurust_core::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -519,10 +524,10 @@ mod tests {
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),
-            agent: neurust::agent::Agent::fallback(),
+            agent: neurust_core::agent::Agent::fallback(),
             cwd: cwd.to_path_buf(),
             workspace_root: cwd.to_path_buf(),
-            bus: neurust::bus::Bus::new(8),
+            bus: neurust_core::bus::Bus::new(8),
             permissions: None,
         }
     }
@@ -603,9 +608,12 @@ mod tests {
         assert!(!tool.runs_in_daemon_for_input(&json!({"id": "job_1", "command": "echo hi"})));
         assert_eq!(
             tool.network_access(&ctx(std::path::Path::new(".")), &json!({"id": "job_1"})),
-            neurust::tool::NetworkAccess::None
+            neurust_core::tool::NetworkAccess::None
         );
-        assert_eq!(tool.egress_policy_scope(), neurust::tool::EgressPolicyScope::BrokerAllowlist);
+        assert_eq!(
+            tool.egress_policy_scope(),
+            neurust_core::tool::EgressPolicyScope::BrokerAllowlist
+        );
     }
 
     #[test]
@@ -638,9 +646,10 @@ mod tests {
 
     #[test]
     fn shell_args_match_the_program() {
-        let sh = neurust::config::ShellConfig { path: Some("sh".into()), ..Default::default() };
+        let sh =
+            neurust_core::config::ShellConfig { path: Some("sh".into()), ..Default::default() };
         assert_eq!(shell_args(&sh, "echo hi"), vec!["-lc".to_string(), "echo hi".to_string()]);
-        let powershell = neurust::config::ShellConfig {
+        let powershell = neurust_core::config::ShellConfig {
             path: Some("powershell.exe".into()),
             ..Default::default()
         };
@@ -657,7 +666,7 @@ mod tests {
     /// default and no warning.
     #[test]
     fn a_configured_path_and_args_are_used() {
-        let configured = neurust::config::ShellConfig {
+        let configured = neurust_core::config::ShellConfig {
             path: Some("bash".into()),
             args: vec!["-c".into()],
             ..Default::default()
@@ -671,7 +680,7 @@ mod tests {
 
         // A configured path with no args still gets flags chosen from the
         // program, rather than `sh -lc` for everything.
-        let path_only = neurust::config::ShellConfig {
+        let path_only = neurust_core::config::ShellConfig {
             path: Some("powershell.exe".into()),
             ..Default::default()
         };
@@ -681,7 +690,7 @@ mod tests {
         );
 
         // Unset means the platform default, unchanged.
-        let empty = neurust::config::ShellConfig::default();
+        let empty = neurust_core::config::ShellConfig::default();
         assert_eq!(shell_program(&empty), default_shell_program());
         assert_eq!(
             shell_args(&empty, "echo hi"),
@@ -693,7 +702,8 @@ mod tests {
         );
 
         // A blank path is not a path.
-        let blank = neurust::config::ShellConfig { path: Some("   ".into()), ..Default::default() };
+        let blank =
+            neurust_core::config::ShellConfig { path: Some("   ".into()), ..Default::default() };
         assert_eq!(shell_program(&blank), default_shell_program());
     }
 }

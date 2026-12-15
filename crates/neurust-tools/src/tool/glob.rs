@@ -3,7 +3,7 @@
 use super::{Tool, ToolContext, ToolOutput, object_schema, resolve_path};
 use crate::util::{GlobOptions, glob_paths};
 use futures_util::future::BoxFuture;
-use neurust::error::{Error, Result};
+use neurust_core::error::{Error, Result};
 use serde_json::{Value, json};
 
 pub struct GlobTool;
@@ -13,11 +13,11 @@ impl Tool for GlobTool {
         "glob"
     }
 
-    fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+    fn worker_spec(&self) -> Option<neurust_core::tool::worker::WorkerSpec> {
         Some(crate::worker::spec(
             crate::worker::GLOB,
             Value::Null,
-            neurust::tool::worker::WorkspaceAccess::ReadOnly,
+            neurust_core::tool::worker::WorkspaceAccess::ReadOnly,
             512 * 1024 * 1024,
             1,
             2 * 1024 * 1024,
@@ -26,8 +26,12 @@ impl Tool for GlobTool {
         ))
     }
 
-    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> neurust::tool::NetworkAccess {
-        neurust::tool::NetworkAccess::None
+    fn network_access(
+        &self,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> neurust_core::tool::NetworkAccess {
+        neurust_core::tool::NetworkAccess::None
     }
 
     fn description(&self) -> &'static str {
@@ -105,7 +109,10 @@ impl Tool for GlobTool {
                         })
                     })
                     .map(|entry| {
-                        (entry.path, entry.kind == neurust::tool::WorkspaceEntryKind::Directory)
+                        (
+                            entry.path,
+                            entry.kind == neurust_core::tool::WorkspaceEntryKind::Directory,
+                        )
                     })
                     .collect();
                 matches.sort_by(|left, right| match (left.1, right.1) {
@@ -128,7 +135,7 @@ impl Tool for GlobTool {
                 glob_paths(&root, &pattern, limit.saturating_add(128), &options)
                     .into_iter()
                     .filter(|path| {
-                        !neurust::tool::worker::is_sensitive_workspace_file(
+                        !neurust_core::tool::worker::is_sensitive_workspace_file(
                             &ctx.workspace_root,
                             path,
                         )
@@ -173,7 +180,7 @@ mod tests {
     fn ctx(cwd: &std::path::Path) -> ToolContext {
         ToolContext {
             workspace_fs: None,
-            identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(neurust_core::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -181,10 +188,10 @@ mod tests {
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),
-            agent: neurust::agent::Agent::fallback(),
+            agent: neurust_core::agent::Agent::fallback(),
             cwd: cwd.to_path_buf(),
             workspace_root: cwd.to_path_buf(),
-            bus: neurust::bus::Bus::new(8),
+            bus: neurust_core::bus::Bus::new(8),
             permissions: None,
         }
     }

@@ -1,4 +1,4 @@
-use neurust::tool::{Tool, ToolContext};
+use neurust_core::tool::{Tool, ToolContext};
 use neurust_tools::tool::{glob::GlobTool, grep::GrepTool, read::ReadTool};
 use serde_json::json;
 use std::fs;
@@ -6,7 +6,7 @@ use std::fs;
 fn context(root: &std::path::Path) -> ToolContext {
     ToolContext {
         workspace_fs: None,
-        identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
+        identity: std::sync::Arc::new(neurust_core::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -14,10 +14,10 @@ fn context(root: &std::path::Path) -> ToolContext {
         session_id: "ses_secret_test".into(),
         message_id: "msg_secret_test".into(),
         call_id: "call_secret_test".into(),
-        agent: neurust::agent::Agent::fallback(),
+        agent: neurust_core::agent::Agent::fallback(),
         cwd: root.to_path_buf(),
         workspace_root: root.to_path_buf(),
-        bus: neurust::bus::Bus::new(8),
+        bus: neurust_core::bus::Bus::new(8),
         permissions: None,
     }
 }

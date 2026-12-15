@@ -67,6 +67,13 @@ pub fn spec(
     default_timeout_ms: u64,
     max_timeout_ms: u64,
 ) -> WorkerSpec {
+    let capability = match id {
+        READ | GLOB | GREP | WRITE | EDIT | PATCH | FORMATTER => "workspace_fs",
+        SHELL => "shell",
+        WEBFETCH => "webfetch",
+        WEBSEARCH => "websearch",
+        _ => id,
+    };
     WorkerSpec::new(
         id,
         config,
@@ -75,6 +82,7 @@ pub fn spec(
         default_timeout_ms,
         max_timeout_ms,
     )
+    .with_sandbox_capability(capability)
 }
 
 /// Validate the built-in toolbox's typed config and capability contract.
@@ -228,6 +236,7 @@ mod tests {
             policy_generation: 1,
             capabilities: CapabilityManifest {
                 workspace,
+                sandbox_mode: neurust_core::permission::SandboxMode::Secure,
                 workspace_origin: None,
                 external_workspace_roots: vec![],
                 sensitive_read_paths: vec![],

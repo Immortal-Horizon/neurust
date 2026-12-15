@@ -1452,6 +1452,7 @@ mod tests {
             policy_generation: 2,
             capabilities: CapabilityManifest {
                 workspace,
+                sandbox_mode: neurust_core::permission::SandboxMode::Secure,
                 workspace_origin: None,
                 sensitive_read_paths: Vec::new(),
                 external_workspace_roots: Vec::new(),

@@ -89,7 +89,12 @@ impl ToolExecutionCapabilities {
                     NetworkAccess::None | NetworkAccess::Unrestricted => Vec::new(),
                 }
             };
-            ToolAccessPolicy { tools: Vec::new(), egress, allow_hardlink_writes: false }
+            ToolAccessPolicy {
+                tools: Vec::new(),
+                egress,
+                sandbox_modes: Default::default(),
+                allow_hardlink_writes: false,
+            }
         };
         if let Some(ceiling) = &self.system_tool_ceiling.egress {
             for grant in &mut policy.egress {
@@ -143,6 +148,7 @@ impl ToolExecutionCapabilities {
         identity: WorkerCallIdentity,
     ) -> std::result::Result<super::worker::WorkerRequest, String> {
         use super::worker::{CapabilityManifest, PROTOCOL_VERSION, WorkerRequest};
+        use crate::permission::{SandboxMode, SandboxSelection};
 
         let WorkerCallIdentity {
             execution_id,
@@ -155,6 +161,23 @@ impl ToolExecutionCapabilities {
         let spec = tool
             .worker_spec()
             .ok_or_else(|| format!("tool `{}` has no worker contract", tool.name()))?;
+        let capability = spec.sandbox_capability();
+        let selection = self
+            .task_policy
+            .as_ref()
+            .and_then(|policy| policy.sandbox_modes.get(capability))
+            .copied()
+            .unwrap_or(SandboxSelection::default());
+        if selection.mode != SandboxMode::Secure && !selection.acknowledged {
+            return Err(format!(
+                "sandbox mode for capability `{capability}` requires explicit acknowledgement"
+            ));
+        }
+        if !self.system_tool_ceiling.allows_sandbox_mode(capability, selection.mode) {
+            return Err(format!(
+                "administrator policy does not allow the selected sandbox mode for capability `{capability}`"
+            ));
+        }
         let defaults = self.resource_limits(tool.name(), &spec);
         let timeout_ms = input
             .get("timeout")
@@ -207,6 +230,7 @@ impl ToolExecutionCapabilities {
             policy_generation,
             capabilities: CapabilityManifest {
                 workspace,
+                sandbox_mode: selection.mode,
                 workspace_origin: None,
                 external_workspace_roots: Vec::new(),
                 sensitive_read_paths: self.sensitive_read_paths.clone(),
@@ -299,6 +323,7 @@ mod tests {
     use crate::tool::worker::{DefaultResourceLimits, WorkerSpec, WorkspaceAccess};
     use crate::tool::{NetworkAccess, ToolContext};
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
 
     struct WorkerToolFixture(bool, Arc<std::sync::atomic::AtomicBool>, bool);
 
@@ -473,6 +498,7 @@ mod tests {
                 ports: vec![443, 8443],
             }],
             allow_hardlink_writes: false,
+            sandbox_modes: Default::default(),
         });
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::None,
@@ -528,6 +554,7 @@ mod tests {
             }],
             egress: Vec::new(),
             allow_hardlink_writes: false,
+            sandbox_modes: Default::default(),
         });
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::None,
@@ -577,6 +604,7 @@ mod tests {
                 max_memory_bytes: Some(128 * 1024 * 1024),
                 max_process_count: Some(2),
                 require_strong_sandbox: true,
+                sandbox_mode_max: None,
             }),
             ..ToolExecutionCapabilities::default()
         };
@@ -645,5 +673,76 @@ mod tests {
         assert_eq!(request.capabilities.memory_bytes, 256 * 1024 * 1024);
         let serialized = serde_json::to_value(&request).expect("worker request serializes");
         assert!(!serialized.to_string().contains("private.txt"));
+    }
+
+    #[test]
+    fn worker_request_captures_acknowledged_capability_mode_and_checks_ceiling() {
+        use crate::permission::{SandboxMode, SandboxSelection};
+
+        let tool =
+            WorkerToolFixture(true, Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
+        let mut access = ToolAccessPolicy::default();
+        access.sandbox_modes.insert(
+            "fixture.fetch".into(),
+            SandboxSelection { mode: SandboxMode::Minimal, acknowledged: true },
+        );
+        let capabilities = ToolExecutionCapabilities {
+            task_policy: Some(Arc::new(access)),
+            system_tool_ceiling: Arc::new(SystemToolCeiling {
+                sandbox_mode_max: Some(BTreeMap::from([(
+                    "fixture.fetch".into(),
+                    SandboxMode::Minimal,
+                )])),
+                ..SystemToolCeiling::default()
+            }),
+            ..ToolExecutionCapabilities::default()
+        };
+        let request = capabilities
+            .worker_request(
+                &tool,
+                serde_json::Value::Null,
+                WorkerCallIdentity {
+                    execution_id: "exec_mode".into(),
+                    fence_generation: 1,
+                    session_id: "ses_mode".into(),
+                    policy_generation: 2,
+                    call_id: "call_mode".into(),
+                },
+            )
+            .expect("acknowledged task mode is admitted");
+        assert_eq!(request.capabilities.sandbox_mode, SandboxMode::Minimal);
+
+        let denied = ToolExecutionCapabilities {
+            task_policy: Some(Arc::new(ToolAccessPolicy {
+                sandbox_modes: BTreeMap::from([(
+                    "fixture.fetch".into(),
+                    SandboxSelection { mode: SandboxMode::Off, acknowledged: true },
+                )]),
+                ..ToolAccessPolicy::default()
+            })),
+            system_tool_ceiling: Arc::new(SystemToolCeiling {
+                sandbox_mode_max: Some(BTreeMap::from([(
+                    "fixture.fetch".into(),
+                    SandboxMode::Minimal,
+                )])),
+                ..SystemToolCeiling::default()
+            }),
+            ..ToolExecutionCapabilities::default()
+        };
+        assert!(
+            denied
+                .worker_request(
+                    &tool,
+                    serde_json::Value::Null,
+                    WorkerCallIdentity {
+                        execution_id: "exec_denied".into(),
+                        fence_generation: 1,
+                        session_id: "ses_mode".into(),
+                        policy_generation: 2,
+                        call_id: "call_denied".into(),
+                    },
+                )
+                .is_err()
+        );
     }
 }

@@ -202,6 +202,7 @@ fn request() -> WorkerRequest {
         policy_generation: 3,
         capabilities: CapabilityManifest {
             workspace: WorkspaceAccess::None,
+            sandbox_mode: neurust_core::permission::SandboxMode::Secure,
             workspace_origin: None,
             external_workspace_roots: Vec::new(),
             sensitive_read_paths: Vec::new(),
@@ -371,6 +372,7 @@ async fn downstream_host_can_run_typed_mcp_calls_through_a_verified_lease() {
     };
     let capabilities = CapabilityManifest {
         workspace: WorkspaceAccess::None,
+        sandbox_mode: neurust_core::permission::SandboxMode::Secure,
         workspace_origin: None,
         external_workspace_roots: Vec::new(),
         sensitive_read_paths: Vec::new(),

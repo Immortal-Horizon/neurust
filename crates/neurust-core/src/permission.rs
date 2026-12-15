@@ -9,7 +9,7 @@ use crate::id;
 use crate::log::State;
 use crate::model::SavedPermission;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
@@ -113,11 +113,33 @@ pub struct EgressGrant {
 }
 
 /// Exact tool, resource, and network restrictions for unattended execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    #[default]
+    Secure,
+    Minimal,
+    Off,
+}
+
+/// A host-owned capability selection captured for a session or scheduled task.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxSelection {
+    #[serde(default)]
+    pub mode: SandboxMode,
+    #[serde(default)]
+    pub acknowledged: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolAccessPolicy {
     pub tools: Vec<ToolResourceGrant>,
     pub egress: Vec<EgressGrant>,
+    /// Host-defined capability IDs and their acknowledged isolation modes.
+    #[serde(default)]
+    pub sandbox_modes: BTreeMap<String, SandboxSelection>,
     /// Explicit unattended opt-in to writes that may affect paths outside the workspace.
     #[serde(default)]
     pub allow_hardlink_writes: bool,
@@ -131,9 +153,23 @@ pub struct SystemToolCeiling {
     pub max_memory_bytes: Option<u64>,
     pub max_process_count: Option<u32>,
     pub require_strong_sandbox: bool,
+    /// Maximum mode for each host-defined capability ID. Omitted IDs have no
+    /// mode-specific ceiling beyond `require_strong_sandbox`.
+    pub sandbox_mode_max: Option<BTreeMap<String, SandboxMode>>,
 }
 
 impl SystemToolCeiling {
+    #[must_use]
+    pub fn allows_sandbox_mode(&self, capability: &str, mode: SandboxMode) -> bool {
+        if self.require_strong_sandbox && mode != SandboxMode::Secure {
+            return false;
+        }
+        self.sandbox_mode_max
+            .as_ref()
+            .and_then(|ceilings| ceilings.get(capability))
+            .is_none_or(|maximum| mode <= *maximum)
+    }
+
     #[must_use]
     pub fn allows_tool(&self, tool: &str) -> bool {
         self.allowed_tools.as_ref().is_none_or(|allowed| allowed.iter().any(|name| name == tool))
@@ -1122,6 +1158,7 @@ mod tests {
                     host: "docs.example.com".to_string(),
                     ports: vec![443],
                 }],
+                sandbox_modes: Default::default(),
                 allow_hardlink_writes: false,
             }),
         ));
@@ -1397,6 +1434,7 @@ mod tests {
                     host: "docs.example.com".into(),
                     ports: vec![443],
                 }],
+                sandbox_modes: Default::default(),
                 allow_hardlink_writes: false,
             }),
         );
@@ -1506,6 +1544,7 @@ mod tests {
             max_memory_bytes: Some(512 * 1024 * 1024),
             max_process_count: Some(4),
             require_strong_sandbox: false,
+            sandbox_mode_max: None,
         };
         permissions.set_system_tool_ceiling(original_ceiling.clone());
         let active_turn = Permissions::scoped(&permissions, session_policy.clone());
@@ -1521,6 +1560,7 @@ mod tests {
             max_memory_bytes: Some(128 * 1024 * 1024),
             max_process_count: Some(1),
             require_strong_sandbox: true,
+            sandbox_mode_max: None,
         };
         permissions.set_system_tool_ceiling(reloaded_ceiling.clone());
 
@@ -1587,6 +1627,7 @@ mod tests {
                 host: "scheduled.test".into(),
                 ports: vec![443],
             }],
+            sandbox_modes: Default::default(),
             allow_hardlink_writes: false,
         };
         permissions.set_session_tool_access_policy("ses_user", Some(task_policy));

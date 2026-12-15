@@ -1008,6 +1008,7 @@ mod tests {
             policy_generation: 1,
             capabilities: CapabilityManifest {
                 workspace,
+                sandbox_mode: crate::permission::SandboxMode::Secure,
                 workspace_origin: None,
                 external_workspace_roots: vec![],
                 sensitive_read_paths: vec![],

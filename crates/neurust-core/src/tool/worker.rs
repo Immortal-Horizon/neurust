@@ -9,12 +9,13 @@
 //! protocol does not itself create a process or establish confinement.
 
 use super::{NetworkDestination, ToolOutput};
+use crate::permission::SandboxMode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Write};
 
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 pub const MAX_REQUEST_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 256;
@@ -39,6 +40,10 @@ pub enum WorkspaceAccess {
 #[serde(deny_unknown_fields)]
 pub struct CapabilityManifest {
     pub workspace: WorkspaceAccess,
+    /// Host-selected mode for the worker's semantic capability. The launcher
+    /// maps it to reviewed controls and verifies its attestation.
+    #[serde(default)]
+    pub sandbox_mode: SandboxMode,
     /// Canonical host path used only to translate absolute symlinks back into
     /// the already-granted workspace root. It is never opened by the worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,6 +172,9 @@ pub fn is_sensitive_workspace_file(
 #[serde(deny_unknown_fields)]
 pub struct WorkerSpec {
     pub id: String,
+    /// Host-defined policy key. Missing values fall back to `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_capability: Option<String>,
     pub config: Value,
     pub workspace: WorkspaceAccess,
     pub default_resources: DefaultResourceLimits,
@@ -197,12 +205,26 @@ impl WorkerSpec {
     ) -> Self {
         Self {
             id: id.into(),
+            sandbox_capability: None,
             config,
             workspace,
             default_resources,
             default_timeout_ms,
             max_timeout_ms,
         }
+    }
+
+    /// Assign the host-defined capability key used for sandbox policy lookup.
+    #[must_use]
+    pub fn with_sandbox_capability(mut self, capability: impl Into<String>) -> Self {
+        self.sandbox_capability = Some(capability.into());
+        self
+    }
+
+    /// Capability key used for policy selection.
+    #[must_use]
+    pub fn sandbox_capability(&self) -> &str {
+        self.sandbox_capability.as_deref().unwrap_or(&self.id)
     }
 }
 
@@ -2179,6 +2201,7 @@ mod tests {
             policy_generation: 3,
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::None,
+                sandbox_mode: crate::permission::SandboxMode::Secure,
                 workspace_origin: None,
                 external_workspace_roots: Vec::new(),
                 sensitive_read_paths: Vec::new(),

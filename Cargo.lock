@@ -863,6 +863,26 @@ name = "neurust"
 version = "1.0.0"
 dependencies = [
  "futures-util",
+ "neurust-core",
+ "neurust-providers",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "neurust-coding-agents"
+version = "1.0.0"
+dependencies = [
+ "neurust",
+]
+
+[[package]]
+name = "neurust-core"
+version = "1.0.0"
+dependencies = [
+ "futures-util",
  "globset",
  "ignore",
  "rand 0.9.5",
@@ -879,10 +899,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "neurust-coding-agents"
+name = "neurust-providers"
 version = "1.0.0"
 dependencies = [
- "neurust",
+ "futures-util",
+ "neurust-core",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

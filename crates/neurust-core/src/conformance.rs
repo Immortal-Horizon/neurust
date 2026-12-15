@@ -330,12 +330,12 @@ pub fn state(state: &dyn State) {
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust::conformance;
-/// use neurust::memory::Memory;
+/// use neurust_core::conformance;
+/// use neurust_core::memory::Memory;
 /// use std::sync::Arc;
 ///
 /// let memory = Arc::new(Memory::new());
-/// let storage = neurust::memory::storage(&memory);
+/// let storage = neurust_core::memory::storage(&memory);
 ///
 /// conformance::all(
 ///     storage.log().as_ref(),

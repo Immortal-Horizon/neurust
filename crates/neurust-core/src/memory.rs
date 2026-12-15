@@ -34,11 +34,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust::memory::Memory;
+/// use neurust_core::memory::Memory;
 /// use std::sync::Arc;
 ///
 /// let memory = Arc::new(Memory::new());
-/// let storage = neurust::memory::storage(&memory);
+/// let storage = neurust_core::memory::storage(&memory);
 ///
 /// storage.log().append("ses_1", "session.created", "{}")?;
 /// assert_eq!(storage.log().cursor("ses_1")?, 1);

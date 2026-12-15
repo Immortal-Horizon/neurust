@@ -159,7 +159,7 @@ impl SystemToolCeiling {
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust::permission::Mode;
+/// use neurust_core::permission::Mode;
 ///
 /// assert_eq!(Mode::Prompt, Mode::Prompt);
 /// assert_ne!(Mode::Prompt, Mode::Bypass);

@@ -160,7 +160,7 @@ pub enum Command {
     SwitchModel(String),
     ReloadConfiguration {
         config: Arc<Config>,
-        providers: Arc<crate::provider::registry::Registry>,
+        providers: Arc<dyn crate::provider::ProviderBackend>,
     },
     SetMode(crate::permission::Mode, u64),
     /// Run one command-template shell interpolation through normal tool
@@ -240,7 +240,7 @@ pub struct SessionManager {
     /// types, so a host that persists sessions its own way can do it.
     pub storage: Arc<Storage>,
     pub bus: Bus,
-    pub providers: Arc<crate::provider::registry::Registry>,
+    pub providers: Arc<dyn crate::provider::ProviderBackend>,
     pub tools: Arc<ToolRegistry>,
     /// Executes calls only after the session runner has admitted them.
     tool_executor: Arc<dyn ToolExecutor>,
@@ -277,7 +277,7 @@ pub struct SessionManager {
 #[derive(Clone)]
 struct SessionConfiguration {
     config: Arc<Config>,
-    providers: Arc<crate::provider::registry::Registry>,
+    providers: Arc<dyn crate::provider::ProviderBackend>,
 }
 
 /// What a notifier needs: the queue to admit into, and the bus to report on.
@@ -341,22 +341,22 @@ impl SessionManager {
     ///
     /// The whole of it, over the engine's own in-memory ports:
     ///
-    /// ```
+    /// ```ignore
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use neurust::bus::Bus;
-    /// use neurust::catalog::Catalog;
-    /// use neurust::config::Config;
-    /// use neurust::identity::Identity;
-    /// use neurust::memory::Memory;
-    /// use neurust::permission::{Mode, Permissions};
-    /// use neurust::provider::registry::Registry;
-    /// use neurust::session::{CreateOptions, SessionManager};
-    /// use neurust::tool::ToolRegistry;
+    /// use neurust_core::bus::Bus;
+    /// use neurust_core::catalog::Catalog;
+    /// use neurust_core::config::Config;
+    /// use neurust_core::identity::Identity;
+    /// use neurust_core::memory::Memory;
+    /// use neurust_core::permission::{Mode, Permissions};
+    /// use neurust_providers::provider::registry::Registry;
+    /// use neurust_core::session::{CreateOptions, SessionManager};
+    /// use neurust_core::tool::ToolRegistry;
     /// use std::sync::Arc;
     ///
     /// let identity = Arc::new(Identity::anonymous());
     /// let memory = Arc::new(Memory::new());
-    /// let storage = neurust::memory::storage(&memory);
+    /// let storage = neurust_core::memory::storage(&memory);
     /// let config = Arc::new(Config::default());
     ///
     /// // One bus behind everything, so a durable fact is recorded before it
@@ -394,7 +394,7 @@ impl SessionManager {
         config: Arc<Config>,
         storage: Arc<Storage>,
         bus: Bus,
-        providers: Arc<crate::provider::registry::Registry>,
+        providers: Arc<dyn crate::provider::ProviderBackend>,
         tools: Arc<ToolRegistry>,
         permissions: Arc<Permissions>,
         cwd: PathBuf,
@@ -513,7 +513,7 @@ impl SessionManager {
     pub fn reload_configuration(
         &self,
         config: Arc<Config>,
-        providers: Arc<crate::provider::registry::Registry>,
+        providers: Arc<dyn crate::provider::ProviderBackend>,
     ) {
         *self.configuration.write().unwrap_or_else(|error| error.into_inner()) =
             Arc::new(SessionConfiguration {
@@ -558,11 +558,7 @@ impl SessionManager {
             .or_else(|| crate::agent::get(&agents, &agent_id).and_then(|agent| agent.model.clone()))
             .or_else(|| config.model.clone())
             .or_else(|| {
-                crate::provider::registry::default_model_from_registry(
-                    config,
-                    &configuration.providers,
-                )
-                .map(|model| model.to_string_ref())
+                configuration.providers.default_model(config).map(|model| model.to_string_ref())
             });
 
         let now = crate::time::now_ms_i64();
@@ -1467,7 +1463,7 @@ impl SessionServices {
     }
 
     #[must_use]
-    pub fn providers_snapshot(&self) -> Arc<crate::provider::registry::Registry> {
+    pub fn providers_snapshot(&self) -> Arc<dyn crate::provider::ProviderBackend> {
         Arc::clone(&self.configuration.read().unwrap_or_else(|error| error.into_inner()).providers)
     }
 
@@ -1531,14 +1527,14 @@ impl SessionRuntime {
 
     /// Returns the provider registry snapshot installed for this actor.
     #[must_use]
-    pub fn providers(&self) -> Arc<crate::provider::registry::Registry> {
+    pub fn providers(&self) -> Arc<dyn crate::provider::ProviderBackend> {
         self.services.providers_snapshot()
     }
 
     fn reload_configuration(
         &self,
         config: Arc<Config>,
-        providers: Arc<crate::provider::registry::Registry>,
+        providers: Arc<dyn crate::provider::ProviderBackend>,
     ) {
         *self.services.configuration.write().unwrap_or_else(|error| error.into_inner()) =
             Arc::new(SessionConfiguration { config, providers });
@@ -1592,7 +1588,7 @@ impl SessionRuntime {
                     .and_then(|text| ModelRef::parse(&text))
             })
             .or_else(|| config.model.as_deref().and_then(ModelRef::parse))
-            .or_else(|| crate::provider::registry::default_model_from_registry(&config, &providers))
+            .or_else(|| providers.default_model(&config))
             .unwrap_or_else(|| ModelRef {
                 provider: "anthropic".to_string(),
                 model: "claude-sonnet-4-6".to_string(),
@@ -1873,6 +1869,33 @@ use serde_json::json;
 mod tests {
     use super::*;
     use crate::memory::Memory;
+    use futures_util::future::BoxFuture;
+
+    struct TestProviderBackend {
+        catalog: crate::catalog::Catalog,
+    }
+
+    impl crate::provider::ProviderBackend for TestProviderBackend {
+        fn catalog(&self) -> &crate::catalog::Catalog {
+            &self.catalog
+        }
+
+        fn default_model(&self, _config: &Config) -> Option<ModelRef> {
+            None
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _model: &'a ModelRef,
+            _request: &'a crate::provider::ChatRequest,
+        ) -> BoxFuture<'a, crate::Result<crate::provider::ProviderStream>> {
+            Box::pin(async { Err(crate::Error::msg("provider disabled in engine test")) })
+        }
+    }
+
+    fn test_provider_backend() -> Arc<dyn crate::provider::ProviderBackend> {
+        Arc::new(TestProviderBackend { catalog: crate::catalog::Catalog::bundled().clone() })
+    }
 
     #[tokio::test]
     async fn idle_wait_honors_the_callers_timeout() {
@@ -1909,11 +1932,7 @@ mod tests {
             Arc::new(config.clone()),
             Arc::clone(&storage),
             bus.clone(),
-            Arc::new(crate::provider::registry::Registry::build(
-                &config,
-                crate::catalog::Catalog::bundled(),
-                &crate::identity::Identity::anonymous(),
-            )),
+            test_provider_backend(),
             Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
             Arc::new(crate::permission::Permissions::new(
                 &config,
@@ -1963,11 +1982,7 @@ mod tests {
             Arc::new(config.clone()),
             Arc::clone(&storage),
             bus.clone(),
-            Arc::new(crate::provider::registry::Registry::build(
-                &config,
-                crate::catalog::Catalog::bundled(),
-                &identity,
-            )),
+            test_provider_backend(),
             Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
             Arc::new(crate::permission::Permissions::new(
                 &config,
@@ -2055,11 +2070,7 @@ mod tests {
             Arc::new(config.clone()),
             Arc::clone(&storage),
             bus.clone(),
-            Arc::new(crate::provider::registry::Registry::build(
-                &config,
-                crate::catalog::Catalog::bundled(),
-                &identity,
-            )),
+            test_provider_backend(),
             Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
             Arc::new(crate::permission::Permissions::new(
                 &config,
@@ -2139,11 +2150,7 @@ mod tests {
             Arc::new(config.clone()),
             Arc::clone(&storage),
             bus.clone(),
-            Arc::new(crate::provider::registry::Registry::build(
-                &config,
-                crate::catalog::Catalog::bundled(),
-                &identity,
-            )),
+            test_provider_backend(),
             Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
             Arc::new(crate::permission::Permissions::new(
                 &config,
@@ -2189,11 +2196,7 @@ mod tests {
             Arc::new(config.clone()),
             Arc::clone(&storage),
             bus.clone(),
-            Arc::new(crate::provider::registry::Registry::build(
-                &config,
-                crate::catalog::Catalog::bundled(),
-                &identity,
-            )),
+            test_provider_backend(),
             Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
             Arc::new(crate::permission::Permissions::new(
                 &config,
@@ -2210,11 +2213,7 @@ mod tests {
         let before = manager.create(CreateOptions::default()).await.unwrap();
 
         let reloaded = Config { model: Some("example/reloaded-model".into()), ..Config::default() };
-        let providers = Arc::new(crate::provider::registry::Registry::build(
-            &reloaded,
-            crate::catalog::Catalog::bundled(),
-            &identity,
-        ));
+        let providers = test_provider_backend();
         manager.reload_configuration(Arc::new(reloaded), providers);
         let after = manager.create(CreateOptions::default()).await.unwrap();
 

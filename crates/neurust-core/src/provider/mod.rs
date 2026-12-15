@@ -1,19 +1,14 @@
 //! Provider-neutral request/response types plus a shared SSE parser.
 
-pub mod anthropic;
-pub mod compat;
-pub mod gemini;
-pub mod openai;
-pub mod registry;
-pub mod responses;
-
 use crate::error::{Error, Result};
-use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Default provider request timeout when no per-provider value is set.
+pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Credentials supplied immediately before a provider request.
 ///
@@ -208,6 +203,25 @@ pub enum StreamEvent {
 
 pub type ProviderStream = BoxStream<'static, Result<StreamEvent>>;
 
+/// Host-supplied provider transport used by the session engine.
+///
+/// Neurust core owns request semantics and turn execution. A backend owns
+/// provider discovery, dialect details, HTTP clients, and credentials.
+pub trait ProviderBackend: Send + Sync {
+    /// Catalog used to resolve model limits and pricing for active turns.
+    fn catalog(&self) -> &crate::catalog::Catalog;
+
+    /// Resolve the configured default model against this backend's providers.
+    fn default_model(&self, config: &crate::config::Config) -> Option<crate::catalog::ModelRef>;
+
+    /// Stream one completion from the provider that owns `model`.
+    fn stream<'a>(
+        &'a self,
+        model: &'a crate::catalog::ModelRef,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ProviderStream>>;
+}
+
 impl ChatRequest {
     /// The latest user text, used for heuristics such as title generation.
     #[must_use]
@@ -349,145 +363,6 @@ fn parse_block(block: &str) -> Option<SseEvent> {
     Some(SseEvent { name, data: data.join("\n") })
 }
 
-/// Wraps a byte stream in an SSE decoder that yields raw events. The parser
-/// persists across chunks because events are routinely split mid-frame.
-#[must_use = "a dropped stream drops every event the response carries"]
-pub fn sse_events(response: reqwest::Response) -> BoxStream<'static, Result<SseEvent>> {
-    let bytes = response.bytes_stream();
-    futures_util::stream::unfold(
-        (bytes, Some(SseParser::new()), false),
-        |(mut bytes, mut parser, done)| async move {
-            if done {
-                return None;
-            }
-            match bytes.next().await {
-                Some(Ok(chunk)) => {
-                    let text = String::from_utf8_lossy(&chunk).to_string();
-                    let parsed = match parser.as_mut() {
-                        Some(parser) => parser.push(&text),
-                        None => Ok(Vec::new()),
-                    };
-                    match parsed {
-                        Ok(events) => {
-                            let events = events.into_iter().map(Ok).collect::<Vec<_>>();
-                            Some((events, (bytes, parser, false)))
-                        }
-                        Err(err) => {
-                            let _ = parser.take();
-                            Some((vec![Err(err)], (bytes, parser, true)))
-                        }
-                    }
-                }
-                Some(Err(err)) => Some((vec![Err(err.into())], (bytes, parser, true))),
-                None => {
-                    let events = parser
-                        .take()
-                        .map(|parser| parser.finish())
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(Ok)
-                        .collect::<Vec<_>>();
-                    if events.is_empty() { None } else { Some((events, (bytes, None, true))) }
-                }
-            }
-        },
-    )
-    .flat_map(futures_util::stream::iter)
-    .boxed()
-}
-
-/// Builds a request with the provider's headers applied.
-///
-/// # Errors
-///
-/// Returns an error if the URL could not be turned into a request.
-pub fn build_request(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &HashMap<String, String>,
-    body: &Value,
-    session_id: Option<&str>,
-) -> Result<reqwest::RequestBuilder> {
-    // The user agent comes from the client, which was built with the host's.
-    // Overriding it per request would only restate it.
-    let mut request = client.post(url).header("content-type", "application/json");
-    for (key, value) in headers {
-        request = request.header(key, value);
-    }
-    if let Some(session_id) = session_id {
-        request = request.header("x-session-id", session_id);
-    }
-    Ok(request.json(body))
-}
-
-/// The most of an error body worth keeping.
-///
-/// Generous, because the body is only mined for a message and a 429 from a
-/// misconfigured proxy can be a page of HTML.
-const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
-
-/// Reads a non-2xx body under a cap.
-///
-/// `response.text()` buffers the whole body before anything looks at it, on a
-/// response an endpoint the user did not choose fully controls. The audit
-/// capped the SSE parser, MCP responses and attachments; this path was missed,
-/// and it is the one place a server can send as much as it likes with nothing
-/// in the way.
-///
-/// Truncated rather than refused. An over-large error is still an error worth
-/// reporting, and the head is where the message is.
-pub(crate) async fn error_body(response: reqwest::Response) -> String {
-    let mut out: Vec<u8> = Vec::new();
-    let mut stream = response;
-    while let Ok(Some(chunk)) = stream.chunk().await {
-        if out.len() + chunk.len() > MAX_ERROR_BODY_BYTES {
-            out.extend_from_slice(&chunk[..MAX_ERROR_BODY_BYTES.saturating_sub(out.len())]);
-            break;
-        }
-        out.extend_from_slice(&chunk);
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Builds a typed provider failure from a non-2xx response.
-///
-/// The status stays a typed field, not a string in the `provider` field, so the
-/// retry policy has something to classify on. `retry_after` is the server's own
-/// instruction about when to come back, worth more than any local backoff guess.
-#[must_use]
-pub fn error_from_status(
-    status: reqwest::StatusCode,
-    retry_after: Option<&reqwest::header::HeaderValue>,
-    body: &str,
-) -> crate::Error {
-    let detail = extract_error_message(body).unwrap_or_else(|| body.chars().take(200).collect());
-    let hint = match status.as_u16() {
-        401 | 403 => " (check your API key)",
-        404 => " (unknown model or endpoint)",
-        429 => " (rate limited, try again shortly)",
-        500..=599 => " (provider error)",
-        _ => "",
-    };
-    crate::Error::provider_status(
-        status.as_u16().to_string(),
-        status.as_u16(),
-        format!("{detail}{hint}"),
-        parse_retry_after(retry_after),
-    )
-}
-
-/// Reads a `Retry-After` header in delta-seconds form.
-///
-/// The HTTP-date form is deliberately ignored: acting on a date needs clock
-/// agreement between us and the server, and falling back to local backoff is
-/// safer than trusting a skew. Only the unambiguous form is honoured.
-#[must_use]
-pub fn parse_retry_after(header: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
-    let text = header?.to_str().ok()?.trim();
-    let seconds: u64 = text.parse().ok()?;
-    seconds.checked_mul(1_000)
-}
-
 #[must_use]
 pub fn extract_error_message(body: &str) -> Option<String> {
     let value: Value = serde_json::from_str(body).ok()?;
@@ -512,7 +387,7 @@ pub fn extract_error_message(body: &str) -> Option<String> {
 ///
 /// Panics on a frame past the cap rather than returning nothing: a fixture that
 /// trips the limit is a fixture that no longer tests what it was written for.
-#[cfg(test)]
+#[doc(hidden)]
 #[must_use]
 pub fn parse_fixture(text: &str) -> Vec<SseEvent> {
     let mut parser = SseParser::new();
@@ -522,7 +397,7 @@ pub fn parse_fixture(text: &str) -> Vec<SseEvent> {
 }
 
 /// Helper for tests: drives a translator to completion without an async runtime.
-#[cfg(test)]
+#[doc(hidden)]
 pub fn drain_translator<S>(mut stream: S) -> Vec<Result<StreamEvent>>
 where
     S: futures_util::Stream<Item = Result<StreamEvent>> + Unpin,

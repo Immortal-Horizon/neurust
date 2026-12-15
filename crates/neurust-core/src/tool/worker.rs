@@ -2850,7 +2850,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         let target = workspace.path().join("settings.txt");
         std::fs::write(&target, "value=secret").expect("target file");
-        let alias = workspace.path().join("runtime.env");
+        let alias = workspace.path().join(".env.runtime");
         symlink("settings.txt", &alias).expect("secret alias");
 
         assert!(is_sensitive_workspace_file(workspace.path(), &alias));

@@ -317,7 +317,7 @@ impl ProviderConfig {
     #[must_use]
     pub fn resolved_timeout_ms(&self) -> u64 {
         self.timeout_ms
-            .unwrap_or(crate::provider::registry::DEFAULT_TIMEOUT.as_millis() as u64)
+            .unwrap_or(crate::provider::DEFAULT_TIMEOUT.as_millis() as u64)
             .clamp(1_000, 3_600_000)
     }
 }
@@ -968,8 +968,8 @@ impl Config {
     ///
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use neurust::config::Config;
-    /// use neurust::identity::Identity;
+    /// use neurust_core::config::Config;
+    /// use neurust_core::identity::Identity;
     ///
     /// // A host whose configuration lives in a directory of its own, so the
     /// // example does not read the reader's.

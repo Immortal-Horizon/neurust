@@ -5,9 +5,10 @@ use crate::catalog::{Catalog, ModelRef};
 use crate::config::Config;
 use crate::error::Result;
 use crate::provider::{
-    ChatRequest, CredentialResolver, Dialect, ProviderCredentials, ProviderStream, anthropic,
-    gemini, openai, responses,
+    ChatRequest, CredentialResolver, Dialect, ProviderBackend, ProviderCredentials, ProviderStream,
+    anthropic, gemini, openai, responses,
 };
+use futures_util::future::BoxFuture;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -150,14 +151,18 @@ impl Registry {
     ///
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use neurust::catalog::Catalog;
-    /// use neurust::config::Config;
-    /// use neurust::identity::Identity;
+    /// use neurust_core::catalog::Catalog;
+    /// use neurust_core::config::Config;
+    /// use neurust_core::identity::Identity;
     ///
     /// let config = Config::default();
     /// let identity = Identity::anonymous();
     /// let registry =
-    ///     neurust::provider::registry::Registry::build(&config, Catalog::bundled(), &identity);
+    ///     neurust_providers::provider::registry::Registry::build(
+    ///         &config,
+    ///         Catalog::bundled(),
+    ///         &identity,
+    ///     );
     ///
     /// // The bundled catalog is what the registry reads its models from.
     /// assert!(!registry.catalog().providers.is_empty());
@@ -338,6 +343,24 @@ impl Registry {
                 .map(|client| client.headers.clone())
                 .unwrap_or_default(),
         );
+    }
+}
+
+impl ProviderBackend for Registry {
+    fn catalog(&self) -> &Catalog {
+        Registry::catalog(self)
+    }
+
+    fn default_model(&self, config: &Config) -> Option<ModelRef> {
+        default_model_from_registry(config, self)
+    }
+
+    fn stream<'a>(
+        &'a self,
+        model: &'a ModelRef,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ProviderStream>> {
+        Box::pin(Registry::stream(self, model, request))
     }
 }
 

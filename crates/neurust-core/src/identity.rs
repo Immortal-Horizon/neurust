@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 /// The whole of what a host has to say:
 ///
 /// ```
-/// use neurust::identity::{Identity, Paths};
+/// use neurust_core::identity::{Identity, Paths};
 /// use std::path::PathBuf;
 ///
 /// let identity = Identity::new(
@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 /// A host that keeps everything under one directory says less:
 ///
 /// ```
-/// use neurust::identity::Identity;
+/// use neurust_core::identity::Identity;
 ///
 /// let identity = Identity::under("acme", "2.1.0", "/var/lib/acme", "/home/ada");
 ///

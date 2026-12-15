@@ -213,8 +213,8 @@ impl InstructionState {
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust::log::{EventLog, Inbox, State, Storage, Transcript};
-/// use neurust::memory::Memory;
+/// use neurust_core::log::{EventLog, Inbox, State, Storage, Transcript};
+/// use neurust_core::memory::Memory;
 /// use std::sync::Arc;
 ///
 /// let memory = Arc::new(Memory::new());
@@ -236,8 +236,8 @@ impl InstructionState {
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust::log::{EventLog, Inbox, State, Storage, Transcript};
-/// use neurust::memory::Memory;
+/// use neurust_core::log::{EventLog, Inbox, State, Storage, Transcript};
+/// use neurust_core::memory::Memory;
 /// use std::sync::Arc;
 ///
 /// let memory = Arc::new(Memory::new());
@@ -337,8 +337,8 @@ impl Storage {
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust::log::{Event, EventLog, EventPage, ExecutionClaim, UndoableRevert};
-/// use neurust::Result;
+/// use neurust_core::log::{Event, EventLog, EventPage, ExecutionClaim, UndoableRevert};
+/// use neurust_core::Result;
 /// use std::sync::{Mutex, MutexGuard};
 ///
 /// #[derive(Default)]
@@ -597,8 +597,8 @@ pub trait ProjectionSink: Send + Sync {
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust::log::Transcript;
-/// use neurust::memory::Memory;
+/// use neurust_core::log::Transcript;
+/// use neurust_core::memory::Memory;
 /// use std::sync::Arc;
 ///
 /// let memory = Arc::new(Memory::new());
@@ -736,8 +736,8 @@ pub trait Transcript: Send + Sync {
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust::log::{Delivery, Inbox};
-/// use neurust::memory::Memory;
+/// use neurust_core::log::{Delivery, Inbox};
+/// use neurust_core::memory::Memory;
 /// use std::sync::Arc;
 ///
 /// let memory = Arc::new(Memory::new());
@@ -887,8 +887,8 @@ pub trait Inbox: Send + Sync {
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust::log::State;
-/// use neurust::memory::Memory;
+/// use neurust_core::log::State;
+/// use neurust_core::memory::Memory;
 /// use std::sync::Arc;
 ///
 /// let memory = Arc::new(Memory::new());
@@ -1145,8 +1145,8 @@ pub enum Projection {
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust::bus::kind;
-/// use neurust::log::{project, Projection};
+/// use neurust_core::bus::kind;
+/// use neurust_core::log::{project, Projection};
 ///
 /// // A message update carries the message itself, under `info`.
 /// let payload = r#"{"info":{"id":"msg_1","sessionId":"ses_1"},"parts":[]}"#;
@@ -1165,8 +1165,8 @@ pub enum Projection {
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust::bus::kind;
-/// use neurust::log::project;
+/// use neurust_core::bus::kind;
+/// use neurust_core::log::project;
 ///
 /// assert!(project("ses_1", kind::TEXT_DELTA, "{}")?.is_none());
 /// # Ok(())

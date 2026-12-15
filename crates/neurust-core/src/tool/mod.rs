@@ -233,7 +233,7 @@ pub enum AttachmentKind {
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use futures_util::future::BoxFuture;
-/// use neurust::tool::{Tool, ToolContext, ToolOutput, object_schema};
+/// use neurust_core::tool::{Tool, ToolContext, ToolOutput, object_schema};
 /// use serde_json::{Value, json};
 ///
 /// struct Echo;
@@ -255,7 +255,7 @@ pub enum AttachmentKind {
 ///         &'a self,
 ///         _ctx: &'a ToolContext,
 ///         input: Value,
-///     ) -> BoxFuture<'a, neurust::Result<ToolOutput>> {
+///     ) -> BoxFuture<'a, neurust_core::Result<ToolOutput>> {
 ///         Box::pin(async move {
 ///             let text = input["text"].as_str().unwrap_or_default().to_string();
 ///             Ok(ToolOutput { text, attachments: Vec::new(), metadata: Value::Null })
@@ -273,7 +273,7 @@ pub enum AttachmentKind {
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use futures_util::future::BoxFuture;
-/// use neurust::tool::{Tool, ToolContext, ToolOutput};
+/// use neurust_core::tool::{Tool, ToolContext, ToolOutput};
 /// use serde_json::Value;
 /// use std::path::PathBuf;
 ///
@@ -304,7 +304,7 @@ pub enum AttachmentKind {
 ///         &'a self,
 ///         _ctx: &'a ToolContext,
 ///         _input: Value,
-///     ) -> BoxFuture<'a, neurust::Result<ToolOutput>> {
+///     ) -> BoxFuture<'a, neurust_core::Result<ToolOutput>> {
 ///         Box::pin(async move {
 ///             Ok(ToolOutput { text: String::new(), attachments: Vec::new(), metadata: Value::Null })
 ///         })

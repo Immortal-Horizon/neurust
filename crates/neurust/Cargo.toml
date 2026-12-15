@@ -1,6 +1,6 @@
 [package]
 name = "neurust"
-description = "The neurust engine: sessions, agents, permissions, providers, and the tool protocol"
+description = "The Neurust facade with core engine and default providers"
 version = "1.0.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -9,23 +9,13 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
-futures-util.workspace = true
-globset = "0.4"
-ignore.workspace = true
-rand = "0.9"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip", "http2"] }
-sha2 = "0.10"
-serde.workspace = true
-serde_json.workspace = true
-serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
-thiserror = "2"
-toml.workspace = true
-tokio.workspace = true
-tracing.workspace = true
+neurust-core = { path = "../neurust-core", version = "1.0.0" }
+neurust-providers = { path = "../neurust-providers", version = "1.0.0" }
 
 [dev-dependencies]
-# No store dev-dependency: it would be a cycle Cargo allows, one that builds the
-# engine twice so a trait from one copy is not the trait from the other.
+futures-util.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip", "http2"] }
+serde_json.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 

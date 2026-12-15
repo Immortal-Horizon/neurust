@@ -206,9 +206,9 @@ impl Interaction {
     ///
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use neurust::interaction::{Asked, Interaction, Outcome, Prompt};
+    /// use neurust_core::interaction::{Asked, Interaction, Outcome, Prompt};
     ///
-    /// let interaction = Interaction::new(neurust::Bus::new(8));
+    /// let interaction = Interaction::new(neurust_core::Bus::new(8));
     ///
     /// let asked = Asked {
     ///     id: "q1".to_string(),

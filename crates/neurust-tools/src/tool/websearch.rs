@@ -541,6 +541,7 @@ mod tests {
                     ports: vec![443],
                 }],
                 allow_hardlink_writes: false,
+                sandbox_modes: Default::default(),
             })),
             ..Default::default()
         };

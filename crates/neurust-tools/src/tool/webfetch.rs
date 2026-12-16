@@ -640,7 +640,8 @@ mod tests {
                 },
                 DEFAULT_TIMEOUT_MS,
                 120_000,
-            ))
+            )
+            .with_sandbox_capability("webfetch"))
         );
     }
 

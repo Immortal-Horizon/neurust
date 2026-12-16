@@ -238,6 +238,7 @@ mod tests {
                 workspace,
                 sandbox_mode: neurust_core::permission::SandboxMode::Secure,
                 workspace_origin: None,
+                network_scope: None,
                 external_workspace_roots: vec![],
                 sensitive_read_paths: vec![],
                 allow_hardlink_writes: false,

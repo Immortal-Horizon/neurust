@@ -552,13 +552,8 @@ mod browser_resource_tests {
                     .iter()
                     .any(|(name, value)| { name == "content-type" && value == "text/html" })
             );
-            server
-                .lock()
-                .expect("server task mutex")
-                .take()
-                .expect("server task")
-                .await
-                .expect("server task completed");
+            let task = server.lock().expect("server task mutex").take().expect("server task");
+            task.await.expect("server task completed");
         }
     }
 

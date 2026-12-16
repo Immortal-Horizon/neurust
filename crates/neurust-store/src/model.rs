@@ -11,3 +11,14 @@ pub use neurust_core::model::{
     Message, MessageWithParts, Part, PartKind, Project, Role, SavedPermission, Session, Stats,
     TokenUsage, ToolStatus,
 };
+
+/// A text match within one project-scoped session transcript.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub session_title: Option<String>,
+    pub message_id: String,
+    pub role: String,
+    pub created_at: i64,
+    pub excerpt: String,
+}

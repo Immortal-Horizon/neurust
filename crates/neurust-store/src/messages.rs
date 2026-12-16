@@ -67,6 +67,60 @@ pub fn row_to_part(row: &Row<'_>) -> rusqlite::Result<Part> {
 }
 
 impl crate::store::Store {
+    /// Search visible message text and tool output within one project.
+    ///
+    /// `query` is matched as a literal, ASCII case-insensitive substring. The result
+    /// limit is bounded at the host boundary so a broad search cannot load an
+    /// unbounded transcript into a client.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
+    pub fn search_messages(
+        &self,
+        project_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::model::SessionSearchHit>> {
+        if query.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let project_id = project_id.to_string();
+        let query = query.to_string();
+        self.exec(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT s.id, s.title, m.id, m.role, m.created_at,
+                        substr(COALESCE(p.text, p.tool_output, p.tool_error, ''),
+                            max(1, instr(lower(COALESCE(p.text, p.tool_output, p.tool_error, '')), lower(?2)) - 80),
+                            240)
+                 FROM session s
+                 JOIN message m ON m.session_id = s.id
+                 JOIN part p ON p.message_id = m.id
+                 WHERE s.project_id = ?1
+                   AND instr(lower(COALESCE(p.text, p.tool_output, p.tool_error, '')), lower(?2)) > 0
+                 GROUP BY m.id
+                 ORDER BY m.created_at DESC, m.id DESC
+                 LIMIT ?3",
+            )?;
+            let rows = statement.query_map(
+                rusqlite::params![project_id, query, limit.min(100) as i64],
+                |row| {
+                    Ok(crate::model::SessionSearchHit {
+                        session_id: row.get(0)?,
+                        session_title: row.get(1)?,
+                        message_id: row.get(2)?,
+                        role: row.get(3)?,
+                        created_at: row.get(4)?,
+                        excerpt: row.get(5)?,
+                    })
+                },
+            )?;
+            rows.collect()
+        })
+    }
+
     /// Inserts a message outside the event pipeline.
     ///
     /// The engine never uses this: `message`/`part` are a projection, written
@@ -403,5 +457,53 @@ mod tests {
             "tool arguments were dropped by the upsert"
         );
         assert_eq!(stored.tool_output.as_deref(), Some("file contents"));
+    }
+
+    #[test]
+    fn message_search_is_literal_and_project_scoped() {
+        let store = Store::memory().unwrap();
+        store
+            .exec(|connection| {
+                connection.execute("INSERT INTO project (id, directory, created_at) VALUES ('prj_1', '/w', 0)", [])?;
+                connection.execute(
+                    "INSERT INTO session (id, project_id, title, created_at, updated_at) VALUES ('ses_1', 'prj_1', 'one', 0, 0)",
+                    [],
+                )?;
+                connection.execute("INSERT INTO project (id, directory, created_at) VALUES ('prj_2', '/other', 0)", [])?;
+                connection.execute(
+                    "INSERT INTO session (id, project_id, created_at, updated_at) VALUES ('ses_2', 'prj_2', 0, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let message = Message {
+            id: "msg_1".into(),
+            session_id: "ses_1".into(),
+            role: Role::Assistant,
+            created_at: 42,
+            completed_at: None,
+            agent_id: None,
+            model_ref: None,
+            finish: None,
+            error: None,
+            tokens: TokenUsage::default(),
+            cost: 0.0,
+        };
+        store.insert_message(&message).unwrap();
+        let mut text_part = part("prt_search", None, None);
+        text_part.kind = PartKind::Text;
+        text_part.text = Some("The needles are in src/lib.rs".into());
+        text_part.tool_call_id = None;
+        text_part.tool_name = None;
+        store.insert_part(&text_part).unwrap();
+
+        let hits = store.search_messages("prj_1", "NEEDLES", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "ses_1");
+        assert_eq!(hits[0].session_title.as_deref(), Some("one"));
+        assert_eq!(hits[0].message_id, "msg_1");
+        assert!(store.search_messages("prj_2", "needles", 10).unwrap().is_empty());
+        assert!(store.search_messages("prj_1", "%", 10).unwrap().is_empty());
     }
 }

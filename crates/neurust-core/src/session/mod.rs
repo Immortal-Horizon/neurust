@@ -173,6 +173,13 @@ pub enum Command {
         command: String,
         reply: oneshot::Sender<Result<String>>,
     },
+    /// Run one host-requested tool call through the session's normal policy
+    /// and worker admission path.
+    PreflightTool {
+        name: String,
+        input: serde_json::Value,
+        reply: oneshot::Sender<Result<crate::model::Part>>,
+    },
     Shutdown,
 }
 
@@ -938,6 +945,24 @@ impl SessionManager {
             .send(Command::PreflightShell { command: command.to_owned(), reply })
             .map_err(|_| Error::msg("session is no longer running"))?;
         result.await.map_err(|_| Error::msg("session ended before shell preflight completed"))?
+    }
+
+    /// Runs one host-requested tool call through the session's ordinary
+    /// permission, sandbox, and worker path. The tool result is still recorded
+    /// in the transcript and can raise normal interactive permission prompts.
+    pub async fn preflight_tool(
+        &self,
+        session_id: &str,
+        name: &str,
+        input: serde_json::Value,
+    ) -> Result<crate::model::Part> {
+        let handle = self.actor(session_id).await?;
+        let (reply, result) = oneshot::channel();
+        handle
+            .tx
+            .send(Command::PreflightTool { name: name.to_owned(), input, reply })
+            .map_err(|_| Error::msg("session is no longer running"))?;
+        result.await.map_err(|_| Error::msg("session ended before tool preflight completed"))?
     }
 
     /// Stops the session's running turn.
@@ -1825,6 +1850,10 @@ impl SessionActor<'_> {
                                     let result = turn.preflight_shell(&command).await;
                                     let _ = reply.send(result);
                                 }
+                                Command::PreflightTool { name, input, reply } => {
+                                    let result = turn.preflight_tool(&name, input).await;
+                                    let _ = reply.send(result);
+                                }
                                 Command::Shutdown => {
                                     shutdown = true;
                                     break;
@@ -1856,6 +1885,10 @@ impl SessionActor<'_> {
                 }
                 Command::PreflightShell { command, reply } => {
                     let result = self.preflight_shell(&command).await;
+                    let _ = reply.send(result);
+                }
+                Command::PreflightTool { name, input, reply } => {
+                    let result = self.preflight_tool(&name, input).await;
                     let _ = reply.send(result);
                 }
                 Command::Shutdown => break,
@@ -2004,6 +2037,40 @@ mod tests {
         assert_eq!(admitted.permission_mode, Some(crate::permission::Mode::DenyAll));
         assert_eq!(admitted.policy_generation, Some(0));
         assert!(!bus.is_durable(), "the bus still says it is not durable");
+    }
+
+    #[tokio::test]
+    async fn host_preflight_tool_uses_the_session_actor_and_returns_tool_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::new(16);
+        let manager = SessionManager::new(
+            Arc::new(config.clone()),
+            Arc::clone(&storage),
+            bus.clone(),
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            Arc::new(crate::permission::Permissions::new(
+                &config,
+                "prj",
+                &dir.path().to_string_lossy(),
+                crate::permission::Mode::DenyAll,
+                bus,
+                storage.state().clone(),
+            )),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            Arc::new(crate::identity::Identity::anonymous()),
+        );
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+
+        let error = manager
+            .preflight_tool(&session.id, "missing", serde_json::json!({}))
+            .await
+            .expect_err("unknown tool returns its recorded error");
+        assert!(error.to_string().contains("unknown tool"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

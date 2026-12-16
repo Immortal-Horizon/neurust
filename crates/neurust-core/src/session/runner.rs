@@ -318,26 +318,20 @@ fn user_message(session: &Session, input: &PromptInput) -> (Message, Vec<Part>) 
 }
 
 impl SessionActor<'_> {
-    /// Executes a command-template shell segment through the same policy gate
-    /// and configured executor as a model-requested shell call.
-    pub(crate) async fn preflight_shell(&mut self, command_text: &str) -> Result<String> {
-        let tool = self
-            .runtime
-            .tools
-            .get("shell")
-            .ok_or_else(|| Error::tool("shell", "shell tool is unavailable"))?;
+    /// Runs one host-requested tool call through the same policy gate and
+    /// configured executor as a model-requested tool call.
+    pub(crate) async fn preflight_tool(
+        &mut self,
+        name: &str,
+        input: Value,
+    ) -> Result<crate::model::Part> {
         let agent = self.current_agent();
-        if agent.tools.get("shell").copied() == Some(false) {
-            return Err(Error::tool("shell", "shell is disabled for this agent"));
-        }
-
         let message_id = crate::id::message();
         let call_id = format!("call_{}", crate::id::ascending());
-        let input = json!({"command": command_text});
         let raw_input = serde_json::to_string(&input)?;
         let call = super::stream::ToolCall {
             id: call_id.clone(),
-            name: "shell".to_string(),
+            name: name.to_owned(),
             input,
             raw_input,
         };
@@ -349,7 +343,7 @@ impl SessionActor<'_> {
             completed_at: None,
             agent_id: Some(self.agent_id.clone()),
             model_ref: Some(self.model.to_string_ref()),
-            finish: Some("command_preflight".to_string()),
+            finish: Some("tool_preflight".to_string()),
             error: None,
             tokens: TokenUsage::default(),
             cost: 0.0,
@@ -371,9 +365,9 @@ impl SessionActor<'_> {
             self.session.permission_mode,
             &self.session.id,
         );
-        run_tool(
+        let execution = run_tool(
             self.runtime,
-            ToolCallSite { tool: Some(tool), call: call.clone(), ordinal: 0 },
+            ToolCallSite { tool: self.runtime.tools.get(name), call: call.clone(), ordinal: 0 },
             permissions,
             agent,
             collector,
@@ -389,42 +383,46 @@ impl SessionActor<'_> {
                     .unwrap_or_default(),
             },
         )
-        .await?;
+        .await;
 
         self.runtime.bus.publish(
             kind::MESSAGE_UPDATED,
             Some(&self.session.id),
             &Message { completed_at: Some(crate::time::now_ms_i64()), ..message },
         );
+        execution?;
         let part = completed
             .completed_tool(&call_id)
-            .ok_or_else(|| Error::tool("shell", "shell preflight produced no terminal result"))?;
+            .ok_or_else(|| Error::tool(name, "tool preflight produced no terminal result"))?;
         match part.tool_status {
-            Some(ToolStatus::Completed) => {
-                let metadata = part.tool_metadata.as_ref();
-                if metadata
-                    .and_then(|metadata| metadata.get("timedOut"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    || metadata
-                        .and_then(|metadata| metadata.get("exitCode"))
-                        .and_then(Value::as_i64)
-                        != Some(0)
-                {
-                    return Err(Error::tool("shell", "shell interpolation failed"));
-                }
-                metadata
-                    .and_then(|metadata| metadata.get("stdout"))
-                    .and_then(Value::as_str)
-                    .map(|stdout| stdout.trim().to_string())
-                    .ok_or_else(|| Error::tool("shell", "shell preflight returned no stdout"))
-            }
+            Some(ToolStatus::Completed) => Ok(part),
             Some(ToolStatus::Error) => Err(Error::tool(
-                "shell",
-                part.tool_error.unwrap_or_else(|| "shell preflight failed".to_string()),
+                name,
+                part.tool_error.unwrap_or_else(|| "tool preflight failed".to_string()),
             )),
-            _ => Err(Error::tool("shell", "shell preflight did not finish")),
+            _ => Err(Error::tool(name, "tool preflight did not finish")),
         }
+    }
+
+    /// Executes a command-template shell segment through the same policy gate
+    /// and configured executor as a model-requested shell call.
+    pub(crate) async fn preflight_shell(&mut self, command_text: &str) -> Result<String> {
+        let part = self.preflight_tool("shell", json!({"command": command_text})).await?;
+        let metadata = part.tool_metadata.as_ref();
+        if metadata
+            .and_then(|metadata| metadata.get("timedOut"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || metadata.and_then(|metadata| metadata.get("exitCode")).and_then(Value::as_i64)
+                != Some(0)
+        {
+            return Err(Error::tool("shell", "shell interpolation failed"));
+        }
+        metadata
+            .and_then(|metadata| metadata.get("stdout"))
+            .and_then(Value::as_str)
+            .map(|stdout| stdout.trim().to_string())
+            .ok_or_else(|| Error::tool("shell", "shell preflight returned no stdout"))
     }
 
     /// Turns a delivered inbox item into work for the turn.

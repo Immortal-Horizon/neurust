@@ -6,6 +6,7 @@ use super::{
 use futures_util::future::BoxFuture;
 use neurust_core::error::{Error, Result};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use std::path::PathBuf;
 
@@ -64,7 +65,8 @@ impl Tool for EditTool {
                 "path": {"type": "string"},
                 "oldString": {"type": "string", "description": "Exact text to replace."},
                 "newString": {"type": "string", "description": "Replacement text."},
-                "replaceAll": {"type": "boolean", "description": "Replace every occurrence instead of requiring exactly one.", "default": false}
+                "replaceAll": {"type": "boolean", "description": "Replace every occurrence instead of requiring exactly one.", "default": false},
+                "expectedFileSha256": {"type": "string", "description": "Optional SHA-256 of the complete current file content (excluding a UTF-8 BOM); the edit fails if it differs."}
             }),
             &["path", "oldString", "newString"],
         )
@@ -137,6 +139,11 @@ impl Tool for EditTool {
             if before.is_empty() && !existed {
                 return Err(Error::tool("edit", format!("{relative} does not exist")));
             }
+            verify_expected_file_sha256(
+                input.get("expectedFileSha256").and_then(Value::as_str),
+                before,
+                &relative,
+            )?;
 
             let matches = find_matches(before, &old);
             if matches.is_empty() {
@@ -245,6 +252,26 @@ impl Tool for EditTool {
             })
         })
     }
+}
+
+fn verify_expected_file_sha256(expected: Option<&str>, current: &str, path: &str) -> Result<()> {
+    let Some(expected) = expected else { return Ok(()) };
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Error::tool(
+            "edit",
+            format!("{path}: expectedFileSha256 must be a 64-digit SHA-256 hex string"),
+        ));
+    }
+    let actual = format!("{:x}", Sha256::digest(current.as_bytes()));
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(Error::tool(
+            "edit",
+            format!(
+                "{path}: file contents changed since the expected version; no changes were written"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A match, and how much had to be forgiven to find it.
@@ -915,6 +942,38 @@ mod tests {
             "let x = 2;\n",
             "an exact replacement must not be re-indented"
         );
+    }
+
+    #[tokio::test]
+    async fn expected_file_hash_rejects_later_edits_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        let recorded = "fn main() {}\n";
+        fs::write(&path, format!("{recorded}// user edit\n")).unwrap();
+        let expected = format!("{:x}", Sha256::digest(recorded.as_bytes()));
+        let context = ctx(dir.path());
+
+        let error = EditTool::new(Default::default())
+            .execute(
+                &context,
+                json!({
+                    "path": "a.rs",
+                    "oldString": recorded,
+                    "newString": "before\n",
+                    "expectedFileSha256": expected,
+                }),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("file contents changed"));
+        assert_eq!(fs::read_to_string(path).unwrap(), format!("{recorded}// user edit\n"));
+    }
+
+    #[test]
+    fn expected_file_hash_requires_sha256_hex() {
+        assert!(verify_expected_file_sha256(Some("xyz"), "contents", "file.rs").is_err());
+        assert!(verify_expected_file_sha256(None, "contents", "file.rs").is_ok());
     }
 
     #[tokio::test]

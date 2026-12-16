@@ -196,6 +196,11 @@ impl SandboxLeaseRequirements {
         if !self.allowed_unavailable_controls.is_subset(&required.controls) {
             return Err("sandbox lease allows unavailable controls it does not require".to_owned());
         }
+        if self.capabilities.sandbox_mode == crate::permission::SandboxMode::Off
+            && self.allowed_unavailable_controls != required.allowed_unavailable_controls
+        {
+            return Err("off-mode lease must disclose every unavailable sandbox control".into());
+        }
         if self.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
             && required.controls.contains(&SandboxControl::BrokeredEgress)
         {
@@ -481,19 +486,9 @@ impl SandboxWorkerLease {
             crate::tool::worker::encode_request(request)?;
             self.requirements.verify_call(request)?;
             let mut call_requirements = call_requirements.clone();
-            if self.attestation.unavailable_controls.contains(&SandboxControl::NoDirectNetwork) {
-                if !call_requirements.egress.is_empty() || !request.capabilities.egress.is_empty() {
-                    return Err(
-                        "sandbox backend cannot enforce this call's egress grant".to_owned()
-                    );
-                }
-                call_requirements
-                    .allowed_unavailable_controls
-                    .insert(SandboxControl::NoDirectNetwork);
-            }
-            for control in [SandboxControl::DirectPublicNetwork, SandboxControl::PrivateNetwork] {
-                if self.attestation.unavailable_controls.contains(&control) {
-                    call_requirements.allowed_unavailable_controls.insert(control);
+            for control in &self.attestation.unavailable_controls {
+                if call_requirements.controls.contains(control) {
+                    call_requirements.allowed_unavailable_controls.insert(*control);
                 }
             }
             call_requirements.verify_request(request)?;
@@ -526,13 +521,10 @@ impl SandboxWorkerLease {
             crate::tool::worker::encode_mcp_request(request)?;
             self.requirements.verify_mcp_call(request)?;
             let mut call_requirements = call_requirements.clone();
-            if self.attestation.unavailable_controls.contains(&SandboxControl::NoDirectNetwork) {
-                if !call_requirements.egress.is_empty() || !request.call.egress.is_empty() {
-                    return Err("sandbox backend cannot enforce this MCP egress grant".to_owned());
+            for control in &self.attestation.unavailable_controls {
+                if call_requirements.controls.contains(control) {
+                    call_requirements.allowed_unavailable_controls.insert(*control);
                 }
-                call_requirements
-                    .allowed_unavailable_controls
-                    .insert(SandboxControl::NoDirectNetwork);
             }
             call_requirements.verify_mcp_request(request)?;
             let verify = |attestation: &SandboxCallAttestation| {
@@ -643,16 +635,22 @@ impl SandboxRequirements {
     /// Derive the minimum controls from an admitted capability manifest.
     #[must_use]
     pub fn for_capabilities(capabilities: &CapabilityManifest) -> Self {
-        let network_control = match capabilities.network_scope {
-            Some(crate::permission::NetworkScope::DirectPublic) => {
-                SandboxControl::DirectPublicNetwork
-            }
-            Some(crate::permission::NetworkScope::PrivateOnly) => SandboxControl::PrivateNetwork,
-            Some(crate::permission::NetworkScope::Unrestricted) => {
-                SandboxControl::UnrestrictedNetwork
-            }
-            None | Some(crate::permission::NetworkScope::BrokeredDestinations) => {
-                SandboxControl::NoDirectNetwork
+        let network_control = if capabilities.sandbox_mode == crate::permission::SandboxMode::Off {
+            SandboxControl::UnrestrictedNetwork
+        } else {
+            match capabilities.network_scope {
+                Some(crate::permission::NetworkScope::DirectPublic) => {
+                    SandboxControl::DirectPublicNetwork
+                }
+                Some(crate::permission::NetworkScope::PrivateOnly) => {
+                    SandboxControl::PrivateNetwork
+                }
+                Some(crate::permission::NetworkScope::Unrestricted) => {
+                    SandboxControl::UnrestrictedNetwork
+                }
+                None | Some(crate::permission::NetworkScope::BrokeredDestinations) => {
+                    SandboxControl::NoDirectNetwork
+                }
             }
         };
         let mut controls = BTreeSet::from([
@@ -680,9 +678,29 @@ impl SandboxRequirements {
         {
             controls.insert(SandboxControl::HardlinkWriteGuard);
         }
+        let mut allowed_unavailable_controls = BTreeSet::new();
+        if capabilities.sandbox_mode == crate::permission::SandboxMode::Off {
+            allowed_unavailable_controls.insert(SandboxControl::WorkspaceBoundary);
+            if capabilities.workspace != WorkspaceAccess::None {
+                allowed_unavailable_controls.insert(SandboxControl::SecretMasking);
+            }
+            if !capabilities.egress.is_empty()
+                && capabilities.network_scope.unwrap_or_default()
+                    == crate::permission::NetworkScope::BrokeredDestinations
+            {
+                allowed_unavailable_controls.insert(SandboxControl::BrokeredEgress);
+            }
+            if matches!(
+                capabilities.workspace,
+                WorkspaceAccess::ReadWrite | WorkspaceAccess::TargetWrite
+            ) && !capabilities.allow_hardlink_writes
+            {
+                allowed_unavailable_controls.insert(SandboxControl::HardlinkWriteGuard);
+            }
+        }
         Self {
             controls,
-            allowed_unavailable_controls: BTreeSet::new(),
+            allowed_unavailable_controls,
             workspace: capabilities.workspace,
             workspace_origin: capabilities.workspace_origin.clone(),
             external_workspace_roots: capabilities.external_workspace_roots.clone(),
@@ -832,11 +850,13 @@ impl SandboxCallRequirements {
     #[must_use]
     pub fn for_worker(request: &WorkerRequest, egress: Vec<NetworkDestination>) -> Self {
         let capabilities = &request.capabilities;
-        let mut controls = BTreeSet::from([
-            network_control(capabilities.network_scope),
-            SandboxControl::Timeout,
-            SandboxControl::OutputLimit,
-        ]);
+        let network = if capabilities.sandbox_mode == crate::permission::SandboxMode::Off {
+            SandboxControl::UnrestrictedNetwork
+        } else {
+            network_control(capabilities.network_scope)
+        };
+        let mut controls =
+            BTreeSet::from([network, SandboxControl::Timeout, SandboxControl::OutputLimit]);
         if !egress.is_empty() {
             controls.insert(SandboxControl::BrokeredEgress);
         }
@@ -894,7 +914,12 @@ impl SandboxCallRequirements {
         if !self.allowed_unavailable_controls.is_subset(&self.controls) {
             return Err("sandbox call allows an unavailable control it does not require".to_owned());
         }
-        let expected_network = network_control(request.capabilities.network_scope);
+        let expected_network =
+            if request.capabilities.sandbox_mode == crate::permission::SandboxMode::Off {
+                SandboxControl::UnrestrictedNetwork
+            } else {
+                network_control(request.capabilities.network_scope)
+            };
         if (!self.controls.contains(&expected_network)
             && !self.allowed_unavailable_controls.contains(&expected_network))
             || !self.controls.contains(&SandboxControl::Timeout)
@@ -1039,7 +1064,12 @@ fn verify_call_network_scope(
                 | SandboxControl::UnrestrictedNetwork
         )
     });
-    if direct_scope && (!requirements.egress.is_empty() || !attestation.egress.is_empty()) {
+    let broker_bypass_accepted =
+        requirements.allowed_unavailable_controls.contains(&SandboxControl::BrokeredEgress);
+    if direct_scope
+        && !broker_bypass_accepted
+        && (!requirements.egress.is_empty() || !attestation.egress.is_empty())
+    {
         return Err("direct network scopes cannot carry brokered egress grants".into());
     }
     let valid = if direct_filter_unavailable {
@@ -1187,6 +1217,43 @@ mod tests {
             requirements.timeout_ms,
             requirements.output_bytes,
         )
+    }
+
+    #[test]
+    fn off_mode_requires_explicitly_disclosed_missing_controls() {
+        let mut worker_request = request(WorkspaceAccess::ReadWrite, true, false);
+        worker_request.capabilities.sandbox_mode = crate::permission::SandboxMode::Off;
+        let requirements = SandboxRequirements::for_worker(&worker_request);
+        assert!(
+            requirements.allowed_unavailable_controls.contains(&SandboxControl::WorkspaceBoundary)
+        );
+        assert!(requirements.allowed_unavailable_controls.contains(&SandboxControl::SecretMasking));
+        assert!(
+            requirements.allowed_unavailable_controls.contains(&SandboxControl::BrokeredEgress)
+        );
+        assert!(
+            requirements.allowed_unavailable_controls.contains(&SandboxControl::HardlinkWriteGuard)
+        );
+        assert!(requirements.controls.contains(&SandboxControl::UnrestrictedNetwork));
+
+        let mut spec = launch_spec(&worker_request);
+        spec.allowed_unavailable_controls = requirements.allowed_unavailable_controls.clone();
+        SandboxLeaseRequirements::from(&spec)
+            .verify_launch()
+            .expect("Off launch discloses its full missing-control set");
+        spec.allowed_unavailable_controls.remove(&SandboxControl::SecretMasking);
+        assert!(SandboxLeaseRequirements::from(&spec).verify_launch().is_err());
+
+        let mut reported = attestation(&requirements);
+        for control in &requirements.allowed_unavailable_controls {
+            reported.controls.remove(control);
+        }
+        reported.unavailable_controls = requirements.allowed_unavailable_controls.clone();
+        requirements.verify(&reported).expect("acknowledged off profile is accurately reported");
+
+        let mut understated = reported;
+        understated.unavailable_controls.remove(&SandboxControl::SecretMasking);
+        assert!(requirements.verify(&understated).is_err());
     }
 
     fn call_attestation(request: &WorkerRequest) -> SandboxCallAttestation {

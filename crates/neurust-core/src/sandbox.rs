@@ -204,6 +204,23 @@ impl SandboxLeaseRequirements {
                     .to_owned(),
             );
         }
+        for control in [SandboxControl::DirectPublicNetwork, SandboxControl::PrivateNetwork] {
+            if self.allowed_unavailable_controls.contains(&control)
+                && self.capabilities.sandbox_mode != crate::permission::SandboxMode::Minimal
+            {
+                return Err(
+                    "unavailable direct-network filtering requires minimal sandbox mode".to_owned()
+                );
+            }
+        }
+        if self
+            .capabilities
+            .network_scope
+            .is_some_and(|scope| scope != crate::permission::NetworkScope::BrokeredDestinations)
+            && !self.capabilities.egress.is_empty()
+        {
+            return Err("direct network scopes cannot also carry brokered egress grants".into());
+        }
         match &self.kind {
             SandboxWorkerKind::Tool { session_id, worker }
                 if !session_id.is_empty() && !worker.id.is_empty() =>
@@ -269,6 +286,13 @@ impl SandboxLeaseRequirements {
                     .to_owned(),
             );
         }
+        if requested
+            .network_scope
+            .is_some_and(|scope| scope != crate::permission::NetworkScope::BrokeredDestinations)
+            && !requested.egress.is_empty()
+        {
+            return Err("direct network scopes cannot receive brokered egress grants".into());
+        }
         // Egress is an independently fenced per-call capability. Persistent
         // workers may receive different destinations on later calls; the
         // call attestation and host broker verify each active grant.
@@ -300,6 +324,14 @@ impl SandboxLeaseRequirements {
                 "worker leases without direct-network blocking cannot receive MCP egress grants"
                     .to_owned(),
             );
+        }
+        if self
+            .capabilities
+            .network_scope
+            .is_some_and(|scope| scope != crate::permission::NetworkScope::BrokeredDestinations)
+            && !request.call.egress.is_empty()
+        {
+            return Err("direct network scopes cannot receive MCP egress grants".into());
         }
         Ok(())
     }
@@ -458,6 +490,11 @@ impl SandboxWorkerLease {
                 call_requirements
                     .allowed_unavailable_controls
                     .insert(SandboxControl::NoDirectNetwork);
+            }
+            for control in [SandboxControl::DirectPublicNetwork, SandboxControl::PrivateNetwork] {
+                if self.attestation.unavailable_controls.contains(&control) {
+                    call_requirements.allowed_unavailable_controls.insert(control);
+                }
             }
             call_requirements.verify_request(request)?;
             let verify = |attestation: &SandboxCallAttestation| {
@@ -630,7 +667,10 @@ impl SandboxRequirements {
         if capabilities.workspace != WorkspaceAccess::None {
             controls.insert(SandboxControl::SecretMasking);
         }
-        if !capabilities.egress.is_empty() {
+        if !capabilities.egress.is_empty()
+            && capabilities.network_scope.unwrap_or_default()
+                == crate::permission::NetworkScope::BrokeredDestinations
+        {
             controls.insert(SandboxControl::BrokeredEgress);
         }
         if matches!(
@@ -689,7 +729,20 @@ impl SandboxRequirements {
             .difference(&self.allowed_unavailable_controls)
             .copied()
             .collect::<BTreeSet<_>>();
-        if expected_network.len() != 1 || actual_network != permitted_network {
+        let direct_filter_unavailable = expected_network.len() == 1
+            && expected_network.iter().any(|control| {
+                matches!(
+                    control,
+                    SandboxControl::DirectPublicNetwork | SandboxControl::PrivateNetwork
+                ) && self.allowed_unavailable_controls.contains(control)
+            });
+        let unrestricted_network = BTreeSet::from([SandboxControl::UnrestrictedNetwork]);
+        let network_matches = if direct_filter_unavailable {
+            actual_network == unrestricted_network
+        } else {
+            actual_network == permitted_network
+        };
+        if expected_network.len() != 1 || !network_matches {
             return Err(
                 "sandbox network attestation does not match the selected network scope".to_owned()
             );
@@ -768,6 +821,7 @@ impl SandboxCallRequirements {
                 "sandbox call cannot combine unavailable network blocking with egress".into()
             );
         }
+        verify_call_network_scope(self, attestation)?;
         self.verify(attestation)
     }
 
@@ -943,6 +997,7 @@ impl SandboxCallRequirements {
                 "sandbox call cannot combine unavailable network blocking with egress".to_owned()
             );
         }
+        verify_call_network_scope(self, attestation)?;
         if attestation.egress.iter().any(|grant| !self.egress.contains(grant)) {
             return Err("sandbox call egress exceeds the admitted destinations".to_owned());
         }
@@ -955,6 +1010,51 @@ impl SandboxCallRequirements {
         }
         Ok(())
     }
+}
+
+fn verify_call_network_scope(
+    requirements: &SandboxCallRequirements,
+    attestation: &SandboxCallAttestation,
+) -> Result<(), String> {
+    let network_controls = BTreeSet::from([
+        SandboxControl::NoDirectNetwork,
+        SandboxControl::DirectPublicNetwork,
+        SandboxControl::PrivateNetwork,
+        SandboxControl::UnrestrictedNetwork,
+    ]);
+    let expected =
+        requirements.controls.intersection(&network_controls).copied().collect::<BTreeSet<_>>();
+    let actual =
+        attestation.controls.intersection(&network_controls).copied().collect::<BTreeSet<_>>();
+    let direct_filter_unavailable = expected.len() == 1
+        && expected.iter().any(|control| {
+            matches!(control, SandboxControl::DirectPublicNetwork | SandboxControl::PrivateNetwork)
+                && requirements.allowed_unavailable_controls.contains(control)
+        });
+    let direct_scope = expected.iter().any(|control| {
+        matches!(
+            control,
+            SandboxControl::DirectPublicNetwork
+                | SandboxControl::PrivateNetwork
+                | SandboxControl::UnrestrictedNetwork
+        )
+    });
+    if direct_scope && (!requirements.egress.is_empty() || !attestation.egress.is_empty()) {
+        return Err("direct network scopes cannot carry brokered egress grants".into());
+    }
+    let valid = if direct_filter_unavailable {
+        actual == BTreeSet::from([SandboxControl::UnrestrictedNetwork])
+    } else {
+        let permitted = expected
+            .difference(&requirements.allowed_unavailable_controls)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        actual == permitted
+    };
+    if expected.len() != 1 || !valid {
+        return Err("sandbox call network attestation does not match the selected scope".into());
+    }
+    Ok(())
 }
 
 fn network_control(scope: Option<crate::permission::NetworkScope>) -> SandboxControl {
@@ -1180,6 +1280,15 @@ mod tests {
                 .difference(&requirements.allowed_unavailable_controls)
                 .copied()
                 .collect();
+            if requirements
+                .allowed_unavailable_controls
+                .contains(&SandboxControl::DirectPublicNetwork)
+                || requirements
+                    .allowed_unavailable_controls
+                    .contains(&SandboxControl::PrivateNetwork)
+            {
+                attestation.controls.insert(SandboxControl::UnrestrictedNetwork);
+            }
             attestation.egress = requirements.egress.clone();
             Box::pin(async move {
                 verify_call(&attestation)?;
@@ -1287,6 +1396,39 @@ mod tests {
         changed_scope.capabilities.network_scope =
             Some(crate::permission::NetworkScope::DirectPublic);
         assert!(lease.verify_call(&changed_scope).is_err());
+    }
+
+    #[tokio::test]
+    async fn minimal_lease_can_report_direct_filter_missing_with_shared_network() {
+        let mut request = request(WorkspaceAccess::None, false, false);
+        request.capabilities.sandbox_mode = crate::permission::SandboxMode::Minimal;
+        request.capabilities.network_scope = Some(crate::permission::NetworkScope::PrivateOnly);
+        let mut spec = launch_spec(&request);
+        spec.allowed_unavailable_controls.insert(SandboxControl::PrivateNetwork);
+
+        let mut requirements = SandboxRequirements::from(&spec.capabilities);
+        requirements.allowed_unavailable_controls = spec.allowed_unavailable_controls.clone();
+        let mut attestation = attestation(&requirements);
+        attestation.controls.remove(&SandboxControl::PrivateNetwork);
+        attestation.controls.insert(SandboxControl::UnrestrictedNetwork);
+        attestation.unavailable_controls.insert(SandboxControl::PrivateNetwork);
+        assert!(requirements.verify(&attestation).is_ok());
+        assert!(SandboxLeaseRequirements::from(&spec).verify_launch().is_ok());
+
+        let (worker, executed, _) = mock_worker(attestation);
+        let mut lease = SandboxWorkerLease::establish(&spec, "test.backend", worker).await.unwrap();
+        let call = SandboxCallRequirements::for_worker(&request, Vec::new());
+        let verify = |_attestation: &SandboxCallAttestation| Ok(());
+        let error = lease.execute(&request, &call, &verify).await.unwrap_err();
+        assert!(error.contains("reached the protocol boundary"), "{error}");
+        assert!(executed.load(std::sync::atomic::Ordering::SeqCst));
+        lease.stop().await.unwrap();
+
+        let mut secure_request = request;
+        secure_request.capabilities.sandbox_mode = crate::permission::SandboxMode::Secure;
+        let mut secure_spec = launch_spec(&secure_request);
+        secure_spec.allowed_unavailable_controls.insert(SandboxControl::PrivateNetwork);
+        assert!(SandboxLeaseRequirements::from(&secure_spec).verify_launch().is_err());
     }
 
     #[test]

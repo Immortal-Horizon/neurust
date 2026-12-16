@@ -9,7 +9,7 @@
 //! protocol does not itself create a process or establish confinement.
 
 use super::{NetworkDestination, ToolOutput};
-use crate::permission::SandboxMode;
+use crate::permission::{NetworkScope, SandboxMode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,6 +44,10 @@ pub struct CapabilityManifest {
     /// maps it to reviewed controls and verifies its attestation.
     #[serde(default)]
     pub sandbox_mode: SandboxMode,
+    /// Host-selected network scope for capabilities that use direct or
+    /// brokered network access. Backends must verify the scope they establish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_scope: Option<NetworkScope>,
     /// Canonical host path used only to translate absolute symlinks back into
     /// the already-granted workspace root. It is never opened by the worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2202,6 +2206,7 @@ mod tests {
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::None,
                 sandbox_mode: crate::permission::SandboxMode::Secure,
+                network_scope: None,
                 workspace_origin: None,
                 external_workspace_roots: Vec::new(),
                 sensitive_read_paths: Vec::new(),

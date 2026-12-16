@@ -626,7 +626,11 @@ mod tests {
         let mut modes = BTreeMap::new();
         modes.insert(
             "shell".to_owned(),
-            SandboxSelection { mode: SandboxMode::Minimal, acknowledged: true },
+            SandboxSelection {
+                mode: SandboxMode::Minimal,
+                acknowledged: true,
+                ..Default::default()
+            },
         );
         let generation = store.set_session_sandbox_modes(&session_id, modes).unwrap();
         assert_eq!(generation, 1);

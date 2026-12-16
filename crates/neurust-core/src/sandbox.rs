@@ -1009,6 +1009,7 @@ mod tests {
             capabilities: CapabilityManifest {
                 workspace,
                 sandbox_mode: crate::permission::SandboxMode::Secure,
+                network_scope: None,
                 workspace_origin: None,
                 external_workspace_roots: vec![],
                 sensitive_read_paths: vec![],

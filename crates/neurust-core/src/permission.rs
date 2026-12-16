@@ -122,6 +122,17 @@ pub enum SandboxMode {
     Off,
 }
 
+/// Network reach available to a host-defined capability. This is independent
+/// of the process and filesystem sandbox mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkScope {
+    BrokeredDestinations,
+    DirectPublic,
+    PrivateOnly,
+    Unrestricted,
+}
+
 /// A host-owned capability selection captured for a session or scheduled task.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -130,6 +141,12 @@ pub struct SandboxSelection {
     pub mode: SandboxMode,
     #[serde(default)]
     pub acknowledged: bool,
+    /// Optional network scope for capabilities that support network profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_scope: Option<NetworkScope>,
+    /// Explicit acknowledgement required for unrestricted network access.
+    #[serde(default)]
+    pub network_scope_acknowledged: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -156,6 +173,9 @@ pub struct SystemToolCeiling {
     /// Maximum mode for each host-defined capability ID. Omitted IDs have no
     /// mode-specific ceiling beyond `require_strong_sandbox`.
     pub sandbox_mode_max: Option<BTreeMap<String, SandboxMode>>,
+    /// Allowed network scopes for host-defined capabilities. An omitted ID
+    /// has no additional network-scope ceiling.
+    pub network_scope_allow: Option<BTreeMap<String, Vec<NetworkScope>>>,
 }
 
 impl SystemToolCeiling {
@@ -168,6 +188,14 @@ impl SystemToolCeiling {
             .as_ref()
             .and_then(|ceilings| ceilings.get(capability))
             .is_none_or(|maximum| mode <= *maximum)
+    }
+
+    #[must_use]
+    pub fn allows_network_scope(&self, capability: &str, scope: NetworkScope) -> bool {
+        self.network_scope_allow
+            .as_ref()
+            .and_then(|ceilings| ceilings.get(capability))
+            .is_none_or(|allowed| allowed.contains(&scope))
     }
 
     #[must_use]
@@ -1545,6 +1573,7 @@ mod tests {
             max_process_count: Some(4),
             require_strong_sandbox: false,
             sandbox_mode_max: None,
+            network_scope_allow: None,
         };
         permissions.set_system_tool_ceiling(original_ceiling.clone());
         let active_turn = Permissions::scoped(&permissions, session_policy.clone());
@@ -1561,6 +1590,7 @@ mod tests {
             max_process_count: Some(1),
             require_strong_sandbox: true,
             sandbox_mode_max: None,
+            network_scope_allow: None,
         };
         permissions.set_system_tool_ceiling(reloaded_ceiling.clone());
 

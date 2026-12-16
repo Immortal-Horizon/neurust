@@ -151,7 +151,7 @@ impl ToolExecutionCapabilities {
         identity: WorkerCallIdentity,
     ) -> std::result::Result<super::worker::WorkerRequest, String> {
         use super::worker::{CapabilityManifest, PROTOCOL_VERSION, WorkerRequest};
-        use crate::permission::{SandboxMode, SandboxSelection};
+        use crate::permission::{NetworkScope, SandboxMode, SandboxSelection};
 
         let WorkerCallIdentity {
             execution_id,
@@ -180,6 +180,22 @@ impl ToolExecutionCapabilities {
         if !self.system_tool_ceiling.allows_sandbox_mode(capability, selection.mode) {
             return Err(format!(
                 "administrator policy does not allow the selected sandbox mode for capability `{capability}`"
+            ));
+        }
+        if let Some(scope) = selection.network_scope {
+            if scope == NetworkScope::Unrestricted && !selection.network_scope_acknowledged {
+                return Err(format!(
+                    "unrestricted network scope for capability `{capability}` requires explicit acknowledgement"
+                ));
+            }
+            if !self.system_tool_ceiling.allows_network_scope(capability, scope) {
+                return Err(format!(
+                    "administrator policy does not allow network scope `{scope:?}` for capability `{capability}`"
+                ));
+            }
+        } else if selection.network_scope_acknowledged {
+            return Err(format!(
+                "network-scope acknowledgement for capability `{capability}` has no selected scope"
             ));
         }
         let defaults = self.resource_limits(tool.name(), &spec);
@@ -235,6 +251,7 @@ impl ToolExecutionCapabilities {
             capabilities: CapabilityManifest {
                 workspace,
                 sandbox_mode: selection.mode,
+                network_scope: selection.network_scope,
                 workspace_origin: None,
                 external_workspace_roots: Vec::new(),
                 sensitive_read_paths: self.sensitive_read_paths.clone(),
@@ -612,6 +629,7 @@ mod tests {
                 max_process_count: Some(2),
                 require_strong_sandbox: true,
                 sandbox_mode_max: None,
+                network_scope_allow: None,
             }),
             ..ToolExecutionCapabilities::default()
         };
@@ -692,7 +710,11 @@ mod tests {
         let mut access = ToolAccessPolicy::default();
         access.sandbox_modes.insert(
             "fixture.fetch".into(),
-            SandboxSelection { mode: SandboxMode::Minimal, acknowledged: true },
+            SandboxSelection {
+                mode: SandboxMode::Minimal,
+                acknowledged: true,
+                ..Default::default()
+            },
         );
         let capabilities = ToolExecutionCapabilities {
             task_policy: Some(Arc::new(access)),
@@ -724,7 +746,11 @@ mod tests {
         let interactive = ToolExecutionCapabilities {
             sandbox_modes: BTreeMap::from([(
                 "fixture.fetch".into(),
-                SandboxSelection { mode: SandboxMode::Minimal, acknowledged: true },
+                SandboxSelection {
+                    mode: SandboxMode::Minimal,
+                    acknowledged: true,
+                    ..Default::default()
+                },
             )]),
             ..ToolExecutionCapabilities::default()
         }
@@ -746,7 +772,11 @@ mod tests {
             task_policy: Some(Arc::new(ToolAccessPolicy {
                 sandbox_modes: BTreeMap::from([(
                     "fixture.fetch".into(),
-                    SandboxSelection { mode: SandboxMode::Off, acknowledged: true },
+                    SandboxSelection {
+                        mode: SandboxMode::Off,
+                        acknowledged: true,
+                        ..Default::default()
+                    },
                 )]),
                 ..ToolAccessPolicy::default()
             })),
@@ -771,6 +801,137 @@ mod tests {
                         session_id: "ses_mode".into(),
                         policy_generation: 2,
                         call_id: "call_denied".into(),
+                    },
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn worker_request_captures_network_scope_and_requires_unrestricted_acknowledgement() {
+        use crate::permission::{NetworkScope, SandboxSelection};
+
+        let tool =
+            WorkerToolFixture(true, Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
+        let mut modes = BTreeMap::new();
+        modes.insert(
+            "fixture.fetch".into(),
+            SandboxSelection {
+                network_scope: Some(NetworkScope::PrivateOnly),
+                ..Default::default()
+            },
+        );
+        let capabilities = ToolExecutionCapabilities {
+            sandbox_modes: modes,
+            system_tool_ceiling: Arc::new(SystemToolCeiling {
+                network_scope_allow: Some(BTreeMap::from([(
+                    "fixture.fetch".into(),
+                    vec![NetworkScope::PrivateOnly, NetworkScope::Unrestricted],
+                )])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let request = capabilities
+            .worker_request(
+                &tool,
+                serde_json::Value::Null,
+                WorkerCallIdentity {
+                    execution_id: "exec_private".into(),
+                    fence_generation: 1,
+                    session_id: "ses_network".into(),
+                    policy_generation: 1,
+                    call_id: "call_private".into(),
+                },
+            )
+            .expect("private-only scope is permitted");
+        assert_eq!(request.capabilities.network_scope, Some(NetworkScope::PrivateOnly));
+
+        let mut unrestricted_modes = BTreeMap::new();
+        unrestricted_modes.insert(
+            "fixture.fetch".into(),
+            SandboxSelection {
+                network_scope: Some(NetworkScope::Unrestricted),
+                ..Default::default()
+            },
+        );
+        let unrestricted = ToolExecutionCapabilities {
+            sandbox_modes: unrestricted_modes.clone(),
+            system_tool_ceiling: Arc::clone(&capabilities.system_tool_ceiling),
+            ..Default::default()
+        };
+        assert!(
+            unrestricted
+                .worker_request(
+                    &tool,
+                    serde_json::Value::Null,
+                    WorkerCallIdentity {
+                        execution_id: "exec_unacknowledged".into(),
+                        fence_generation: 1,
+                        session_id: "ses_network".into(),
+                        policy_generation: 1,
+                        call_id: "call_unacknowledged".into(),
+                    },
+                )
+                .is_err()
+        );
+
+        unrestricted_modes.insert(
+            "fixture.fetch".into(),
+            SandboxSelection {
+                network_scope: Some(NetworkScope::Unrestricted),
+                network_scope_acknowledged: true,
+                ..Default::default()
+            },
+        );
+        let unrestricted = ToolExecutionCapabilities {
+            sandbox_modes: unrestricted_modes,
+            system_tool_ceiling: Arc::clone(&capabilities.system_tool_ceiling),
+            ..Default::default()
+        };
+        let request = unrestricted
+            .worker_request(
+                &tool,
+                serde_json::Value::Null,
+                WorkerCallIdentity {
+                    execution_id: "exec_unrestricted".into(),
+                    fence_generation: 1,
+                    session_id: "ses_network".into(),
+                    policy_generation: 1,
+                    call_id: "call_unrestricted".into(),
+                },
+            )
+            .expect("acknowledged unrestricted scope is permitted");
+        assert_eq!(request.capabilities.network_scope, Some(NetworkScope::Unrestricted));
+
+        let denied_by_ceiling = ToolExecutionCapabilities {
+            sandbox_modes: BTreeMap::from([(
+                "fixture.fetch".into(),
+                SandboxSelection {
+                    network_scope: Some(NetworkScope::DirectPublic),
+                    ..Default::default()
+                },
+            )]),
+            system_tool_ceiling: Arc::new(SystemToolCeiling {
+                network_scope_allow: Some(BTreeMap::from([(
+                    "fixture.fetch".into(),
+                    vec![NetworkScope::BrokeredDestinations],
+                )])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            denied_by_ceiling
+                .worker_request(
+                    &tool,
+                    serde_json::Value::Null,
+                    WorkerCallIdentity {
+                        execution_id: "exec_denied_scope".into(),
+                        fence_generation: 1,
+                        session_id: "ses_network".into(),
+                        policy_generation: 1,
+                        call_id: "call_denied_scope".into(),
                     },
                 )
                 .is_err()

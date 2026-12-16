@@ -216,6 +216,47 @@ pub fn bool_int(value: bool) -> i64 {
 }
 
 impl Store {
+    /// Read a namespaced application value from the shared key/value table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        let key = key.to_string();
+        self.exec(move |connection| {
+            let result =
+                connection.query_row("SELECT value FROM kv WHERE key = ?1", [&key], |row| {
+                    row.get::<_, String>(0)
+                });
+            match result {
+                Ok(value) => Ok(Some(value)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    /// Store a namespaced application value in the shared key/value table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<()> {
+        let key = key.to_string();
+        let value = value.to_string();
+        self.exec(move |connection| {
+            connection.execute(
+                "INSERT INTO kv (key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                [&key, &value, &now_ms().to_string()],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Instruction blob insert.
     ///
     /// # Errors
@@ -560,6 +601,15 @@ mod tests {
         let store = Store::memory().unwrap();
         let value = store.exec(|_| Ok(1 + 1)).unwrap();
         assert_eq!(value, 2);
+    }
+
+    #[test]
+    fn namespaced_values_round_trip_and_can_be_updated() {
+        let store = Store::memory().unwrap();
+        assert_eq!(store.get_kv("picogent.plan:test").unwrap(), None);
+        store.set_kv("picogent.plan:test", "first").unwrap();
+        store.set_kv("picogent.plan:test", "second").unwrap();
+        assert_eq!(store.get_kv("picogent.plan:test").unwrap().as_deref(), Some("second"));
     }
 
     #[test]

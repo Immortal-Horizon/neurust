@@ -124,9 +124,10 @@ pub enum SandboxMode {
 
 /// Network reach available to a host-defined capability. This is independent
 /// of the process and filesystem sandbox mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkScope {
+    #[default]
     BrokeredDestinations,
     DirectPublic,
     PrivateOnly,

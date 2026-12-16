@@ -1147,8 +1147,27 @@ async fn run_tool(
     }
     let network_access = tool.network_access(&context, &call.input);
     let egress_scope = tool.egress_policy_scope();
-    if let Err(err) =
-        permissions.check_egress_with_scope(tool.name(), egress_scope, &network_access)
+    let task_policy = permissions.tool_access_policy();
+    let capability = tool.worker_spec().map(|spec| spec.sandbox_capability().to_owned());
+    let network_scope = capability
+        .and_then(|capability| {
+            task_policy
+                .as_ref()
+                .and_then(|policy| policy.sandbox_modes.get(capability.as_str()))
+                .or_else(|| sandbox_modes.get(capability.as_str()))
+        })
+        .and_then(|selection| selection.network_scope);
+    let direct_network = matches!(
+        network_scope,
+        Some(
+            crate::permission::NetworkScope::DirectPublic
+                | crate::permission::NetworkScope::PrivateOnly
+                | crate::permission::NetworkScope::Unrestricted
+        )
+    );
+    if !direct_network
+        && let Err(err) =
+            permissions.check_egress_with_scope(tool.name(), egress_scope, &network_access)
     {
         collector.finish_tool(
             &call,
@@ -1160,9 +1179,9 @@ async fn run_tool(
         );
         return Ok(());
     }
-    let task_policy = permissions.tool_access_policy();
     let session_egress_allowlist = if task_policy.is_none()
         && egress_scope == crate::tool::EgressPolicyScope::BrokerAllowlist
+        && !direct_network
     {
         Some(permissions.egress_allowlist())
     } else {

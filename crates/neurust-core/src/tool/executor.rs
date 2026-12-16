@@ -204,7 +204,12 @@ impl ToolExecutionCapabilities {
             .and_then(serde_json::Value::as_u64)
             .map(|timeout| timeout.clamp(1_000, spec.max_timeout_ms))
             .unwrap_or(spec.default_timeout_ms);
-        let egress: Vec<NetworkDestination> = if let Some(policy) = &self.task_policy {
+        let egress: Vec<NetworkDestination> = if selection
+            .network_scope
+            .is_some_and(|scope| scope != NetworkScope::BrokeredDestinations)
+        {
+            Vec::new()
+        } else if let Some(policy) = &self.task_policy {
             policy
                 .egress
                 .iter()
@@ -823,6 +828,10 @@ mod tests {
         );
         let capabilities = ToolExecutionCapabilities {
             sandbox_modes: modes,
+            session_egress_allowlist: Some(vec![NetworkDestination {
+                host: "example.test".into(),
+                port: 443,
+            }]),
             system_tool_ceiling: Arc::new(SystemToolCeiling {
                 network_scope_allow: Some(BTreeMap::from([(
                     "fixture.fetch".into(),
@@ -846,6 +855,7 @@ mod tests {
             )
             .expect("private-only scope is permitted");
         assert_eq!(request.capabilities.network_scope, Some(NetworkScope::PrivateOnly));
+        assert!(request.capabilities.egress.is_empty());
 
         let mut unrestricted_modes = BTreeMap::new();
         unrestricted_modes.insert(

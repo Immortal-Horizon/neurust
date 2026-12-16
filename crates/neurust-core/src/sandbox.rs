@@ -33,6 +33,12 @@ pub enum SandboxControl {
     NoDirectNetwork,
     /// Network connections can be opened only through the host's egress broker.
     BrokeredEgress,
+    /// Direct connections are restricted to globally routable addresses.
+    DirectPublicNetwork,
+    /// Direct connections are restricted to private, loopback, and link-local addresses.
+    PrivateNetwork,
+    /// Direct connections have no destination-class restriction.
+    UnrestrictedNetwork,
     /// Memory use is capped for the complete worker process tree.
     MemoryLimit,
     /// Process creation is capped for the complete worker process tree.
@@ -237,6 +243,7 @@ impl SandboxLeaseRequirements {
         let maximum = &self.capabilities;
         let requested = &request.capabilities;
         if !workspace_covers(maximum.workspace, requested.workspace)
+            || requested.network_scope != maximum.network_scope
             || requested.memory_bytes > maximum.memory_bytes
             || requested.process_count > maximum.process_count
             || requested.timeout_ms > maximum.timeout_ms
@@ -599,9 +606,21 @@ impl SandboxRequirements {
     /// Derive the minimum controls from an admitted capability manifest.
     #[must_use]
     pub fn for_capabilities(capabilities: &CapabilityManifest) -> Self {
+        let network_control = match capabilities.network_scope {
+            Some(crate::permission::NetworkScope::DirectPublic) => {
+                SandboxControl::DirectPublicNetwork
+            }
+            Some(crate::permission::NetworkScope::PrivateOnly) => SandboxControl::PrivateNetwork,
+            Some(crate::permission::NetworkScope::Unrestricted) => {
+                SandboxControl::UnrestrictedNetwork
+            }
+            None | Some(crate::permission::NetworkScope::BrokeredDestinations) => {
+                SandboxControl::NoDirectNetwork
+            }
+        };
         let mut controls = BTreeSet::from([
             SandboxControl::WorkspaceBoundary,
-            SandboxControl::NoDirectNetwork,
+            network_control,
             SandboxControl::MemoryLimit,
             SandboxControl::ProcessLimit,
             SandboxControl::Timeout,
@@ -647,6 +666,12 @@ impl SandboxRequirements {
         }
         let missing: BTreeSet<_> =
             self.controls.difference(&attestation.controls).copied().collect();
+        let network_controls = BTreeSet::from([
+            SandboxControl::NoDirectNetwork,
+            SandboxControl::DirectPublicNetwork,
+            SandboxControl::PrivateNetwork,
+            SandboxControl::UnrestrictedNetwork,
+        ]);
         let unapproved: BTreeSet<_> =
             missing.difference(&self.allowed_unavailable_controls).copied().collect();
         if !unapproved.is_empty() || attestation.unavailable_controls != missing {
@@ -655,6 +680,19 @@ impl SandboxRequirements {
                 "sandbox backend is missing required controls: {}",
                 missing.join(", ")
             ));
+        }
+        let expected_network =
+            self.controls.intersection(&network_controls).copied().collect::<BTreeSet<_>>();
+        let actual_network =
+            attestation.controls.intersection(&network_controls).copied().collect::<BTreeSet<_>>();
+        let permitted_network = expected_network
+            .difference(&self.allowed_unavailable_controls)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if expected_network.len() != 1 || actual_network != permitted_network {
+            return Err(
+                "sandbox network attestation does not match the selected network scope".to_owned()
+            );
         }
         if attestation.unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
             && self.controls.contains(&SandboxControl::BrokeredEgress)
@@ -741,7 +779,7 @@ impl SandboxCallRequirements {
     pub fn for_worker(request: &WorkerRequest, egress: Vec<NetworkDestination>) -> Self {
         let capabilities = &request.capabilities;
         let mut controls = BTreeSet::from([
-            SandboxControl::NoDirectNetwork,
+            network_control(capabilities.network_scope),
             SandboxControl::Timeout,
             SandboxControl::OutputLimit,
         ]);
@@ -802,8 +840,9 @@ impl SandboxCallRequirements {
         if !self.allowed_unavailable_controls.is_subset(&self.controls) {
             return Err("sandbox call allows an unavailable control it does not require".to_owned());
         }
-        if (!self.controls.contains(&SandboxControl::NoDirectNetwork)
-            && !self.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork))
+        let expected_network = network_control(request.capabilities.network_scope);
+        if (!self.controls.contains(&expected_network)
+            && !self.allowed_unavailable_controls.contains(&expected_network))
             || !self.controls.contains(&SandboxControl::Timeout)
             || !self.controls.contains(&SandboxControl::OutputLimit)
             || (!self.egress.is_empty() && !self.controls.contains(&SandboxControl::BrokeredEgress))
@@ -915,6 +954,17 @@ impl SandboxCallRequirements {
             return Err("sandbox call limits exceed the admitted request".to_owned());
         }
         Ok(())
+    }
+}
+
+fn network_control(scope: Option<crate::permission::NetworkScope>) -> SandboxControl {
+    match scope {
+        Some(crate::permission::NetworkScope::DirectPublic) => SandboxControl::DirectPublicNetwork,
+        Some(crate::permission::NetworkScope::PrivateOnly) => SandboxControl::PrivateNetwork,
+        Some(crate::permission::NetworkScope::Unrestricted) => SandboxControl::UnrestrictedNetwork,
+        None | Some(crate::permission::NetworkScope::BrokeredDestinations) => {
+            SandboxControl::NoDirectNetwork
+        }
     }
 }
 
@@ -1214,6 +1264,29 @@ mod tests {
         let override_write =
             SandboxRequirements::for_worker(&request(WorkspaceAccess::ReadWrite, false, true));
         assert!(!override_write.controls.contains(&SandboxControl::HardlinkWriteGuard));
+    }
+
+    #[test]
+    fn direct_network_scope_requires_a_matching_backend_control_and_is_lease_bound() {
+        let mut worker_request = request(WorkspaceAccess::None, false, false);
+        worker_request.capabilities.network_scope =
+            Some(crate::permission::NetworkScope::PrivateOnly);
+        let requirements = SandboxRequirements::for_worker(&worker_request);
+        assert!(requirements.controls.contains(&SandboxControl::PrivateNetwork));
+        assert!(!requirements.controls.contains(&SandboxControl::NoDirectNetwork));
+
+        let mut verified = attestation(&requirements);
+        assert!(requirements.verify(&verified).is_ok());
+        verified.controls.remove(&SandboxControl::PrivateNetwork);
+        verified.controls.insert(SandboxControl::DirectPublicNetwork);
+        assert!(requirements.verify(&verified).is_err());
+
+        let lease = SandboxLeaseRequirements::from(&launch_spec(&worker_request));
+        assert!(lease.verify_call(&worker_request).is_ok());
+        let mut changed_scope = worker_request;
+        changed_scope.capabilities.network_scope =
+            Some(crate::permission::NetworkScope::DirectPublic);
+        assert!(lease.verify_call(&changed_scope).is_err());
     }
 
     #[test]

@@ -323,6 +323,14 @@ pub trait Tool: Send + Sync + std::any::Any {
     fn worker_spec(&self) -> Option<worker::WorkerSpec> {
         None
     }
+    /// Convert the model-facing input into the worker-specific input envelope.
+    ///
+    /// Most tools use the same shape in both places. Host tools that adapt a
+    /// higher-level schema to a compiled worker contract can override this;
+    /// permission admission always uses the original model-facing input.
+    fn worker_input(&self, input: &Value) -> std::result::Result<Value, String> {
+        Ok(input.clone())
+    }
     /// Describes a container-backed execution that the host may route through
     /// its own verified runtime service. Returning a request does not authorize
     /// it; the host must enforce the session's workspace, egress, and resource

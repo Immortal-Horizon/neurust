@@ -244,6 +244,7 @@ impl ToolExecutionCapabilities {
             egress
         };
         let workspace = spec.workspace;
+        let worker_input = tool.worker_input(&input)?;
         let request = WorkerRequest {
             protocol: PROTOCOL_VERSION,
             execution_id,
@@ -251,7 +252,7 @@ impl ToolExecutionCapabilities {
             session_id,
             call_id,
             tool: spec,
-            input,
+            input: worker_input,
             policy_generation,
             capabilities: CapabilityManifest {
                 workspace,
@@ -377,6 +378,10 @@ mod tests {
                     120_000,
                 )
             })
+        }
+
+        fn worker_input(&self, input: &Value) -> std::result::Result<Value, String> {
+            Ok(json!({"adapted": input}))
         }
 
         fn runs_in_daemon(&self) -> bool {
@@ -855,6 +860,7 @@ mod tests {
             )
             .expect("private-only scope is permitted");
         assert_eq!(request.capabilities.network_scope, Some(NetworkScope::PrivateOnly));
+        assert_eq!(request.input, json!({"adapted": null}));
         assert!(request.capabilities.egress.is_empty());
 
         let mut unrestricted_modes = BTreeMap::new();

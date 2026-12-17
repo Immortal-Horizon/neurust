@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 
 const SNAPSHOT: &str = include_str!("catalog/snapshot.json");
 pub const DEFAULT_SOURCE: &str = "https://models.dev/api.json";
+pub const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Catalog {
@@ -154,10 +155,38 @@ impl Catalog {
         if !response.status().is_success() {
             return Err(crate::Error::provider(url, format!("HTTP {}", response.status())));
         }
-        let body =
-            response.text().await.map_err(|err| crate::Error::provider(url, err.to_string()))?;
+        if response.content_length().is_some_and(|length| length > MAX_CATALOG_BYTES as u64) {
+            return Err(crate::Error::provider(
+                url,
+                format!("catalog response exceeds the {MAX_CATALOG_BYTES}-byte limit"),
+            ));
+        }
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) =
+            response.chunk().await.map_err(|err| crate::Error::provider(url, err.to_string()))?
+        {
+            append_catalog_chunk(&mut bytes, &chunk, MAX_CATALOG_BYTES)
+                .map_err(|err| crate::Error::provider(url, err.to_string()))?;
+        }
+        let body = String::from_utf8(bytes)
+            .map_err(|err| crate::Error::provider(url, format!("catalog is not UTF-8: {err}")))?;
         normalize(&body)
     }
+}
+
+fn append_catalog_chunk(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<()> {
+    let Some(new_len) = body.len().checked_add(chunk.len()) else {
+        return Err(crate::Error::provider("catalog", "response size overflow"));
+    };
+    if new_len > limit {
+        return Err(crate::Error::provider(
+            "catalog",
+            format!("catalog response exceeds the {limit}-byte limit"),
+        ));
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -413,6 +442,15 @@ mod tests {
         catalog.write_cache(dir.path()).unwrap();
         let loaded = Catalog::load_cached(dir.path(), 3600);
         assert_eq!(loaded.providers.len(), catalog.providers.len());
+    }
+
+    #[test]
+    fn catalog_response_chunks_are_bounded_before_append() {
+        let mut body = b"123".to_vec();
+        append_catalog_chunk(&mut body, b"4", 4).unwrap();
+        let error = append_catalog_chunk(&mut body, b"5", 4).unwrap_err();
+        assert!(error.to_string().contains("4-byte limit"));
+        assert_eq!(body, b"1234");
     }
 
     #[test]

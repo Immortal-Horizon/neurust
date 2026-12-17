@@ -281,8 +281,9 @@ pub struct Permissions {
     state: Arc<dyn State>,
     /// Configured rules, in increasing precedence order.
     rules: Vec<PermissionRule>,
-    /// Persisted "always" rules.
-    saved: Vec<PermissionRule>,
+    /// Persisted "always" rules. Scoped views share this snapshot so revocation
+    /// takes effect on future permission checks without rebuilding sessions.
+    saved: Arc<std::sync::RwLock<Arc<[PermissionRule]>>>,
     /// Rules granted by an "always" reply during this process.
     ///
     /// Separate from `saved` because `SessionPermissions` snapshots the ruleset
@@ -355,8 +356,6 @@ impl Permissions {
                 effect: Effect::Allow,
             })
             .collect();
-        rules.extend(saved.iter().cloned());
-
         Permissions {
             mode,
             project_id: project_id.to_string(),
@@ -364,7 +363,7 @@ impl Permissions {
             bus,
             state,
             rules,
-            saved,
+            saved: Arc::new(std::sync::RwLock::new(Arc::from(saved))),
             approved: std::sync::RwLock::new(Arc::from(Vec::new())),
             pending: tokio::sync::Mutex::new(HashMap::new()),
             rule_effect_policy: None,
@@ -419,6 +418,37 @@ impl Permissions {
         policies.insert(session_id.to_owned(), Arc::from(destinations));
     }
 
+    /// Revokes one exact persisted "always allow" rule and updates live views.
+    ///
+    /// Configured and administrator rules are unaffected. A matching configured
+    /// allow can therefore continue to authorize the same action/resource.
+    pub fn revoke_saved_permission(&self, action: &str, resource: &str) -> Result<bool> {
+        let Some(saved) = self
+            .state
+            .saved_permissions(&self.project_id)?
+            .into_iter()
+            .find(|saved| saved.action == action && saved.resource == resource)
+        else {
+            return Ok(false);
+        };
+        self.state.delete_saved_permission(&saved.id)?;
+
+        let remove_rule = |rule: &PermissionRule| {
+            rule.action == action && rule.resource == resource && rule.effect == Effect::Allow
+        };
+        let mut saved_rules = self.saved.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *saved_rules = Arc::from(
+            saved_rules.iter().filter(|rule| !remove_rule(rule)).cloned().collect::<Vec<_>>(),
+        );
+        drop(saved_rules);
+
+        let mut approved = self.approved.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *approved = Arc::from(
+            approved.iter().filter(|rule| !remove_rule(rule)).cloned().collect::<Vec<_>>(),
+        );
+        Ok(true)
+    }
+
     /// Builds a session-scoped view. Callers hold `Permissions` in an `Arc` so
     /// the scoped view can be cloned into spawned tasks.
     #[must_use]
@@ -433,12 +463,11 @@ impl Permissions {
         policy: SessionPolicy,
         mode: Mode,
     ) -> SessionPermissions {
-        let mut rules = this.rules.clone();
-        rules.extend(policy.rules.iter().cloned());
         SessionPermissions {
             inner: Arc::clone(this),
             policy,
-            rules,
+            rules: this.rules.clone(),
+            saved: Arc::clone(&this.saved),
             mode,
             tool_access: this.tool_access.clone(),
             egress_allowlist: None,
@@ -461,17 +490,16 @@ impl Permissions {
         // would make a removed rule survive every reload for the lifetime of
         // the workspace runtime. Saved rules remain durable and apply after
         // configured rules, as they did before.
-        let mut rules = vec![PermissionRule {
+        let rules = vec![PermissionRule {
             action: "*".to_string(),
             resource: "*".to_string(),
             effect: Effect::Ask,
         }];
-        rules.extend(this.saved.iter().cloned());
-        rules.extend(policy.rules.iter().cloned());
         let mut scoped = SessionPermissions {
             inner: Arc::clone(this),
             policy,
             rules,
+            saved: Arc::clone(&this.saved),
             mode,
             tool_access: this.tool_access.clone(),
             egress_allowlist: None,
@@ -624,6 +652,7 @@ pub struct SessionPermissions {
     inner: Arc<Permissions>,
     policy: SessionPolicy,
     rules: Vec<PermissionRule>,
+    saved: Arc<std::sync::RwLock<Arc<[PermissionRule]>>>,
     mode: Mode,
     tool_access: Option<Arc<ToolAccessPolicy>>,
     egress_allowlist: Option<Arc<[crate::tool::NetworkDestination]>>,
@@ -916,6 +945,13 @@ impl SessionPermissions {
             }
         };
         for rule in &self.rules {
+            apply(rule);
+        }
+        let saved = self.saved.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        for rule in saved.iter() {
+            apply(rule);
+        }
+        for rule in &self.policy.rules {
             apply(rule);
         }
         // Last, because an "always" the user gave during this session is the
@@ -1427,6 +1463,96 @@ mod tests {
 
         assert_eq!(scoped.effect("edit", "src/main.rs"), Effect::Ask);
         assert_eq!(scoped.effect("edit", "docs/guide.md"), Effect::Allow);
+    }
+
+    #[test]
+    fn revoking_a_saved_rule_updates_existing_scopes_and_persistent_state() {
+        let memory = memory();
+        let state = crate::memory::storage(&memory).state().clone();
+        state
+            .save_permission(
+                "project",
+                "mcp__notes__read",
+                &["network:docs.example.com:443".to_owned()],
+            )
+            .unwrap();
+        let permissions = Arc::new(Permissions::new(
+            &Config::default(),
+            "project",
+            "/workspace",
+            Mode::Prompt,
+            Bus::new(16),
+            state.clone(),
+        ));
+        let policy = SessionPolicy {
+            agent_id: "build".into(),
+            agent_mode: AgentMode::Primary,
+            rules: Vec::new(),
+            project_id: "project".into(),
+            workspace_root: "/workspace".into(),
+        };
+        let active_scope = Permissions::scoped(&permissions, policy.clone());
+        assert_eq!(
+            active_scope.effect("mcp__notes__read", "network:docs.example.com:443"),
+            Effect::Allow
+        );
+
+        assert!(
+            permissions
+                .revoke_saved_permission("mcp__notes__read", "network:docs.example.com:443")
+                .unwrap()
+        );
+        assert_eq!(
+            active_scope.effect("mcp__notes__read", "network:docs.example.com:443"),
+            Effect::Ask
+        );
+        assert_eq!(
+            Permissions::scoped(&permissions, policy)
+                .effect("mcp__notes__read", "network:docs.example.com:443"),
+            Effect::Ask
+        );
+        assert!(state.saved_permissions("project").unwrap().is_empty());
+        assert!(
+            !permissions
+                .revoke_saved_permission("mcp__notes__read", "network:docs.example.com:443")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn revoking_a_saved_rule_keeps_a_matching_configured_allow() {
+        let memory = memory();
+        let state = crate::memory::storage(&memory).state().clone();
+        state.save_permission("project", "mcp__notes__read", &["*".to_owned()]).unwrap();
+        let config = Config {
+            permissions: crate::config::PermissionSpec(vec![PermissionRule {
+                action: "mcp__notes__read".into(),
+                resource: "*".into(),
+                effect: Effect::Allow,
+            }]),
+            ..Config::default()
+        };
+        let permissions = Arc::new(Permissions::new(
+            &config,
+            "project",
+            "/workspace",
+            Mode::Prompt,
+            Bus::new(16),
+            state,
+        ));
+        let scoped = Permissions::scoped(
+            &permissions,
+            SessionPolicy {
+                agent_id: "build".into(),
+                agent_mode: AgentMode::Primary,
+                rules: config.permissions.rules().to_vec(),
+                project_id: "project".into(),
+                workspace_root: "/workspace".into(),
+            },
+        );
+
+        assert!(permissions.revoke_saved_permission("mcp__notes__read", "*").unwrap());
+        assert_eq!(scoped.effect("mcp__notes__read", "*"), Effect::Allow);
     }
 
     #[test]

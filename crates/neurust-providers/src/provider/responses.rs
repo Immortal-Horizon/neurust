@@ -2,8 +2,8 @@
 
 use crate::error::Result;
 use crate::provider::{
-    ChatRequest, FinishReason, ProviderStream, Role, SseEvent, StreamEvent, ToolChoice, Usage,
-    WireContent, WireMessage, build_request, error_from_status, sse_events,
+    ChatRequest, FinishReason, ProviderRequestProfile, ProviderStream, Role, SseEvent, StreamEvent,
+    ToolChoice, Usage, WireContent, WireMessage, build_request, error_from_status, sse_events,
 };
 use futures_util::stream::Stream;
 use serde_json::{Map, Value, json};
@@ -27,9 +27,21 @@ impl Request {
 
     #[must_use]
     pub fn body(&self, request: &ChatRequest) -> Value {
+        self.body_for_profile(request, ProviderRequestProfile::Standard)
+    }
+
+    #[must_use]
+    pub fn body_for_profile(
+        &self,
+        request: &ChatRequest,
+        profile: ProviderRequestProfile,
+    ) -> Value {
         let mut body = Map::new();
         body.insert("model".into(), json!(request.model));
         body.insert("stream".into(), json!(true));
+        if profile == ProviderRequestProfile::ChatGptPlan {
+            body.insert("store".into(), json!(false));
+        }
 
         let instructions: String =
             request.system.iter().map(|block| block.text.clone()).collect::<Vec<_>>().join("\n\n");
@@ -38,6 +50,28 @@ impl Request {
         }
 
         let mut input: Vec<Value> = Vec::new();
+        if profile == ProviderRequestProfile::ChatGptPlan
+            && !request.tools.is_empty()
+            && request.tool_choice != ToolChoice::None
+        {
+            let tools = request
+                .tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "type": "function",
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.schema,
+                    })
+                })
+                .collect::<Vec<_>>();
+            input.push(json!({
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": tools,
+            }));
+        }
         for message in &request.messages {
             for (kind, payload) in input_items(message) {
                 let mut item = Map::new();
@@ -50,7 +84,7 @@ impl Request {
         }
         body.insert("input".into(), Value::Array(input));
 
-        if !request.tools.is_empty() {
+        if profile == ProviderRequestProfile::Standard && !request.tools.is_empty() {
             let tools: Vec<Value> = request
                 .tools
                 .iter()
@@ -67,20 +101,22 @@ impl Request {
             body.insert("tool_choice".into(), tool_choice(&request.tool_choice));
         }
 
-        body.insert("max_output_tokens".into(), json!(request.max_tokens.max(1024)));
-        if let Some(temperature) = request.temperature {
-            body.insert("temperature".into(), json!(temperature));
-        }
-        if let Some(top_p) = request.top_p {
-            body.insert("top_p".into(), json!(top_p));
+        if profile == ProviderRequestProfile::Standard {
+            body.insert("max_output_tokens".into(), json!(request.max_tokens.max(1024)));
+            if let Some(temperature) = request.temperature {
+                body.insert("temperature".into(), json!(temperature));
+            }
+            if let Some(top_p) = request.top_p {
+                body.insert("top_p".into(), json!(top_p));
+            }
+            for (key, value) in &request.extra_body {
+                body.insert(key.clone(), value.clone());
+            }
         }
         if let Some(reasoning) = &request.reasoning
             && let Some(effort) = reasoning_effort(reasoning)
         {
             body.insert("reasoning".into(), json!({"effort": effort, "summary": "auto"}));
-        }
-        for (key, value) in &request.extra_body {
-            body.insert(key.clone(), value.clone());
         }
         Value::Object(body)
     }
@@ -94,6 +130,7 @@ impl Request {
         let credentials = crate::provider::ProviderCredentials {
             api_key: self.api_key.clone(),
             headers: self.headers.clone(),
+            ..Default::default()
         };
         self.stream_with_credentials(request, &credentials).await
     }
@@ -104,15 +141,50 @@ impl Request {
         request: &ChatRequest,
         credentials: &crate::provider::ProviderCredentials,
     ) -> Result<ProviderStream> {
+        if credentials.request_profile == ProviderRequestProfile::ChatGptPlan
+            && (!self
+                .base_url
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case("https://api.openai.com/v1")
+                || !credentials.headers.is_empty())
+        {
+            return Err(crate::Error::provider(
+                "openai",
+                "ChatGPT Plan requests require the OpenAI Responses endpoint and no custom headers",
+            ));
+        }
+        if credentials.request_profile == ProviderRequestProfile::ChatGptPlan
+            && credentials.oauth_access_token.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(crate::Error::provider(
+                "openai",
+                "ChatGPT Plan access token is unavailable",
+            ));
+        }
+        if credentials.request_profile == ProviderRequestProfile::ChatGptPlan
+            && credentials.api_key.is_some()
+        {
+            return Err(crate::Error::provider(
+                "openai",
+                "ChatGPT Plan requests cannot use an API key",
+            ));
+        }
+        let session_id = (credentials.request_profile == ProviderRequestProfile::Standard)
+            .then_some(request.session_id.as_deref())
+            .flatten();
         let mut builder = build_request(
             &self.client,
             &self.url(),
             &credentials.headers,
-            &self.body(request),
-            request.session_id.as_deref(),
+            &self.body_for_profile(request, credentials.request_profile),
+            session_id,
         )?;
-        if let Some(key) = &credentials.api_key {
-            builder = builder.header("authorization", format!("Bearer {key}"));
+        let bearer = match credentials.request_profile {
+            ProviderRequestProfile::Standard => credentials.api_key.as_deref(),
+            ProviderRequestProfile::ChatGptPlan => credentials.oauth_access_token.as_deref(),
+        };
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
         }
         let response = builder.timeout(self.timeout).send().await?;
         if !response.status().is_success() {
@@ -418,6 +490,74 @@ mod tests {
 
     fn ok(event: Result<StreamEvent>) -> StreamEvent {
         event.expect("stream event")
+    }
+
+    #[test]
+    fn chatgpt_plan_body_uses_only_the_supported_request_profile() {
+        let request = ChatRequest {
+            model: "gpt-5.4".to_owned(),
+            system: vec![crate::provider::SystemBlock {
+                text: "instructions".into(),
+                cache: false,
+            }],
+            messages: vec![crate::provider::WireMessage::user("hello")],
+            tools: vec![crate::provider::ToolDefinition {
+                name: "read".into(),
+                description: "Read a file".into(),
+                schema: json!({"type": "object"}),
+            }],
+            max_tokens: 4096,
+            temperature: Some(0.4),
+            top_p: Some(0.9),
+            reasoning: Some(crate::provider::ReasoningOptions::Effort("high".into())),
+            extra_body: Map::from_iter([("metadata".into(), json!({"session": "secret-id"}))]),
+            session_id: Some("session-id".into()),
+            ..Default::default()
+        };
+
+        let body = Request {
+            client: reqwest::Client::new(),
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: None,
+            headers: HashMap::new(),
+            timeout: std::time::Duration::from_secs(60),
+        }
+        .body_for_profile(&request, ProviderRequestProfile::ChatGptPlan);
+
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["store"], false);
+        assert!(body.get("max_output_tokens").is_none());
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("top_p").is_none());
+        assert!(body.get("metadata").is_none());
+        assert!(body.get("tools").is_none());
+        assert!(body.get("tool_choice").is_none());
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["input"][0]["type"], "additional_tools");
+        assert_eq!(body["input"][0]["tools"][0]["name"], "read");
+        assert_eq!(body["input"][1]["role"], "user");
+    }
+
+    #[tokio::test]
+    async fn chatgpt_plan_rejects_api_key_credentials() {
+        let request = Request {
+            client: reqwest::Client::new(),
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: None,
+            headers: HashMap::new(),
+            timeout: std::time::Duration::from_secs(60),
+        };
+        let credentials = crate::provider::ProviderCredentials {
+            api_key: Some("api-key-value".into()),
+            request_profile: ProviderRequestProfile::ChatGptPlan,
+            ..Default::default()
+        };
+        let result = request.stream_with_credentials(&ChatRequest::default(), &credentials).await;
+
+        assert!(matches!(
+            result,
+            Err(error) if error.to_string().contains("ChatGPT Plan access token is unavailable")
+        ));
     }
 
     #[test]

@@ -186,6 +186,26 @@ impl Registry {
         identity: &crate::identity::Identity,
         credential_resolver: Option<CredentialResolver>,
     ) -> Registry {
+        Self::build_with_credential_resolver_and_available_providers(
+            config,
+            catalog,
+            identity,
+            credential_resolver,
+            &[],
+        )
+    }
+
+    /// Builds a registry with request-time credentials and host-known
+    /// credential availability. Hosts use the additional provider list for
+    /// credential sources, such as OAuth profiles, which are not represented
+    /// by an API key in [`Config`].
+    pub fn build_with_credential_resolver_and_available_providers(
+        config: &Config,
+        catalog: &Catalog,
+        identity: &crate::identity::Identity,
+        credential_resolver: Option<CredentialResolver>,
+        additional_available_providers: &[String],
+    ) -> Registry {
         let http = reqwest::Client::builder()
             .user_agent(identity.user_agent())
             .pool_max_idle_per_host(8)
@@ -202,7 +222,9 @@ impl Registry {
             let (dialect, base_url) = spec_for(id, config, catalog);
             let api_key =
                 config.provider(id).and_then(|entry| entry.key()).or_else(|| env_key(catalog, id));
-            let has_key = api_key.is_some() || base_url_is_local(base_url.as_deref());
+            let has_key = api_key.is_some()
+                || base_url_is_local(base_url.as_deref())
+                || additional_available_providers.iter().any(|available| available == id);
             let headers = config.provider(id).map(|entry| entry.headers()).unwrap_or_default();
             let cached_api_key = if credential_resolver.is_some() { None } else { api_key.clone() };
             let cached_headers =
@@ -311,8 +333,18 @@ impl Registry {
             .ok_or_else(|| crate::Error::ModelUnavailable { model: model.to_string_ref() })?;
         if let Some(resolver) = &self.credential_resolver {
             let mut credentials = resolver(client.id.clone()).await?;
-            if credentials.api_key.is_none() {
+            if credentials.api_key.is_none()
+                && credentials.request_profile == crate::provider::ProviderRequestProfile::Standard
+            {
                 credentials.api_key = env_key(&self.catalog, &client.id);
+            }
+            if credentials.request_profile == crate::provider::ProviderRequestProfile::ChatGptPlan
+                && (client.id != "openai" || client.dialect != Dialect::Responses)
+            {
+                return Err(crate::Error::provider(
+                    &client.id,
+                    "ChatGPT Plan credentials require the OpenAI Responses provider",
+                ));
             }
             client.client.stream(request, Some(&credentials)).await
         } else {
@@ -639,6 +671,30 @@ mod tests {
     }
 
     #[test]
+    fn host_known_oauth_credentials_make_only_the_named_provider_available() {
+        let mut config = Config::default();
+        config.provider.insert(
+            "openai".into(),
+            crate::config::ProviderConfig {
+                api: Some("responses".into()),
+                base_url: Some("https://api.openai.com/v1".into()),
+                ..Default::default()
+            },
+        );
+        let available = vec!["openai".to_owned()];
+        let registry = Registry::build_with_credential_resolver_and_available_providers(
+            &config,
+            catalog(),
+            &crate::identity::Identity::anonymous(),
+            None,
+            &available,
+        );
+
+        assert!(registry.client("openai").unwrap().has_key);
+        assert!(!registry.client("anthropic").unwrap().has_key);
+    }
+
+    #[test]
     fn reasoning_families_are_detected() {
         let catalog = catalog();
         assert!(is_reasoning_family(catalog, "openai", Some("gpt-5.2-pro")));
@@ -667,6 +723,7 @@ mod tests {
                 Ok(ProviderCredentials {
                     api_key: Some("request-secret".into()),
                     headers: HashMap::from([("x-test-secret".into(), "request-header".into())]),
+                    ..Default::default()
                 })
             })
         });
@@ -692,6 +749,44 @@ mod tests {
         };
         let _ = registry.stream(&model, &ChatRequest::default()).await;
         assert!(resolved.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn chatgpt_plan_profile_is_restricted_to_openai_responses() {
+        let mut config = Config::default();
+        config.provider.insert(
+            "other".into(),
+            crate::config::ProviderConfig {
+                api: Some("responses".into()),
+                base_url: Some("https://api.openai.com/v1".into()),
+                ..Default::default()
+            },
+        );
+        let resolver: CredentialResolver = Arc::new(|_| {
+            Box::pin(async {
+                Ok(ProviderCredentials {
+                    oauth_access_token: Some("oauth-access-token".into()),
+                    request_profile: crate::provider::ProviderRequestProfile::ChatGptPlan,
+                    ..Default::default()
+                })
+            })
+        });
+        let registry = Registry::build_with_credential_resolver(
+            &config,
+            catalog(),
+            &crate::identity::Identity::anonymous(),
+            Some(resolver),
+        );
+        let result = registry
+            .stream(
+                &ModelRef { provider: "other".into(), model: "model".into(), variant: None },
+                &ChatRequest::default(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(error) if error.to_string().contains("require the OpenAI Responses provider")
+        ));
     }
 
     #[test]

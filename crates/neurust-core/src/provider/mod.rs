@@ -14,10 +14,39 @@ pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 ///
 /// Hosts that broker secrets can resolve them at request time instead of
 /// retaining them in a provider registry for the lifetime of a session.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProviderCredentials {
     pub api_key: Option<String>,
+    /// OAuth access token kept separate from API-key configuration so a host
+    /// can apply the sign-in flow's provider-specific request profile.
+    pub oauth_access_token: Option<String>,
     pub headers: HashMap<String, String>,
+    /// Selects provider-side request restrictions for the credential being
+    /// used. Hosts should set this only for credentials obtained through the
+    /// corresponding sign-in flow.
+    pub request_profile: ProviderRequestProfile,
+}
+
+impl std::fmt::Debug for ProviderCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProviderCredentials")
+            .field("api_key_present", &self.api_key.is_some())
+            .field("oauth_access_token_present", &self.oauth_access_token.is_some())
+            .field("header_names", &self.headers.keys().collect::<Vec<_>>())
+            .field("request_profile", &self.request_profile)
+            .finish()
+    }
+}
+
+/// Provider request behavior associated with a credential source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProviderRequestProfile {
+    #[default]
+    Standard,
+    /// OpenAI Responses requests authenticated with a ChatGPT Plan OAuth
+    /// connection, which accepts a narrower request shape than API-key calls.
+    ChatGptPlan,
 }
 
 /// Resolves one provider's credentials immediately before a request begins.
@@ -417,6 +446,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_credentials_debug_redacts_secret_values() {
+        let credentials = ProviderCredentials {
+            api_key: Some("api-key-secret".into()),
+            oauth_access_token: Some("oauth-token-secret".into()),
+            headers: HashMap::from([("x-api-key".into(), "header-secret".into())]),
+            request_profile: ProviderRequestProfile::ChatGptPlan,
+        };
+        let debug = format!("{credentials:?}");
+        assert!(!debug.contains("api-key-secret"));
+        assert!(!debug.contains("oauth-token-secret"));
+        assert!(!debug.contains("header-secret"));
+        assert!(debug.contains("oauth_access_token_present: true"));
+    }
 
     #[test]
     fn parses_simple_sse_blocks() {

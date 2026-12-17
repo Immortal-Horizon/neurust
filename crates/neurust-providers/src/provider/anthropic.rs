@@ -120,6 +120,7 @@ impl Request {
         let credentials = crate::provider::ProviderCredentials {
             api_key: self.api_key.clone(),
             headers: self.headers.clone(),
+            ..Default::default()
         };
         self.stream_with_credentials(request, &credentials).await
     }

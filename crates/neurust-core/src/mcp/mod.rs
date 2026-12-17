@@ -266,7 +266,7 @@ impl std::fmt::Display for McpFailure {
 }
 
 /// Live MCP servers and the tools they offer.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct McpRegistry {
     clients: Vec<Arc<McpClient>>,
     tools: Vec<Arc<dyn Tool>>,
@@ -464,6 +464,49 @@ impl McpRegistry {
         for client in &self.clients {
             client.transport.close().await;
         }
+    }
+
+    /// Replaces one server's connections, exposed tools, and failure status.
+    /// Returns the prior server entries so the host can shut their transports
+    /// down after publishing the replacement registry.
+    #[must_use]
+    pub fn replace_server(&mut self, server: &str, mut replacement: Self) -> Self {
+        let prefix = format!("mcp__{server}__");
+        let mut stale = Self::new();
+        let mut clients = Vec::with_capacity(self.clients.len());
+        for client in self.clients.drain(..) {
+            if client.name == server {
+                stale.clients.push(client);
+            } else {
+                clients.push(client);
+            }
+        }
+        self.clients = clients;
+
+        let mut tools = Vec::with_capacity(self.tools.len());
+        for tool in self.tools.drain(..) {
+            if tool.name().starts_with(&prefix) {
+                stale.tools.push(tool);
+            } else {
+                tools.push(tool);
+            }
+        }
+        self.tools = tools;
+
+        let mut failures = Vec::with_capacity(self.failures.len());
+        for failure in self.failures.drain(..) {
+            if failure.server == server {
+                stale.failures.push(failure);
+            } else {
+                failures.push(failure);
+            }
+        }
+        self.failures = failures;
+
+        self.clients.append(&mut replacement.clients);
+        self.tools.append(&mut replacement.tools);
+        self.failures.append(&mut replacement.failures);
+        stale
     }
 
     /// Names of the servers that connected.
@@ -979,6 +1022,25 @@ mod attachment_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_one_server_preserves_others_and_clears_its_old_failure() {
+        let mut current = McpRegistry::new();
+        current.failures = vec![
+            McpFailure { server: "alpha".into(), reason: "old failure".into() },
+            McpFailure { server: "beta".into(), reason: "keep failure".into() },
+        ];
+        let mut next = McpRegistry::new();
+        next.failures.push(McpFailure { server: "alpha".into(), reason: "new failure".into() });
+
+        let stale = current.replace_server("alpha", next);
+
+        assert_eq!(stale.failures.len(), 1);
+        assert_eq!(stale.failures[0].reason, "old failure");
+        assert_eq!(current.failures.len(), 2);
+        assert_eq!(current.failures[0].server, "beta");
+        assert_eq!(current.failures[1].reason, "new failure");
+    }
     use futures_util::future::BoxFuture;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};

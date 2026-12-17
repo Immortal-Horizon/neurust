@@ -90,6 +90,9 @@ pub struct Session {
     /// Incremented when the session's durable permission mode changes.
     #[serde(default)]
     pub policy_generation: u64,
+    /// Whether the user pinned this session in their session list.
+    #[serde(default)]
+    pub pinned: bool,
     /// When the session was created.
     pub created_at: i64,
     /// When the session was last touched.

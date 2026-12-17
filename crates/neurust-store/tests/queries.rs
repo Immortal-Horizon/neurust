@@ -21,6 +21,7 @@ fn session(id: &str, project: &str) -> Session {
         model_ref: Some("anthropic/claude-sonnet-4-6".to_string()),
         permission_mode: neurust_core::permission::Mode::DenyAll,
         policy_generation: 0,
+        pinned: false,
         created_at: now(),
         updated_at: now(),
         archived_at: None,
@@ -93,6 +94,32 @@ fn sessions_round_trip_and_list_newest_first() {
     let list = store.sessions(&project, 10).unwrap();
     assert_eq!(list.len(), 2);
     assert_eq!(list[0].id, "ses_2");
+}
+
+#[test]
+fn pinned_sessions_are_durable_and_sorted_before_recent_sessions() {
+    let store = store();
+    let project = store.ensure_project("/pinned").unwrap();
+    let mut older = session("ses_pinned", &project);
+    older.updated_at = now() - 1000;
+    let newer = session("ses_recent", &project);
+    store.create_session(&older).unwrap();
+    store.create_session(&newer).unwrap();
+
+    store.set_session_pinned("ses_pinned", true).unwrap();
+
+    let pinned = store.session("ses_pinned").unwrap().unwrap();
+    assert!(pinned.pinned);
+    assert_eq!(pinned.updated_at, older.updated_at);
+    let sessions = store.sessions(&project, 10).unwrap();
+    assert_eq!(
+        sessions.iter().map(|session| session.id.as_str()).collect::<Vec<_>>(),
+        ["ses_pinned", "ses_recent"]
+    );
+
+    store.set_session_pinned("ses_pinned", false).unwrap();
+    assert!(!store.session("ses_pinned").unwrap().unwrap().pinned);
+    assert_eq!(store.sessions(&project, 10).unwrap()[0].id, "ses_recent");
 }
 
 #[test]

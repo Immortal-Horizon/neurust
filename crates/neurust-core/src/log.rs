@@ -654,6 +654,9 @@ pub trait Transcript: Send + Sync {
     /// the exact policy generation they were authorized under.
     fn set_session_mode(&self, id: &str, mode: crate::permission::Mode) -> Result<u64>;
 
+    /// Pins or unpins one session in session-list results.
+    fn set_session_pinned(&self, id: &str, pinned: bool) -> Result<()>;
+
     /// Deletes a session.
     ///
     /// # Errors

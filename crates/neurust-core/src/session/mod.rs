@@ -583,6 +583,7 @@ impl SessionManager {
             model_ref: configured_model,
             permission_mode: options.permission_mode.unwrap_or_else(|| self.permissions.mode()),
             policy_generation: 0,
+            pinned: false,
             created_at: now,
             updated_at: now,
             archived_at: None,

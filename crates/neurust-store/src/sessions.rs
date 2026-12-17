@@ -4,7 +4,7 @@ use crate::model::{Project, Session, TokenUsage};
 use crate::store::{Result, Store, now_ms};
 use rusqlite::OptionalExtension;
 
-const SESSION_COLUMNS: &str = "id, parent_id, project_id, title, agent_id, model_ref, permission_mode, policy_generation, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost";
+const SESSION_COLUMNS: &str = "id, parent_id, project_id, title, agent_id, model_ref, permission_mode, policy_generation, pinned, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost";
 
 pub fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
@@ -20,6 +20,7 @@ pub fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
             .parse()
             .map_err(|_| rusqlite::Error::InvalidQuery)?,
         policy_generation: row.get("policy_generation")?,
+        pinned: row.get::<_, i64>("pinned")? != 0,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
         archived_at: row.get("archived_at")?,
@@ -235,8 +236,8 @@ impl Store {
         let session = session.clone();
         self.exec(move |connection| {
             connection.execute(
-                "INSERT INTO session (id, parent_id, forked_from, project_id, title, agent_id, model_ref, permission_mode, policy_generation, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                "INSERT INTO session (id, parent_id, forked_from, project_id, title, agent_id, model_ref, permission_mode, policy_generation, pinned, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 rusqlite::params![
                     session.id,
                     session.parent_id,
@@ -247,6 +248,7 @@ impl Store {
                     session.model_ref,
                     session.permission_mode.as_str(),
                     session.policy_generation,
+                    session.pinned,
                     session.created_at,
                     session.updated_at,
                     session.archived_at,
@@ -322,6 +324,21 @@ impl Store {
                 [&id],
                 |row| row.get(0),
             )
+        })
+    }
+
+    /// Pins or unpins one session without changing its activity timestamp.
+    pub fn set_session_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        let id = id.to_string();
+        self.exec(move |connection| {
+            let changed = connection.execute(
+                "UPDATE session SET pinned = ?2 WHERE id = ?1",
+                rusqlite::params![id, pinned],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
         })
     }
 
@@ -415,7 +432,7 @@ impl Store {
     pub fn sessions(&self, project_id: &str, limit: usize) -> Result<Vec<Session>> {
         let sql = format!(
             "SELECT {SESSION_COLUMNS} FROM session WHERE project_id = ?1 AND parent_id IS NULL
-             ORDER BY updated_at DESC LIMIT ?2"
+             ORDER BY pinned DESC, updated_at DESC LIMIT ?2"
         );
         let project_id = project_id.to_string();
         self.exec(move |connection| {
@@ -436,7 +453,7 @@ impl Store {
     pub fn all_sessions(&self, limit: usize) -> Result<Vec<Session>> {
         let sql = format!(
             "SELECT {SESSION_COLUMNS} FROM session WHERE parent_id IS NULL
-             ORDER BY updated_at DESC LIMIT ?1"
+             ORDER BY pinned DESC, updated_at DESC LIMIT ?1"
         );
         self.exec(move |connection| {
             let mut statement = connection.prepare(&sql)?;

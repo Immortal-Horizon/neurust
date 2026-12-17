@@ -75,6 +75,7 @@ impl SessionManager {
             model_ref: source.model_ref.clone(),
             permission_mode: source.permission_mode,
             policy_generation: source.policy_generation,
+            pinned: false,
             created_at: now,
             updated_at: now,
             archived_at: None,

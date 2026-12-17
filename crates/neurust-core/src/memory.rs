@@ -366,6 +366,16 @@ impl Transcript for Memory {
         Ok(session.policy_generation)
     }
 
+    fn set_session_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        let mut sessions = lock(&self.sessions);
+        let session = sessions
+            .iter_mut()
+            .find(|session| session.id == id)
+            .ok_or_else(|| crate::error::Error::SessionNotFound { session: id.to_string() })?;
+        session.pinned = pinned;
+        Ok(())
+    }
+
     fn delete_session(&self, id: &str) -> Result<()> {
         lock(&self.sessions).retain(|session| session.id != id);
         Ok(())
@@ -381,7 +391,9 @@ impl Transcript for Memory {
             .filter(|session| session.project_id == project_id && session.parent_id.is_none())
             .cloned()
             .collect();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        sessions.sort_by_key(|session| {
+            (std::cmp::Reverse(session.pinned), std::cmp::Reverse(session.updated_at))
+        });
         sessions.truncate(limit);
         Ok(sessions)
     }

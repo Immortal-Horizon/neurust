@@ -124,7 +124,14 @@ CREATE TABLE session_sandbox_modes (
 );
 "##;
 
-pub const VERSION: u32 = 14;
+/// Adds durable session pinning for user-facing session lists.
+const MIGRATIONS_V15: &str = r##"
+ALTER TABLE session ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1));
+CREATE INDEX session_project_pinned_updated
+    ON session(project_id, pinned DESC, updated_at DESC);
+"##;
+
+pub const VERSION: u32 = 15;
 
 /// The initial schema. Frozen at version 1: never edit this again.
 const BASE: &str = r#"
@@ -338,6 +345,7 @@ const STEPS: &[&str] = &[
     MIGRATIONS_V12,
     MIGRATIONS_V13,
     MIGRATIONS_V14,
+    MIGRATIONS_V15,
 ];
 
 /// Applies every migration that has not run yet, in order, each in its own
@@ -477,6 +485,10 @@ mod tests {
             assert!(
                 columns(&connection, "session").contains(&"forked_from".to_string()),
                 "upgrade from v{from} left session without forked_from"
+            );
+            assert!(
+                columns(&connection, "session").contains(&"pinned".to_string()),
+                "upgrade from v{from} left session without pinned"
             );
         }
     }

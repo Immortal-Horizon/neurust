@@ -176,6 +176,7 @@ impl SubagentHost {
                 .or_else(|| config.model.clone()),
             permission_mode: parent.permission_mode,
             policy_generation: parent.policy_generation,
+            pinned: false,
             created_at: now,
             updated_at: now,
             archived_at: None,

@@ -260,6 +260,10 @@ impl Transcript for Store {
         self.set_session_mode(id, mode).map_err(engine_error)
     }
 
+    fn set_session_pinned(&self, id: &str, pinned: bool) -> neurust_core::Result<()> {
+        self.set_session_pinned(id, pinned).map_err(engine_error)
+    }
+
     fn delete_session(&self, id: &str) -> neurust_core::Result<()> {
         self.delete_session(id).map_err(engine_error)
     }

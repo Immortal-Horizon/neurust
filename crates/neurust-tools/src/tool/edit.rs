@@ -239,6 +239,8 @@ impl Tool for EditTool {
                     "line": line,
                     "replacements": matches.len(),
                     "bom": marked.bom,
+                    "beforeBom": original.bom,
+                    "afterBom": marked.bom,
                     "before": before,
                     // Split, so the pair the diff view renders is comparable.
                     // `before` has no marker and an `after` that still has one

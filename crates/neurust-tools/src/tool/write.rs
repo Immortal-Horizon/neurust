@@ -277,6 +277,8 @@ impl Tool for WriteTool {
                     "absolutePath": resolved.to_string_lossy(),
                     "exists": existed,
                     "bom": marked.bom,
+                    "beforeBom": original.bom,
+                    "afterBom": marked.bom,
                     "added": marked.text.lines().count(),
                     "removed": original.text.lines().count(),
                     // Both halves split, so the diff the view renders is

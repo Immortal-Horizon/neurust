@@ -55,10 +55,31 @@ struct Prepared {
     /// `None` for a delete.
     content: Option<String>,
     before: String,
+    before_bom: bool,
     /// For a move: the file that has to go away afterwards.
     remove: Option<PathBuf>,
     /// Whether this file ends up written with a UTF-8 marker.
     bom: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewRestoreEntry {
+    path: String,
+    expected_after_exists: bool,
+    expected_after: String,
+    expected_after_bom: bool,
+    before_exists: bool,
+    before: String,
+    before_bom: bool,
+}
+
+struct StagedRestore {
+    path: String,
+    target: PathBuf,
+    before_exists: bool,
+    before_bytes: Vec<u8>,
+    original_bytes: Option<Vec<u8>>,
 }
 
 /// The paths a patch text names, whether or not it parses.
@@ -80,6 +101,195 @@ fn paths_of(patch_text: &str) -> Vec<String> {
         }
     }
     paths
+}
+
+fn review_restore_paths(input: &Value) -> Option<Vec<String>> {
+    let entries = input.get("reviewRestore")?.as_array()?;
+    Some(
+        entries
+            .iter()
+            .filter_map(|entry| entry.get("path").and_then(Value::as_str).map(str::to_owned))
+            .collect(),
+    )
+}
+
+fn execute_review_restore(ctx: &ToolContext, input: &Value) -> Result<ToolOutput> {
+    let entries: Vec<ReviewRestoreEntry> =
+        serde_json::from_value(input.get("reviewRestore").cloned().unwrap_or(Value::Null))
+            .map_err(|error| {
+                Error::tool("patch", format!("invalid review restore request: {error}"))
+            })?;
+    if entries.is_empty() || entries.len() > 256 {
+        return Err(Error::tool("patch", "review restore must name 1–256 files"));
+    }
+
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    let mut staged = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let relative = Path::new(&entry.path);
+        let capability_path =
+            neurust_core::tool::WorkspacePath::new(relative).map_err(|error| {
+                Error::tool("patch", format!("{}: invalid workspace path: {error}", entry.path))
+            })?;
+        if !seen.insert(capability_path.clone()) {
+            return Err(Error::tool("patch", format!("{}: duplicate restore path", entry.path)));
+        }
+        if !entry.before_exists && (!entry.before.is_empty() || entry.before_bom) {
+            return Err(Error::tool(
+                "patch",
+                format!("{}: absent pre-turn file has contents", entry.path),
+            ));
+        }
+        if !entry.expected_after_exists
+            && (!entry.expected_after.is_empty() || entry.expected_after_bom)
+        {
+            return Err(Error::tool(
+                "patch",
+                format!("{}: absent post-turn file has contents", entry.path),
+            ));
+        }
+
+        let target = resolve_path(&ctx.cwd, ctx.identity.paths().home(), &entry.path);
+        let original_bytes = read_restore_bytes(ctx, &target)?;
+        match (&original_bytes, entry.expected_after_exists) {
+            (None, false) => {}
+            (None, true) => {
+                return Err(Error::tool("patch", format!("{}: file is missing", entry.path)));
+            }
+            (Some(_), false) => {
+                return Err(Error::tool(
+                    "patch",
+                    format!("{}: file exists but should be absent", entry.path),
+                ));
+            }
+            (Some(bytes), true) => {
+                let current = std::str::from_utf8(bytes).map_err(|_| {
+                    Error::tool("patch", format!("{}: current file is not UTF-8", entry.path))
+                })?;
+                let current = crate::util::bom::split(current);
+                if current.text != entry.expected_after || current.bom != entry.expected_after_bom {
+                    return Err(Error::tool(
+                        "patch",
+                        format!(
+                            "{}: current file differs from the recorded post-turn contents",
+                            entry.path
+                        ),
+                    ));
+                }
+            }
+        }
+        let before_bytes = if entry.before_exists {
+            crate::util::bom::join(&entry.before, entry.before_bom).into_bytes()
+        } else {
+            Vec::new()
+        };
+        staged.push(StagedRestore {
+            path: entry.path,
+            target,
+            before_exists: entry.before_exists,
+            before_bytes,
+            original_bytes,
+        });
+    }
+
+    let mut applied = Vec::with_capacity(staged.len());
+    for (index, change) in staged.iter().enumerate() {
+        let result = apply_restore(ctx, change.before_exists, &change.target, &change.before_bytes);
+        if let Err(error) = result {
+            let rollback_errors = staged[..=index]
+                .iter()
+                .rev()
+                .filter_map(|completed| {
+                    restore_original(ctx, completed)
+                        .err()
+                        .map(|rollback| format!("{}: {rollback}", completed.path))
+                })
+                .collect::<Vec<_>>();
+            let rollback = if rollback_errors.is_empty() {
+                String::new()
+            } else {
+                format!("; rollback failures: {}", rollback_errors.join("; "))
+            };
+            return Err(Error::tool(
+                "patch",
+                format!("{}: restore failed: {error}{rollback}", change.path),
+            ));
+        }
+        applied.push(change.path.clone());
+    }
+
+    Ok(ToolOutput {
+        text: format!("Restored {} file(s) to their pre-turn state.", applied.len()),
+        attachments: Vec::new(),
+        metadata: json!({"reviewRestore": true, "restored": applied}),
+    })
+}
+
+fn read_restore_bytes(ctx: &ToolContext, target: &Path) -> Result<Option<Vec<u8>>> {
+    if let Some(workspace_fs) = &ctx.workspace_fs {
+        let path = super::workspace_capability_path(ctx, target, "patch")?;
+        match workspace_fs.read_file(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::tool("patch", error.to_string())),
+        }
+    } else {
+        match std::fs::read(target) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::tool("patch", error.to_string())),
+        }
+    }
+}
+
+fn apply_restore(ctx: &ToolContext, exists: bool, target: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(workspace_fs) = &ctx.workspace_fs {
+        let path = super::workspace_capability_path(ctx, target, "patch")?;
+        if exists {
+            workspace_fs
+                .write_atomic(&path, bytes)
+                .map_err(|error| Error::tool("patch", error.to_string()))
+        } else {
+            match workspace_fs.remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(Error::tool("patch", error.to_string())),
+            }
+        }
+    } else if exists {
+        crate::util::bom::write(
+            target,
+            &crate::util::bom::Bom::new(
+                std::str::from_utf8(bytes)
+                    .map_err(|error| Error::tool("patch", error.to_string()))?,
+                bytes.starts_with(&crate::util::bom::BYTES),
+            ),
+        )
+        .map_err(|error| Error::tool("patch", error.to_string()))
+    } else {
+        match std::fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(Error::tool("patch", error.to_string())),
+        }
+    }
+}
+
+fn restore_original(ctx: &ToolContext, staged: &StagedRestore) -> Result<()> {
+    match &staged.original_bytes {
+        Some(bytes) => {
+            if let Some(workspace_fs) = &ctx.workspace_fs {
+                let path = super::workspace_capability_path(ctx, &staged.target, "patch")?;
+                workspace_fs
+                    .write_atomic(&path, bytes)
+                    .map_err(|error| Error::tool("patch", error.to_string()))
+            } else {
+                std::fs::write(&staged.target, bytes)
+                    .map_err(|error| Error::tool("patch", error.to_string()))
+            }
+        }
+        None => apply_restore(ctx, false, &staged.target, &[]),
+    }
 }
 
 impl Tool for PatchTool {
@@ -169,6 +379,9 @@ impl Tool for PatchTool {
     }
 
     fn permission_resources(&self, ctx: &ToolContext, input: &Value) -> Vec<String> {
+        if let Some(paths) = review_restore_paths(input) {
+            return paths.iter().map(|path| super::path_resource(ctx, path)).collect();
+        }
         input
             .get("patchText")
             .and_then(Value::as_str)
@@ -177,6 +390,12 @@ impl Tool for PatchTool {
     }
 
     fn boundary_paths(&self, ctx: &ToolContext, input: &Value) -> Vec<PathBuf> {
+        if let Some(paths) = review_restore_paths(input) {
+            return paths
+                .iter()
+                .map(|path| resolve_path(&ctx.cwd, ctx.identity.paths().home(), path))
+                .collect();
+        }
         input
             .get("patchText")
             .and_then(Value::as_str)
@@ -195,6 +414,9 @@ impl Tool for PatchTool {
         input: Value,
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
+            if input.get("reviewRestore").is_some() {
+                return execute_review_restore(ctx, &input);
+            }
             let text = super::required_param("patch", &input, "patchText")?;
             let hunks = patch::parse(&text).map_err(|err| Error::tool("patch", err.message()))?;
             if hunks.is_empty() {
@@ -225,7 +447,7 @@ impl Tool for PatchTool {
                     super::workspace_capability_path(ctx, &destination, "patch")?;
                 }
 
-                let (content, before, remove, bom) = match hunk {
+                let (content, before, before_bom, remove, bom) = match hunk {
                     Hunk::Add { contents, .. } => {
                         let incoming = crate::util::bom::split(contents);
                         let content = if incoming.text.is_empty() || incoming.text.ends_with('\n') {
@@ -235,11 +457,11 @@ impl Tool for PatchTool {
                         };
                         // A new file has no marker of its own, so one in the
                         // patch is the only way to ask for it.
-                        (Some(content), String::new(), None, incoming.bom)
+                        (Some(content), String::new(), false, None, incoming.bom)
                     }
                     Hunk::Delete { .. } => {
                         let original = read_required(ctx, "delete", &target)?;
-                        (None, original.text, None, original.bom)
+                        (None, original.text, original.bom, None, original.bom)
                     }
                     Hunk::Update { chunks, move_to, .. } => {
                         let original = match written.iter().find(|(path, _)| path == &target) {
@@ -259,6 +481,7 @@ impl Tool for PatchTool {
                         (
                             Some(derived),
                             original.text,
+                            original.bom,
                             move_to.as_ref().map(|_| target.clone()),
                             bom,
                         )
@@ -279,6 +502,7 @@ impl Tool for PatchTool {
                     destination,
                     content,
                     before,
+                    before_bom,
                     remove,
                     bom,
                 });
@@ -401,7 +625,10 @@ impl Tool for PatchTool {
                     files.push(json!({
                         "path": change.path,
                         "kind": change.kind,
+                        "moveTo": change.remove.as_ref().map(|_| super::display_path(&ctx.workspace_root, &change.destination)),
                         "bom": change.bom,
+                        "beforeBom": change.before_bom,
+                        "afterBom": false,
                         "before": change.before,
                         "after": "",
                     }));
@@ -421,7 +648,10 @@ impl Tool for PatchTool {
                     "path": change.path,
                     "absolutePath": change.destination.to_string_lossy(),
                     "kind": change.kind,
+                    "moveTo": change.remove.as_ref().map(|_| super::display_path(&ctx.workspace_root, &change.destination)),
                     "bom": change.bom,
+                    "beforeBom": change.before_bom,
+                    "afterBom": change.bom,
                     "before": change.before,
                     // Split, for the same reason as the other two tools: the
                     // pair is rendered as a diff, and a marker on one side only
@@ -447,6 +677,8 @@ impl Tool for PatchTool {
                 metadata["before"] = only["before"].clone();
                 metadata["after"] = only["after"].clone();
                 metadata["kind"] = only["kind"].clone();
+                metadata["beforeBom"] = only["beforeBom"].clone();
+                metadata["afterBom"] = only["afterBom"].clone();
             }
 
             let mut text = render(&applied, &files);
@@ -608,5 +840,48 @@ mod tests {
 
         assert!(error.to_string().contains("outside the workspace capability"));
         assert_eq!(workspace_fs.file("main.rs"), b"fn main() {}\n");
+    }
+
+    #[tokio::test]
+    async fn review_restore_validates_the_entire_batch_before_writing() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let workspace_fs =
+            std::sync::Arc::new(crate::tool::read::tests::MemoryWorkspaceFs::with_files([
+                (PathBuf::from("one.txt"), b"after one".to_vec()),
+                (PathBuf::from("two.txt"), b"changed elsewhere".to_vec()),
+            ]));
+        let mut context = context(workspace.path());
+        context.workspace_fs = Some(workspace_fs.clone());
+
+        let error = PatchTool::new(Default::default())
+            .execute(
+                &context,
+                json!({"reviewRestore": [
+                    {
+                        "path": "one.txt",
+                        "expected_after_exists": true,
+                        "expected_after": "after one",
+                        "expected_after_bom": false,
+                        "before_exists": true,
+                        "before": "before one",
+                        "before_bom": false
+                    },
+                    {
+                        "path": "two.txt",
+                        "expected_after_exists": true,
+                        "expected_after": "after two",
+                        "expected_after_bom": false,
+                        "before_exists": true,
+                        "before": "before two",
+                        "before_bom": false
+                    }
+                ]}),
+            )
+            .await
+            .expect_err("second file conflicts");
+
+        assert!(error.to_string().contains("differs from the recorded post-turn contents"));
+        assert_eq!(workspace_fs.file("one.txt"), b"after one");
+        assert_eq!(workspace_fs.file("two.txt"), b"changed elsewhere");
     }
 }

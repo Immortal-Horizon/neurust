@@ -211,13 +211,15 @@ impl SubagentHost {
             return Err(Error::msg("the subagent prompt was not admitted"));
         }
 
+        let config_roots = self.services.config_snapshot().dirs.clone();
         let runtime = SessionRuntime {
             services: Arc::clone(&self.services),
             idle: Arc::new(IdleSignal::default()),
-            skills: super::discover_skills(
+            skills: super::discover_skills_with_roots(
                 &self.services.cwd,
                 &self.services.workspace_root,
                 &self.services.identity,
+                &config_roots,
             ),
         };
 

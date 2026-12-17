@@ -1319,6 +1319,7 @@ impl SessionManager {
             .clone();
         let configuration =
             self.configuration.read().unwrap_or_else(|error| error.into_inner()).clone();
+        let config_roots = configuration.config.dirs.clone();
         let handle =
             SessionHandle { id: session.id.clone(), tx, interrupted: Arc::clone(&interrupted) };
         // A std mutex is fine here: the lock is held only for a hash insert.
@@ -1351,7 +1352,12 @@ impl SessionManager {
                 shutting_down: Arc::clone(&self.shutting_down),
             }),
             idle,
-            skills: discover_skills(&self.cwd, &self.workspace_root, &self.identity),
+            skills: discover_skills_with_roots(
+                &self.cwd,
+                &self.workspace_root,
+                &self.identity,
+                &config_roots,
+            ),
         };
         tokio::spawn(async move {
             let actor = runtime.actor(session);
@@ -1388,6 +1394,21 @@ pub fn discover_skills(
     workspace_root: &std::path::Path,
     identity: &crate::identity::Identity,
 ) -> Vec<crate::skill::Skill> {
+    discover_skills_with_roots(cwd, workspace_root, identity, &[])
+}
+
+/// Finds skills in the workspace and host-provided configuration roots.
+///
+/// Workspace roots retain precedence. Hosts can use additional roots for
+/// user, system, or snapshot-backed assets without asking Neurust to infer
+/// operating-system paths.
+#[must_use]
+pub fn discover_skills_with_roots(
+    cwd: &std::path::Path,
+    workspace_root: &std::path::Path,
+    identity: &crate::identity::Identity,
+    additional_roots: &[std::path::PathBuf],
+) -> Vec<crate::skill::Skill> {
     let mut roots = vec![cwd.to_path_buf(), workspace_root.to_path_buf()];
     // Their parents, so a skills directory next to the project still applies.
     if let Some(parent) = cwd.parent() {
@@ -1396,6 +1417,7 @@ pub fn discover_skills(
     if let Some(parent) = workspace_root.parent() {
         roots.push(parent.to_path_buf());
     }
+    roots.extend(additional_roots.iter().cloned());
 
     let mut seen = std::collections::HashSet::new();
     let mut skills = Vec::new();
@@ -1433,6 +1455,18 @@ pub fn discover_commands(
     workspace_root: &std::path::Path,
     identity: &crate::identity::Identity,
 ) -> Vec<crate::command::Command> {
+    discover_commands_with_roots(cwd, workspace_root, identity, &[])
+}
+
+/// Finds commands in the workspace and host-provided configuration roots,
+/// with workspace files taking precedence.
+#[must_use]
+pub fn discover_commands_with_roots(
+    cwd: &std::path::Path,
+    workspace_root: &std::path::Path,
+    identity: &crate::identity::Identity,
+    additional_roots: &[std::path::PathBuf],
+) -> Vec<crate::command::Command> {
     let mut roots = vec![cwd.to_path_buf(), workspace_root.to_path_buf()];
     if let Some(parent) = cwd.parent() {
         roots.push(parent.to_path_buf());
@@ -1440,6 +1474,7 @@ pub fn discover_commands(
     if let Some(parent) = workspace_root.parent() {
         roots.push(parent.to_path_buf());
     }
+    roots.extend(additional_roots.iter().cloned());
 
     let mut seen = std::collections::HashSet::new();
     let mut commands = Vec::new();
@@ -1971,6 +2006,69 @@ mod tests {
 
     fn test_provider_backend() -> Arc<dyn crate::provider::ProviderBackend> {
         Arc::new(TestProviderBackend { catalog: crate::catalog::Catalog::bundled().clone() })
+    }
+
+    #[test]
+    fn discovery_includes_host_roots_after_workspace_roots() {
+        let workspace = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        let identity = crate::identity::Identity::anonymous();
+        std::fs::create_dir_all(workspace.path().join("skills/shared")).unwrap();
+        std::fs::create_dir_all(host.path().join("skills/shared")).unwrap();
+        std::fs::create_dir_all(host.path().join("skills/host-only")).unwrap();
+        std::fs::create_dir_all(workspace.path().join("commands")).unwrap();
+        std::fs::create_dir_all(host.path().join("commands")).unwrap();
+        std::fs::write(
+            workspace.path().join("skills/shared/SKILL.md"),
+            "+++\nname = 'shared'\n+++\nWorkspace skill.",
+        )
+        .unwrap();
+        std::fs::write(
+            host.path().join("skills/shared/SKILL.md"),
+            "+++\nname = 'shared'\n+++\nHost duplicate.",
+        )
+        .unwrap();
+        std::fs::write(
+            host.path().join("skills/host-only/SKILL.md"),
+            "+++\nname = 'host-only'\n+++\nHost skill.",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.path().join("commands/shared.md"),
+            "+++\ndescription = 'workspace command'\n+++\nWorkspace prompt.",
+        )
+        .unwrap();
+        std::fs::write(
+            host.path().join("commands/shared.md"),
+            "+++\ndescription = 'host command'\n+++\nHost prompt.",
+        )
+        .unwrap();
+        std::fs::write(
+            host.path().join("commands/host-only.md"),
+            "+++\ndescription = 'host command'\n+++\nHost prompt.",
+        )
+        .unwrap();
+
+        let extra_roots = vec![host.path().to_path_buf()];
+        let skills =
+            discover_skills_with_roots(workspace.path(), workspace.path(), &identity, &extra_roots);
+        assert_eq!(
+            skills.iter().map(|skill| skill.name.as_str()).collect::<Vec<_>>(),
+            ["shared", "host-only"]
+        );
+        assert!(skills[0].instructions.contains("Workspace skill."));
+
+        let commands = discover_commands_with_roots(
+            workspace.path(),
+            workspace.path(),
+            &identity,
+            &extra_roots,
+        );
+        assert_eq!(
+            commands.iter().map(|command| command.name.as_str()).collect::<Vec<_>>(),
+            ["shared", "host-only"]
+        );
+        assert!(commands[0].template.contains("Workspace prompt."));
     }
 
     #[tokio::test]

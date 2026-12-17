@@ -603,9 +603,18 @@ impl Transport for HttpTransport {
         context: &'a CallContext,
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            if self.egress_authorizer.is_some() && method != "tools/call" {
+            if self.egress_authorizer.is_some()
+                && !matches!(
+                    method,
+                    "tools/call"
+                        | "resources/list"
+                        | "resources/read"
+                        | "prompts/list"
+                        | "prompts/get"
+                )
+            {
                 return Err(format!(
-                    "remote MCP request `{method}` is not a call-scoped tool call"
+                    "remote MCP request `{method}` is not a call-scoped operation"
                 ));
             }
             let frame = super::protocol::Request::new(id, method, params);
@@ -959,10 +968,10 @@ mod tests {
             egress_policy: crate::permission::ToolAccessPolicy::default(),
         };
         let error = transport
-            .request_with_context(2, "resources/read", Some(serde_json::json!({})), &context)
+            .request_with_context(2, "resources/subscribe", Some(serde_json::json!({})), &context)
             .await
             .unwrap_err();
-        assert!(error.contains("not a call-scoped tool call"));
+        assert!(error.contains("not a call-scoped operation"));
     }
 
     #[tokio::test]

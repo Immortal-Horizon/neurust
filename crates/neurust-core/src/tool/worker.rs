@@ -1941,8 +1941,27 @@ fn validate_mcp_request(request: &McpWorkerRequest) -> Result<(), String> {
     for destination in &call.egress {
         validate_destination(destination)?;
     }
-    if request.method != "tools/call" && !call.egress.is_empty() {
-        return Err("only MCP tools/call may carry egress authority".to_owned());
+    if !matches!(
+        request.method.as_str(),
+        "initialize"
+            | "tools/list"
+            | "tools/call"
+            | "resources/list"
+            | "resources/read"
+            | "prompts/list"
+            | "prompts/get"
+    ) {
+        return Err(format!("MCP method `{}` is not admitted", request.method));
+    }
+    if matches!(request.method.as_str(), "initialize" | "tools/list") && !call.egress.is_empty() {
+        return Err("MCP bootstrap methods cannot carry egress authority".to_owned());
+    }
+    if matches!(
+        request.method.as_str(),
+        "tools/call" | "resources/list" | "resources/read" | "prompts/list" | "prompts/get"
+    ) && (call.call_id.starts_with("mcp_internal_") || call.tool == "mcp.bootstrap")
+    {
+        return Err("MCP operations require an admitted call context".to_owned());
     }
     Ok(())
 }
@@ -2258,6 +2277,21 @@ mod tests {
         let mut invalid = request;
         invalid.call.fence_generation = 0;
         assert!(encode_mcp_request(&invalid).is_err());
+    }
+
+    #[test]
+    fn mcp_resource_and_prompt_methods_require_a_fenced_call() {
+        for method in ["resources/list", "resources/read", "prompts/list", "prompts/get"] {
+            let mut request = mcp_request();
+            request.method = method.to_owned();
+            request.call.call_id = "call_2".into();
+            request.call.tool = format!("mcp.docs.{}", method.replace('/', "."));
+            assert!(encode_mcp_request(&request).is_ok(), "{method} should be admitted");
+        }
+
+        let mut request = mcp_request();
+        request.method = "resources/subscribe".into();
+        assert!(encode_mcp_request(&request).is_err(), "unimplemented MCP methods stay denied");
     }
 
     #[test]

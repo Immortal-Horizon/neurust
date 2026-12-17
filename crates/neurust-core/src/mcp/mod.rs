@@ -39,6 +39,8 @@ pub struct McpClient {
     transport: Box<dyn Transport>,
     next_id: AtomicU64,
     call_timeout: Duration,
+    supports_resources: bool,
+    supports_prompts: bool,
 }
 
 impl McpClient {
@@ -54,7 +56,14 @@ impl McpClient {
         identity: &crate::identity::Identity,
     ) -> std::result::Result<Self, String> {
         let name = name.into();
-        let client = McpClient { name, transport, next_id: AtomicU64::new(1), call_timeout };
+        let mut client = McpClient {
+            name,
+            transport,
+            next_id: AtomicU64::new(1),
+            call_timeout,
+            supports_resources: false,
+            supports_prompts: false,
+        };
 
         let result = match client
             .request(
@@ -81,8 +90,22 @@ impl McpClient {
                 protocol::PROTOCOL_VERSION
             ));
         }
+        client.supports_resources =
+            result.pointer("/capabilities/resources").is_some_and(Value::is_object);
+        client.supports_prompts =
+            result.pointer("/capabilities/prompts").is_some_and(Value::is_object);
         client.notify("notifications/initialized", None).await;
         Ok(client)
+    }
+
+    #[must_use]
+    pub fn supports_resources(&self) -> bool {
+        self.supports_resources
+    }
+
+    #[must_use]
+    pub fn supports_prompts(&self) -> bool {
+        self.supports_prompts
     }
 
     fn next_id(&self) -> u64 {
@@ -171,6 +194,46 @@ impl McpClient {
             )
             .await?;
         parse_call_result(result)
+    }
+
+    /// Lists resources under the host's per-operation authorization context.
+    pub async fn list_resources_with_context(
+        &self,
+        context: &transport::CallContext,
+    ) -> std::result::Result<Value, String> {
+        self.request_with_context("resources/list", Some(json!({})), context).await
+    }
+
+    /// Reads one exact MCP resource URI under the host's authorization context.
+    pub async fn read_resource_with_context(
+        &self,
+        uri: &str,
+        context: &transport::CallContext,
+    ) -> std::result::Result<Value, String> {
+        self.request_with_context("resources/read", Some(json!({"uri": uri})), context).await
+    }
+
+    /// Lists prompts under the host's per-operation authorization context.
+    pub async fn list_prompts_with_context(
+        &self,
+        context: &transport::CallContext,
+    ) -> std::result::Result<Value, String> {
+        self.request_with_context("prompts/list", Some(json!({})), context).await
+    }
+
+    /// Gets one MCP prompt under the host's authorization context.
+    pub async fn get_prompt_with_context(
+        &self,
+        name: &str,
+        arguments: Value,
+        context: &transport::CallContext,
+    ) -> std::result::Result<Value, String> {
+        self.request_with_context(
+            "prompts/get",
+            Some(json!({"name": name, "arguments": arguments})),
+            context,
+        )
+        .await
     }
 }
 
@@ -361,6 +424,27 @@ impl McpRegistry {
                             egress,
                         )));
                     }
+                    let endpoint_egress = server_url
+                        .as_deref()
+                        .and_then(|url| transport::http_destination(url).ok())
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    let mut operations = Vec::new();
+                    if client.supports_resources() {
+                        operations
+                            .extend([McpOperation::ResourcesList, McpOperation::ResourceRead]);
+                    }
+                    if client.supports_prompts() {
+                        operations.extend([McpOperation::PromptsList, McpOperation::PromptGet]);
+                    }
+                    for operation in operations {
+                        registry.tools.push(Arc::new(McpOperationTool::new(
+                            name.clone(),
+                            client.clone(),
+                            operation,
+                            endpoint_egress.clone(),
+                        )));
+                    }
                     registry.clients.push(client);
                 }
                 Err(failure) => {
@@ -386,6 +470,162 @@ impl McpRegistry {
     #[must_use]
     pub fn server_names(&self) -> Vec<String> {
         self.clients.iter().map(|client| client.name.clone()).collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum McpOperation {
+    ResourcesList,
+    ResourceRead,
+    PromptsList,
+    PromptGet,
+}
+
+/// An explicitly permission-gated MCP resources/prompts operation.
+pub struct McpOperationTool {
+    name: &'static str,
+    description: &'static str,
+    server: String,
+    operation: McpOperation,
+    egress: Vec<NetworkDestination>,
+    client: Arc<McpClient>,
+}
+
+impl McpOperationTool {
+    fn new(
+        server: String,
+        client: Arc<McpClient>,
+        operation: McpOperation,
+        egress: Vec<NetworkDestination>,
+    ) -> Self {
+        let (suffix, description) = match operation {
+            McpOperation::ResourcesList => {
+                ("resources_list", "List resources from a configured MCP server.")
+            }
+            McpOperation::ResourceRead => {
+                ("resource_read", "Read one exact resource URI from a configured MCP server.")
+            }
+            McpOperation::PromptsList => {
+                ("prompts_list", "List prompts from a configured MCP server.")
+            }
+            McpOperation::PromptGet => {
+                ("prompt_get", "Get one named prompt from a configured MCP server.")
+            }
+        };
+        Self {
+            name: intern(format!("mcp__{server}__{suffix}")),
+            description: intern(description.to_owned()),
+            server,
+            operation,
+            egress,
+            client,
+        }
+    }
+}
+
+impl Tool for McpOperationTool {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn description(&self) -> &'static str {
+        self.description
+    }
+    /// The host-owned MCP transport routes each operation through its already
+    /// supervised worker or brokered HTTP connection.
+    fn runs_in_daemon(&self) -> bool {
+        true
+    }
+    fn schema(&self) -> Value {
+        match self.operation {
+            McpOperation::ResourceRead => crate::tool::object_schema(
+                json!({
+                    "uri": {"type": "string", "minLength": 1}
+                }),
+                &["uri"],
+            ),
+            McpOperation::PromptGet => crate::tool::object_schema(
+                json!({
+                    "name": {"type": "string", "minLength": 1},
+                    "arguments": {"type": "object"}
+                }),
+                &["name"],
+            ),
+            McpOperation::ResourcesList | McpOperation::PromptsList => {
+                crate::tool::object_schema(json!({}), &[])
+            }
+        }
+    }
+    fn permission_resources(&self, _ctx: &ToolContext, input: &Value) -> Vec<String> {
+        let resource = match self.operation {
+            McpOperation::ResourcesList => "mcp:resources:list".to_owned(),
+            McpOperation::ResourceRead => input
+                .get("uri")
+                .and_then(Value::as_str)
+                .map(|uri| format!("mcp:resource:{uri}"))
+                .unwrap_or_else(|| "mcp:resource:invalid".to_owned()),
+            McpOperation::PromptsList => "mcp:prompts:list".to_owned(),
+            McpOperation::PromptGet => input
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|name| format!("mcp:prompt:{name}"))
+                .unwrap_or_else(|| "mcp:prompt:invalid".to_owned()),
+        };
+        vec![resource]
+    }
+    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> NetworkAccess {
+        if self.egress.is_empty() {
+            NetworkAccess::None
+        } else {
+            NetworkAccess::Destinations(self.egress.clone())
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
+        self.execute_with_capabilities(ctx, input, ToolExecutionCapabilities::default())
+    }
+    fn execute_with_capabilities<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+        capabilities: ToolExecutionCapabilities,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            let context = transport::CallContext {
+                session_id: ctx.session_id.clone(),
+                call_id: ctx.call_id.clone(),
+                tool: self.name.to_owned(),
+                policy_generation: capabilities.policy_generation,
+                egress_policy: capabilities.egress_policy(self.name),
+            };
+            let result = match self.operation {
+                McpOperation::ResourcesList => {
+                    self.client.list_resources_with_context(&context).await
+                }
+                McpOperation::ResourceRead => {
+                    let uri = input
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| Error::tool(self.name, "uri must be a string"))?;
+                    self.client.read_resource_with_context(uri, &context).await
+                }
+                McpOperation::PromptsList => self.client.list_prompts_with_context(&context).await,
+                McpOperation::PromptGet => {
+                    let name = input
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| Error::tool(self.name, "name must be a string"))?;
+                    let arguments = input.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    self.client.get_prompt_with_context(name, arguments, &context).await
+                }
+            }
+            .map_err(|err| transport::transport_error(&self.server, err))?;
+            let text = serde_json::to_string_pretty(&result)
+                .map_err(|err| Error::tool(self.name, err.to_string()))?;
+            Ok(ToolOutput { text, ..Default::default() })
+        })
     }
 }
 
@@ -496,6 +736,12 @@ impl Tool for McpTool {
 
     fn description(&self) -> &'static str {
         self.description
+    }
+
+    /// The host-owned MCP transport routes calls through its supervised worker
+    /// or brokered HTTP connection; this wrapper does not launch a process.
+    fn runs_in_daemon(&self) -> bool {
+        true
     }
 
     /// The server's own schema, passed through. Inventing our own would
@@ -835,6 +1081,7 @@ mod tests {
                 match method {
                     "initialize" => Ok(json!({
                         "protocolVersion": self.protocol.lock().await.clone(),
+                        "capabilities": {"resources": {}, "prompts": {}},
                     })),
                     "tools/list" => {
                         if self.fail_list.load(Ordering::SeqCst) {
@@ -867,6 +1114,12 @@ mod tests {
                             "isError": false,
                         }))
                     }
+                    "resources/list" => Ok(json!({"resources": []})),
+                    "resources/read" => {
+                        Ok(json!({"contents": [{"uri": "file:///doc", "text": "doc"}]}))
+                    }
+                    "prompts/list" => Ok(json!({"prompts": []})),
+                    "prompts/get" => Ok(json!({"description": "prompt", "messages": []})),
                     other => Err(format!("unexpected method {other} (id {id})")),
                 }
             })
@@ -900,10 +1153,59 @@ mod tests {
     #[tokio::test]
     async fn the_handshake_completes_and_lists_tools() {
         let client = connect(Arc::new(FakeTransport::new(&["search", "fetch"]))).await.unwrap();
+        assert!(client.supports_resources());
+        assert!(client.supports_prompts());
         let tools = client.list_tools().await.unwrap();
         assert_eq!(tools.len(), 2);
         assert_eq!(tools[0].name, "search");
         assert_eq!(tools[1].name, "fetch");
+    }
+
+    #[tokio::test]
+    async fn mcp_resources_and_prompts_are_scoped_operations() {
+        let client = connect(Arc::new(FakeTransport::new(&[]))).await.unwrap();
+        let operation = McpOperationTool::new(
+            "docs".into(),
+            Arc::clone(&client),
+            McpOperation::ResourceRead,
+            vec![],
+        );
+        assert!(operation.runs_in_daemon());
+        assert_eq!(operation.name(), "mcp__docs__resource_read");
+        assert_eq!(
+            operation.permission_resources(&context(), &json!({"uri": "file:///doc"})),
+            vec!["mcp:resource:file:///doc"]
+        );
+        let context = transport::CallContext {
+            session_id: "ses_1".into(),
+            call_id: "call_1".into(),
+            tool: operation.name().into(),
+            policy_generation: 1,
+            egress_policy: crate::permission::ToolAccessPolicy::default(),
+        };
+        assert_eq!(
+            client.read_resource_with_context("file:///doc", &context).await.unwrap()["contents"]
+                [0]["text"],
+            "doc"
+        );
+        assert_eq!(
+            client.list_resources_with_context(&context).await.unwrap()["resources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            client.list_prompts_with_context(&context).await.unwrap()["prompts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            client.get_prompt_with_context("review", json!({}), &context).await.unwrap()["description"],
+            "prompt"
+        );
     }
 
     /// A server on another protocol revision may not have the methods we call.
@@ -1020,6 +1322,34 @@ mod tests {
         assert!(registry.tools().is_empty());
         assert_eq!(registry.failures().len(), 1);
         assert!(registry.failures()[0].reason.contains("unknown remote tool `serach`"));
+    }
+
+    #[tokio::test]
+    async fn advertised_resources_and_prompts_become_separate_tools() {
+        let servers = HashMap::from([(
+            "docs".to_owned(),
+            McpServerConfig { enabled: Some(true), ..Default::default() },
+        )]);
+        let transport = Arc::new(FakeTransport::new(&["search"]));
+        let factory_transport = Arc::clone(&transport);
+        let registry = McpRegistry::connect_all_with_transport_factory(
+            &servers,
+            &crate::identity::Identity::anonymous(),
+            move |_, _| {
+                let transport = Arc::clone(&factory_transport);
+                Ok(Box::pin(async move { Ok(Box::new(transport) as Box<dyn Transport>) }))
+            },
+        )
+        .await;
+
+        let names = registry.tools().iter().map(|tool| tool.name()).collect::<Vec<_>>();
+        assert!(names.contains(&"mcp__docs__resources_list"));
+        assert!(names.contains(&"mcp__docs__resource_read"));
+        assert!(names.contains(&"mcp__docs__prompts_list"));
+        assert!(names.contains(&"mcp__docs__prompt_get"));
+        assert!(names.iter().all(|name| {
+            registry.tools().iter().find(|tool| tool.name() == *name).unwrap().runs_in_daemon()
+        }));
     }
 
     #[tokio::test]

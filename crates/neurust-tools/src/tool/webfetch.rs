@@ -626,22 +626,24 @@ mod tests {
 
         assert_eq!(
             tool.worker_spec(),
-            Some(neurust_core::tool::worker::WorkerSpec::new(
-                crate::worker::WEBFETCH,
-                serde_json::json!({
-                    "default_timeout_ms": DEFAULT_TIMEOUT_MS,
-                    "user_agent": "test-agent/1",
-                }),
-                neurust_core::tool::worker::WorkspaceAccess::None,
-                neurust_core::tool::worker::DefaultResourceLimits {
-                    memory_bytes: 256 * 1024 * 1024,
-                    process_count: 1,
-                    output_bytes: 256 * 1024,
-                },
-                DEFAULT_TIMEOUT_MS,
-                120_000,
+            Some(
+                neurust_core::tool::worker::WorkerSpec::new(
+                    crate::worker::WEBFETCH,
+                    serde_json::json!({
+                        "default_timeout_ms": DEFAULT_TIMEOUT_MS,
+                        "user_agent": "test-agent/1",
+                    }),
+                    neurust_core::tool::worker::WorkspaceAccess::None,
+                    neurust_core::tool::worker::DefaultResourceLimits {
+                        memory_bytes: 256 * 1024 * 1024,
+                        process_count: 1,
+                        output_bytes: 256 * 1024,
+                    },
+                    DEFAULT_TIMEOUT_MS,
+                    120_000,
+                )
+                .with_sandbox_capability("webfetch")
             )
-            .with_sandbox_capability("webfetch"))
         );
     }
 

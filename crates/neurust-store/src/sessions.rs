@@ -430,15 +430,34 @@ impl Store {
     /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
     /// answer within its deadline.
     pub fn sessions(&self, project_id: &str, limit: usize) -> Result<Vec<Session>> {
+        self.sessions_page(project_id, limit, 0)
+    }
+
+    /// A page of visible sessions ordered newest first, with pinned sessions
+    /// first. Subagent sessions remain hidden as they are in [`Self::sessions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
+    pub fn sessions_page(
+        &self,
+        project_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Session>> {
         let sql = format!(
             "SELECT {SESSION_COLUMNS} FROM session WHERE project_id = ?1 AND parent_id IS NULL
-             ORDER BY pinned DESC, updated_at DESC LIMIT ?2"
+             ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ?2 OFFSET ?3"
         );
         let project_id = project_id.to_string();
         self.exec(move |connection| {
             let mut statement = connection.prepare(&sql)?;
-            let rows =
-                statement.query_map(rusqlite::params![project_id, limit as i64], row_to_session)?;
+            let rows = statement.query_map(
+                rusqlite::params![project_id, limit as i64, offset as i64],
+                row_to_session,
+            )?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })
     }
@@ -509,6 +528,43 @@ mod usage_tests {
             })
             .unwrap();
         "ses_1".to_string()
+    }
+
+    #[test]
+    fn visible_sessions_support_stable_offset_pages() {
+        let store = Store::memory().unwrap();
+        seeded_session(&store);
+        store
+            .exec(|connection| {
+                for (id, updated_at) in [("ses_2", 2_i64), ("ses_3", 3_i64)] {
+                    connection.execute(
+                        "INSERT INTO session (id, project_id, created_at, updated_at)
+                         VALUES (?1, 'prj_1', ?2, ?2)",
+                        rusqlite::params![id, updated_at],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            store
+                .sessions_page("prj_1", 2, 0)
+                .unwrap()
+                .into_iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            ["ses_3", "ses_2"]
+        );
+        assert_eq!(
+            store
+                .sessions_page("prj_1", 2, 2)
+                .unwrap()
+                .into_iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            ["ses_1"]
+        );
     }
 
     #[test]

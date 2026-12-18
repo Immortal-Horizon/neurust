@@ -307,7 +307,7 @@ impl McpRegistry {
         config: &HashMap<String, McpServerConfig>,
         identity: &crate::identity::Identity,
     ) -> Self {
-        Self::connect_all_with_transport_factory(config, identity, |entry, timeout| {
+        Self::connect_all_with_transport_factory(config, identity, |_, entry, timeout| {
             transport::transport_for(&entry, timeout)
         })
         .await
@@ -325,7 +325,11 @@ impl McpRegistry {
         transport_factory: F,
     ) -> Self
     where
-        F: Fn(McpServerConfig, Duration) -> std::result::Result<transport::TransportFuture, String>
+        F: Fn(
+                String,
+                McpServerConfig,
+                Duration,
+            ) -> std::result::Result<transport::TransportFuture, String>
             + Send
             + Sync,
     {
@@ -349,37 +353,38 @@ impl McpRegistry {
             // handshake has to name the host that is making it.
             let identity = identity.clone();
             pending.push(async move {
-                let reason = match transport_factory(entry.clone(), DEFAULT_CONNECT_TIMEOUT) {
-                    Ok(transport) => match transport.await {
-                        Err(err) => Some(err),
-                        Ok(transport) => {
-                            let timeout = entry
-                                .timeout_ms
-                                .map(Duration::from_millis)
-                                .unwrap_or(DEFAULT_CALL_TIMEOUT);
-                            match tokio::time::timeout(
-                                DEFAULT_CONNECT_TIMEOUT,
-                                McpClient::connect(name.clone(), transport, timeout, &identity),
-                            )
-                            .await
-                            {
-                                Err(_) => {
-                                    Some("did not complete the handshake in time".to_string())
-                                }
-                                Ok(Err(err)) => Some(err),
-                                Ok(Ok(client)) => {
-                                    return Ok((
-                                        name,
-                                        Arc::new(client),
-                                        entry.tool_egress,
-                                        entry.server_url,
-                                    ));
+                let reason =
+                    match transport_factory(name.clone(), entry.clone(), DEFAULT_CONNECT_TIMEOUT) {
+                        Ok(transport) => match transport.await {
+                            Err(err) => Some(err),
+                            Ok(transport) => {
+                                let timeout = entry
+                                    .timeout_ms
+                                    .map(Duration::from_millis)
+                                    .unwrap_or(DEFAULT_CALL_TIMEOUT);
+                                match tokio::time::timeout(
+                                    DEFAULT_CONNECT_TIMEOUT,
+                                    McpClient::connect(name.clone(), transport, timeout, &identity),
+                                )
+                                .await
+                                {
+                                    Err(_) => {
+                                        Some("did not complete the handshake in time".to_string())
+                                    }
+                                    Ok(Err(err)) => Some(err),
+                                    Ok(Ok(client)) => {
+                                        return Ok((
+                                            name,
+                                            Arc::new(client),
+                                            entry.tool_egress,
+                                            entry.server_url,
+                                        ));
+                                    }
                                 }
                             }
-                        }
-                    },
-                    Err(err) => Some(err),
-                };
+                        },
+                        Err(err) => Some(err),
+                    };
                 Err(McpFailure { server: name, reason: reason.unwrap_or_default() })
             });
         }
@@ -1374,7 +1379,7 @@ mod tests {
         let registry = McpRegistry::connect_all_with_transport_factory(
             &servers,
             &crate::identity::Identity::anonymous(),
-            move |_, _| {
+            move |_, _, _| {
                 let transport = Arc::clone(&transport);
                 Ok(Box::pin(async move { Ok(Box::new(transport) as Box<dyn Transport>) }))
             },
@@ -1397,7 +1402,7 @@ mod tests {
         let registry = McpRegistry::connect_all_with_transport_factory(
             &servers,
             &crate::identity::Identity::anonymous(),
-            move |_, _| {
+            move |_, _, _| {
                 let transport = Arc::clone(&factory_transport);
                 Ok(Box::pin(async move { Ok(Box::new(transport) as Box<dyn Transport>) }))
             },
@@ -1427,7 +1432,7 @@ mod tests {
         let registry = McpRegistry::connect_all_with_transport_factory(
             &servers,
             &crate::identity::Identity::anonymous(),
-            move |_, _| {
+            move |_, _, _| {
                 let transport = Arc::clone(&server_transport);
                 Ok(Box::pin(async move { Ok(Box::new(transport) as Box<dyn Transport>) }))
             },
@@ -1542,7 +1547,7 @@ mod tests {
             &crate::identity::Identity::anonymous(),
             {
                 let factory_called = Arc::clone(&factory_called);
-                move |_, _| {
+                move |_, _, _| {
                     factory_called.store(true, Ordering::SeqCst);
                     Err("must not be called".to_owned())
                 }

@@ -452,6 +452,10 @@ pub struct McpServerConfig {
     /// the host may use this client identity; otherwise it may fall back to
     /// Dynamic Client Registration. This URL is configuration, not a secret.
     pub oauth_client_metadata_url: Option<String>,
+    /// Use the host's per-user OAuth credential provider for this server.
+    /// Hosts must not enable this in shared-daemon mode when credentials are
+    /// scoped to an individual user.
+    pub oauth_enabled: bool,
     pub command: Option<Vec<String>>,
     pub cwd: Option<String>,
     pub environment: HashMap<String, String>,
@@ -1371,6 +1375,7 @@ mod tests {
 memory_bytes = 268435456
 process_count = 8
 oauth_client_metadata_url = "https://client.example.test/.well-known/oauth-client"
+oauth_enabled = true
 
 [tool_egress]
 search = [{ host = "api.example.test", port = 443 }]
@@ -1391,6 +1396,8 @@ search = [{ host = "api.example.test", port = 443 }]
             config.oauth_client_metadata_url.as_deref(),
             Some("https://client.example.test/.well-known/oauth-client")
         );
+        assert!(config.oauth_enabled);
+        assert!(!McpServerConfig::default().oauth_enabled);
         assert_eq!(McpServerConfig::default().memory_bytes, None);
         assert_eq!(McpServerConfig::default().process_count, None);
     }

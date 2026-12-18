@@ -35,7 +35,7 @@ pub struct BrokeredHttpResource {
     pub body: Vec<u8>,
 }
 
-/// Send one GET or HEAD over an execution-fenced egress stream.
+/// Send one bounded HTTP request over an execution-fenced egress stream.
 ///
 /// The destination is opened by the daemon after checking the active tool and
 /// call grant. Redirects are returned as ordinary responses; callers must
@@ -46,11 +46,20 @@ pub async fn worker_http_resource(
     raw_url: &str,
     method: &str,
     headers: &[(String, String)],
+    body: &[u8],
     timeout_ms: u64,
     response_limit: usize,
 ) -> Result<BrokeredHttpResource, String> {
-    if !matches!(method, "GET" | "HEAD") {
-        return Err("brokered HTTP supports GET and HEAD only".into());
+    if method.is_empty()
+        || method.len() > 32
+        || !method
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+    {
+        return Err("brokered HTTP method must be a valid token".into());
+    }
+    if body.len() > 1024 * 1024 {
+        return Err("brokered HTTP request body exceeds 1048576 bytes".into());
     }
     if timeout_ms == 0
         || timeout_ms > 120_000
@@ -74,7 +83,7 @@ pub async fn worker_http_resource(
     }
     tokio::time::timeout(
         std::time::Duration::from_millis(timeout_ms),
-        worker_http_resource_inner(egress, raw_url, method, headers, response_limit),
+        worker_http_resource_inner(egress, raw_url, method, headers, body, response_limit),
     )
     .await
     .map_err(|_| "request timed out".to_owned())?
@@ -86,6 +95,7 @@ async fn worker_http_resource_inner(
     raw_url: &str,
     method: &str,
     headers: &[(String, String)],
+    body: &[u8],
     response_limit: usize,
 ) -> Result<BrokeredHttpResource, String> {
     use bytes::Bytes;
@@ -188,7 +198,8 @@ async fn worker_http_resource_inner(
         }
         request = request.header(name, value);
     }
-    let request = request.body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
+    let request =
+        request.body(Full::new(Bytes::copy_from_slice(body))).map_err(|error| error.to_string())?;
     let response = sender
         .send_request(request)
         .await
@@ -472,12 +483,14 @@ mod browser_resource_tests {
 
     struct FakeBroker {
         method: &'static str,
+        request_body: Option<Vec<u8>>,
         server: Arc<Mutex<Option<JoinHandle<()>>>>,
     }
 
     impl WorkerBrokerConnector for FakeBroker {
         fn connect<'a>(&'a self) -> BoxFuture<'a, Result<BoxedWorkerBrokerIo, String>> {
             let method = self.method;
+            let request_body = self.request_body.clone();
             let server = Arc::clone(&self.server);
             Box::pin(async move {
                 let (worker, mut broker) = tokio::io::duplex(64 * 1024);
@@ -512,7 +525,12 @@ mod browser_resource_tests {
                             .windows(b"accept: text/html".len())
                             .any(|window| { window.eq_ignore_ascii_case(b"accept: text/html") })
                     );
-                    let body = if method == "GET" { b"hello".as_slice() } else { b"".as_slice() };
+                    if let Some(expected) = request_body {
+                        let mut body = vec![0; expected.len()];
+                        broker.read_exact(&mut body).await.expect("HTTP request body");
+                        assert_eq!(body, expected);
+                    }
+                    let body = if method == "HEAD" { b"".as_slice() } else { b"hello".as_slice() };
                     let response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n";
                     broker.write_all(response.as_bytes()).await.expect("HTTP headers");
                     broker.write_all(body).await.expect("HTTP body");
@@ -529,13 +547,14 @@ mod browser_resource_tests {
         for method in ["GET", "HEAD"] {
             let server = Arc::new(Mutex::new(None));
             let connector: Arc<dyn WorkerBrokerConnector> =
-                Arc::new(FakeBroker { method, server: Arc::clone(&server) });
+                Arc::new(FakeBroker { method, request_body: None, server: Arc::clone(&server) });
             let egress = WorkerHttpEgress::new(connector, "browser-execution", 7);
             let response = worker_http_resource(
                 &egress,
                 "http://example.test/page?q=1",
                 method,
                 &[("accept".into(), "text/html".into())],
+                &[],
                 5_000,
                 1024,
             )
@@ -558,7 +577,33 @@ mod browser_resource_tests {
     }
 
     #[tokio::test]
-    async fn inherited_http_resource_rejects_post_before_opening_a_stream() {
+    async fn inherited_http_resource_stream_sends_method_and_body() {
+        let server = Arc::new(Mutex::new(None));
+        let body = br#"{"ready":true}"#.to_vec();
+        let connector: Arc<dyn WorkerBrokerConnector> = Arc::new(FakeBroker {
+            method: "PATCH",
+            request_body: Some(body.clone()),
+            server: Arc::clone(&server),
+        });
+        let egress = WorkerHttpEgress::new(connector, "browser-execution", 7);
+        let response = worker_http_resource(
+            &egress,
+            "http://example.test/page?q=1",
+            "PATCH",
+            &[("accept".into(), "text/html".into())],
+            &body,
+            5_000,
+            1024,
+        )
+        .await
+        .expect("brokered raw request");
+        assert_eq!(response.status, 200);
+        let task = server.lock().expect("server task mutex").take().expect("server task");
+        task.await.expect("server task completed");
+    }
+
+    #[tokio::test]
+    async fn inherited_http_resource_rejects_invalid_method_before_opening_a_stream() {
         struct NoConnect;
 
         impl WorkerBrokerConnector for NoConnect {
@@ -568,10 +613,17 @@ mod browser_resource_tests {
         }
 
         let egress = WorkerHttpEgress::new(Arc::new(NoConnect), "browser-execution", 7);
-        let error =
-            worker_http_resource(&egress, "https://example.test/page", "POST", &[], 5_000, 1024)
-                .await
-                .expect_err("POST must be rejected");
-        assert!(error.contains("GET and HEAD only"));
+        let error = worker_http_resource(
+            &egress,
+            "https://example.test/page",
+            "BAD METHOD",
+            &[],
+            &[],
+            5_000,
+            1024,
+        )
+        .await
+        .expect_err("invalid method must be rejected");
+        assert!(error.contains("valid token"));
     }
 }

@@ -476,18 +476,21 @@ impl HttpTransport {
         for (key, value) in &self.headers {
             request = request.header(key.as_str(), value.as_str());
         }
+        if let Some(session) = self.session.lock().await.clone() {
+            request = request.header("mcp-session-id", session);
+        }
+
+        let mut request =
+            request.build().map_err(|_| "cannot build MCP HTTP request".to_owned())?;
         if let Some(provider) = &self.authorization_provider
             && let Some(authorization) = provider.authorization_header().await?
         {
             let value = reqwest::header::HeaderValue::from_str(&authorization)
                 .map_err(|_| "MCP authorization provider returned an invalid header".to_owned())?;
-            request = request.header(reqwest::header::AUTHORIZATION, value);
+            request.headers_mut().insert(reqwest::header::AUTHORIZATION, value);
         }
-        if let Some(session) = self.session.lock().await.clone() {
-            request = request.header("mcp-session-id", session);
-        }
-
-        let response = request.send().await.map_err(|err| format!("{}: {err}", self.url))?;
+        let response =
+            client.execute(request).await.map_err(|err| format!("{}: {err}", self.url))?;
         let status = response.status();
         // The server assigns a session id on initialize; every later call must
         // present it, or the server treats each request as a new client.
@@ -930,9 +933,11 @@ mod tests {
                 }
             };
             let header_text = String::from_utf8_lossy(&request[..body_start]);
-            assert!(header_text.lines().any(|line| {
-                line.eq_ignore_ascii_case("authorization: Bearer ephemeral-test-token")
-            }));
+            let authorization_headers = header_text
+                .lines()
+                .filter(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                .collect::<Vec<_>>();
+            assert_eq!(authorization_headers, ["authorization: Bearer ephemeral-test-token"]);
             let content_length = header_text
                 .lines()
                 .find_map(|line| {
@@ -967,7 +972,7 @@ mod tests {
         let destination = NetworkDestination { host: "127.0.0.1".into(), port: address.port() };
         let transport = HttpTransport::new_with_egress_and_authorization(
             format!("http://127.0.0.1:{}/mcp", address.port()),
-            HashMap::new(),
+            HashMap::from([("authorization".to_owned(), "Bearer stale-token".to_owned())]),
             Duration::from_secs(5),
             &[address],
             Arc::new(FixedAuthorizer { address, observed: Arc::clone(&observed) }),

@@ -448,6 +448,10 @@ pub const DEFAULT_MCP_PROCESS_COUNT: u32 = 16;
 #[serde(default, deny_unknown_fields)]
 pub struct McpServerConfig {
     pub server_url: Option<String>,
+    /// Public Client ID Metadata Document URL for remote MCP OAuth. When set,
+    /// the host may use this client identity; otherwise it may fall back to
+    /// Dynamic Client Registration. This URL is configuration, not a secret.
+    pub oauth_client_metadata_url: Option<String>,
     pub command: Option<Vec<String>>,
     pub cwd: Option<String>,
     pub environment: HashMap<String, String>,
@@ -1366,6 +1370,7 @@ mod tests {
             r#"
 memory_bytes = 268435456
 process_count = 8
+oauth_client_metadata_url = "https://client.example.test/.well-known/oauth-client"
 
 [tool_egress]
 search = [{ host = "api.example.test", port = 443 }]
@@ -1382,6 +1387,10 @@ search = [{ host = "api.example.test", port = 443 }]
         );
         assert_eq!(config.memory_bytes, Some(268_435_456));
         assert_eq!(config.process_count, Some(8));
+        assert_eq!(
+            config.oauth_client_metadata_url.as_deref(),
+            Some("https://client.example.test/.well-known/oauth-client")
+        );
         assert_eq!(McpServerConfig::default().memory_bytes, None);
         assert_eq!(McpServerConfig::default().process_count, None);
     }

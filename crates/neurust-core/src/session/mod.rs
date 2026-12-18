@@ -43,6 +43,9 @@ pub struct PromptInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub text: String,
+    /// Response style requested for this turn by the embedding host.
+    #[serde(default, skip_serializing_if = "PromptResponseStyle::is_text")]
+    pub response_style: PromptResponseStyle,
     /// File attachments as `data:<mime>;base64,...` URIs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
@@ -63,6 +66,30 @@ pub struct PromptInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_modes:
         Option<std::collections::BTreeMap<String, crate::permission::SandboxSelection>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptResponseStyle {
+    #[default]
+    Text,
+    Spoken,
+}
+
+impl PromptResponseStyle {
+    const fn is_text(style: &Self) -> bool {
+        matches!(style, Self::Text)
+    }
+
+    #[must_use]
+    pub const fn system_instruction(self) -> Option<&'static str> {
+        match self {
+            Self::Text => None,
+            Self::Spoken => Some(
+                "The user is interacting by voice. Respond in natural spoken language: use clear, concise sentences, avoid markdown tables and decorative formatting, and say code or paths in a way that is understandable when read aloud. Keep all reasoning, safety checks, and tool-use standards unchanged.",
+            ),
+        }
+    }
 }
 
 impl PromptInput {
@@ -1704,6 +1731,7 @@ impl SessionRuntime {
             running: false,
             repo: crate::vcs::RepoState::default(),
             sandbox_modes,
+            response_style: PromptResponseStyle::Text,
         }
     }
 }
@@ -1742,6 +1770,8 @@ pub struct SessionActor<'a> {
     pub repo: crate::vcs::RepoState,
     /// The sandbox policy captured by the first prompt of the current turn.
     pub sandbox_modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
+    /// The response style captured by the first prompt of the current turn.
+    pub response_style: PromptResponseStyle,
 }
 
 impl SessionActor<'_> {
@@ -1771,6 +1801,7 @@ impl SessionActor<'_> {
         &mut self,
         steers_only: bool,
         expected_policy: Option<(crate::permission::Mode, u64)>,
+        expected_response_style: Option<PromptResponseStyle>,
     ) -> Result<Option<InboxItem>> {
         let Some(item) = self.runtime.storage.inbox().next(&self.session.id, steers_only)? else {
             return Ok(None);
@@ -1780,6 +1811,12 @@ impl SessionActor<'_> {
                 prompt_policy(&item, self.session.permission_mode, self.session.policy_generation)?;
             if expected_policy.is_some_and(|expected| actual != expected) {
                 return Ok(None);
+            }
+            if let Some(expected) = expected_response_style {
+                let actual = prompt_response_style(&item)?;
+                if actual != expected {
+                    return Ok(None);
+                }
             }
         }
         // Claiming the row is what makes the delivery real; if it was taken in
@@ -1949,6 +1986,13 @@ pub(super) fn prompt_policy(
     ))
 }
 
+pub(super) fn prompt_response_style(item: &InboxItem) -> Result<PromptResponseStyle> {
+    let input: PromptInput = serde_json::from_str(&item.payload).map_err(|err| {
+        Error::msg(format!("inbox item {} has an unreadable payload: {err}", item.id))
+    })?;
+    Ok(input.response_style)
+}
+
 pub(super) fn prompt_sandbox_modes(
     item: &InboxItem,
 ) -> Result<std::collections::BTreeMap<String, crate::permission::SandboxSelection>> {
@@ -1982,6 +2026,20 @@ mod tests {
     use super::*;
     use crate::memory::Memory;
     use futures_util::future::BoxFuture;
+
+    #[test]
+    fn prompt_response_style_defaults_for_legacy_payloads_and_round_trips() {
+        let legacy: PromptInput = serde_json::from_str(r#"{"text":"hello"}"#).unwrap();
+        assert_eq!(legacy.response_style, PromptResponseStyle::Text);
+
+        let spoken = PromptInput {
+            response_style: PromptResponseStyle::Spoken,
+            ..PromptInput::new("hello")
+        };
+        let encoded = serde_json::to_string(&spoken).unwrap();
+        let decoded: PromptInput = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.response_style, PromptResponseStyle::Spoken);
+    }
 
     struct TestProviderBackend {
         catalog: crate::catalog::Catalog,

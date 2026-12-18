@@ -2,8 +2,8 @@
 
 use super::stream::StreamCollector;
 use super::{
-    PromptInput, SessionActor, SessionRuntime, history, prompt_policy, prompt_sandbox_modes,
-    session_permissions,
+    PromptInput, PromptResponseStyle, SessionActor, SessionRuntime, history, prompt_policy,
+    prompt_response_style, prompt_sandbox_modes, session_permissions,
 };
 use crate::agent::Agent;
 use crate::bus::kind;
@@ -77,6 +77,8 @@ impl SessionRuntime {
         let mut stepped = false;
         let mut deferred_policy_group = false;
         let mut turn_policy = None;
+        let mut turn_response_style = None;
+        actor.response_style = PromptResponseStyle::Text;
         loop {
             if actor.stop_requested() {
                 interrupted = true;
@@ -85,42 +87,62 @@ impl SessionRuntime {
 
             let mut batch: Vec<InboxItem> = Vec::new();
             let mut drain_error = None;
-            while let Some(item) = match actor.deliver_next(stepped, turn_policy) {
-                Ok(Some(item)) => {
-                    if item.kind == "prompt" && turn_policy.is_none() {
-                        match prompt_policy(
-                            &item,
-                            actor.session.permission_mode,
-                            actor.session.policy_generation,
-                        ) {
-                            Ok(policy) => match prompt_sandbox_modes(&item) {
-                                Ok(sandbox_modes) => {
-                                    turn_policy = Some(policy);
-                                    actor.session.permission_mode = policy.0;
-                                    actor.session.policy_generation = policy.1;
-                                    actor.sandbox_modes = sandbox_modes;
-                                    Some(item)
+            while let Some(item) =
+                match actor.deliver_next(stepped, turn_policy, turn_response_style) {
+                    Ok(Some(item)) => {
+                        let response_style_ready =
+                            if item.kind == "prompt" && turn_response_style.is_none() {
+                                match prompt_response_style(&item) {
+                                    Ok(style) => {
+                                        turn_response_style = Some(style);
+                                        actor.response_style = style;
+                                        true
+                                    }
+                                    Err(err) => {
+                                        drain_error = Some(err.to_string());
+                                        false
+                                    }
                                 }
+                            } else {
+                                true
+                            };
+                        if !response_style_ready {
+                            None
+                        } else if item.kind == "prompt" && turn_policy.is_none() {
+                            match prompt_policy(
+                                &item,
+                                actor.session.permission_mode,
+                                actor.session.policy_generation,
+                            ) {
+                                Ok(policy) => match prompt_sandbox_modes(&item) {
+                                    Ok(sandbox_modes) => {
+                                        turn_policy = Some(policy);
+                                        actor.session.permission_mode = policy.0;
+                                        actor.session.policy_generation = policy.1;
+                                        actor.sandbox_modes = sandbox_modes;
+                                        Some(item)
+                                    }
+                                    Err(err) => {
+                                        drain_error = Some(err.to_string());
+                                        None
+                                    }
+                                },
                                 Err(err) => {
                                     drain_error = Some(err.to_string());
                                     None
                                 }
-                            },
-                            Err(err) => {
-                                drain_error = Some(err.to_string());
-                                None
                             }
+                        } else {
+                            Some(item)
                         }
-                    } else {
-                        Some(item)
+                    }
+                    Ok(None) => None,
+                    Err(err) => {
+                        drain_error = Some(err.to_string());
+                        None
                     }
                 }
-                Ok(None) => None,
-                Err(err) => {
-                    drain_error = Some(err.to_string());
-                    None
-                }
-            } {
+            {
                 batch.push(item);
             }
             if let Some(err) = drain_error {
@@ -159,7 +181,7 @@ impl SessionRuntime {
                 Ok(Outcome::Done) => {
                     // The model has finished. Anything still waiting asked to
                     // wait, so this is where it gets the turn it was promised.
-                    match actor.deliver_next(false, turn_policy) {
+                    match actor.deliver_next(false, turn_policy, turn_response_style) {
                         Ok(Some(item)) => {
                             if let Err(err) = actor.apply_inbox_item(&item).await {
                                 failure = Some(err.to_string());
@@ -439,6 +461,7 @@ impl SessionActor<'_> {
         let input: PromptInput = serde_json::from_str(&item.payload).map_err(|err| {
             Error::msg(format!("inbox item {} has an unreadable payload: {err}", item.id))
         })?;
+        self.response_style = input.response_style;
         if let Some(agent) = input.agent.clone() {
             self.switch_agent(&agent).await;
         }
@@ -812,13 +835,20 @@ impl SessionActor<'_> {
         };
         let guidance = self.runtime.tools.guidance(agent);
         let skills = self.runtime.skills();
+        let host_prompt_instructions = match self.response_style.system_instruction() {
+            Some(instruction) if !self.runtime.host_prompt_instructions.is_empty() => {
+                format!("{}\n\n{instruction}", self.runtime.host_prompt_instructions)
+            }
+            Some(instruction) => instruction.to_owned(),
+            None => self.runtime.host_prompt_instructions.to_string(),
+        };
         let sections = prompt::system_with_host_instructions(
             agent,
             &guidance,
             &environment,
             &skills,
             &self.runtime.identity,
-            &self.runtime.host_prompt_instructions,
+            &host_prompt_instructions,
         );
         // Two blocks: the stable half ends at a cache breakpoint, and the date,
         // cwd and git summary follow uncached, or the branch name alone would

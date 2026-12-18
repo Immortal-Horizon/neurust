@@ -1,13 +1,16 @@
 //! The `task` tool: run a scoped job in a child session and hand back the answer.
 
-use super::{Tool, ToolContext, object_schema, required_param};
+use super::{Tool, ToolContext, required_param};
 use crate::tool::ToolOutput as Output;
 use futures_util::future::BoxFuture;
+use futures_util::future::join_all;
 use neurust_core::session::subagent::{MAX_SUBAGENT_DEPTH, SubagentHost, SubagentSpec};
 use serde_json::{Value, json};
 
 /// How much of a subagent's answer the parent sees.
 const MAX_RESULT_CHARS: usize = 20_000;
+const MAX_BATCH_TASKS: usize = 8;
+const MAX_BATCH_RESULT_CHARS: usize = 40_000;
 
 pub struct TaskTool;
 
@@ -24,28 +27,49 @@ impl Tool for TaskTool {
         "Delegate a scoped task to a subagent. The subagent runs its own session \
          with its own tools and context and returns its final answer. Use it for \
          work that would otherwise flood this conversation: a broad search, a \
-         long file read, an independent question."
+         long file read, an independent question. For independent work, pass a \
+         `tasks` array to run up to eight subagents concurrently."
     }
 
     fn schema(&self) -> Value {
-        object_schema(
-            json!({
+        json!({
+            "type": "object",
+            "properties": {
                 "description": {
                     "type": "string",
                     "description": "A few words naming the task. Becomes the subagent session's title.",
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "The complete brief. The subagent starts with an empty conversation and \
-                                    cannot see this one, so include every path, symbol and constraint it needs.",
+                    "description": "The complete brief. The subagent starts with an empty conversation and cannot see this one, so include every path, symbol and constraint it needs.",
                 },
                 "subagent_type": {
                     "type": "string",
                     "description": "Which configured subagent to use. If omitted, the configured default subagent is selected, then the first available subagent.",
                 },
-            }),
-            &["description", "prompt"],
-        )
+                "tasks": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": MAX_BATCH_TASKS,
+                    "description": "Independent delegated tasks to run concurrently. Each task has its own description, prompt, and optional subagent_type.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "description": {"type": "string"},
+                            "prompt": {"type": "string"},
+                            "subagent_type": {"type": "string"}
+                        },
+                        "required": ["description", "prompt"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "oneOf": [
+                {"required": ["description", "prompt"]},
+                {"required": ["tasks"]}
+            ],
+            "additionalProperties": false
+        })
     }
 
     fn guidance(&self) -> &'static str {
@@ -82,19 +106,51 @@ async fn run(host: &SubagentHost, input: Value) -> neurust_core::Result<Output> 
         ));
     }
 
-    let description = required_param("task", &input, "description")?;
-    let prompt = required_param("task", &input, "prompt")?;
+    if let Some(tasks) = input.get("tasks") {
+        let specs = parse_batch_specs(tasks)?;
+        return run_batch(host, specs).await;
+    }
+
+    let spec = parse_spec(&input, true)?;
+    run_one(host, spec).await
+}
+
+fn parse_spec(input: &Value, accept_aliases: bool) -> neurust_core::Result<SubagentSpec> {
+    let description = required_param("task", input, "description")?;
+    let prompt = required_param("task", input, "prompt")?;
     // Accepted under both names because models reach for either; refusing one is
     // a wasted turn over a word.
     let agent = input
         .get("subagent_type")
-        .or_else(|| input.get("subagentType"))
-        .or_else(|| input.get("agent"))
+        .or_else(|| accept_aliases.then(|| input.get("subagentType")).flatten())
+        .or_else(|| accept_aliases.then(|| input.get("agent")).flatten())
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let result =
-        host.spawn(SubagentSpec { description: description.clone(), prompt, agent }).await?;
+    if description.trim().is_empty() {
+        return Err(neurust_core::Error::tool("task", "task description must not be empty"));
+    }
+    if prompt.trim().is_empty() {
+        return Err(neurust_core::Error::tool("task", "task prompt must not be empty"));
+    }
+    Ok(SubagentSpec { description, prompt, agent })
+}
+
+fn parse_batch_specs(tasks: &Value) -> neurust_core::Result<Vec<SubagentSpec>> {
+    let tasks = tasks
+        .as_array()
+        .ok_or_else(|| neurust_core::Error::tool("task", "tasks must be an array"))?;
+    if !(2..=MAX_BATCH_TASKS).contains(&tasks.len()) {
+        return Err(neurust_core::Error::tool(
+            "task",
+            format!("a parallel task batch must contain 2 to {MAX_BATCH_TASKS} tasks"),
+        ));
+    }
+    tasks.iter().map(|task| parse_spec(task, false)).collect()
+}
+
+async fn run_one(host: &SubagentHost, spec: SubagentSpec) -> neurust_core::Result<Output> {
+    let result = host.spawn(spec.clone()).await?;
 
     let text = if result.text.chars().count() > MAX_RESULT_CHARS {
         crate::util::truncate_bytes(&result.text, MAX_RESULT_CHARS).0
@@ -110,9 +166,54 @@ async fn run(host: &SubagentHost, input: Value) -> neurust_core::Result<Output> 
             "agent": result.agent,
             "steps": result.steps,
             "depth": host.child_depth(),
-            "description": description,
+            "description": spec.description,
             "interrupted": result.interrupted,
         }),
+    })
+}
+
+async fn run_batch(host: &SubagentHost, specs: Vec<SubagentSpec>) -> neurust_core::Result<Output> {
+    let results = join_all(specs.iter().cloned().map(|spec| async move {
+        let result = host.spawn(spec.clone()).await;
+        (spec, result)
+    }))
+    .await;
+    let mut sections = Vec::with_capacity(results.len());
+    let mut metadata = Vec::with_capacity(results.len());
+    for (spec, result) in results {
+        match result {
+            Ok(result) => {
+                let text = if result.text.chars().count() > MAX_RESULT_CHARS {
+                    crate::util::truncate_bytes(&result.text, MAX_RESULT_CHARS).0
+                } else {
+                    result.text.clone()
+                };
+                sections.push(format!("## {}\n{}", spec.description, text));
+                metadata.push(json!({
+                    "description": spec.description,
+                    "status": if result.interrupted { "interrupted" } else { "completed" },
+                    "session": result.session,
+                    "agent": result.agent,
+                    "steps": result.steps,
+                    "depth": host.child_depth(),
+                }));
+            }
+            Err(error) => {
+                let detail = crate::util::truncate_bytes(&error.to_string(), 2_000).0;
+                sections.push(format!("## {}\nSubagent failed: {detail}", spec.description));
+                metadata.push(json!({
+                    "description": spec.description,
+                    "status": "failed",
+                    "error": detail,
+                }));
+            }
+        }
+    }
+    let text = crate::util::truncate_bytes(&sections.join("\n\n"), MAX_BATCH_RESULT_CHARS).0;
+    Ok(Output {
+        text,
+        attachments: Vec::new(),
+        metadata: json!({"tasks": metadata, "depth": host.child_depth()}),
     })
 }
 
@@ -216,9 +317,41 @@ mod tests {
     fn the_schema_marks_both_required_fields() {
         assert!(TaskTool.runs_in_daemon());
         let schema = TaskTool.schema();
-        assert_eq!(schema["required"], json!(["description", "prompt"]));
         assert_eq!(schema["additionalProperties"], false);
         assert!(schema["properties"]["subagent_type"].is_object());
+        assert_eq!(schema["properties"]["tasks"]["minItems"], 2);
+        assert_eq!(schema["properties"]["tasks"]["maxItems"], MAX_BATCH_TASKS);
+        assert_eq!(
+            schema["properties"]["tasks"]["items"]["required"],
+            json!(["description", "prompt"])
+        );
+        assert_eq!(schema["oneOf"][0]["required"], json!(["description", "prompt"]));
+        assert_eq!(schema["oneOf"][1]["required"], json!(["tasks"]));
+    }
+
+    #[test]
+    fn batch_specs_validate_count_and_each_task_before_spawning() {
+        assert!(parse_batch_specs(&json!([])).is_err());
+        assert!(parse_batch_specs(&json!([{"description":"one", "prompt":"do it"}])).is_err());
+        let too_many = Value::Array(
+            (0..=MAX_BATCH_TASKS).map(|_| json!({"description":"x", "prompt":"y"})).collect(),
+        );
+        assert!(parse_batch_specs(&too_many).is_err());
+        assert!(
+            parse_batch_specs(&json!([
+                {"description":"one", "prompt":"do it"},
+                {"description":"two", "prompt":""}
+            ]))
+            .is_err()
+        );
+        let specs = parse_batch_specs(&json!([
+            {"description":"one", "prompt":"do it", "subagent_type":"researcher"},
+            {"description":"two", "prompt":"do another"}
+        ]))
+        .unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].agent.as_deref(), Some("researcher"));
+        assert_eq!(specs[1].agent, None);
     }
 
     /// Outside a turn there is no session to parent to. Reporting that is the

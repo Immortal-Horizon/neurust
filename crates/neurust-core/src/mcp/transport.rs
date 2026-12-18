@@ -36,6 +36,14 @@ pub trait HttpEgressAuthorizer: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<SocketAddr>, String>>;
 }
 
+/// Supplies an ephemeral HTTP authorization value for a remote MCP request.
+///
+/// Hosts keep OAuth credentials outside server config and status data. The
+/// provider is queried for each request so it can refresh an expiring token.
+pub trait HttpAuthorizationProvider: Send + Sync {
+    fn authorization_header(&self) -> BoxFuture<'_, Result<Option<String>, String>>;
+}
+
 /// The one TCP destination a configured HTTP MCP endpoint contacts.
 pub fn http_destination(url: &str) -> Result<crate::tool::NetworkDestination, String> {
     let url = reqwest::Url::parse(url).map_err(|_| "MCP server URL is invalid".to_owned())?;
@@ -340,6 +348,7 @@ pub struct HttpTransport {
     description: String,
     session: Mutex<Option<String>>,
     egress_authorizer: Option<Arc<dyn HttpEgressAuthorizer>>,
+    authorization_provider: Option<Arc<dyn HttpAuthorizationProvider>>,
 }
 
 /// Builds a client that honours the configured timeout.
@@ -398,6 +407,7 @@ impl HttpTransport {
             headers,
             session: Mutex::new(None),
             egress_authorizer: None,
+            authorization_provider: None,
         }
     }
 
@@ -407,6 +417,24 @@ impl HttpTransport {
         timeout: Duration,
         bootstrap_addresses: &[SocketAddr],
         egress_authorizer: Arc<dyn HttpEgressAuthorizer>,
+    ) -> Result<Self, String> {
+        Self::new_with_egress_and_authorization(
+            url,
+            headers,
+            timeout,
+            bootstrap_addresses,
+            egress_authorizer,
+            None,
+        )
+    }
+
+    pub fn new_with_egress_and_authorization(
+        url: String,
+        headers: HashMap<String, String>,
+        timeout: Duration,
+        bootstrap_addresses: &[SocketAddr],
+        egress_authorizer: Arc<dyn HttpEgressAuthorizer>,
+        authorization_provider: Option<Arc<dyn HttpAuthorizationProvider>>,
     ) -> Result<Self, String> {
         let destination = http_destination(&url)?;
         let client = client_with_pinned_addresses(timeout, &destination, bootstrap_addresses)?;
@@ -418,6 +446,7 @@ impl HttpTransport {
             headers,
             session: Mutex::new(None),
             egress_authorizer: Some(egress_authorizer),
+            authorization_provider,
         })
     }
 
@@ -446,6 +475,13 @@ impl HttpTransport {
             .body(body);
         for (key, value) in &self.headers {
             request = request.header(key.as_str(), value.as_str());
+        }
+        if let Some(provider) = &self.authorization_provider
+            && let Some(authorization) = provider.authorization_header().await?
+        {
+            let value = reqwest::header::HeaderValue::from_str(&authorization)
+                .map_err(|_| "MCP authorization provider returned an invalid header".to_owned())?;
+            request = request.header(reqwest::header::AUTHORIZATION, value);
         }
         if let Some(session) = self.session.lock().await.clone() {
             request = request.header("mcp-session-id", session);
@@ -679,6 +715,24 @@ pub fn transport_for_http_with_egress(
     bootstrap_addresses: Vec<SocketAddr>,
     egress_authorizer: Arc<dyn HttpEgressAuthorizer>,
 ) -> Result<TransportFuture, String> {
+    transport_for_http_with_egress_and_authorization(
+        config,
+        default_timeout,
+        bootstrap_addresses,
+        egress_authorizer,
+        None,
+    )
+}
+
+/// Builds a brokered HTTP MCP transport with a host-provided ephemeral auth
+/// header source.
+pub fn transport_for_http_with_egress_and_authorization(
+    config: &crate::config::McpServerConfig,
+    default_timeout: Duration,
+    bootstrap_addresses: Vec<SocketAddr>,
+    egress_authorizer: Arc<dyn HttpEgressAuthorizer>,
+    authorization_provider: Option<Arc<dyn HttpAuthorizationProvider>>,
+) -> Result<TransportFuture, String> {
     let Some(url) = &config.server_url else {
         return Err("brokered HTTP MCP requires a server URL".to_owned());
     };
@@ -687,12 +741,13 @@ pub fn transport_for_http_with_egress(
             .map_err(|unresolved| unresolved.to_string())?;
     let url = url.clone();
     Ok(Box::pin(async move {
-        let transport = HttpTransport::new_with_egress(
+        let transport = HttpTransport::new_with_egress_and_authorization(
             url,
             headers,
             default_timeout,
             &bootstrap_addresses,
             egress_authorizer,
+            authorization_provider,
         )?;
         Ok(Box::new(transport) as Box<dyn Transport>)
     }))
@@ -851,6 +906,14 @@ mod tests {
             }
         }
 
+        struct FixedAuthorization;
+
+        impl HttpAuthorizationProvider for FixedAuthorization {
+            fn authorization_header(&self) -> BoxFuture<'_, Result<Option<String>, String>> {
+                Box::pin(async { Ok(Some("Bearer ephemeral-test-token".to_owned())) })
+            }
+        }
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -867,6 +930,9 @@ mod tests {
                 }
             };
             let header_text = String::from_utf8_lossy(&request[..body_start]);
+            assert!(header_text.lines().any(|line| {
+                line.eq_ignore_ascii_case("authorization: Bearer ephemeral-test-token")
+            }));
             let content_length = header_text
                 .lines()
                 .find_map(|line| {
@@ -899,12 +965,13 @@ mod tests {
 
         let observed = Arc::new(Mutex::new(Vec::new()));
         let destination = NetworkDestination { host: "127.0.0.1".into(), port: address.port() };
-        let transport = HttpTransport::new_with_egress(
+        let transport = HttpTransport::new_with_egress_and_authorization(
             format!("http://127.0.0.1:{}/mcp", address.port()),
             HashMap::new(),
             Duration::from_secs(5),
             &[address],
             Arc::new(FixedAuthorizer { address, observed: Arc::clone(&observed) }),
+            Some(Arc::new(FixedAuthorization)),
         )
         .unwrap();
         let context = CallContext {

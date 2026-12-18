@@ -418,6 +418,33 @@ impl Permissions {
         policies.insert(session_id.to_owned(), Arc::from(destinations));
     }
 
+    /// Saves one persistent allow rule and makes it visible to existing scopes.
+    ///
+    /// This is the explicit-policy-editing counterpart to replying `always` to
+    /// a permission request. The caller must obtain user consent before calling
+    /// it and supply the exact action and resource to authorize.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the durable permission store cannot write the rule.
+    pub fn grant_saved_permission(&self, action: &str, resource: &str) -> Result<bool> {
+        let mut saved = self.saved.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if saved.iter().any(|rule| rule.action == action && rule.resource == resource) {
+            return Ok(false);
+        }
+
+        self.state.save_permission(&self.project_id, action, &[resource.to_owned()])?;
+
+        let mut next = saved.to_vec();
+        next.push(PermissionRule {
+            action: action.to_owned(),
+            resource: resource.to_owned(),
+            effect: Effect::Allow,
+        });
+        *saved = Arc::from(next);
+        Ok(true)
+    }
+
     /// Revokes one exact persisted "always allow" rule and updates live views.
     ///
     /// Configured and administrator rules are unaffected. A matching configured
@@ -1517,6 +1544,53 @@ mod tests {
                 .revoke_saved_permission("mcp__notes__read", "network:docs.example.com:443")
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn granting_a_saved_rule_updates_existing_scopes_and_persistent_state() {
+        let memory = memory();
+        let state = crate::memory::storage(&memory).state().clone();
+        let permissions = Arc::new(Permissions::new(
+            &Config::default(),
+            "project",
+            "/workspace",
+            Mode::Prompt,
+            Bus::new(16),
+            state.clone(),
+        ));
+        let policy = SessionPolicy {
+            agent_id: "build".into(),
+            agent_mode: AgentMode::Primary,
+            rules: Vec::new(),
+            project_id: "project".into(),
+            workspace_root: "/workspace".into(),
+        };
+        let active_scope = Permissions::scoped(&permissions, policy.clone());
+        assert_eq!(
+            active_scope.effect("command_review-kit-notify", "/usr/bin/notify"),
+            Effect::Ask
+        );
+
+        assert!(
+            permissions
+                .grant_saved_permission("command_review-kit-notify", "/usr/bin/notify")
+                .unwrap()
+        );
+        assert!(
+            !permissions
+                .grant_saved_permission("command_review-kit-notify", "/usr/bin/notify")
+                .unwrap()
+        );
+        assert_eq!(
+            active_scope.effect("command_review-kit-notify", "/usr/bin/notify"),
+            Effect::Allow
+        );
+        assert_eq!(
+            Permissions::scoped(&permissions, policy)
+                .effect("command_review-kit-notify", "/usr/bin/notify"),
+            Effect::Allow
+        );
+        assert_eq!(state.saved_permissions("project").unwrap().len(), 1);
     }
 
     #[test]

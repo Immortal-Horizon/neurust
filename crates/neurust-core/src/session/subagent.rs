@@ -349,6 +349,70 @@ fn delegation_progress(event: &crate::bus::Event) -> Option<Value> {
     Some(progress)
 }
 
+/// The final thing a child session said.
+///
+/// Errors rather than returning an empty string: a subagent that produced
+/// nothing has not answered, and the parent model deserves to be told that
+/// instead of being handed "" and drawing its own conclusion from it.
+fn last_assistant_text(transcript: &dyn crate::log::Transcript, session: &str) -> Result<String> {
+    let transcript = transcript.transcript(session, None, 400)?;
+    let message: &Message = transcript
+        .iter()
+        .rev()
+        .find(|entry| entry.message.role == Role::Assistant)
+        .map(|entry| &entry.message)
+        .ok_or_else(|| Error::msg("the subagent finished without answering"))?;
+    let text = transcript
+        .iter()
+        .find(|entry| entry.message.id == message.id)
+        .map(|entry| {
+            entry
+                .parts
+                .iter()
+                .filter_map(|part| part.text.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    if text.trim().is_empty() {
+        return Err(Error::msg("the subagent finished without saying anything"));
+    }
+    Ok(text.trim().to_string())
+}
+
+impl SessionManager {
+    /// Creates a child session without running it.
+    ///
+    /// Separate from [`SubagentHost::spawn`] because the two failures are worth
+    /// telling apart: creating a session can fail because the parent is gone,
+    /// while running one can fail because the model did. A caller that wants the
+    /// transcript and nothing else should not have to unwind a turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::Message`] if the parent session
+    /// is gone, and [`crate::error::Error::Storage`] if the store rejected the write.
+    pub async fn spawn_session(&self, parent: &str, mut options: CreateOptions) -> Result<Session> {
+        options.parent_id.get_or_insert_with(|| parent.to_string());
+        self.create(options).await
+    }
+}
+
+/// Flags a child inherits, so an interrupt reaches the whole tree.
+#[must_use]
+pub fn inherited_flags(actor: &SessionActor<'_>) -> Vec<Arc<AtomicBool>> {
+    let mut flags = actor.ancestors.clone();
+    flags.push(Arc::clone(&actor.interrupted));
+    flags
+}
+
+/// Whether a flag is raised. Shared by the tree so a caller does not reimplement
+/// the ordering.
+#[must_use]
+pub fn is_set(flag: &AtomicBool) -> bool {
+    flag.load(Ordering::SeqCst)
+}
+
 #[cfg(test)]
 mod delegation_progress_tests {
     use super::delegation_progress;
@@ -418,68 +482,4 @@ mod delegation_progress_tests {
             .is_none()
         );
     }
-}
-
-/// The final thing a child session said.
-///
-/// Errors rather than returning an empty string: a subagent that produced
-/// nothing has not answered, and the parent model deserves to be told that
-/// instead of being handed "" and drawing its own conclusion from it.
-fn last_assistant_text(transcript: &dyn crate::log::Transcript, session: &str) -> Result<String> {
-    let transcript = transcript.transcript(session, None, 400)?;
-    let message: &Message = transcript
-        .iter()
-        .rev()
-        .find(|entry| entry.message.role == Role::Assistant)
-        .map(|entry| &entry.message)
-        .ok_or_else(|| Error::msg("the subagent finished without answering"))?;
-    let text = transcript
-        .iter()
-        .find(|entry| entry.message.id == message.id)
-        .map(|entry| {
-            entry
-                .parts
-                .iter()
-                .filter_map(|part| part.text.as_deref())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    if text.trim().is_empty() {
-        return Err(Error::msg("the subagent finished without saying anything"));
-    }
-    Ok(text.trim().to_string())
-}
-
-impl SessionManager {
-    /// Creates a child session without running it.
-    ///
-    /// Separate from [`SubagentHost::spawn`] because the two failures are worth
-    /// telling apart: creating a session can fail because the parent is gone,
-    /// while running one can fail because the model did. A caller that wants the
-    /// transcript and nothing else should not have to unwind a turn.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::error::Error::Message`] if the parent session
-    /// is gone, and [`crate::error::Error::Storage`] if the store rejected the write.
-    pub async fn spawn_session(&self, parent: &str, mut options: CreateOptions) -> Result<Session> {
-        options.parent_id.get_or_insert_with(|| parent.to_string());
-        self.create(options).await
-    }
-}
-
-/// Flags a child inherits, so an interrupt reaches the whole tree.
-#[must_use]
-pub fn inherited_flags(actor: &SessionActor<'_>) -> Vec<Arc<AtomicBool>> {
-    let mut flags = actor.ancestors.clone();
-    flags.push(Arc::clone(&actor.interrupted));
-    flags
-}
-
-/// Whether a flag is raised. Shared by the tree so a caller does not reimplement
-/// the ordering.
-#[must_use]
-pub fn is_set(flag: &AtomicBool) -> bool {
-    flag.load(Ordering::SeqCst)
 }

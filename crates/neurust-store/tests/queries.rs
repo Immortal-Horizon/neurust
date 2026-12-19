@@ -240,6 +240,26 @@ fn messages_and_parts_round_trip_in_order() {
 }
 
 #[test]
+fn transcript_pages_are_oldest_first_and_do_not_overlap() {
+    let store = store();
+    let project = store.ensure_project("/repo").unwrap();
+    store.create_session(&session("ses_1", &project)).unwrap();
+    for (id, created_at) in [("msg_1", 1), ("msg_2", 2), ("msg_3", 3)] {
+        let mut item = message(id, "ses_1", Role::User);
+        item.created_at = created_at;
+        store.insert_message(&item).unwrap();
+    }
+
+    let first = store.messages_page_with_parts("ses_1", 0, 2).unwrap();
+    let second = store.messages_page_with_parts("ses_1", 2, 2).unwrap();
+    assert_eq!(
+        first.iter().map(|entry| entry.message.id.as_str()).collect::<Vec<_>>(),
+        ["msg_1", "msg_2"]
+    );
+    assert_eq!(second.iter().map(|entry| entry.message.id.as_str()).collect::<Vec<_>>(), ["msg_3"]);
+}
+
+#[test]
 fn parts_are_upserted_by_id() {
     let store = store();
     let project = store.ensure_project("/repo").unwrap();

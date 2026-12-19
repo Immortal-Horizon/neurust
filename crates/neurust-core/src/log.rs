@@ -699,6 +699,18 @@ pub trait Transcript: Send + Sync {
     /// Returns an error if the transcript could not be read.
     fn messages_with_parts(&self, session_id: &str, limit: usize) -> Result<Vec<MessageWithParts>>;
 
+    /// A stable-order page of a session transcript, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transcript could not be read.
+    fn messages_page_with_parts(
+        &self,
+        session_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MessageWithParts>>;
+
     /// The transcript of a session, up to a message.
     ///
     /// # Errors

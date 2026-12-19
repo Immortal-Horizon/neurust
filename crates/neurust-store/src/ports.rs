@@ -292,6 +292,15 @@ impl Transcript for Store {
         self.messages_with_parts(session_id, limit).map_err(engine_error)
     }
 
+    fn messages_page_with_parts(
+        &self,
+        session_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> neurust_core::Result<Vec<MessageWithParts>> {
+        self.messages_page_with_parts(session_id, offset, limit).map_err(engine_error)
+    }
+
     fn transcript(
         &self,
         session_id: &str,

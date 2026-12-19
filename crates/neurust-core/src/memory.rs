@@ -418,6 +418,15 @@ impl Transcript for Memory {
         Ok(messages)
     }
 
+    fn messages_page_with_parts(
+        &self,
+        session_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MessageWithParts>> {
+        Ok(self.messages_of(session_id).into_iter().skip(offset).take(limit).collect())
+    }
+
     fn transcript(
         &self,
         session_id: &str,

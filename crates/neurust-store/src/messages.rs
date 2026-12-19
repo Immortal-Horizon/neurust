@@ -232,6 +232,29 @@ impl crate::store::Store {
         self.with_parts(messages)
     }
 
+    /// A stable-order page of messages with their parts, oldest first.
+    pub fn messages_page_with_parts(
+        &self,
+        session_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MessageWithParts>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM message WHERE session_id = ?1
+             ORDER BY created_at ASC, id ASC LIMIT ?2 OFFSET ?3"
+        );
+        let session_id = session_id.to_string();
+        let messages: Vec<Message> = self.exec(move |connection| {
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement
+                .query_map(rusqlite::params![session_id, limit, offset], row_to_message)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        self.with_parts(messages)
+    }
+
     /// A session's transcript from the very beginning, optionally stopping after
     /// `upto` (inclusive).
     ///

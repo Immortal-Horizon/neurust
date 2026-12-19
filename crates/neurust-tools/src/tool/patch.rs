@@ -749,6 +749,7 @@ fn render(applied: &[(&'static str, String, String)], files: &[Value]) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neurust_core::tool::WorkspaceFs;
 
     fn context(root: &Path) -> ToolContext {
         let identity = std::sync::Arc::new(neurust_core::identity::Identity::anonymous());
@@ -883,5 +884,51 @@ mod tests {
         assert!(error.to_string().contains("differs from the recorded post-turn contents"));
         assert_eq!(workspace_fs.file("one.txt"), b"after one");
         assert_eq!(workspace_fs.file("two.txt"), b"changed elsewhere");
+    }
+
+    #[tokio::test]
+    async fn review_restore_reverses_created_and_deleted_empty_files() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let workspace_fs = std::sync::Arc::new(
+            crate::tool::read::tests::MemoryWorkspaceFs::with_file("created.txt", Vec::new()),
+        );
+        let mut context = context(workspace.path());
+        context.workspace_fs = Some(workspace_fs.clone());
+
+        let output = PatchTool::new(Default::default())
+            .execute(
+                &context,
+                json!({"reviewRestore": [
+                    {
+                        "path": "created.txt",
+                        "expected_after_exists": true,
+                        "expected_after": "",
+                        "expected_after_bom": false,
+                        "before_exists": false,
+                        "before": "",
+                        "before_bom": false
+                    },
+                    {
+                        "path": "deleted.txt",
+                        "expected_after_exists": false,
+                        "expected_after": "",
+                        "expected_after_bom": false,
+                        "before_exists": true,
+                        "before": "",
+                        "before_bom": true
+                    }
+                ]}),
+            )
+            .await
+            .expect("restore applies");
+
+        let created = neurust_core::tool::WorkspacePath::new("created.txt").unwrap();
+        let deleted = neurust_core::tool::WorkspacePath::new("deleted.txt").unwrap();
+        assert_eq!(
+            workspace_fs.read_file(&created).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(workspace_fs.read_file(&deleted).unwrap(), crate::util::bom::BYTES);
+        assert_eq!(output.metadata["restored"].as_array().unwrap().len(), 2);
     }
 }

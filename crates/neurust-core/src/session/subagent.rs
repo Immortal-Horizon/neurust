@@ -231,15 +231,44 @@ impl SubagentHost {
             actor.tool_restrictions.insert("task".to_string(), false);
         }
         let token = Arc::clone(&actor.interrupted);
+        self.services.bus.publish(
+            crate::bus::kind::SESSION_DELEGATION_STARTED,
+            Some(&parent.id),
+            json!({
+                "child_session_id": child.id.clone(),
+                "agent": agent_id,
+                "description": spec.description.clone(),
+            }),
+        );
         SessionRuntime::run_prompt(&mut actor, token).await;
 
-        let text = last_assistant_text(self.services.storage.transcript().as_ref(), &child.id)?;
+        let interrupted = actor.stop_requested();
+        let text = last_assistant_text(self.services.storage.transcript().as_ref(), &child.id);
+        let outcome = if interrupted {
+            "interrupted"
+        } else if text.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        self.services.bus.publish(
+            crate::bus::kind::SESSION_DELEGATION_FINISHED,
+            Some(&parent.id),
+            json!({
+                "child_session_id": child.id.clone(),
+                "agent": agent_id,
+                "description": spec.description.clone(),
+                "outcome": outcome,
+                "interrupted": interrupted,
+            }),
+        );
+        let text = text?;
         Ok(SubagentResult {
             session: child.id,
             agent: agent_id.to_string(),
             steps: actor.step,
             text,
-            interrupted: actor.stop_requested(),
+            interrupted,
         })
     }
 

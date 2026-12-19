@@ -43,6 +43,8 @@ pub mod kind {
     pub const SESSION_EXECUTION_SUCCEEDED: &str = "session.execution.succeeded";
     pub const SESSION_EXECUTION_FAILED: &str = "session.execution.failed";
     pub const SESSION_EXECUTION_INTERRUPTED: &str = "session.execution.interrupted";
+    pub const SESSION_DELEGATION_STARTED: &str = "session.delegation.started";
+    pub const SESSION_DELEGATION_FINISHED: &str = "session.delegation.finished";
 
     pub const MESSAGE_UPDATED: &str = "message.updated";
     pub const MESSAGE_PART_UPDATED: &str = "message.part.updated";
@@ -344,6 +346,8 @@ mod tests {
             kind::SESSION_EXECUTION_SUCCEEDED,
             kind::SESSION_EXECUTION_FAILED,
             kind::SESSION_EXECUTION_INTERRUPTED,
+            kind::SESSION_DELEGATION_STARTED,
+            kind::SESSION_DELEGATION_FINISHED,
             kind::MESSAGE_UPDATED,
             kind::MESSAGE_PART_UPDATED,
             kind::STEP_STARTED,

@@ -27,7 +27,7 @@ use super::{
 use crate::error::{Error, Result};
 use crate::model::{Message, Role, Session, TokenUsage};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -231,7 +231,9 @@ impl SubagentHost {
             actor.tool_restrictions.insert("task".to_string(), false);
         }
         let token = Arc::clone(&actor.interrupted);
-        self.services.bus.publish(
+        let bus = self.services.bus.clone();
+        let mut events = bus.subscribe();
+        bus.publish(
             crate::bus::kind::SESSION_DELEGATION_STARTED,
             Some(&parent.id),
             json!({
@@ -240,7 +242,35 @@ impl SubagentHost {
                 "description": spec.description.clone(),
             }),
         );
-        SessionRuntime::run_prompt(&mut actor, token).await;
+        let _run_result = {
+            let run = SessionRuntime::run_prompt(&mut actor, token);
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    result = &mut run => break result,
+                    received = events.recv() => match received {
+                        Ok(event) if event.session_id.as_deref() == Some(&child.id) => {
+                            if let Some(progress) = delegation_progress(&event) {
+                                bus.publish_ephemeral(
+                                    crate::bus::kind::SESSION_DELEGATION_PROGRESS,
+                                    Some(&parent.id),
+                                    json!({
+                                        "child_session_id": child.id,
+                                        "agent": agent_id,
+                                        "description": spec.description,
+                                        "activity": progress,
+                                    }),
+                                );
+                            }
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            break (&mut run).await;
+                        }
+                    }
+                }
+            }
+        };
 
         let interrupted = actor.stop_requested();
         let text = last_assistant_text(self.services.storage.transcript().as_ref(), &child.id);
@@ -275,6 +305,118 @@ impl SubagentHost {
     /// Whether a session at this depth may spawn a child.
     fn may_spawn_child(&self) -> bool {
         self.depth + 1 < MAX_SUBAGENT_DEPTH
+    }
+}
+
+fn delegation_progress(event: &crate::bus::Event) -> Option<Value> {
+    use crate::bus::kind;
+
+    let activity = match event.kind.as_str() {
+        kind::STEP_STARTED => "step_started",
+        kind::STEP_ENDED => "step_finished",
+        kind::STEP_FAILED => "step_failed",
+        kind::TOOL_CALLED => "tool_started",
+        kind::MESSAGE_PART_UPDATED => {
+            if event.data.get("kind").and_then(Value::as_str) != Some("tool") {
+                return None;
+            }
+            match event.data.get("tool_status").and_then(Value::as_str) {
+                Some("completed") => "tool_finished",
+                Some("error") => "tool_failed",
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+
+    let mut progress = json!({"activity": activity});
+    if let Some(step) = event.data.get("step").and_then(Value::as_u64) {
+        progress["step"] = json!(step);
+    }
+    let tool_name = if event.kind == kind::TOOL_CALLED {
+        event.data.get("name").and_then(Value::as_str)
+    } else {
+        event.data.get("tool_name").and_then(Value::as_str)
+    };
+    if let Some(tool_name) = tool_name {
+        progress["tool_name"] = json!(tool_name);
+    }
+    if event.kind == kind::MESSAGE_PART_UPDATED
+        && let Some(status) = event.data.get("tool_status").and_then(Value::as_str)
+    {
+        progress["tool_status"] = json!(status);
+    }
+    Some(progress)
+}
+
+#[cfg(test)]
+mod delegation_progress_tests {
+    use super::delegation_progress;
+    use crate::bus::{Event, kind};
+    use serde_json::{Value, json};
+
+    fn event(kind: &str, data: Value) -> Event {
+        Event {
+            id: "evt_1".into(),
+            created: 0,
+            kind: kind.into(),
+            session_id: Some("ses_child".into()),
+            data,
+            seq: None,
+            durable: false,
+        }
+    }
+
+    #[test]
+    fn tool_progress_forwards_names_and_status_but_never_payloads() {
+        let started = event(
+            kind::TOOL_CALLED,
+            json!({"name": "read", "input": {"path": ".env", "token": "secret"}}),
+        );
+        let progress = delegation_progress(&started).expect("tool start is visible");
+        assert_eq!(progress, json!({"activity": "tool_started", "tool_name": "read"}));
+
+        let finished = event(
+            kind::MESSAGE_PART_UPDATED,
+            json!({
+                "kind": "tool",
+                "tool_name": "read",
+                "tool_status": "completed",
+                "tool_input": "secret input",
+                "tool_output": "secret output",
+                "text": "transcript text",
+            }),
+        );
+        let progress = delegation_progress(&finished).expect("tool completion is visible");
+        assert_eq!(
+            progress,
+            json!({"activity": "tool_finished", "tool_name": "read", "tool_status": "completed"})
+        );
+        let encoded = progress.to_string();
+        assert!(!encoded.contains("secret"));
+        assert!(!encoded.contains("transcript"));
+    }
+
+    #[test]
+    fn step_progress_forwards_only_the_step_number() {
+        let started = event(
+            kind::STEP_STARTED,
+            json!({"step": 3, "model": "private-model", "prompt": "private prompt"}),
+        );
+        let progress = delegation_progress(&started).expect("step start is visible");
+        assert_eq!(progress, json!({"activity": "step_started", "step": 3}));
+    }
+
+    #[test]
+    fn unrelated_child_events_are_not_forwarded() {
+        assert!(delegation_progress(&event(kind::TEXT_DELTA, json!({"text": "secret"}))).is_none());
+        assert!(
+            delegation_progress(&event(
+                kind::MESSAGE_PART_UPDATED,
+                json!({"kind": "text", "text": "secret"})
+            ))
+            .is_none()
+        );
     }
 }
 

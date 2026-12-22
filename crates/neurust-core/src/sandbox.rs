@@ -21,6 +21,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+/// Schema for the post-launch controls snapshot carried on tool output.
+///
+/// This is deliberately separate from [`crate::permission::PERMISSION_REQUEST_METADATA_SCHEMA`].
+/// Permission metadata describes the boundary requested before a call starts;
+/// this snapshot describes controls the backend established and verified after
+/// launch.
+pub const VERIFIED_CONTROLS_METADATA_SCHEMA: &str = "neurust.verified-controls.v1";
+
 /// Independently verifiable properties a sandbox backend can enforce.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1137,6 +1145,30 @@ impl SandboxAttestation {
         }
     }
 
+    /// Return the non-secret, versioned snapshot hosts can attach to tool
+    /// output after a worker has launched successfully.
+    ///
+    /// Paths and external roots are intentionally omitted. The UI needs to
+    /// distinguish the enforced controls and their resource ceilings, while
+    /// exposing host paths from a backend attestation would create a second
+    /// path disclosure channel in ordinary tool output.
+    #[must_use]
+    pub fn verified_controls_snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema": VERIFIED_CONTROLS_METADATA_SCHEMA,
+            "status": if self.unavailable_controls.is_empty() { "verified" } else { "degraded" },
+            "backend_id": self.backend_id,
+            "controls": self.controls,
+            "unavailable_controls": self.unavailable_controls,
+            "workspace": self.workspace,
+            "allow_hardlink_writes": self.allow_hardlink_writes,
+            "memory_bytes": self.memory_bytes,
+            "process_count": self.process_count,
+            "timeout_ms": self.timeout_ms,
+            "output_bytes": self.output_bytes,
+        })
+    }
+
     /// Mark the per-worker process-count ceiling unavailable while retaining
     /// every other control in the attestation.
     #[must_use]
@@ -1544,6 +1576,38 @@ mod tests {
         unavailable = attestation(&strict).without_process_limit();
         unavailable.process_count = Some(2);
         assert!(fallback.verify(&unavailable).unwrap_err().contains("process limit status"));
+    }
+
+    #[test]
+    fn verified_controls_snapshot_is_separate_and_redacted() {
+        let requirements = SandboxRequirements::for_capabilities(
+            &request(WorkspaceAccess::ReadWrite, true, false).capabilities,
+        );
+        let mut attestation = attestation(&requirements);
+        attestation.workspace_origin = Some(PathBuf::from("/private/workspace"));
+        attestation.external_workspace_roots.push(crate::tool::worker::ExternalWorkspaceRoot {
+            origin: PathBuf::from("/private/external"),
+            alias: PathBuf::from("/workspace/external"),
+            exact_file: false,
+        });
+
+        let snapshot = attestation.verified_controls_snapshot();
+        assert_eq!(
+            snapshot.get("schema").and_then(serde_json::Value::as_str),
+            Some(VERIFIED_CONTROLS_METADATA_SCHEMA)
+        );
+        assert_eq!(snapshot.get("status").and_then(serde_json::Value::as_str), Some("verified"));
+        assert!(snapshot.get("workspace_origin").is_none());
+        assert!(snapshot.get("external_workspace_roots").is_none());
+
+        attestation.unavailable_controls.insert(SandboxControl::ProcessLimit);
+        let degraded = attestation.verified_controls_snapshot();
+        assert_eq!(degraded.get("status").and_then(serde_json::Value::as_str), Some("degraded"));
+        assert!(
+            degraded["unavailable_controls"]
+                .as_array()
+                .is_some_and(|controls| controls.iter().any(|control| control == "process_limit"))
+        );
     }
 
     #[test]

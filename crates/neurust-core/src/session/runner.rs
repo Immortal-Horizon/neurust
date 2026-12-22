@@ -50,6 +50,22 @@ impl SessionRuntime {
     /// the model says it is finished, one per step, so a backlog drains a turn at
     /// a time.
     pub async fn run_prompt(actor: &mut SessionActor<'_>, token: Arc<AtomicBool>) -> bool {
+        Self::run_prompt_with_claim(actor, token, false).await
+    }
+
+    /// Runs a turn whose execution claim was durably recorded before scheduling.
+    ///
+    /// Used by detached delegation so the child is recoverable even if the
+    /// process exits before its background future is first polled.
+    pub async fn run_claimed_prompt(actor: &mut SessionActor<'_>, token: Arc<AtomicBool>) -> bool {
+        Self::run_prompt_with_claim(actor, token, true).await
+    }
+
+    async fn run_prompt_with_claim(
+        actor: &mut SessionActor<'_>,
+        token: Arc<AtomicBool>,
+        already_claimed: bool,
+    ) -> bool {
         actor.running = true;
         actor.interrupted = Arc::clone(&token);
         token.store(false, Ordering::SeqCst);
@@ -70,7 +86,13 @@ impl SessionRuntime {
 
         // The claim is projected from this event in the same transaction, so an
         // execution can never be recorded without one.
-        actor.runtime.bus.publish(kind::SESSION_EXECUTION_STARTED, Some(&session_id), json!({}));
+        if !already_claimed {
+            actor.runtime.bus.publish(
+                kind::SESSION_EXECUTION_STARTED,
+                Some(&session_id),
+                json!({}),
+            );
+        }
 
         let mut failure: Option<String> = None;
         let mut interrupted = false;

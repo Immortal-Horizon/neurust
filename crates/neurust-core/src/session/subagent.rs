@@ -37,6 +37,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// those at depth 2. Beyond that a model can keep nesting indefinitely, which is
 /// both unbounded cost and unbounded context.
 pub const MAX_SUBAGENT_DEPTH: u32 = 2;
+/// Maximum number of unfinished direct children owned by one parent session.
+pub const MAX_ACTIVE_SUBAGENTS_PER_PARENT: usize = 8;
 
 /// What the model asked for.
 #[derive(Clone, Debug, Deserialize)]
@@ -116,6 +118,210 @@ impl SubagentHost {
     #[must_use]
     pub fn depth(&self) -> u32 {
         self.depth
+    }
+
+    /// Creates a durable child session and starts its turn in the background.
+    ///
+    /// The execution claim is written before the background task is scheduled,
+    /// so startup recovery can resume the admitted prompt if the process exits
+    /// before the child actor starts.
+    pub async fn dispatch(&self, spec: SubagentSpec) -> Result<String> {
+        if !self.services.bus.is_durable() {
+            return Err(Error::msg("detached subagents require a durable session event log"));
+        }
+        if !self.may_spawn() {
+            return Err(Error::msg(format!(
+                "subagents may not nest deeper than {MAX_SUBAGENT_DEPTH}; do the work here instead"
+            )));
+        }
+        let prompt = spec.prompt.trim();
+        if prompt.is_empty() {
+            return Err(Error::msg("a subagent needs a prompt to do"));
+        }
+        let parent = self
+            .services
+            .storage
+            .transcript()
+            .session(&self.parent)?
+            .ok_or_else(|| Error::msg(format!("session {} no longer exists", self.parent)))?;
+        let claims = self.services.storage.log().execution_claims()?;
+        let active_children = self
+            .services
+            .storage
+            .transcript()
+            .children_of(&parent.id)?
+            .iter()
+            .filter(|child| claims.iter().any(|claim| claim.session_id == child.id))
+            .count();
+        if active_children >= MAX_ACTIVE_SUBAGENTS_PER_PARENT {
+            return Err(Error::msg(format!(
+                "a parent session may have at most {MAX_ACTIVE_SUBAGENTS_PER_PARENT} active subagents"
+            )));
+        }
+        let config = self.services.config_snapshot();
+        let agents = crate::agent::load(&config);
+        let requested = spec.agent.as_deref().and_then(|id| crate::agent::get(&agents, id));
+        if let Some(agent) = requested
+            && agent.mode != crate::config::AgentMode::Subagent
+        {
+            return Err(Error::msg(format!(
+                "`{}` is not a subagent; only a subagent can be run as one",
+                agent.id
+            )));
+        }
+        let agent = requested
+            .or_else(|| {
+                crate::agent::default_subagent_id(&config, &agents)
+                    .and_then(|id| crate::agent::get(&agents, &id))
+            })
+            .ok_or_else(|| Error::msg("no subagent agent is configured"))?;
+        let agent_id = agent.id.clone();
+        let now = crate::time::now_ms_i64();
+        let child = Session {
+            id: crate::id::session(),
+            parent_id: Some(parent.id.clone()),
+            forked_from: None,
+            project_id: parent.project_id.clone(),
+            title: Some(spec.description.trim().to_string()),
+            agent_id: Some(agent_id.clone()),
+            model_ref: agent
+                .model
+                .clone()
+                .or_else(|| parent.model_ref.clone())
+                .or_else(|| config.model.clone()),
+            permission_mode: parent.permission_mode,
+            policy_generation: parent.policy_generation,
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            tokens: TokenUsage::default(),
+            cost: 0.0,
+        };
+        self.services.storage.transcript().create_session(&child)?;
+        self.services.bus.publish(
+            crate::bus::kind::SESSION_CREATED,
+            Some(&child.id),
+            json!({
+                "parent": parent.id,
+                "agent": agent_id,
+                "description": child.title,
+                "depth": self.child_depth(),
+            }),
+        );
+        let input = crate::session::PromptInput::new(prompt);
+        let inbox_id = crate::id::inbox();
+        let admitted = self.services.storage.inbox().admit_prompt(
+            &inbox_id,
+            &child.id,
+            &serde_json::to_string(&input)?,
+            None,
+            crate::log::Delivery::Steer,
+            now,
+        )?;
+        if !admitted {
+            return Err(Error::msg("the subagent prompt was not admitted"));
+        }
+
+        // Persist a recovery claim before scheduling. If shutdown races with
+        // Tokio scheduling, recover() will start the actor from the inbox.
+        self.services.bus.publish_checked(
+            crate::bus::kind::SESSION_EXECUTION_STARTED,
+            &child.id,
+            json!({"delegated": true}),
+        )?;
+        self.services.bus.publish(
+            crate::bus::kind::SESSION_DELEGATION_STARTED,
+            Some(&parent.id),
+            json!({
+                "child_session_id": child.id,
+                "agent": agent_id,
+                "description": spec.description,
+            }),
+        );
+        let config_roots = config.dirs.clone();
+        let runtime = SessionRuntime {
+            services: Arc::clone(&self.services),
+            idle: Arc::new(IdleSignal::default()),
+            skills: super::discover_skills_with_roots(
+                &self.services.cwd,
+                &self.services.workspace_root,
+                &self.services.identity,
+                &config_roots,
+            ),
+        };
+        let child_id = child.id.clone();
+        let host = self.clone();
+        tokio::spawn(async move {
+            run_dispatched_child(host, runtime, child, agent_id, spec.description).await;
+        });
+        Ok(child_id)
+    }
+
+    /// Reads the status of one direct child and optionally its bounded result.
+    ///
+    /// The child must belong to this parent and its workspace.
+    pub fn inspect_child(&self, session_id: &str, include_result: bool) -> Result<Value> {
+        let parent = self
+            .services
+            .storage
+            .transcript()
+            .session(&self.parent)?
+            .ok_or_else(|| Error::msg(format!("session {} no longer exists", self.parent)))?;
+        let child = self
+            .services
+            .storage
+            .transcript()
+            .session(session_id)?
+            .ok_or_else(|| Error::msg(format!("child session {session_id} does not exist")))?;
+        if child.parent_id.as_deref() != Some(self.parent.as_str())
+            || child.project_id != parent.project_id
+        {
+            return Err(Error::msg("session is not a child of this session"));
+        }
+        let log = self.services.storage.log();
+        let running = log.execution_claims()?.iter().any(|claim| claim.session_id == child.id);
+        let cursor = log.cursor(&child.id)?;
+        let events = log.read_after(&child.id, cursor.saturating_sub(1000), 1000)?;
+        let last_execution = events.events.iter().rev().find(|event| {
+            matches!(
+                event.kind.as_str(),
+                crate::bus::kind::SESSION_EXECUTION_SUCCEEDED
+                    | crate::bus::kind::SESSION_EXECUTION_FAILED
+                    | crate::bus::kind::SESSION_EXECUTION_INTERRUPTED
+            )
+        });
+        let result = last_assistant_text(self.services.storage.transcript().as_ref(), &child.id);
+        let pending = self.services.storage.inbox().pending_count(&child.id)? > 0;
+        let status = if running {
+            "running"
+        } else if let Some(event) = last_execution {
+            match event.kind.as_str() {
+                crate::bus::kind::SESSION_EXECUTION_SUCCEEDED => "succeeded",
+                crate::bus::kind::SESSION_EXECUTION_INTERRUPTED => "interrupted",
+                _ => "failed",
+            }
+        } else if result.is_ok() {
+            "succeeded"
+        } else if pending {
+            "queued"
+        } else {
+            "failed"
+        };
+        let mut report = json!({
+            "session_id": child.id,
+            "agent": child.agent_id,
+            "title": child.title,
+            "status": status,
+        });
+        if include_result {
+            if status != "succeeded" {
+                return Err(Error::msg(format!("child session {session_id} is {status}")));
+            }
+            let text = result.map_err(|error| Error::msg(error.to_string()))?;
+            report["result"] = json!(bounded_result(&text, 20_000));
+        }
+        Ok(report)
     }
 
     /// Runs a child session to completion and returns its final answer.
@@ -306,6 +512,82 @@ impl SubagentHost {
     fn may_spawn_child(&self) -> bool {
         self.depth + 1 < MAX_SUBAGENT_DEPTH
     }
+}
+
+fn bounded_result(text: &str, max_chars: usize) -> String {
+    let mut result = text.chars().take(max_chars).collect::<String>();
+    if text.chars().count() > max_chars {
+        result.push_str("\n[truncated]");
+    }
+    result
+}
+
+async fn run_dispatched_child(
+    host: SubagentHost,
+    runtime: SessionRuntime,
+    child: Session,
+    agent_id: String,
+    description: String,
+) {
+    let child_id = child.id.clone();
+    let parent_id = host.parent.clone();
+    let bus = host.services.bus.clone();
+    let mut actor = runtime.actor_with_ancestors(child, host.ancestors.clone());
+    if !host.may_spawn_child() {
+        actor.tool_restrictions.insert("task".to_string(), false);
+    }
+    let token = Arc::clone(&actor.interrupted);
+    let mut events = bus.subscribe();
+    {
+        let run = SessionRuntime::run_claimed_prompt(&mut actor, token);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                _result = &mut run => break,
+                received = events.recv() => match received {
+                    Ok(event) if event.session_id.as_deref() == Some(&child_id) => {
+                        if let Some(progress) = delegation_progress(&event) {
+                            bus.publish_ephemeral(
+                                crate::bus::kind::SESSION_DELEGATION_PROGRESS,
+                                Some(&parent_id),
+                                json!({
+                                    "child_session_id": child_id,
+                                    "agent": agent_id,
+                                    "description": description,
+                                    "activity": progress,
+                                }),
+                            );
+                        }
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        let _ = (&mut run).await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let interrupted = actor.stop_requested();
+    let text = last_assistant_text(host.services.storage.transcript().as_ref(), &child_id);
+    let outcome = if interrupted {
+        "interrupted"
+    } else if text.is_ok() {
+        "succeeded"
+    } else {
+        "failed"
+    };
+    bus.publish(
+        crate::bus::kind::SESSION_DELEGATION_FINISHED,
+        Some(&parent_id),
+        json!({
+            "child_session_id": child_id,
+            "agent": agent_id,
+            "description": description,
+            "outcome": outcome,
+            "interrupted": interrupted,
+        }),
+    );
 }
 
 fn delegation_progress(event: &crate::bus::Event) -> Option<Value> {

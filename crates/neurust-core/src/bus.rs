@@ -172,6 +172,40 @@ impl Bus {
         self.publish_with(kind, session_id, data);
     }
 
+    /// Publishes a durable event and returns its log sequence, failing if it
+    /// cannot be recorded.
+    ///
+    /// Unlike [`Bus::publish`], this is appropriate when durable persistence is
+    /// a precondition for starting work that must survive a restart.
+    pub fn publish_checked(
+        &self,
+        kind: &str,
+        session_id: &str,
+        data: impl Serialize,
+    ) -> crate::Result<i64> {
+        if !kind::is_durable(kind) {
+            return Err(crate::error::Error::msg(format!("event `{kind}` is not durable")));
+        }
+        let log = self
+            .log
+            .as_ref()
+            .ok_or_else(|| crate::error::Error::msg("event bus has no durable log"))?;
+        let payload = serde_json::to_value(&data)?;
+        let stored = log
+            .append(session_id, kind, &payload.to_string())
+            .map_err(|error| crate::error::Error::Storage(error.to_string()))?;
+        self.emit(Event {
+            id: id::event(),
+            created: crate::time::now_ms(),
+            kind: kind.to_string(),
+            session_id: Some(session_id.to_string()),
+            data: payload,
+            seq: Some(stored.seq),
+            durable: true,
+        });
+        Ok(stored.seq)
+    }
+
     fn publish_with(&self, kind: &str, session_id: Option<&str>, data: impl Serialize) -> i64 {
         let payload = serde_json::to_value(&data).unwrap_or(serde_json::Value::Null);
         let durable = kind::is_durable(kind);
@@ -311,6 +345,30 @@ mod tests {
         let page = EventLog::read_after(memory.as_ref(), "ses_1", 0, 10).unwrap();
         assert_eq!(page.events.len(), 1);
         assert_eq!(page.events[0].kind, kind::SESSION_EXECUTION_STARTED);
+    }
+
+    #[test]
+    fn checked_publish_fails_closed_without_persistence_and_returns_sequence() {
+        let bus = Bus::new(8);
+        assert!(
+            bus.publish_checked(kind::SESSION_EXECUTION_STARTED, "ses_1", serde_json::json!({}))
+                .is_err()
+        );
+
+        let (bus, memory) = bus_with_session();
+        let mut rx = bus.subscribe();
+        let sequence = bus
+            .publish_checked(
+                kind::SESSION_EXECUTION_STARTED,
+                "ses_1",
+                serde_json::json!({"delegated": true}),
+            )
+            .unwrap();
+        assert_eq!(sequence, 1);
+        let event = rx.try_recv().unwrap();
+        assert!(event.durable);
+        assert_eq!(event.seq, Some(sequence));
+        assert_eq!(EventLog::read_after(memory.as_ref(), "ses_1", 0, 10).unwrap().events.len(), 1);
     }
 
     /// Deltas are the whole point of the ephemeral set: broadcast, never stored.

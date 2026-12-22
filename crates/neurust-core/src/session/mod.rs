@@ -1012,6 +1012,28 @@ impl SessionManager {
             .tx
             .send(Command::Interrupt)
             .map_err(|_| Error::msg("session is no longer running"))?;
+
+        // Durable child cancellation follows the parent command. This keeps
+        // the parent interrupt effective even if a child event cannot be
+        // persisted, while the inherited interruption flag still stops the
+        // child in the current process.
+        let mut descendants = self.storage.transcript().children_of(session_id)?;
+        while let Some(child) = descendants.pop() {
+            if self
+                .storage
+                .log()
+                .execution_claims()?
+                .iter()
+                .any(|claim| claim.session_id == child.id)
+            {
+                self.bus.publish_checked(
+                    kind::SESSION_EXECUTION_INTERRUPTED,
+                    &child.id,
+                    serde_json::json!({"cause": "parent_cancel"}),
+                )?;
+            }
+            descendants.extend(self.storage.transcript().children_of(&child.id)?);
+        }
         Ok(())
     }
 

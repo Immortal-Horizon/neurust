@@ -44,17 +44,28 @@ impl Tool for TaskTool {
 
     fn description(&self) -> &'static str {
         "Delegate a scoped task to a subagent. The subagent runs its own session \
-         with its own tools and context and returns its final answer. Use it for \
+         with its own tools and context. Use it for \
          work that would otherwise flood this conversation: a broad search, a \
          long file read, an independent question. For independent work, pass a \
          `tasks` array. For coordinated work, pass a `workflow` array with \
-         `depends_on` IDs; ready stages run concurrently and receive dependency reports."
+         `depends_on` IDs; ready stages run concurrently and receive dependency reports. \
+         Use operation `dispatch` to return a child session ID immediately, then \
+         `inspect` or `collect` that direct child's result later."
     }
 
     fn schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": ["dispatch", "inspect", "collect"],
+                    "description": "Dispatch a child without waiting, inspect its status, or collect its completed result.",
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "A direct child session ID returned by operation=dispatch.",
+                },
                 "description": {
                     "type": "string",
                     "description": "A few words naming the task. Becomes the subagent session's title.",
@@ -103,9 +114,17 @@ impl Tool for TaskTool {
                 }
             },
             "oneOf": [
-                {"required": ["description", "prompt"]},
-                {"required": ["tasks"]},
-                {"required": ["workflow"]}
+                {"required": ["description", "prompt"], "not": {"required": ["operation"]}},
+                {"required": ["tasks"], "not": {"required": ["operation"]}},
+                {"required": ["workflow"], "not": {"required": ["operation"]}},
+                {
+                    "required": ["operation", "description", "prompt"],
+                    "properties": {"operation": {"const": "dispatch"}}
+                },
+                {
+                    "required": ["operation", "session_id"],
+                    "properties": {"operation": {"enum": ["inspect", "collect"]}}
+                }
             ],
             "additionalProperties": false
         })
@@ -135,6 +154,60 @@ impl Tool for TaskTool {
 }
 
 async fn run(host: &SubagentHost, input: Value) -> neurust_core::Result<Output> {
+    if let Some(operation) = input.get("operation").and_then(Value::as_str) {
+        match operation {
+            "dispatch" => {
+                if !host.may_spawn() {
+                    return Err(neurust_core::Error::tool(
+                        "task",
+                        format!("subagents may not nest deeper than {MAX_SUBAGENT_DEPTH}"),
+                    ));
+                }
+                let spec = parse_spec(&input, true)?;
+                let session_id = host.dispatch(spec.clone()).await?;
+                return Ok(Output {
+                    text: format!(
+                        "Dispatched `{}` as child session `{session_id}`.",
+                        spec.description
+                    ),
+                    attachments: Vec::new(),
+                    metadata: json!({
+                        "operation": "dispatch",
+                        "session_id": session_id,
+                        "description": spec.description,
+                        "depth": host.child_depth(),
+                    }),
+                });
+            }
+            "inspect" | "collect" => {
+                let session_id = input
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| neurust_core::Error::tool("task", "session_id is required"))?;
+                let include_result = operation == "collect";
+                let report = host
+                    .inspect_child(session_id, include_result)
+                    .map_err(|error| neurust_core::Error::tool("task", error.to_string()))?;
+                let text = if include_result {
+                    report["result"].as_str().unwrap_or_default().to_owned()
+                } else {
+                    format!(
+                        "Child `{}` is {}.",
+                        report["session_id"].as_str().unwrap_or_default(),
+                        report["status"].as_str().unwrap_or("unknown")
+                    )
+                };
+                return Ok(Output { text, attachments: Vec::new(), metadata: report });
+            }
+            _ => {
+                return Err(neurust_core::Error::tool(
+                    "task",
+                    "operation must be dispatch, inspect, or collect",
+                ));
+            }
+        }
+    }
     // Checked here as well as by hiding the definition. The definition carries
     // the bound for every ordinary case; this is the backstop for a caller that
     // hands a host in directly, and it costs one comparison.
@@ -550,7 +623,7 @@ mod tests {
             },
         );
         config.default_subagent = Some("researcher".into());
-        let bus = neurust_core::bus::Bus::new(8);
+        let bus = neurust_core::bus::Bus::with_log(8, storage.log().clone());
         let identity = Arc::new(neurust_core::identity::Identity::anonymous());
         let providers = Arc::new(neurust_providers::provider::registry::Registry::build(
             &config,
@@ -587,6 +660,10 @@ mod tests {
         assert!(TaskTool.runs_in_daemon());
         let schema = TaskTool.schema();
         assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema["properties"]["operation"]["enum"],
+            json!(["dispatch", "inspect", "collect"])
+        );
         assert!(schema["properties"]["subagent_type"].is_object());
         assert_eq!(schema["properties"]["tasks"]["minItems"], 2);
         assert_eq!(schema["properties"]["tasks"]["maxItems"], MAX_BATCH_TASKS);
@@ -598,6 +675,66 @@ mod tests {
         assert_eq!(schema["oneOf"][0]["required"], json!(["description", "prompt"]));
         assert_eq!(schema["oneOf"][1]["required"], json!(["tasks"]));
         assert_eq!(schema["oneOf"][2]["required"], json!(["workflow"]));
+    }
+
+    #[tokio::test]
+    async fn dispatch_returns_a_durable_child_id_for_later_inspection() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = services_with_parent(dir.path());
+        let host =
+            SubagentHost::new(Arc::clone(&services), "ses_parent".to_string(), 0, Vec::new());
+        let dispatched = run(
+            &host,
+            json!({
+                "operation": "dispatch",
+                "description": "inspect the tree",
+                "prompt": "inspect files"
+            }),
+        )
+        .await
+        .expect("dispatch should return without awaiting the child");
+        let child_id = dispatched.metadata["session_id"]
+            .as_str()
+            .expect("dispatch returns its durable session ID");
+        let child = services
+            .storage
+            .transcript()
+            .session(child_id)
+            .unwrap()
+            .expect("child session was persisted");
+        assert_eq!(child.parent_id.as_deref(), Some("ses_parent"));
+        let child_events = services.storage.log().read_after(child_id, 0, 100).unwrap();
+        assert!(
+            child_events
+                .events
+                .iter()
+                .any(|event| event.kind == neurust_core::bus::kind::SESSION_EXECUTION_STARTED),
+            "execution claim should be durable before scheduling; events were {:?}",
+            child_events.events.iter().map(|event| &event.kind).collect::<Vec<_>>()
+        );
+
+        let inspected = run(&host, json!({"operation":"inspect", "session_id":child_id}))
+            .await
+            .expect("direct child can be inspected");
+        assert_eq!(inspected.metadata["session_id"], child_id);
+        assert!(matches!(
+            inspected.metadata["status"].as_str(),
+            Some("running" | "queued" | "succeeded" | "failed")
+        ));
+        tokio::task::yield_now().await;
+        let child_events = services.storage.log().read_after(child_id, 0, 100).unwrap();
+        assert_eq!(
+            child_events
+                .events
+                .iter()
+                .filter(|event| event.kind == neurust_core::bus::kind::SESSION_EXECUTION_STARTED)
+                .count(),
+            1,
+            "the dispatched runner must reuse its pre-existing execution claim"
+        );
+        assert!(
+            run(&host, json!({"operation":"inspect", "session_id":"ses_missing"})).await.is_err()
+        );
     }
 
     #[test]

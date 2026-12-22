@@ -870,13 +870,14 @@ impl SessionActor<'_> {
             Some(instruction) => instruction.to_owned(),
             None => self.runtime.host_prompt_instructions.to_string(),
         };
-        let sections = prompt::system_with_host_instructions(
+        let sections = prompt::system_with_prompt_layers(
             agent,
             &guidance,
             &environment,
             &skills,
             &self.runtime.identity,
             &host_prompt_instructions,
+            &self.runtime.prompt_layers,
         );
         // Two blocks: the stable half ends at a cache breakpoint, and the date,
         // cwd and git summary follow uncached, or the branch name alone would

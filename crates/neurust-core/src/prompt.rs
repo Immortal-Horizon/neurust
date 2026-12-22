@@ -4,6 +4,8 @@
 
 use crate::agent::Agent;
 use crate::instructions::Instruction;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
 
@@ -11,6 +13,43 @@ use std::path::Path;
 pub struct ToolGuidance {
     pub name: &'static str,
     pub line: &'static str,
+}
+
+/// Host-neutral, bounded prompt overlays. Product hosts may expose these
+/// through their own configuration and UI without making prompt customization
+/// part of Neurust's presentation layer.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PromptLayers {
+    pub system_overlay: String,
+    pub tool_overlays: BTreeMap<String, String>,
+}
+
+impl PromptLayers {
+    pub const MAX_OVERLAY_BYTES: usize = 64 * 1024;
+    pub const MAX_TOTAL_BYTES: usize = 256 * 1024;
+
+    /// Validates text before a host persists or activates it.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        let total =
+            self.system_overlay.len() + self.tool_overlays.values().map(String::len).sum::<usize>();
+        if total > Self::MAX_TOTAL_BYTES {
+            return Err(crate::error::Error::msg("prompt overlays exceed the total size limit"));
+        }
+        if self.system_overlay.len() > Self::MAX_OVERLAY_BYTES
+            || self.tool_overlays.values().any(|text| text.len() > Self::MAX_OVERLAY_BYTES)
+        {
+            return Err(crate::error::Error::msg("a prompt overlay exceeds the size limit"));
+        }
+        if self.system_overlay.contains('\0')
+            || self.tool_overlays.values().any(|text| text.contains('\0'))
+        {
+            return Err(crate::error::Error::msg("prompt overlays may not contain NUL bytes"));
+        }
+        if self.tool_overlays.keys().any(|name| name.is_empty() || name.contains('\0')) {
+            return Err(crate::error::Error::msg("tool prompt overlay has an invalid tool ID"));
+        }
+        Ok(())
+    }
 }
 
 pub struct Environment<'a> {
@@ -95,6 +134,28 @@ pub fn system_with_host_instructions(
     identity: &crate::identity::Identity,
     host_instructions: &str,
 ) -> PromptSections {
+    system_with_prompt_layers(
+        agent,
+        tools,
+        env,
+        skills,
+        identity,
+        host_instructions,
+        &PromptLayers::default(),
+    )
+}
+
+/// Builds a system prompt with host policy and validated prompt overlays.
+#[must_use]
+pub fn system_with_prompt_layers(
+    agent: &Agent,
+    tools: &[ToolGuidance],
+    env: &Environment<'_>,
+    skills: &[crate::skill::Skill],
+    identity: &crate::identity::Identity,
+    host_instructions: &str,
+    layers: &PromptLayers,
+) -> PromptSections {
     let mut out = String::with_capacity(4096);
 
     // The assistant introduces itself as whoever is running it. A harness that
@@ -117,6 +178,22 @@ pub fn system_with_host_instructions(
         out.push_str("\n# Host instructions\n");
         out.push_str(host_instructions.trim());
         out.push('\n');
+    }
+    if !layers.system_overlay.trim().is_empty() {
+        out.push_str("\n# User prompt overlay\n");
+        out.push_str(layers.system_overlay.trim());
+        out.push('\n');
+    }
+    let tool_overlays: Vec<_> = tools
+        .iter()
+        .filter_map(|tool| layers.tool_overlays.get(tool.name).map(|text| (tool.name, text)))
+        .filter(|(_, text)| !text.trim().is_empty())
+        .collect();
+    if !tool_overlays.is_empty() {
+        out.push_str("\n# Tool prompt overlays\n");
+        for (name, text) in tool_overlays {
+            writeln!(out, "## {name}\n{}", text.trim()).ok();
+        }
     }
 
     // The cut comes at the end: instruction files, the agent's prompt and the
@@ -511,6 +588,39 @@ mod tests {
         assert!(sections.stable.contains("Render responses as terminal Markdown."));
         assert!(sections.stable.contains("Do not commit without permission."));
         assert!(!sections.volatile.contains("# Host instructions"));
+    }
+
+    #[test]
+    fn prompt_layers_add_system_and_tool_overlays_without_changing_tool_ids() {
+        let mut layers = PromptLayers {
+            system_overlay: "Prefer short factual answers.".into(),
+            ..Default::default()
+        };
+        layers
+            .tool_overlays
+            .insert("read".into(), "Return only the requested file content.".into());
+        layers.validate().unwrap();
+        let sections = system_with_prompt_layers(
+            &agent(),
+            &[ToolGuidance { name: "read", line: "read a file" }],
+            &env_with(&dirty_repo("main")),
+            &[],
+            &crate::identity::Identity::anonymous(),
+            "host policy",
+            &layers,
+        );
+        assert!(sections.stable.contains("Prefer short factual answers."));
+        assert!(sections.stable.contains("## read"));
+        assert!(sections.stable.contains("Return only the requested file content."));
+        assert!(sections.stable.contains("- `read`: read a file"));
+    }
+
+    #[test]
+    fn prompt_layers_reject_nul_and_oversized_overlays() {
+        let mut layers = PromptLayers { system_overlay: "bad\0text".into(), ..Default::default() };
+        assert!(layers.validate().is_err());
+        layers.system_overlay = "x".repeat(PromptLayers::MAX_OVERLAY_BYTES + 1);
+        assert!(layers.validate().is_err());
     }
 
     #[test]

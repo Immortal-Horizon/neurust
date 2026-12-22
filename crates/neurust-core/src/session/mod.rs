@@ -287,6 +287,7 @@ pub struct SessionManager {
     repo_state_provider: Arc<dyn crate::vcs::RepoStateProvider>,
     instruction_workspace_fs: Option<Arc<dyn crate::tool::WorkspaceFs>>,
     host_prompt_instructions: Arc<str>,
+    prompt_layers: Arc<crate::prompt::PromptLayers>,
     session_instruction_overrides:
         Arc<std::sync::RwLock<HashMap<String, Vec<crate::instructions::Instruction>>>>,
     pub permissions: Arc<Permissions>,
@@ -460,6 +461,7 @@ impl SessionManager {
             repo_state_provider: Arc::new(crate::vcs::ProcessRepoStateProvider),
             instruction_workspace_fs: None,
             host_prompt_instructions: Arc::from(""),
+            prompt_layers: Arc::new(crate::prompt::PromptLayers::default()),
             session_instruction_overrides: Arc::new(std::sync::RwLock::new(HashMap::new())),
             permissions,
             interaction,
@@ -493,6 +495,7 @@ impl SessionManager {
             repo_state_provider: Arc::clone(&self.repo_state_provider),
             instruction_workspace_fs: self.instruction_workspace_fs.clone(),
             host_prompt_instructions: Arc::clone(&self.host_prompt_instructions),
+            prompt_layers: Arc::clone(&self.prompt_layers),
             session_instruction_overrides: Arc::clone(&self.session_instruction_overrides),
             permissions: Arc::clone(&self.permissions),
             interaction: Arc::clone(&self.interaction),
@@ -542,6 +545,15 @@ impl SessionManager {
     #[must_use]
     pub fn with_host_prompt_instructions(mut self, instructions: impl Into<String>) -> Self {
         self.host_prompt_instructions = Arc::from(instructions.into());
+        self
+    }
+
+    /// Installs validated host-managed prompt overlays for new and future turns.
+    #[must_use]
+    pub fn with_prompt_layers(mut self, layers: crate::prompt::PromptLayers) -> Self {
+        if layers.validate().is_ok() {
+            self.prompt_layers = Arc::new(layers);
+        }
         self
     }
 
@@ -1392,6 +1404,7 @@ impl SessionManager {
                 repo_state_provider: Arc::clone(&self.repo_state_provider),
                 instruction_workspace_fs: self.instruction_workspace_fs.clone(),
                 host_prompt_instructions: Arc::clone(&self.host_prompt_instructions),
+                prompt_layers: Arc::clone(&self.prompt_layers),
                 session_instruction_overrides: Arc::clone(&self.session_instruction_overrides),
                 permissions: Arc::clone(&self.permissions),
                 interaction: Arc::clone(&self.interaction),
@@ -1564,6 +1577,8 @@ pub struct SessionServices {
     instruction_workspace_fs: Option<Arc<dyn crate::tool::WorkspaceFs>>,
     /// Product-specific policy supplied by the embedding host.
     host_prompt_instructions: Arc<str>,
+    /// Host-managed system and tool prompt overlays.
+    prompt_layers: Arc<crate::prompt::PromptLayers>,
     /// Host-snapshotted instruction files scoped to one durable session.
     session_instruction_overrides:
         Arc<std::sync::RwLock<HashMap<String, Vec<crate::instructions::Instruction>>>>,
@@ -1618,6 +1633,12 @@ impl SessionServices {
             ),
             None => crate::instructions::discover(&self.cwd, &self.identity),
         }
+    }
+
+    /// Returns the active host prompt overlays for this session.
+    #[must_use]
+    pub fn prompt_layers(&self) -> Arc<crate::prompt::PromptLayers> {
+        Arc::clone(&self.prompt_layers)
     }
 
     /// Returns host-snapshotted instructions scoped to one durable session.

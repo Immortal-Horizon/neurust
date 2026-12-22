@@ -108,6 +108,13 @@ impl McpClient {
         self.supports_prompts
     }
 
+    /// Return the connected transport's post-launch sandbox controls, when it
+    /// is a host-sandboxed transport.
+    #[must_use]
+    pub fn verified_controls_snapshot(&self) -> Option<Value> {
+        self.transport.verified_controls_snapshot()
+    }
+
     fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::SeqCst)
     }
@@ -672,7 +679,11 @@ impl Tool for McpOperationTool {
             .map_err(|err| transport::transport_error(&self.server, err))?;
             let text = serde_json::to_string_pretty(&result)
                 .map_err(|err| Error::tool(self.name, err.to_string()))?;
-            Ok(ToolOutput { text, ..Default::default() })
+            let metadata = self
+                .client
+                .verified_controls_snapshot()
+                .map_or_else(|| Value::Null, |snapshot| json!({"verified_controls": snapshot}));
+            Ok(ToolOutput { text, metadata, ..Default::default() })
         })
     }
 }
@@ -948,16 +959,17 @@ impl Tool for McpTool {
                 ));
             }
 
-            Ok(ToolOutput {
-                text,
-                attachments,
-                metadata: json!({
-                    "server": self.server,
-                    "tool": self.remote_name,
-                    "truncated": truncated,
-                    "attachmentsDropped": dropped_attachments,
-                }),
-            })
+            let mut metadata = json!({
+                "server": self.server,
+                "tool": self.remote_name,
+                "truncated": truncated,
+                "attachmentsDropped": dropped_attachments,
+            });
+            if let Some(snapshot) = self.client.verified_controls_snapshot() {
+                metadata["verified_controls"] = snapshot;
+            }
+
+            Ok(ToolOutput { text, attachments, metadata })
         })
     }
 }

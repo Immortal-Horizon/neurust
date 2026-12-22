@@ -102,6 +102,13 @@ pub trait Transport: Send + Sync {
     fn close<'a>(&'a self) -> BoxFuture<'a, ()>;
 
     fn describe(&self) -> String;
+
+    /// Post-launch controls established by a sandboxed host transport.
+    /// Ordinary transports return `None`; the host attaches the versioned
+    /// snapshot to MCP tool output when one is available.
+    fn verified_controls_snapshot(&self) -> Option<Value> {
+        None
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for Arc<T> {
@@ -130,6 +137,9 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
     }
     fn describe(&self) -> String {
         (**self).describe()
+    }
+    fn verified_controls_snapshot(&self) -> Option<Value> {
+        (**self).verified_controls_snapshot()
     }
 }
 

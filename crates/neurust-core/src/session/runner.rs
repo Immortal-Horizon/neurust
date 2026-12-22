@@ -877,7 +877,7 @@ impl SessionActor<'_> {
             &skills,
             &self.runtime.identity,
             &host_prompt_instructions,
-            &self.runtime.prompt_layers,
+            &self.runtime.prompt_layers(),
         );
         // Two blocks: the stable half ends at a cache breakpoint, and the date,
         // cwd and git summary follow uncached, or the branch name alone would

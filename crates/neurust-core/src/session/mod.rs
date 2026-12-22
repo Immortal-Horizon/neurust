@@ -287,7 +287,7 @@ pub struct SessionManager {
     repo_state_provider: Arc<dyn crate::vcs::RepoStateProvider>,
     instruction_workspace_fs: Option<Arc<dyn crate::tool::WorkspaceFs>>,
     host_prompt_instructions: Arc<str>,
-    prompt_layers: Arc<crate::prompt::PromptLayers>,
+    prompt_layers: Arc<std::sync::RwLock<Arc<crate::prompt::PromptLayers>>>,
     session_instruction_overrides:
         Arc<std::sync::RwLock<HashMap<String, Vec<crate::instructions::Instruction>>>>,
     pub permissions: Arc<Permissions>,
@@ -461,7 +461,9 @@ impl SessionManager {
             repo_state_provider: Arc::new(crate::vcs::ProcessRepoStateProvider),
             instruction_workspace_fs: None,
             host_prompt_instructions: Arc::from(""),
-            prompt_layers: Arc::new(crate::prompt::PromptLayers::default()),
+            prompt_layers: Arc::new(std::sync::RwLock::new(Arc::new(
+                crate::prompt::PromptLayers::default(),
+            ))),
             session_instruction_overrides: Arc::new(std::sync::RwLock::new(HashMap::new())),
             permissions,
             interaction,
@@ -552,9 +554,22 @@ impl SessionManager {
     #[must_use]
     pub fn with_prompt_layers(mut self, layers: crate::prompt::PromptLayers) -> Self {
         if layers.validate().is_ok() {
-            self.prompt_layers = Arc::new(layers);
+            self.prompt_layers = Arc::new(std::sync::RwLock::new(Arc::new(layers)));
         }
         self
+    }
+
+    /// Replaces host prompt overlays for new turns in all live sessions.
+    ///
+    /// A turn already assembling a provider request keeps the snapshot it
+    /// started with. The next turn reads the replacement through the shared
+    /// lock, which lets a daemon reload apply without rebuilding actors.
+    pub fn reload_prompt_layers(&self, layers: crate::prompt::PromptLayers) -> bool {
+        if layers.validate().is_err() {
+            return false;
+        }
+        *self.prompt_layers.write().unwrap_or_else(|error| error.into_inner()) = Arc::new(layers);
+        true
     }
 
     /// Installs a reloaded workspace configuration for newly created sessions
@@ -1578,7 +1593,7 @@ pub struct SessionServices {
     /// Product-specific policy supplied by the embedding host.
     host_prompt_instructions: Arc<str>,
     /// Host-managed system and tool prompt overlays.
-    prompt_layers: Arc<crate::prompt::PromptLayers>,
+    prompt_layers: Arc<std::sync::RwLock<Arc<crate::prompt::PromptLayers>>>,
     /// Host-snapshotted instruction files scoped to one durable session.
     session_instruction_overrides:
         Arc<std::sync::RwLock<HashMap<String, Vec<crate::instructions::Instruction>>>>,
@@ -1638,7 +1653,7 @@ impl SessionServices {
     /// Returns the active host prompt overlays for this session.
     #[must_use]
     pub fn prompt_layers(&self) -> Arc<crate::prompt::PromptLayers> {
-        Arc::clone(&self.prompt_layers)
+        Arc::clone(&self.prompt_layers.read().unwrap_or_else(|error| error.into_inner()))
     }
 
     /// Returns host-snapshotted instructions scoped to one durable session.

@@ -66,6 +66,10 @@ pub struct PromptInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_modes:
         Option<std::collections::BTreeMap<String, crate::permission::SandboxSelection>>,
+    /// Host prompt overlays captured when this prompt was admitted.
+    /// Queued prompts therefore keep the prompt policy that admitted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_layers: Option<crate::prompt::PromptLayers>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +292,7 @@ pub struct SessionManager {
     instruction_workspace_fs: Option<Arc<dyn crate::tool::WorkspaceFs>>,
     host_prompt_instructions: Arc<str>,
     prompt_layers: Arc<std::sync::RwLock<Arc<crate::prompt::PromptLayers>>>,
+    session_prompt_layers: Arc<std::sync::RwLock<HashMap<String, crate::prompt::PromptLayers>>>,
     session_instruction_overrides:
         Arc<std::sync::RwLock<HashMap<String, Vec<crate::instructions::Instruction>>>>,
     pub permissions: Arc<Permissions>,
@@ -329,6 +334,8 @@ pub struct SessionManagerRef {
     /// The durable prompt queue.
     pub inbox: Arc<dyn crate::log::Inbox>,
     pub bus: Bus,
+    prompt_layers: Arc<std::sync::RwLock<Arc<crate::prompt::PromptLayers>>>,
+    session_prompt_layers: Arc<std::sync::RwLock<HashMap<String, crate::prompt::PromptLayers>>>,
 }
 
 impl SessionManagerRef {
@@ -348,6 +355,22 @@ impl SessionManagerRef {
         let id = input.id.clone().unwrap_or_else(crate::id::inbox);
         let mut record = input.clone();
         record.id = Some(id.clone());
+        if record.prompt_layers.is_none() {
+            record.prompt_layers = Some(
+                self.session_prompt_layers
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(session_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        self.prompt_layers
+                            .read()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .as_ref()
+                            .clone()
+                    }),
+            );
+        }
         let payload = serde_json::to_string(&record)?;
         let inserted = self.inbox.admit_prompt(
             &id,
@@ -464,6 +487,7 @@ impl SessionManager {
             prompt_layers: Arc::new(std::sync::RwLock::new(Arc::new(
                 crate::prompt::PromptLayers::default(),
             ))),
+            session_prompt_layers: Arc::new(std::sync::RwLock::new(HashMap::new())),
             session_instruction_overrides: Arc::new(std::sync::RwLock::new(HashMap::new())),
             permissions,
             interaction,
@@ -498,6 +522,7 @@ impl SessionManager {
             instruction_workspace_fs: self.instruction_workspace_fs.clone(),
             host_prompt_instructions: Arc::clone(&self.host_prompt_instructions),
             prompt_layers: Arc::clone(&self.prompt_layers),
+            session_prompt_layers: Arc::clone(&self.session_prompt_layers),
             session_instruction_overrides: Arc::clone(&self.session_instruction_overrides),
             permissions: Arc::clone(&self.permissions),
             interaction: Arc::clone(&self.interaction),
@@ -570,6 +595,54 @@ impl SessionManager {
         }
         *self.prompt_layers.write().unwrap_or_else(|error| error.into_inner()) = Arc::new(layers);
         true
+    }
+
+    /// Replaces the prompt overlays for one durable session. The value is
+    /// persisted with the session store and is captured on future admissions.
+    pub async fn set_session_prompt_layers(
+        &self,
+        session_id: &str,
+        layers: crate::prompt::PromptLayers,
+    ) -> Result<()> {
+        self.get(session_id).await?;
+        layers.validate()?;
+        self.session_prompt_layers
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(session_id.to_owned(), layers.clone());
+        self.storage.state().kv_set(
+            &format!("neurust.session_prompt_layers.v1:{session_id}"),
+            &serde_json::to_value(layers)?,
+        )?;
+        Ok(())
+    }
+
+    /// Clears the prompt overlays for one durable session.
+    pub async fn clear_session_prompt_layers(&self, session_id: &str) -> Result<()> {
+        self.get(session_id).await?;
+        self.session_prompt_layers
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(session_id);
+        self.storage
+            .state()
+            .kv_remove(&format!("neurust.session_prompt_layers.v1:{session_id}"))?;
+        Ok(())
+    }
+
+    /// Returns the prompt overlays that will be captured for a future prompt.
+    #[must_use]
+    pub fn session_prompt_layers(&self, session_id: &str) -> Arc<crate::prompt::PromptLayers> {
+        if let Some(layers) = self
+            .session_prompt_layers
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(session_id)
+            .cloned()
+        {
+            return Arc::new(layers);
+        }
+        Arc::clone(&self.prompt_layers.read().unwrap_or_else(|error| error.into_inner()))
     }
 
     /// Installs a reloaded workspace configuration for newly created sessions
@@ -656,10 +729,28 @@ impl SessionManager {
     ///
     /// Returns [`crate::error::Error::SessionNotFound`] if the session is not in the store, and [`crate::error::Error::Storage`] if the store could not be read.
     pub async fn get(&self, id: &str) -> Result<Session> {
-        self.storage
+        let session = self
+            .storage
             .transcript()
             .session(id)?
-            .ok_or_else(|| Error::SessionNotFound { session: id.to_string() })
+            .ok_or_else(|| Error::SessionNotFound { session: id.to_string() })?;
+        let key = format!("neurust.session_prompt_layers.v1:{id}");
+        let missing = !self
+            .session_prompt_layers
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(id);
+        if missing
+            && let Some(value) = self.storage.state().kv_get(&key)?
+            && let Ok(layers) = serde_json::from_value::<crate::prompt::PromptLayers>(value)
+            && layers.validate().is_ok()
+        {
+            self.session_prompt_layers
+                .write()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(id.to_owned(), layers);
+        }
+        Ok(session)
     }
 
     /// Installs or clears a host-owned tool policy for one durable session.
@@ -837,6 +928,9 @@ impl SessionManager {
         let id = input.id.clone().unwrap_or_else(crate::id::inbox);
         let mut record = input.clone();
         record.id = Some(id.clone());
+        if record.prompt_layers.is_none() {
+            record.prompt_layers = Some(self.session_prompt_layers(session_id).as_ref().clone());
+        }
         let payload = serde_json::to_string(&record)?;
         let generation = self.storage.inbox().admit_prompt_with_mode(
             &id,
@@ -876,6 +970,9 @@ impl SessionManager {
         let id = input.id.clone().unwrap_or_else(crate::id::inbox);
         let mut record = input.clone();
         record.id = Some(id.clone());
+        if record.prompt_layers.is_none() {
+            record.prompt_layers = Some(self.session_prompt_layers(session_id).as_ref().clone());
+        }
         let payload = serde_json::to_string(&record)?;
         let inserted = self.storage.inbox().admit_prompt(
             &id,
@@ -1371,8 +1468,12 @@ impl SessionManager {
         // A finished background command may outlive its turn, so the notice goes
         // to the inbox, which survives both the turn and the process. It is
         // admitted but not resumed, so no turn runs with nobody watching.
-        let manager =
-            SessionManagerRef { inbox: Arc::clone(self.storage.inbox()), bus: self.bus.clone() };
+        let manager = SessionManagerRef {
+            inbox: Arc::clone(self.storage.inbox()),
+            bus: self.bus.clone(),
+            prompt_layers: Arc::clone(&self.prompt_layers),
+            session_prompt_layers: Arc::clone(&self.session_prompt_layers),
+        };
         self.shell.set_notifier(move |session_id, notice| {
             let input = PromptInput::queued(notice);
             // A failed admit loses the notice, not the result: the outcome stays
@@ -1420,6 +1521,7 @@ impl SessionManager {
                 instruction_workspace_fs: self.instruction_workspace_fs.clone(),
                 host_prompt_instructions: Arc::clone(&self.host_prompt_instructions),
                 prompt_layers: Arc::clone(&self.prompt_layers),
+                session_prompt_layers: Arc::clone(&self.session_prompt_layers),
                 session_instruction_overrides: Arc::clone(&self.session_instruction_overrides),
                 permissions: Arc::clone(&self.permissions),
                 interaction: Arc::clone(&self.interaction),
@@ -1594,6 +1696,7 @@ pub struct SessionServices {
     host_prompt_instructions: Arc<str>,
     /// Host-managed system and tool prompt overlays.
     prompt_layers: Arc<std::sync::RwLock<Arc<crate::prompt::PromptLayers>>>,
+    session_prompt_layers: Arc<std::sync::RwLock<HashMap<String, crate::prompt::PromptLayers>>>,
     /// Host-snapshotted instruction files scoped to one durable session.
     session_instruction_overrides:
         Arc<std::sync::RwLock<HashMap<String, Vec<crate::instructions::Instruction>>>>,
@@ -1654,6 +1757,22 @@ impl SessionServices {
     #[must_use]
     pub fn prompt_layers(&self) -> Arc<crate::prompt::PromptLayers> {
         Arc::clone(&self.prompt_layers.read().unwrap_or_else(|error| error.into_inner()))
+    }
+
+    /// Returns the prompt overlays captured for a session, falling back to the
+    /// current host layers when no session override exists.
+    #[must_use]
+    pub fn prompt_layers_for(&self, session_id: &str) -> Arc<crate::prompt::PromptLayers> {
+        if let Some(layers) = self
+            .session_prompt_layers
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(session_id)
+            .cloned()
+        {
+            return Arc::new(layers);
+        }
+        self.prompt_layers()
     }
 
     /// Returns host-snapshotted instructions scoped to one durable session.
@@ -1790,6 +1909,7 @@ impl SessionRuntime {
             repo: crate::vcs::RepoState::default(),
             sandbox_modes,
             response_style: PromptResponseStyle::Text,
+            turn_prompt_layers: None,
         }
     }
 }
@@ -1830,6 +1950,8 @@ pub struct SessionActor<'a> {
     pub sandbox_modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
     /// The response style captured by the first prompt of the current turn.
     pub response_style: PromptResponseStyle,
+    /// Prompt overlays captured by the first prompt of the current turn.
+    pub turn_prompt_layers: Option<Arc<crate::prompt::PromptLayers>>,
 }
 
 impl SessionActor<'_> {
@@ -2252,6 +2374,49 @@ mod tests {
         assert_eq!(admitted.permission_mode, Some(crate::permission::Mode::DenyAll));
         assert_eq!(admitted.policy_generation, Some(0));
         assert!(!bus.is_durable(), "the bus still says it is not durable");
+    }
+
+    #[tokio::test]
+    async fn admitted_prompts_capture_session_prompt_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::new(16);
+        let manager = SessionManager::new(
+            Arc::new(config.clone()),
+            Arc::clone(&storage),
+            bus.clone(),
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            Arc::new(crate::permission::Permissions::new(
+                &config,
+                "prj",
+                &dir.path().to_string_lossy(),
+                crate::permission::Mode::DenyAll,
+                bus,
+                storage.state().clone(),
+            )),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            Arc::new(crate::identity::Identity::anonymous()),
+        );
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        manager
+            .set_session_prompt_layers(
+                &session.id,
+                crate::prompt::PromptLayers {
+                    system_overlay: "session rule".into(),
+                    tool_overlays: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        manager.queue(&session.id, PromptInput::queued("queued")).await.unwrap();
+        let items = storage.inbox().items(&session.id).unwrap();
+        let admitted: PromptInput = serde_json::from_str(&items[0].payload).unwrap();
+        assert_eq!(admitted.prompt_layers.as_ref().unwrap().system_overlay, "session rule");
+        manager.shutdown().await;
     }
 
     #[tokio::test]

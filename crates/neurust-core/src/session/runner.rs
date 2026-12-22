@@ -72,6 +72,7 @@ impl SessionRuntime {
         // The step budget belongs to this turn, not to the session's lifetime.
         actor.step = 0;
         actor.runtime.idle.set_running(true);
+        actor.turn_prompt_layers = None;
         let session_id = actor.session.id.clone();
         let repo_start = if actor.runtime.cwd.starts_with(&actor.runtime.workspace_root) {
             actor.runtime.cwd.as_path()
@@ -483,6 +484,12 @@ impl SessionActor<'_> {
         let input: PromptInput = serde_json::from_str(&item.payload).map_err(|err| {
             Error::msg(format!("inbox item {} has an unreadable payload: {err}", item.id))
         })?;
+        if item.kind == "prompt" && self.turn_prompt_layers.is_none() {
+            self.turn_prompt_layers =
+                Some(Arc::new(input.prompt_layers.clone().unwrap_or_else(|| {
+                    self.runtime.prompt_layers_for(&self.session.id).as_ref().clone()
+                })));
+        }
         self.response_style = input.response_style;
         if let Some(agent) = input.agent.clone() {
             self.switch_agent(&agent).await;
@@ -870,6 +877,10 @@ impl SessionActor<'_> {
             Some(instruction) => instruction.to_owned(),
             None => self.runtime.host_prompt_instructions.to_string(),
         };
+        let prompt_layers = self
+            .turn_prompt_layers
+            .clone()
+            .unwrap_or_else(|| self.runtime.prompt_layers_for(&self.session.id));
         let sections = prompt::system_with_prompt_layers(
             agent,
             &guidance,
@@ -877,7 +888,7 @@ impl SessionActor<'_> {
             &skills,
             &self.runtime.identity,
             &host_prompt_instructions,
-            &self.runtime.prompt_layers(),
+            &prompt_layers,
         );
         // Two blocks: the stable half ends at a cache breakpoint, and the date,
         // cwd and git summary follow uncached, or the branch name alone would

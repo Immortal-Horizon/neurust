@@ -1086,6 +1086,56 @@ struct ToolTurnState {
     sandbox_modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
 }
 
+/// Build the non-secret boundary description attached to every interactive
+/// permission request for a tool call. The permission engine transports this
+/// value without interpreting it; the host and its UIs can therefore explain
+/// the exact admission snapshot that the tool is about to use.
+fn permission_boundary_metadata(
+    tool_name: &str,
+    capability: Option<&str>,
+    selection: Option<crate::permission::SandboxSelection>,
+    network_access: &crate::tool::NetworkAccess,
+    session_egress_allowlist: Option<&[crate::tool::NetworkDestination]>,
+    task_policy: Option<&crate::permission::ToolAccessPolicy>,
+    policy_generation: u64,
+) -> Value {
+    let mut metadata = json!({
+        "schema": crate::permission::PERMISSION_REQUEST_METADATA_SCHEMA,
+        "tool": tool_name,
+        "policy_generation": policy_generation,
+    });
+    let object = metadata.as_object_mut().expect("boundary metadata object");
+    if let Some(capability) = capability {
+        object.insert("capability".to_owned(), json!(capability));
+        let selection = selection.unwrap_or_default();
+        object.insert("sandbox_mode".to_owned(), json!(selection.mode));
+        object.insert("sandbox_acknowledged".to_owned(), json!(selection.acknowledged));
+        object.insert("network_scope".to_owned(), json!(selection.network_scope));
+        object.insert(
+            "network_scope_acknowledged".to_owned(),
+            json!(selection.network_scope_acknowledged),
+        );
+    }
+    object.insert(
+        "declared_network".to_owned(),
+        match network_access {
+            crate::tool::NetworkAccess::None => json!({"kind": "none"}),
+            crate::tool::NetworkAccess::Destinations(destinations) => {
+                json!({"kind": "destinations", "destinations": destinations})
+            }
+            crate::tool::NetworkAccess::Unrestricted => json!({"kind": "unrestricted"}),
+        },
+    );
+    if let Some(destinations) = session_egress_allowlist {
+        object.insert("session_egress_allowlist".to_owned(), json!(destinations));
+    }
+    if let Some(policy) = task_policy {
+        let grants: Vec<_> = policy.egress.iter().filter(|grant| grant.tool == tool_name).collect();
+        object.insert("task_egress_grants".to_owned(), json!(grants));
+    }
+    metadata
+}
+
 async fn run_tool(
     runtime: &SessionRuntime,
     site: ToolCallSite,
@@ -1206,14 +1256,16 @@ async fn run_tool(
     let egress_scope = tool.egress_policy_scope();
     let task_policy = permissions.tool_access_policy();
     let capability = tool.worker_spec().map(|spec| spec.sandbox_capability().to_owned());
-    let network_scope = capability
+    let sandbox_selection = capability
+        .as_ref()
         .and_then(|capability| {
             task_policy
                 .as_ref()
                 .and_then(|policy| policy.sandbox_modes.get(capability.as_str()))
                 .or_else(|| sandbox_modes.get(capability.as_str()))
         })
-        .and_then(|selection| selection.network_scope);
+        .copied();
+    let network_scope = sandbox_selection.and_then(|selection| selection.network_scope);
     let direct_network = matches!(
         network_scope,
         Some(
@@ -1244,6 +1296,15 @@ async fn run_tool(
     } else {
         None
     };
+    let permission_metadata = permission_boundary_metadata(
+        tool.name(),
+        capability.as_deref(),
+        sandbox_selection,
+        &network_access,
+        session_egress_allowlist.as_deref(),
+        task_policy.as_deref(),
+        policy_generation,
+    );
     let mut allow_hardlink_writes =
         task_policy.as_ref().is_some_and(|policy| policy.allow_hardlink_writes);
     let mut sensitive_read_paths = Vec::new();
@@ -1292,13 +1353,14 @@ async fn run_tool(
                     return Ok(());
                 }
             } else if let Err(err) = permissions
-                .check_with_message(
+                .check_with_message_and_metadata(
                     crate::permission::ACTION_SENSITIVE_WORKSPACE_READ,
                     &sensitive,
                     &collector.session_id,
                     Some(
                         "This path matches common credential or private-key filenames. Allowing this read can expose its contents to the model.".into(),
                     ),
+                    Some(permission_metadata.clone()),
                 )
                 .await
             {
@@ -1319,8 +1381,14 @@ async fn run_tool(
     // `question` opts out: a permission prompt in front of every question is a
     // prompt people stop reading. The task allowlist above still applies.
     if tool.requires_permission() {
-        if let Err(err) =
-            permissions.check(tool.permission_action(), &resources, &collector.session_id).await
+        if let Err(err) = permissions
+            .check_with_metadata(
+                tool.permission_action(),
+                &resources,
+                &collector.session_id,
+                Some(permission_metadata.clone()),
+            )
+            .await
         {
             let denied = matches!(err, Error::PermissionDenied { .. });
             collector.finish_tool(
@@ -1339,7 +1407,15 @@ async fn run_tool(
         // gate: there is no point asking about a relaxed sandbox for a call that
         // was never going to run.
         for (action, resources) in tool.escalation_checks(&context, &call.input) {
-            if let Err(err) = permissions.check(&action, &resources, &collector.session_id).await {
+            if let Err(err) = permissions
+                .check_with_metadata(
+                    &action,
+                    &resources,
+                    &collector.session_id,
+                    Some(permission_metadata.clone()),
+                )
+                .await
+            {
                 let denied = matches!(err, Error::PermissionDenied { .. });
                 collector.finish_tool(
                     &call,
@@ -1372,7 +1448,7 @@ async fn run_tool(
                 crate::tool::worker::WorkspaceAccess::None => "no workspace",
             };
             if let Err(err) = permissions
-                .check_with_message(
+                .check_with_message_and_metadata(
                     crate::permission::ACTION_EXTERNAL_DIRECTORY,
                     std::slice::from_ref(&external),
                     &collector.session_id,
@@ -1380,6 +1456,7 @@ async fn run_tool(
                         "This tool will access the approved external root {} with {access_label} rights through its workspace link.",
                         external
                     )),
+                    Some(permission_metadata.clone()),
                 )
                 .await
             {
@@ -1450,11 +1527,12 @@ async fn run_tool(
             return Ok(());
         }
         if let Err(err) = permissions
-            .check_with_message(
+            .check_with_message_and_metadata(
                 crate::permission::ACTION_HARDLINK_WRITE,
                 &paths,
                 &collector.session_id,
                 Some(warning.clone()),
+                Some(permission_metadata),
             )
             .await
         {
@@ -1604,4 +1682,38 @@ pub fn cost_of(catalog: &crate::catalog::Catalog, model: &ModelRef, usage: Token
     let output = usage.output as f64 * cost.output.unwrap_or(0.0) / million;
     let cache = usage.cache_read as f64 * cost.cache_read.unwrap_or(0.0) / million;
     input + output + cache
+}
+
+#[cfg(test)]
+mod permission_metadata_tests {
+    use super::permission_boundary_metadata;
+    use crate::permission::{NetworkScope, SandboxMode, SandboxSelection};
+    use crate::tool::{NetworkAccess, NetworkDestination};
+
+    #[test]
+    fn boundary_metadata_contains_effective_sandbox_and_network_snapshot() {
+        let metadata = permission_boundary_metadata(
+            "shell",
+            Some("shell"),
+            Some(SandboxSelection {
+                mode: SandboxMode::Minimal,
+                acknowledged: true,
+                network_scope: Some(NetworkScope::PrivateOnly),
+                network_scope_acknowledged: true,
+            }),
+            &NetworkAccess::Destinations(vec![NetworkDestination {
+                host: "service.example.test".into(),
+                port: 8443,
+            }]),
+            None,
+            None,
+            9,
+        );
+        assert_eq!(metadata["schema"], crate::permission::PERMISSION_REQUEST_METADATA_SCHEMA);
+        assert_eq!(metadata["capability"], "shell");
+        assert_eq!(metadata["sandbox_mode"], "minimal");
+        assert_eq!(metadata["network_scope"], "private_only");
+        assert_eq!(metadata["declared_network"]["destinations"][0]["port"], 8443);
+        assert_eq!(metadata["policy_generation"], 9);
+    }
 }

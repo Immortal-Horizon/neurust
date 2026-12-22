@@ -16,6 +16,10 @@ use tokio::sync::oneshot;
 pub const REPLY_ONCE: &str = "once";
 pub const REPLY_ALWAYS: &str = "always";
 pub const REPLY_REJECT: &str = "reject";
+/// Schema identifier for non-secret host context attached to permission
+/// requests. The permission engine transports this value without interpreting
+/// host-specific fields.
+pub const PERMISSION_REQUEST_METADATA_SCHEMA: &str = "neurust.permission-boundary.v1";
 
 /// The permission action for touching a path outside the workspace.
 ///
@@ -1009,6 +1013,18 @@ impl SessionPermissions {
         self.check_with_message(action, resources, session_id, None).await
     }
 
+    /// As [`Self::check`], carrying host-provided, non-secret request context
+    /// into the permission event published to attached UIs.
+    pub async fn check_with_metadata(
+        &self,
+        action: &str,
+        resources: &[String],
+        session_id: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<()> {
+        self.check_with_message_and_metadata(action, resources, session_id, None, metadata).await
+    }
+
     /// As [`Self::check`], with an explanation shown in the attached UI's prompt.
     pub async fn check_with_message(
         &self,
@@ -1016,6 +1032,25 @@ impl SessionPermissions {
         resources: &[String],
         session_id: &str,
         message: Option<String>,
+    ) -> Result<()> {
+        self.check_with_message_and_metadata(action, resources, session_id, message, None).await
+    }
+
+    /// As [`Self::check_with_message`], carrying host-provided, non-secret
+    /// context into the request published to attached UIs.
+    ///
+    /// The permission engine does not interpret this value. Hosts can use it
+    /// to describe the effective capability boundary for the operation being
+    /// admitted (for example, the selected sandbox mode and network scope).
+    /// It is deliberately attached to the request before the prompt is
+    /// published so every UI sees the same admission snapshot.
+    pub async fn check_with_message_and_metadata(
+        &self,
+        action: &str,
+        resources: &[String],
+        session_id: &str,
+        message: Option<String>,
+        metadata: Option<serde_json::Value>,
     ) -> Result<()> {
         if self.mode == Mode::Bypass {
             return Ok(());
@@ -1044,7 +1079,7 @@ impl SessionPermissions {
             save,
             message,
             source: Some(serde_json::json!({"type": "tool", "agent": self.policy.agent_id})),
-            metadata: None,
+            metadata,
         };
         // Held here rather than looked up after `ask` returns. `Permissions::reply`
         // *removes* the pending entry before it sends, and the send is what
@@ -2104,6 +2139,35 @@ mod tests {
         );
         // And it loads as an allow, so the same call does not ask again.
         assert_eq!(scoped.effect("shell", "git status"), Effect::Allow);
+    }
+
+    #[tokio::test]
+    async fn permission_request_preserves_host_boundary_metadata() {
+        let (permissions, scoped) = prompting(Arc::new(Memory::new()));
+        let gate = scoped.clone();
+        let metadata = serde_json::json!({
+            "schema": PERMISSION_REQUEST_METADATA_SCHEMA,
+            "capability": "shell",
+            "sandbox_mode": "secure",
+            "network_scope": "brokered_destinations",
+            "policy_generation": 7
+        });
+        let request = tokio::spawn(async move {
+            gate.check_with_message_and_metadata(
+                "shell",
+                &["git status".to_owned()],
+                "ses_1",
+                None,
+                Some(metadata),
+            )
+            .await
+        });
+        let pending = wait_for_request(&permissions, "ses_1").await;
+        assert_eq!(pending.metadata.as_ref().unwrap()["capability"], "shell");
+        assert_eq!(pending.metadata.as_ref().unwrap()["sandbox_mode"], "secure");
+        assert_eq!(pending.metadata.as_ref().unwrap()["policy_generation"], 7);
+        permissions.reply(&pending.id, REPLY_REJECT.to_owned()).await.unwrap();
+        assert!(request.await.unwrap().is_err());
     }
 
     /// The contrast that makes the previous test mean something: "once" must not

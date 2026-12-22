@@ -803,6 +803,12 @@ impl SessionActor<'_> {
         }
         instructions.extend(self.runtime.project_instructions());
         instructions.extend(self.runtime.session_instruction_overrides(&self.session.id));
+        instructions = instructions::expand_imports(
+            instructions,
+            &roots,
+            Some(&self.runtime.workspace_root),
+            self.runtime.instruction_workspace_fs.as_deref(),
+        );
         let instructions = instructions::limit_set(instructions);
         // Phase 1: durable instruction delta
         match instructions::persist_delta(

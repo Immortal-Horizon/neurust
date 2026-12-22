@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 const MAX_INSTRUCTION_DOCUMENT_BYTES: usize = crate::config::markdown::MAX_MARKDOWN_DOCUMENT_BYTES;
 const MAX_INSTRUCTION_SET_BYTES: usize = crate::config::markdown::MAX_MARKDOWN_DOCUMENT_BYTES;
 const MAX_INSTRUCTION_FILES: usize = 1024;
+const MAX_IMPORT_DEPTH: usize = 16;
+
+const IMPORT_PREFIX: &str = "<!-- instruction: import ";
+const IMPORT_SUFFIX: &str = " -->";
 
 /// The instruction file names to look for, most preferred first.
 ///
@@ -314,6 +318,164 @@ pub fn limit_set(instructions: Vec<Instruction>) -> Vec<Instruction> {
         }
     }
     limited
+}
+
+/// Expands explicit imports declared in instruction documents.
+///
+/// The directive is deliberately narrow and easy to recognize:
+/// `<!-- instruction: import path/to/file.md -->`. Imported paths are resolved
+/// relative to the importing document, must remain under one of `roots`, and
+/// are read through `workspace_fs` when they are inside the workspace. Imports
+/// are depth-first, deterministic, bounded, and omitted from the rendered
+/// source text after expansion.
+pub fn expand_imports(
+    instructions: Vec<Instruction>,
+    roots: &[PathBuf],
+    workspace_root: Option<&Path>,
+    workspace_fs: Option<&dyn crate::tool::WorkspaceFs>,
+) -> Vec<Instruction> {
+    let canonical_roots: Vec<PathBuf> =
+        roots.iter().filter_map(|root| root.canonicalize().ok()).collect();
+    let workspace_root = workspace_root.and_then(|root| root.canonicalize().ok());
+    let mut output = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut visiting = Vec::new();
+    for instruction in instructions {
+        expand_one(
+            instruction,
+            &canonical_roots,
+            workspace_root.as_deref(),
+            workspace_fs,
+            0,
+            &mut seen,
+            &mut visiting,
+            &mut output,
+        );
+        if output.len() >= MAX_INSTRUCTION_FILES {
+            break;
+        }
+    }
+    limit_set(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_one(
+    mut instruction: Instruction,
+    roots: &[PathBuf],
+    workspace_root: Option<&Path>,
+    workspace_fs: Option<&dyn crate::tool::WorkspaceFs>,
+    depth: usize,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    visiting: &mut Vec<PathBuf>,
+    output: &mut Vec<Instruction>,
+) {
+    if output.len() >= MAX_INSTRUCTION_FILES || depth > MAX_IMPORT_DEPTH {
+        tracing::warn!(limit = MAX_IMPORT_DEPTH, "instruction import depth limit reached");
+        return;
+    }
+    let canonical = instruction.path.canonicalize().unwrap_or_else(|_| instruction.path.clone());
+    if visiting.contains(&canonical) {
+        tracing::warn!(path = %canonical.display(), "instruction import cycle ignored");
+        return;
+    }
+    if !seen.insert(canonical.clone()) {
+        return;
+    }
+    visiting.push(canonical.clone());
+    let (content, imports) = parse_imports(&instruction.content);
+    instruction.content = content;
+    if !instruction.content.trim().is_empty() {
+        output.push(instruction.clone());
+    }
+    for relative in imports {
+        if output.len() >= MAX_INSTRUCTION_FILES {
+            break;
+        }
+        let Some(path) = resolve_import(&canonical, &relative, roots) else {
+            tracing::warn!(source = %canonical.display(), import = %relative, "instruction import is outside approved roots");
+            continue;
+        };
+        let Some(imported) = read_import(&path, workspace_root, workspace_fs) else {
+            tracing::warn!(path = %path.display(), "instruction import could not be read");
+            continue;
+        };
+        expand_one(
+            imported,
+            roots,
+            workspace_root,
+            workspace_fs,
+            depth + 1,
+            seen,
+            visiting,
+            output,
+        );
+    }
+    visiting.pop();
+}
+
+fn parse_imports(content: &str) -> (String, Vec<String>) {
+    let mut kept = String::with_capacity(content.len());
+    let mut imports = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(IMPORT_PREFIX)
+            && let Some(rest) = rest.strip_suffix(IMPORT_SUFFIX)
+        {
+            let value = rest.trim().trim_matches(['\'', '"']);
+            if !value.is_empty() {
+                imports.push(value.to_owned());
+                continue;
+            }
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    (kept.trim_end_matches('\n').to_owned(), imports)
+}
+
+fn resolve_import(source: &Path, relative: &str, roots: &[PathBuf]) -> Option<PathBuf> {
+    let relative = Path::new(relative);
+    if relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+    let path = source.parent()?.join(relative).canonicalize().ok()?;
+    if roots.iter().any(|root| path.starts_with(root)) && path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn read_import(
+    path: &Path,
+    workspace_root: Option<&Path>,
+    workspace_fs: Option<&dyn crate::tool::WorkspaceFs>,
+) -> Option<Instruction> {
+    if let (Some(workspace_root), Some(workspace_fs)) = (workspace_root, workspace_fs)
+        && let Ok(relative) = path.strip_prefix(workspace_root)
+        && let Ok(relative) = crate::tool::WorkspacePath::new(relative)
+        && let Ok(bytes) = workspace_fs.read_file(&relative)
+    {
+        if bytes.len() > MAX_INSTRUCTION_DOCUMENT_BYTES {
+            return None;
+        }
+        let content = crate::util::bom::split(String::from_utf8(bytes).ok()?.trim()).text;
+        return Some(Instruction {
+            path: path.to_path_buf(),
+            content,
+            name: path.file_name()?.to_string_lossy().into_owned(),
+        });
+    }
+    read(path)
 }
 
 fn read_content(path: &Path) -> Option<String> {
@@ -981,5 +1143,57 @@ mod tests {
         assert_eq!(state.initial_blob_ids.len(), 2);
         assert!(state.is_unchanged(), "a compaction is not a user edit");
         assert_eq!(state.frozen_update_text.as_deref(), Some(render(&both).as_str()));
+    }
+
+    #[test]
+    fn imports_are_expanded_depth_first_and_directives_are_removed() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("AGENTS.md"),
+            "root\n<!-- instruction: import nested/child.md -->\nafter",
+        )
+        .unwrap();
+        std::fs::create_dir(root.path().join("nested")).unwrap();
+        std::fs::write(
+            root.path().join("nested/child.md"),
+            "child\n<!-- instruction: import grandchild.md -->",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("nested/grandchild.md"), "grandchild").unwrap();
+
+        let expanded = expand_imports(
+            vec![read(&root.path().join("AGENTS.md")).unwrap()],
+            &[root.path().to_path_buf()],
+            None,
+            None,
+        );
+        assert_eq!(expanded.len(), 3);
+        assert_eq!(expanded[0].content, "root\nafter");
+        assert_eq!(expanded[1].content, "child");
+        assert_eq!(expanded[2].content, "grandchild");
+    }
+
+    #[test]
+    fn imports_reject_traversal_and_cycles() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("one.md"),
+            "one\n<!-- instruction: import two.md -->\n<!-- instruction: import ../outside.md -->",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("two.md"), "two\n<!-- instruction: import one.md -->")
+            .unwrap();
+        std::fs::write(root.path().join("outside.md"), "outside").unwrap();
+
+        let expanded = expand_imports(
+            vec![read(&root.path().join("one.md")).unwrap()],
+            &[root.path().to_path_buf()],
+            None,
+            None,
+        );
+        assert_eq!(
+            expanded.iter().map(|item| item.content.as_str()).collect::<Vec<_>>(),
+            ["one", "two"]
+        );
     }
 }

@@ -258,6 +258,28 @@ impl Store {
         })
     }
 
+    /// Returns the session that owns a globally unique inbox ID.
+    ///
+    /// Hosts use this before retrying an idempotent submission so an ID from
+    /// another session cannot cause that session to resume while rejecting the
+    /// retry. The inbox row is durable and is not removed after delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Sqlite`] if the query failed, [`crate::Error::Closed`]
+    /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
+    /// answer within its deadline.
+    pub fn inbox_session_for_id(&self, id: &str) -> Result<Option<String>> {
+        let id = id.to_string();
+        self.exec(move |connection| {
+            connection
+                .query_row("SELECT session_id FROM session_inbox WHERE id = ?1", [&id], |row| {
+                    row.get(0)
+                })
+                .optional()
+        })
+    }
+
     /// The next item to deliver, or `None` when nothing is waiting.
     ///
     /// `steers_only` restricts the search to steer items; passing `false`
@@ -682,6 +704,32 @@ mod tests {
         assert!(!store.deliver_inbox("s1", &session_id, 20).unwrap());
         assert_eq!(store.inbox_item("s1", &session_id).unwrap().unwrap().state(), "delivered");
         assert!(store.next_inbox(&session_id, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn inbox_owner_lookup_distinguishes_sessions_and_missing_ids() {
+        let store = Store::memory().unwrap();
+        let first_session = session(&store);
+        store
+            .exec(|connection| {
+                connection.execute(
+                    "INSERT INTO project (id, directory, created_at) VALUES ('prj_2', '/w2', 0)",
+                    [],
+                )?;
+                connection.execute(
+                    "INSERT INTO session (id, project_id, created_at, updated_at)
+                     VALUES ('ses_2', 'prj_2', 0, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let second_session = "ses_2".to_string();
+        admit(&store, &first_session, "sub_shared", Delivery::Queue);
+
+        assert_eq!(store.inbox_session_for_id("sub_shared").unwrap(), Some(first_session));
+        assert_eq!(store.inbox_session_for_id("sub_missing").unwrap(), None);
+        assert!(store.inbox_item("sub_shared", &second_session).unwrap().is_none());
     }
 
     #[test]

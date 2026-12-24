@@ -1,7 +1,11 @@
 # neurust-tools
 
-`neurust-tools` provides the optional built-in tools for Neurust, including
-file operations, shell access, and web search tools.
+`neurust-tools` is a small SDK example crate, not a general-purpose toolbox.
+`sample::builtin()` registers workspace-scoped `read` and `write` tools that
+use the `WorkspaceFs` capability supplied by the host. The tools refuse to run
+when that capability is absent and do not open paths directly.
 
-See the [Neurust repository README](https://github.com/Immortal-Horizon/neurust#readme)
-for the complete guide, examples, and details on using the engine and store.
+The crate intentionally has no shell, browser, network, search, MCP, container,
+or worker-launch implementation. Applications should define product-specific
+tools in their own crates and decide which execution and sandbox guarantees to
+provide.

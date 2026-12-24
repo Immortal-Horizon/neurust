@@ -1,56 +1,156 @@
-//! The built-in tools.
+//! Small, capability-based example tools for applications built with Neurust.
 //!
-//! ## What this is
-//!
-//! The toolbox: `read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`,
-//! `webfetch`, `sandbox`, `websearch`, `skill`, `question` and
-//! `task`, plus the search machinery `websearch` needs.
-//!
-//! ## Why it is a separate crate
-//!
-//! The engine knows the protocol: the `Tool` trait, the context a tool runs in,
-//! the configuration the host wrote, the permission that gates a call. It does
-//! not know which tools exist, and does not need to.
-//!
-//! So a host that wants a filesystem and a shell takes this crate. A host that
-//! wants an agent talking to its own service does not, and gets an engine with
-//! no tools, no `read` in its dependency tree, and nothing that can touch the
-//! disk.
-//!
-//! The engine does not depend on this crate: the toolbox is built on the engine,
-//! never the other way round.
-//!
-//! ## Example
-//!
-//! ```
-//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use neurust_core::config::Config;
-//! use neurust_core::identity::Identity;
-//! use neurust_tools::toolbox;
-//!
-//! let config = Config::default();
-//! let identity = Identity::anonymous();
-//!
-//! let tools = toolbox::from_config(&config, &identity);
-//! let names = tools.scope().names();
-//!
-//! assert!(names.contains(&"read"));
-//! assert!(names.contains(&"edit"));
-//! assert!(names.contains(&"shell"));
-//! # Ok(())
-//! # }
-//! ```
+//! This crate is a starting point, not a complete toolbox. It demonstrates how
+//! to implement tools that use the host-provided
+//! [`neurust_core::tool::WorkspaceFs`] capability.
+//! Applications that need process execution, web access, search, browser
+//! automation, or richer coding tools should provide those as host-owned tools.
 
-pub mod search;
-pub mod tool;
-pub mod toolbox;
-pub mod util;
-pub mod worker;
-#[cfg(any(unix, windows))]
-pub mod worker_http;
-#[cfg(any(unix, windows))]
-pub mod worker_runtime;
-
-pub use toolbox::{
-    builtin, builtin_with_consent, builtin_with_search, from_config, from_config_with_consent,
+use futures_util::future::BoxFuture;
+use neurust_core::error::{Error, Result};
+use neurust_core::tool::{
+    Tool, ToolContext, ToolOutput, ToolRegistry, WorkspacePath, object_schema,
 };
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// Example tools intended for SDK users to copy and adapt.
+pub mod sample {
+    use super::*;
+
+    const MAX_READ_BYTES: usize = 1024 * 1024;
+    const MAX_WRITE_BYTES: usize = 1024 * 1024;
+
+    /// Build the small example toolbox: workspace-scoped `read` and `write`.
+    ///
+    /// Both tools require the host to provide a [`WorkspaceFs`] capability.
+    /// They never fall back to opening paths directly on the host filesystem.
+    #[must_use]
+    pub fn builtin() -> ToolRegistry {
+        ToolRegistry::new(vec![Arc::new(ReadFile), Arc::new(WriteFile)])
+    }
+
+    struct ReadFile;
+
+    impl Tool for ReadFile {
+        fn name(&self) -> &'static str {
+            "read"
+        }
+
+        fn description(&self) -> &'static str {
+            "Read a UTF-8 file inside the host-granted workspace."
+        }
+
+        fn schema(&self) -> Value {
+            object_schema(json!({"path": {"type": "string"}}), &["path"])
+        }
+
+        fn permission_action(&self) -> &'static str {
+            "read"
+        }
+
+        fn permission_resources(&self, _ctx: &ToolContext, input: &Value) -> Vec<String> {
+            input.get("path").and_then(Value::as_str).map(str::to_owned).into_iter().collect()
+        }
+
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolContext,
+            input: Value,
+        ) -> BoxFuture<'a, Result<ToolOutput>> {
+            Box::pin(async move {
+                let path = required_path("read", &input)?;
+                let fs = ctx
+                    .workspace_fs
+                    .as_ref()
+                    .ok_or_else(|| Error::tool("read", "host did not grant workspace access"))?;
+                let bytes =
+                    fs.read_file(&path).map_err(|error| Error::tool("read", error.to_string()))?;
+                if bytes.len() > MAX_READ_BYTES {
+                    return Err(Error::tool("read", "file exceeds the 1 MiB sample limit"));
+                }
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| Error::tool("read", "file is not valid UTF-8"))?;
+                Ok(ToolOutput { text, attachments: Vec::new(), metadata: Value::Null })
+            })
+        }
+    }
+
+    struct WriteFile;
+
+    impl Tool for WriteFile {
+        fn name(&self) -> &'static str {
+            "write"
+        }
+
+        fn description(&self) -> &'static str {
+            "Replace a UTF-8 file inside the host-granted workspace."
+        }
+
+        fn schema(&self) -> Value {
+            object_schema(
+                json!({"path": {"type": "string"}, "content": {"type": "string", "maxLength": MAX_WRITE_BYTES}}),
+                &["path", "content"],
+            )
+        }
+
+        fn permission_action(&self) -> &'static str {
+            "write"
+        }
+
+        fn permission_resources(&self, _ctx: &ToolContext, input: &Value) -> Vec<String> {
+            input.get("path").and_then(Value::as_str).map(str::to_owned).into_iter().collect()
+        }
+
+        fn may_write_workspace(&self, _input: &Value) -> bool {
+            true
+        }
+
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolContext,
+            input: Value,
+        ) -> BoxFuture<'a, Result<ToolOutput>> {
+            Box::pin(async move {
+                let path = required_path("write", &input)?;
+                let content = input
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::tool("write", "`content` must be a string"))?;
+                if content.len() > MAX_WRITE_BYTES {
+                    return Err(Error::tool("write", "content exceeds the 1 MiB sample limit"));
+                }
+                let fs = ctx
+                    .workspace_fs
+                    .as_ref()
+                    .ok_or_else(|| Error::tool("write", "host did not grant workspace access"))?;
+                fs.write_atomic(&path, content.as_bytes())
+                    .map_err(|error| Error::tool("write", error.to_string()))?;
+                Ok(ToolOutput {
+                    text: format!("Wrote {} bytes to {}", content.len(), path.as_path().display()),
+                    attachments: Vec::new(),
+                    metadata: Value::Null,
+                })
+            })
+        }
+    }
+
+    fn required_path(tool: &str, input: &Value) -> Result<WorkspacePath> {
+        let raw = input
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::tool(tool, "`path` must be a workspace-relative string"))?;
+        WorkspacePath::new(raw).map_err(|error| Error::tool(tool, error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sample;
+
+    #[test]
+    fn sample_toolbox_registers_only_the_small_coding_examples() {
+        let names = sample::builtin().scope().names();
+        assert_eq!(names, vec!["read", "write"]);
+    }
+}

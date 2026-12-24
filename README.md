@@ -9,7 +9,7 @@
 Neurust is the agent development SDK from [Immortal Horizon](https://www.immortalhorizon.org).
 
 Building blocks for a Rust AI application: the agent loop, the provider dialects,
-a tool protocol with an optional built-in toolbox, and a store behind ports.
+a tool protocol with optional sample tools, and a store behind ports.
 
 You have maximum flexibility with implementing your own storage and agentic tools.
 
@@ -17,8 +17,8 @@ The host supplies an identity, a workspace, and the tools it wants; Neurust
 handles the low level operations of the LLM agentic flow, as well as the
 details of managing and operating the tools.
 
-Production-ready and convenient implementations of common agentic tools and a 
-SQLite store are provided as reference in two optional crates.
+Small sample tools and a SQLite store are provided in optional crates. The
+sample tools show the extension boundary; they are not a production toolbox.
 
 ```
    +--------------------------------------------------------------+
@@ -41,7 +41,7 @@ SQLite store are provided as reference in two optional crates.
              v                  v                  v
    +------------------+  +------------------+  +------------------+
    |  neurust-tools   |  |  neurust-store   |  |  your own impl   |
-   |  the toolbox     |  |  SQLite + tests  |  |  of the ports    |
+   |  sample tools    |  |  SQLite + tests  |  |  of the ports    |
    |  (optional)      |  |  (optional)      |  |  (optional)      |
    +------------------+  +------------------+  +------------------+
 ```
@@ -56,7 +56,7 @@ SQLite store are provided as reference in two optional crates.
 - [Identity and paths](#identity-and-paths)
 - [The four durability ports](#the-four-durability-ports)
 - [Providers](#providers)
-- [The tool protocol and the toolbox](#the-tool-protocol-and-the-toolbox)
+- [The tool protocol and sample tools](#the-tool-protocol-and-sample-tools)
 - [Sessions and subagents](#sessions-and-subagents)
 - [Configuration](#configuration)
 - [MCP, skills, commands and instructions](#mcp-skills-commands-and-instructions)
@@ -100,15 +100,14 @@ All four are supplied by the host.
 | Crate | What it carries |
 |---|---|
 | `neurust` | The engine: the turn loop, sessions and subagents, provider dialects, permissions and interaction, MCP, skills, the event vocabulary, and the four durability ports. |
-| `neurust-tools` | The optional toolbox: `read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `webfetch`, `sandbox`, `websearch`, `skill`, `question` and `task`, with the search machinery `websearch` needs. |
+| `neurust-tools` | Optional sample tools: capability-backed workspace `read` and `write` implementations intended to demonstrate the `Tool` API. |
 | `neurust-store` | The SQLite implementation of the engine's ports, and the conformance suite that says what any implementation owes. |
 | `neurust-coding-agents` | Optional reusable coding, planning, and review agent profiles for hosts that want a ready-made starting point. |
 
 The optional crates depend on the engine, not on one another. Select the
-toolbox, store, and coding-agent profiles independently: a host may supply its
-own tools or storage, and it can use the coding-agent profiles without using
-the toolbox. For a usable agentic system, the host still needs to provide the
-tools its application requires.
+sample tools, store, and coding-agent profiles independently. The sample tool
+crate is deliberately small and is not a general-purpose toolbox; hosts should
+own their product-specific tools and execution policy.
 
 ## Design principles
 
@@ -134,11 +133,10 @@ left behind.
 the context a tool runs in, the host's configuration and the permission that gates a call.
 It does not know nor care what the tool is implementing, in semantics or operation.
 
-**Unsafe code is contained.** The only unsafe operations are in the small,
-reviewed `neurust-tools/src/worker_runtime/os_boundary.rs` module for OS syscalls
-and inherited descriptor adoption. CI scans the rest of the source tree, and
-the Rust lint requires a safety explanation for each unsafe block. The sandbox
-backends still require platform-specific security review and runtime testing.
+**Example tools use host capabilities.** The sample `read` and `write` tools
+require a `WorkspaceFs` capability from the host and never open host paths
+directly. They demonstrate the protocol; they are not a security policy or a
+complete coding toolbox.
 
 ## Quick start
 
@@ -155,7 +153,7 @@ neurust-store = "1.0.0"
 Take only what you need:
 
 - `neurust` alone for an engine with no filesystem tools and no SQLite.
-- `neurust` plus `neurust-tools` for the built-in toolbox.
+- `neurust` plus `neurust-tools` for two small sample tools.
 - `neurust` plus `neurust-store` for SQLite persistence.
 - All three for a full application.
 
@@ -357,45 +355,24 @@ Retries are bounded by `retry.max_attempts`, `retry.base_backoff_ms` and
 `retry.max_backoff_ms`. A retry is a physical attempt, not a logical step, so it
 does not consume the agent's step budget.
 
-## The tool protocol and the toolbox
+## The tool protocol and sample tools
 
-The engine defines the protocol:
+The engine defines the tool protocol: the `Tool` trait, `ToolContext`,
+`ToolRegistry`, and `ToolOutput`. Hosts can register their own implementations
+without depending on `neurust-tools`.
 
-- The `Tool` trait: a name, a description, a JSON schema, and an async
-  `execute`.
-- `ToolContext`: the session and message ids, the agent, the workspace, the
-  event bus, the permission gate, and the hooks for subagents, questions and
-  background shell commands.
-- `ToolRegistry`: an append-only set of tools that a running step can hold
-  without being invalidated by a reload.
-- `ToolOutput`: text, attachments, and structured metadata.
+`neurust-tools` is a small example crate. `sample::builtin()` registers two
+tools:
 
-The toolbox implements the built-ins:
-
-| Tool | What it does |
+| Tool | What it demonstrates |
 |---|---|
-| `read` | Read a file with line numbers and BOM handling. |
-| `write` | Create or replace a file. |
-| `edit` | Replace an exact string in a file. |
-| `patch` | Apply a file-oriented diff, resolving every hunk before writing. |
-| `glob` | Find files by pattern. |
-| `grep` | Search file contents. |
-| `shell` | Run a command in the workspace. |
-| `webfetch` | Fetch a URL and return readable text. |
-| `sandbox` | Submit code to the host's verified container route. |
-| `websearch` | Query a configured SearXNG instance. |
-| `skill` | Load a skill's instructions on demand. |
-| `question` | Ask the user a question and wait for an answer. |
-| `task` | Delegate a bounded task to a subagent session. |
+| `read` | A read operation through the host-provided `WorkspaceFs` capability. |
+| `write` | A bounded write through the same capability. |
 
-`websearch` is conditional where every other tool is not. Search needs an
-instance, and most configurations do not have one. Advertising it anyway would
-spend a turn discovering that.
-
-The toolbox reads the host's configuration; it does not define it. `sandbox`
-limits, `shell` path and arguments, `formatter` settings and the tool waits
-all live in the engine's `config` module because they are part of the host's
-schema.
+The examples refuse to run when `ToolContext.workspace_fs` is absent and never
+open host paths directly. They are not a complete coding toolbox, worker
+runtime, or sandbox policy. Picogent and other applications own their
+product-specific tools, worker dispatch, and security decisions.
 
 ### Supplying a sandbox backend
 
@@ -425,13 +402,6 @@ the generic lease and attestation checks without maintaining a registry of
 application-specific worker factories. The default `InProcessToolExecutor`
 does not establish process isolation; applications that require isolation must
 install an executor backed by their verified sandbox route.
-
-### Formatting after writes
-
-`write`, `edit` and `patch` can run the project's formatter after a change and
-re-read the result. The formatter is off unless the host enables it. A map
-configures formatters by name, and `command` replaces the built-in detection
-for an unusual toolchain.
 
 ### Spill
 
@@ -671,11 +641,7 @@ session. A session has no day, and only remembers the last model it used.
    |   |   +-- tests/
    |   |
    |   +-- neurust-tools/
-   |   |   +-- src/
-   |   |   |   +-- toolbox.rs        the built-in set
-   |   |   |   +-- search/           SearXNG and consent
-   |   |   |   +-- tool/             one module per tool
-   |   |   +-- tests/
+   |       +-- src/lib.rs            capability-backed read/write examples
    |   |
    |   +-- neurust-store/
    |       +-- src/
@@ -699,8 +665,8 @@ comment that is not checked.
 
 The engine's crate documentation walks the whole of what a host provides: an
 identity, four ports, a tool set and a workspace. The store's documentation
-shows opening the database and running the conformance suite. The toolbox's
-documentation shows building the built-in set.
+shows opening the database and running the conformance suite. The sample-tools
+documentation shows registering the capability-backed examples.
 
 Start with:
 
@@ -721,13 +687,14 @@ cargo doc --workspace --no-deps
 CI runs on Linux, macOS and Windows, and also checks:
 
 - Tracked Rust files use LF line endings.
-- Unsafe code appears only in the audited worker OS boundary module.
+- Unsafe code is limited to the audited Windows file-identity helper in
+  `neurust-core/src/tool/worker.rs`.
 - The declared minimum Rust version builds and tests.
 - Documentation builds, because the crate docs carry the examples.
 
 The engine's tests use the in-memory ports, so the ports are exercised with no
 SQLite in the process. The store's tests run the conformance suite and the
-migration chain. The toolbox's tests drive each tool.
+migration chain. The sample-tools tests verify the example registry.
 
 Two guards are worth knowing about:
 
@@ -772,7 +739,7 @@ finish.
 
 - Match the surrounding code.
 - Comments explain why, not what.
-- Keep unsafe operations inside the audited worker OS boundary; document the
+- Keep unsafe operations inside the audited OS interop boundary; document the
   safety argument for each block.
 - No `todo!()`, `unimplemented!()` or `dbg!()` in committed code.
 - Error messages say what failed, where, and what to do.

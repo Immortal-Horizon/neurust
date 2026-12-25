@@ -8,14 +8,13 @@
 
 Neurust is the agent development SDK from [Immortal Horizon](https://www.immortalhorizon.org).
 
-Building blocks for a Rust AI application: the agent loop, the provider dialects,
-a tool protocol with optional sample tools, and a store behind ports.
+Building blocks for a Rust AI application: the agent loop, provider-neutral
+contracts, optional HTTP providers, a tool protocol, and a store behind ports.
 
 You have maximum flexibility with implementing your own storage and agentic tools.
 
-The host supplies an identity, a workspace, and the tools it wants; Neurust
-handles the low level operations of the LLM agentic flow, as well as the
-details of managing and operating the tools.
+The host supplies an identity, optional workspace services, and the tools it
+wants; Neurust handles the low-level agent flow and tool admission.
 
 Small sample tools and a SQLite store are provided in optional crates. The
 sample tools show the extension boundary; they are not a production toolbox.
@@ -23,19 +22,20 @@ sample tools show the extension boundary; they are not a production toolbox.
 ```
    +--------------------------------------------------------------+
    |                            host                              |
-   |   identity, workspace, configuration, tools, front end       |
+   |   identity, optional workspace, config, tools, front end     |
    +------------------------------+-------------------------------+
                                   |
                                   v
    +--------------------------------------------------------------+
-   |                          neurust                             |
+   |                        neurust-core                           |
    |                                                              |
-   |   turn loop      providers      permissions     skills       |
-   |   sessions       tool protocol  MCP             commands     |
-   |   subagents      event bus      interaction     instructions |
+   |   turn loop      provider ports permissions     context API  |
+   |   sessions       tool protocol  command values  instructions |
+   |   subagents      event bus      interaction     prompts       |
    |                                                              |
-   |   four durability ports:                                     |
-   |     EventLog   Transcript   Inbox   State                    |
+   |   persistence ports:                                          |
+   |   EventLog   Transcript   Inbox   State                       |
+   |   PermissionStore   InstructionStore                          |
    +---------+------------------+------------------+--------------+
              |                  |                  |
              v                  v                  v
@@ -52,9 +52,10 @@ sample tools show the extension boundary; they are not a production toolbox.
 - [The crates](#the-crates)
 - [Design principles](#design-principles)
 - [Quick start](#quick-start)
+- [A small tool-using agent](#a-small-tool-using-agent)
 - [A minimal host](#a-minimal-host)
 - [Identity and paths](#identity-and-paths)
-- [The four durability ports](#the-four-durability-ports)
+- [Persistence ports](#persistence-ports)
 - [Providers](#providers)
 - [The tool protocol and sample tools](#the-tool-protocol-and-sample-tools)
 - [Sessions and subagents](#sessions-and-subagents)
@@ -79,12 +80,17 @@ The engine knows how to:
 
 - Run a turn: admit a prompt, build the request, stream the answer, execute
   tool calls, and persist what happened.
-- Speak several provider dialects, selected per message.
+- Consume provider-neutral streaming contracts. Concrete HTTP dialects live in
+  `neurust-providers`.
 - Gate every tool call through an ordered permission ruleset.
 - Keep a transcript, a durable event log, a prompt queue and small state.
-- Discover and load skills, user-defined commands and instruction files.
-- Connect to MCP servers and expose their tools.
+- Accept host-supplied skills and project instructions, and expand user-defined
+  command values without starting shell processes.
 - Run subagents and compact a long transcript.
+
+MCP is an optional host integration in `neurust-mcp`. The host owns its
+configuration, transport lifecycle, and registration with the session's tool
+registry.
 
 The engine does not know:
 
@@ -93,21 +99,28 @@ The engine does not know:
 - How anything is stored.
 - Which configuration files to look for.
 
-All four are supplied by the host.
+All persistence capabilities are supplied by the host.
 
 ## The crates
 
 | Crate | What it carries |
 |---|---|
-| `neurust` | The engine: the turn loop, sessions and subagents, provider dialects, permissions and interaction, MCP, skills, the event vocabulary, and the four durability ports. |
+| `neurust` | Convenience facade: curated exports from the core and default HTTP providers. |
+| `neurust-core` | Agent/session engine, permissions, generic tool contract, event vocabulary, and durability ports. |
+| `neurust-workspace` | Optional filesystem-backed project instruction, skill, and command discovery. |
+| `neurust-protocol` | Provider-neutral model request, stream, credential, error, catalog, and model-reference contracts. |
+| `neurust-providers` | Default HTTP provider dialects, provider registry, streaming parser, and catalog integration. |
+| `neurust-mcp` | Optional MCP client, transport, discovery, and tool adapter. |
+| `neurust-shell` | Optional host-managed shell processes and durable background jobs. The host owns admission and sandbox policy. |
 | `neurust-tools` | Optional sample tools: capability-backed workspace `read` and `write` implementations intended to demonstrate the `Tool` API. |
 | `neurust-store` | The SQLite implementation of the engine's ports, and the conformance suite that says what any implementation owes. |
 | `neurust-coding-agents` | Optional reusable coding, planning, and review agent profiles for hosts that want a ready-made starting point. |
 
-The optional crates depend on the engine, not on one another. Select the
-sample tools, store, and coding-agent profiles independently. The sample tool
-crate is deliberately small and is not a general-purpose toolbox; hosts should
-own their product-specific tools and execution policy.
+`neurust-providers` depends on `neurust-protocol`, not the agent engine. MCP,
+the SQLite store, sample tools, and coding-agent profiles are separate optional
+packages. Shell process management is also optional and lives outside the
+engine. The sample tool crate is small and is not a general-purpose toolbox;
+hosts should own product-specific tools and execution policy.
 
 ## Design principles
 
@@ -116,9 +129,9 @@ file layout, or its own configuration file names. The host tells it. The
 identity is carried, not read from a global, so two hosts in one process share
 nothing: two user agents, two sets of paths, two temporary directories.
 
-**The engine does not know which tools exist.** The built-in set is a separate
-crate. A host that wants an agent that talks to its own service takes neither
-the toolbox nor anything that can touch the disk.
+**The engine dispatches registered tools.** Tool implementations are supplied
+by the host or optional crates. Security semantics are declared by tool
+capabilities rather than inferred from tool names.
 
 **The engine does not know how to store anything.** Similarly to the toolbox,
 the user of the library provides the store. A host that wants no persistence
@@ -129,9 +142,8 @@ the log, written in the same transaction as the fact it describes. A read model
 can never disagree with the log, and a restart can reconstruct what a crash
 left behind.
 
-**The toolbox is built on the engine.** The engine knows the `Tool` trait,
-the context a tool runs in, the host's configuration and the permission that gates a call.
-It does not know nor care what the tool is implementing, in semantics or operation.
+**The sample toolbox is built on the engine.** The engine defines the tool
+contract and admission path. It does not provide product-specific tools.
 
 **Example tools use host capabilities.** The sample `read` and `write` tools
 require a `WorkspaceFs` capability from the host and never open host paths
@@ -146,16 +158,21 @@ application:
 ```toml
 [dependencies]
 neurust = "1.0.0"
-neurust-tools = "1.0.0"
-neurust-store = "1.0.0"
 ```
 
-Take only what you need:
+The facade includes the default HTTP providers. Disable default features when
+the host supplies its own provider implementation, or opt into the other
+packages explicitly:
 
-- `neurust` alone for an engine with no filesystem tools and no SQLite.
-- `neurust` plus `neurust-tools` for two small sample tools.
-- `neurust` plus `neurust-store` for SQLite persistence.
-- All three for a full application.
+```toml
+[dependencies]
+neurust = { version = "1.0.0", default-features = false, features = ["sqlite", "mcp", "sample-tools", "coding-agents"] }
+```
+
+The feature names are `providers` (enabled by default), `sqlite`, `mcp`,
+`sample-tools`, `coding-agents`, `shell`, and `workspace`. `sqlite-shell-jobs` enables the
+SQLite adapter for shell-job records alongside the shell crate. Features add
+optional dependencies and re-exports; they do not grant runtime permissions.
 
 Build and test the workspace:
 
@@ -165,7 +182,49 @@ cargo test --workspace
 cargo doc --workspace --open
 ```
 
+## A small tool-using agent
+
+`AgentBuilder` assembles the existing session engine with a provider, model,
+and optional tools. Each `run` creates a fresh session. Tool permissions remain
+deny-by-default unless the host selects a mode explicitly.
+
+```rust,ignore
+use neurust::{AgentBuilder, ModelRef};
+use std::sync::Arc;
+
+let agent = AgentBuilder::new(provider, ModelRef::parse("local/model")?)
+    .with_tools(tools)
+    .build();
+let answer = agent.run("Find the relevant documents").await?;
+```
+
+Use `RuntimeBuilder` directly when the application needs to retain and manage
+sessions, install custom storage, or attach permission and workspace services.
+
 ## A minimal host
+
+For a small application, `RuntimeBuilder` supplies an in-memory store and a
+workspaceless, deny-by-default session manager. Hosts that need durable state,
+workspace discovery, or filesystem tools add those capabilities explicitly.
+
+```rust
+use neurust::provider::ProviderBackend;
+use neurust::session::Session;
+use neurust::tool::Tool;
+use neurust::RuntimeBuilder;
+use std::sync::Arc;
+
+async fn create_session(
+    provider: Arc<dyn ProviderBackend>,
+    tools: Vec<Arc<dyn Tool>>,
+) -> neurust::Result<Session> {
+    let runtime = RuntimeBuilder::new(provider).with_tools(tools).build();
+    runtime.sessions.create(Default::default()).await
+}
+```
+
+The in-memory default does not survive process exit. Use `with_storage` with
+`neurust-store` or another implementation when sessions must be durable.
 
 The whole of what a host provides, over the engine's own in-memory ports:
 
@@ -232,7 +291,7 @@ The four things a host provides are:
 2. **Four ports** -- the log, the read model, the prompt queue and small
    state.
 3. **A tool set** -- what the model may call.
-4. **A workspace** -- where it is working.
+4. **An optional workspace** -- where it is working, when the host has one.
 
 ## Identity and paths
 
@@ -274,16 +333,19 @@ get two user agents, two sets of paths and two temporary directories. That is
 what lets one engine sit under two products without either product's name
 leaking into the other's output.
 
-## The four durability ports
+## Persistence ports
 
-The engine names four traits and none of the implementation's types.
+The engine names seven traits and none of the implementation's database types.
 
 | Port | Responsibility |
 |---|---|
 | `EventLog` | The durable, ordered record. `append` writes a fact and the projection it implies in one transaction. |
 | `Transcript` | The read model. A projection of the log, reconstructible from it. |
-| `Inbox` | The durable prompt queue. The one thing here that is not a projection. |
-| `State` | The engine's own small persisted state: saved permission rules, search consent, and which instruction blobs have been sent. |
+| `Inbox` | The durable prompt queue and admission-time session policy snapshot. |
+| `State` | Generic small key/value state. |
+| `PermissionStore` | Saved user-approved permission rules. |
+| `InstructionStore` | Session-scoped external instruction grants, instruction epochs, and content-addressed instruction blobs. |
+| `SessionPolicyStore` | Per-session sandbox selections and policy-generation updates. Prompt admission captures the generation through `Inbox`. |
 
 The transaction type lives on `ProjectionSink`, not on the trait the engine
 holds, because a trait with an associated type cannot be held as `dyn Trait`
@@ -311,15 +373,20 @@ conformance::all(
     storage.transcript().as_ref(),
     storage.inbox().as_ref(),
     storage.state().as_ref(),
+    storage.permissions().as_ref(),
 );
 
 let event = storage.log().append("ses_1", "session.created", "{}")?;
 assert_eq!(event.seq, 1);
 ```
 
+`InstructionStore` and `SessionPolicyStore` conformance run separately because
+their records require a session row. Hosts should create a test session, then
+call the corresponding conformance functions with the appropriate port.
+
 ### The in-memory implementation
 
-`neurust::memory` carries an implementation of all four ports. It is what the
+`neurust::memory` carries implementations of the persistence ports. It is what the
 engine's own tests use, and it is what lets the engine depend on no store at
 all, dev-dependencies included. A dev-dependency cycle would make Cargo build
 the engine twice, and a trait from one copy is not a trait from the other.
@@ -354,6 +421,11 @@ ignore them.
 Retries are bounded by `retry.max_attempts`, `retry.base_backoff_ms` and
 `retry.max_backoff_ms`. A retry is a physical attempt, not a logical step, so it
 does not consume the agent's step budget.
+
+For an application that only needs one text completion and no sessions or
+tools, `neurust_providers::CompletionClient` wraps any `ProviderBackend` and
+collects its text stream. The facade re-exports it when the `providers` feature
+is enabled.
 
 ## The tool protocol and sample tools
 
@@ -475,20 +547,22 @@ and reports keys that nothing reads. A key that was removed gets a different
 message from a key that never existed, because "this was removed" and "this is
 a typo" send the reader to different places.
 
-The TOML-native engine key set is frozen at 2.0.0. The former host-specific
+The TOML-native engine key set is frozen at 2.0.0. Shell path, arguments, and
+timeout settings belong to the host's shell integration, not the engine
+configuration. The former host-specific
 top-level `theme` and `[tui]` settings were retired from the SDK surface and
 now live in the host's extension table.
 
 `$schema`, `model`, `small_model`, `default_agent`, `default_subagent`, `username`,
-`instructions`, `disabled_providers`, `shell`, `formatter`, `websearch`,
-`sandbox`, `provider`, `agent`, `permissions`, `limits`, `retry`, `tools`, `mcp`,
+`instructions`, `disabled_providers`, `formatter`, `websearch`,
+`sandbox`, `provider`, `agent`, `permissions`, `limits`, `retry`, `tools`,
 `extensions`, `experimental`.
 
 `default_subagent` selects the configured subagent used when a `task` request
 omits its `subagent_type`. A host can set it in config or leave it unset to use
 the first available configured subagent.
 
-Nested stable sections are `shell`, `websearch`, `sandbox`, `tools`, `limits`
+Nested stable sections are `websearch`, `sandbox`, `tools`, `limits`
 and `retry`. `[extensions.<host>]` is preserved as a host-owned TOML table;
 Neurust validates that each host entry is a table but leaves its inner schema to
 that host. For example, a frontend can use `[extensions.my_frontend.ui]`
@@ -517,17 +591,19 @@ is watching".
 
 ### MCP
 
-The engine connects to Model Context Protocol servers over stdio or HTTP,
-performs the client handshake, lists their tools and registers them. A server
-that fails to start is reported, not fatal. A reload reconnects servers and
-applies the result as registry edits, so a server that failed at startup can
-be fixed without restarting the process.
+MCP is an optional client integration in `neurust-mcp`, not part of the
+session engine. The host owns server configuration and lifecycle, calls
+`McpRegistry::connect_all` (or supplies a sandbox-aware transport factory),
+then registers `registry.tools()` with its tool registry. Applications that do
+not need MCP can omit its HTTP and transport dependencies.
 
 ### Skills
 
 A skill is a directory containing `SKILL.md` with frontmatter and a body. The
-engine discovers skills in the workspace and its ancestors, under `skills/`
-and the host's dot-directory.
+optional `neurust-workspace` crate provides filesystem discovery under
+`skills/` and the host's dot-directory. Hosts that do not install that adapter
+do not scan project paths. Native skill metadata uses TOML; bounded YAML
+frontmatter remains supported for third-party skills.
 
 Skills are presented as a catalog. A skill's instructions are loaded only when
 the model requests it or the user names it with `@name`. Ten skills are
@@ -535,25 +611,31 @@ invisible in the prompt; forty would not be.
 
 ### Commands
 
-A command is a Markdown file with frontmatter, under `commands/` or `command/`
-or the host's dot-directory. The name is the path minus `.md`, so
+A command is a Markdown file with frontmatter, discovered by the optional
+`neurust-workspace` crate under `commands/`, `command/`, or the host's
+dot-directory. Core owns command metadata and expansion; it does not scan
+files. The name is the path minus `.md`, so
 `commands/deploy/prod.md` is `/deploy/prod`.
 
-Commands support `$1` through `$9`, `$ARGUMENTS`, and shell substitution with
-a backtick command. They may switch the agent or the model before running, or
-run as a subagent.
+Commands support `$1` through `$9` and `$ARGUMENTS`. Hosts may implement shell
+substitution by routing it through their admitted shell tool; the engine does
+not launch a process for interpolation. Commands may switch the agent or model,
+or run as a subagent.
 
 ### Instructions
 
-`AGENTS.md` files are discovered from the workspace and its ancestors, plus any
-configured instruction references. Their contents are part of the system
-prompt. Instruction blobs are content-addressed, so an instruction that has
-already been sent is not sent again, and an instruction survives its source
-file changing.
+`AGENTS.md` files and configured instruction references are loaded by an
+installed workspace context provider. When workspace filesystem access is
+granted, discovery and import reads go through that capability. Exact
+instruction paths outside approved asset roots require the session's external
+instruction approval. The session engine receives instruction values and
+tracks their durable epochs; it does not enumerate files. Instruction blobs
+are content-addressed, so an instruction that has already been sent is not
+sent again, and an instruction survives its source file changing.
 
 ## The SQLite store
 
-`neurust-store` is the reference implementation of the four ports. It owns the
+`neurust-store` is the reference implementation of the persistence ports. It owns the
 schema, the migrations and the queries. The conformance suite it has to pass
 lives in the engine, so the contract is not defined by the implementation.
 
@@ -606,55 +688,22 @@ session. A session has no day, and only remembers the last model it used.
 ## Project layout
 
 ```
-   neurust/
-   |
-   +-- Cargo.toml              workspace manifest and lint policy
-   +-- Cargo.lock
-   +-- README.md               this document
-   +-- CHANGELOG.md
-   +-- LICENSE
-   |
-   +-- crates/
-   |   +-- neurust/
-   |   |   +-- src/
-   |   |   |   +-- agent.rs          agents and their permissions
-   |   |   |   +-- bus.rs            the in-process event bus
-   |   |   |   +-- catalog.rs        the models.dev snapshot
-   |   |   |   +-- command.rs        user-defined commands
-   |   |   |   +-- config.rs         configuration and stable keys
-   |   |   |   +-- conformance.rs    the port contract
-   |   |   |   +-- identity.rs       who the host is
-   |   |   |   +-- instructions.rs   AGENTS.md discovery
-   |   |   |   +-- interaction.rs    questions and permission replies
-   |   |   |   +-- log.rs            the four ports
-   |   |   |   +-- memory.rs         in-memory ports
-   |   |   |   +-- mcp/              MCP client and transports
-   |   |   |   +-- permission.rs     the permission gate
-   |   |   |   +-- provider/         provider dialects
-   |   |   |   +-- registry.rs       the append-only tool registry
-   |   |   |   +-- session/          turns, history, compaction, subagents
-   |   |   |   +-- skill.rs          skill discovery and @mentions
-   |   |   |   +-- spill.rs          large-output spill
-   |   |   |   +-- tool/             the tool protocol
-   |   |   |   +-- util/             diff, glob, text, BOM, wildcards
-   |   |   |   +-- vcs.rs            repository helpers
-   |   |   +-- tests/
-   |   |
-   |   +-- neurust-tools/
-   |       +-- src/lib.rs            capability-backed read/write examples
-   |   |
-   |   +-- neurust-store/
-   |       +-- src/
-   |       |   +-- schema.rs         tables and migrations
-   |       |   +-- ports.rs          the engine's four ports over SQLite
-   |       |   +-- store.rs          open, memory, transactions
-   |       |   +-- events.rs         the log
-   |       |   +-- messages.rs       the transcript
-   |       |   +-- sessions.rs       session queries
-   |       |   +-- usage.rs          usage reports
-   |       +-- tests/
-   |
-   +-- scripts/
+neurust/
+├── crates/
+│   ├── neurust/                 curated feature-gated facade
+│   ├── neurust-core/            agent and session engine
+│   ├── neurust-workspace/       optional filesystem workspace discovery
+│   ├── neurust-protocol/        provider-neutral contracts
+│   ├── neurust-providers/       HTTP provider adapters and catalog transport
+│   ├── neurust-mcp/             optional MCP transport and tool adapter
+│   ├── neurust-shell/           optional shell process/job manager
+│   ├── neurust-store/           optional SQLite durability ports
+│   ├── neurust-tools/           optional sample capability-backed tools
+│   └── neurust-coding-agents/   optional coding-agent profiles
+└── examples/
+    ├── custom-provider/         protocol-only provider consumer
+    ├── custom-tool/             core-only tool consumer
+    └── local-only-agent/        facade consumer without HTTP providers
 ```
 
 ## Examples and documentation
@@ -664,7 +713,9 @@ builds them and `cargo test` checks them. An example that is not run is a
 comment that is not checked.
 
 The engine's crate documentation walks the whole of what a host provides: an
-identity, four ports, a tool set and a workspace. The store's documentation
+identity, persistence capabilities, a tool set and an execution context. Hosts without a
+filesystem environment can use `SessionManager::new_without_workspace`, which
+disables repository, skill, and project-instruction discovery. The store's documentation
 shows opening the database and running the conformance suite. The sample-tools
 documentation shows registering the capability-backed examples.
 

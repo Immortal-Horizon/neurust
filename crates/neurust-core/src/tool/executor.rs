@@ -5,7 +5,7 @@
 //! protocol and must never serialize [`super::ToolContext`]. In-process calls
 //! do not provide process isolation or sandboxing.
 
-use super::{NetworkAccess, NetworkDestination, Tool, ToolContext, ToolOutput};
+use super::{NetworkAccess, NetworkDestination, ToolContext, ToolOutput, ToolRegistration};
 use crate::error::Result;
 use crate::permission::{EgressGrant, SystemToolCeiling, ToolAccessPolicy};
 use crate::tool::worker::HardlinkWriteApproval;
@@ -146,7 +146,7 @@ impl ToolExecutionCapabilities {
     /// the exact destination list and numeric ceilings enter the envelope.
     pub fn worker_request(
         &self,
-        tool: &dyn Tool,
+        tool: &ToolRegistration,
         input: Value,
         identity: WorkerCallIdentity,
     ) -> std::result::Result<super::worker::WorkerRequest, String> {
@@ -284,7 +284,7 @@ pub trait ToolExecutor: Send + Sync {
     /// or an error; the runner remains responsible for recording the outcome.
     fn execute<'a>(
         &'a self,
-        tool: Arc<dyn Tool>,
+        tool: Arc<ToolRegistration>,
         context: &'a ToolContext,
         input: Value,
         capabilities: ToolExecutionCapabilities,
@@ -314,7 +314,7 @@ pub struct InProcessToolExecutor;
 impl ToolExecutor for InProcessToolExecutor {
     fn execute<'a>(
         &'a self,
-        tool: Arc<dyn Tool>,
+        tool: Arc<ToolRegistration>,
         context: &'a ToolContext,
         input: Value,
         capabilities: ToolExecutionCapabilities,
@@ -329,12 +329,12 @@ impl ToolExecutor for InProcessToolExecutor {
                 ));
             }
             reject_unisolated_worker(tool.as_ref(), &input)?;
-            tool.execute_with_capabilities(context, input, capabilities).await
+            tool.execute(context, input, capabilities).await
         })
     }
 }
 
-fn reject_unisolated_worker(tool: &dyn super::Tool, input: &Value) -> Result<()> {
+fn reject_unisolated_worker(tool: &ToolRegistration, input: &Value) -> Result<()> {
     if tool.worker_spec().is_some() && !tool.runs_in_daemon_for_input(input) {
         return Err(crate::error::Error::tool(
             tool.name(),
@@ -348,23 +348,53 @@ fn reject_unisolated_worker(tool: &dyn super::Tool, input: &Value) -> Result<()>
 mod tests {
     use super::*;
     use crate::tool::worker::{DefaultResourceLimits, WorkerSpec, WorkspaceAccess};
-    use crate::tool::{NetworkAccess, ToolContext};
+    use crate::tool::{NetworkAccess, Tool, ToolContext};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
 
-    struct WorkerToolFixture(bool, Arc<std::sync::atomic::AtomicBool>, bool);
+    struct WorkerToolFixture(Arc<std::sync::atomic::AtomicBool>);
 
     impl crate::tool::Tool for WorkerToolFixture {
         fn name(&self) -> &'static str {
             "worker_fixture"
         }
-
         fn description(&self) -> &'static str {
             "fixture"
         }
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+            _input: Value,
+        ) -> BoxFuture<'a, Result<ToolOutput>> {
+            Box::pin(async move {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(ToolOutput::default())
+            })
+        }
+    }
 
+    struct WorkerToolFixturePolicy;
+    impl crate::tool::ToolPolicy for WorkerToolFixturePolicy {
+        fn network_access(
+            &self,
+            _tool: &dyn Tool,
+            _ctx: &ToolContext,
+            _input: &Value,
+        ) -> NetworkAccess {
+            NetworkAccess::None
+        }
+    }
+
+    struct WorkerToolFixtureExecution {
+        worker: bool,
+        daemon: bool,
+    }
+    impl crate::tool::ToolExecution for WorkerToolFixtureExecution {
         fn worker_spec(&self) -> Option<WorkerSpec> {
-            self.0.then(|| {
+            self.worker.then(|| {
                 WorkerSpec::new(
                     "fixture.fetch",
                     json!({"user_agent": "fixture"}),
@@ -379,33 +409,24 @@ mod tests {
                 )
             })
         }
-
         fn worker_input(&self, input: &Value) -> std::result::Result<Value, String> {
             Ok(json!({"adapted": input}))
         }
-
         fn runs_in_daemon(&self) -> bool {
-            self.2
+            self.daemon
         }
+    }
 
-        fn schema(&self) -> Value {
-            json!({"type": "object"})
-        }
-
-        fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> NetworkAccess {
-            NetworkAccess::None
-        }
-
-        fn execute<'a>(
-            &'a self,
-            _ctx: &'a ToolContext,
-            _input: Value,
-        ) -> BoxFuture<'a, Result<ToolOutput>> {
-            Box::pin(async move {
-                self.1.store(true, std::sync::atomic::Ordering::Relaxed);
-                Ok(ToolOutput::default())
-            })
-        }
+    fn fixture(
+        worker: bool,
+        executed: Arc<std::sync::atomic::AtomicBool>,
+        daemon: bool,
+    ) -> Arc<ToolRegistration> {
+        Arc::new(
+            ToolRegistration::new(Arc::new(WorkerToolFixture(executed)))
+                .with_policy(Arc::new(WorkerToolFixturePolicy))
+                .with_execution(Arc::new(WorkerToolFixtureExecution { worker, daemon })),
+        )
     }
 
     fn context() -> ToolContext {
@@ -415,7 +436,6 @@ mod tests {
             subagent: None,
             interaction: None,
             interrupt: None,
-            shell: None,
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_test".into(),
@@ -441,7 +461,7 @@ mod tests {
     #[tokio::test]
     async fn worker_contract_cannot_fall_back_to_in_process_execution() {
         let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let tool = Arc::new(WorkerToolFixture(true, Arc::clone(&executed), false));
+        let tool = fixture(true, Arc::clone(&executed), false);
         let error = InProcessToolExecutor
             .execute(tool, &context(), Value::Null, ToolExecutionCapabilities::default())
             .await
@@ -453,7 +473,7 @@ mod tests {
     #[tokio::test]
     async fn tools_without_worker_contract_remain_compatible() {
         let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let tool = Arc::new(WorkerToolFixture(false, Arc::clone(&executed), false));
+        let tool = fixture(false, Arc::clone(&executed), false);
         InProcessToolExecutor
             .execute(tool, &context(), Value::Null, ToolExecutionCapabilities::default())
             .await
@@ -464,7 +484,7 @@ mod tests {
     #[tokio::test]
     async fn strong_system_policy_rejects_unisolated_in_process_tools() {
         let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let tool = Arc::new(WorkerToolFixture(false, Arc::clone(&executed), false));
+        let tool = fixture(false, Arc::clone(&executed), false);
         let capabilities = ToolExecutionCapabilities {
             system_tool_ceiling: Arc::new(SystemToolCeiling {
                 require_strong_sandbox: true,
@@ -484,7 +504,7 @@ mod tests {
     #[tokio::test]
     async fn strong_system_policy_allows_declared_daemon_services() {
         let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let tool = Arc::new(WorkerToolFixture(false, Arc::clone(&executed), true));
+        let tool = fixture(false, Arc::clone(&executed), true);
         let capabilities = ToolExecutionCapabilities {
             system_tool_ceiling: Arc::new(SystemToolCeiling {
                 require_strong_sandbox: true,
@@ -656,8 +676,7 @@ mod tests {
 
     #[test]
     fn worker_request_contains_only_admitted_destinations_and_compiled_caps() {
-        let tool =
-            WorkerToolFixture(true, Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
+        let tool = fixture(true, Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
         let capabilities = ToolExecutionCapabilities {
             network_access: NetworkAccess::Destinations(vec![NetworkDestination {
                 host: "docs.example.test".into(),
@@ -715,8 +734,7 @@ mod tests {
     fn worker_request_captures_acknowledged_capability_mode_and_checks_ceiling() {
         use crate::permission::{SandboxMode, SandboxSelection};
 
-        let tool =
-            WorkerToolFixture(true, Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
+        let tool = fixture(true, Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
         let mut access = ToolAccessPolicy::default();
         access.sandbox_modes.insert(
             "fixture.fetch".into(),
@@ -821,8 +839,7 @@ mod tests {
     fn worker_request_captures_network_scope_and_requires_unrestricted_acknowledgement() {
         use crate::permission::{NetworkScope, SandboxSelection};
 
-        let tool =
-            WorkerToolFixture(true, Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
+        let tool = fixture(true, Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
         let mut modes = BTreeMap::new();
         modes.insert(
             "fixture.fetch".into(),

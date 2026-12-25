@@ -1,6 +1,8 @@
 //! HTTP transport helpers and concrete provider dialects.
 
-pub use neurust_core::provider::*;
+pub use neurust_protocol::provider::*;
+pub use sse::{SseEvent, SseParser, drain_translator, extract_error_message, parse_fixture};
+mod sse;
 
 pub mod anthropic;
 pub mod compat;
@@ -10,14 +12,13 @@ pub mod registry;
 pub mod responses;
 
 use futures_util::StreamExt;
-use futures_util::stream::BoxStream;
 use std::collections::HashMap;
 
 /// Wraps a byte stream in an SSE decoder that yields raw events.
 #[must_use = "a dropped stream drops every event the response carries"]
 pub fn sse_events(
     response: reqwest::Response,
-) -> BoxStream<'static, neurust_core::Result<SseEvent>> {
+) -> futures_util::stream::BoxStream<'static, Result<SseEvent>> {
     let bytes = response.bytes_stream();
     futures_util::stream::unfold(
         (bytes, Some(SseParser::new()), false),
@@ -41,7 +42,10 @@ pub fn sse_events(
                         }
                     }
                 }
-                Some(Err(error)) => Some((vec![Err(error.into())], (bytes, parser, true))),
+                Some(Err(error)) => Some((
+                    vec![Err(ProviderError::new("transport", error.to_string()))],
+                    (bytes, parser, true),
+                )),
                 None => {
                     let events = parser.take().map(SseParser::finish).unwrap_or_default();
                     let events = events.into_iter().map(Ok).collect::<Vec<_>>();
@@ -61,7 +65,7 @@ pub fn build_request(
     headers: &HashMap<String, String>,
     body: &serde_json::Value,
     session_id: Option<&str>,
-) -> neurust_core::Result<reqwest::RequestBuilder> {
+) -> Result<reqwest::RequestBuilder> {
     let mut request = client.post(url).header("content-type", "application/json");
     for (key, value) in headers {
         request = request.header(key, value);
@@ -93,7 +97,7 @@ pub fn error_from_status(
     status: reqwest::StatusCode,
     retry_after: Option<&reqwest::header::HeaderValue>,
     body: &str,
-) -> neurust_core::Error {
+) -> ProviderError {
     let detail = extract_error_message(body).unwrap_or_else(|| body.chars().take(200).collect());
     let hint = match status.as_u16() {
         401 | 403 => " (check your API key)",
@@ -102,7 +106,7 @@ pub fn error_from_status(
         500..=599 => " (provider error)",
         _ => "",
     };
-    neurust_core::Error::provider_status(
+    ProviderError::with_status(
         status.as_u16().to_string(),
         status.as_u16(),
         format!("{detail}{hint}"),

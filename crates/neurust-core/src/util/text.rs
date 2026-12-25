@@ -1,11 +1,10 @@
-//! Text shaping helpers shared by tools and the UI.
+//! Small text helpers used by context budgeting and compaction.
 
-use super::diff::unified_diff;
 use std::fmt::Write;
 
 /// Rough token estimate. Good enough for context budgeting and display.
 #[must_use]
-pub fn estimate_tokens(text: &str) -> usize {
+pub(crate) fn estimate_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
@@ -15,7 +14,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 
 /// Truncates text to `max_bytes`, appending an ellipsis marker when cut.
 #[must_use]
-pub fn truncate_bytes(text: &str, max_bytes: usize) -> (String, bool) {
+pub(crate) fn truncate_bytes(text: &str, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text.to_string(), false);
     }
@@ -28,27 +27,9 @@ pub fn truncate_bytes(text: &str, max_bytes: usize) -> (String, bool) {
     (out, true)
 }
 
-/// Truncates to at most `max_lines` lines, keeping the first quarter and the rest.
-#[must_use]
-pub fn truncate_lines(text: &str, max_lines: usize) -> (String, bool) {
-    let count = text.lines().count();
-    if count <= max_lines {
-        return (text.to_string(), false);
-    }
-    let head = (max_lines / 4).max(1);
-    let tail = max_lines.saturating_sub(head).max(1);
-    let lines: Vec<&str> = text.lines().collect();
-    let omitted = count - head - tail;
-    let mut out = String::new();
-    out.push_str(&lines[..head].join("\n"));
-    write!(out, "\n... [{omitted} lines omitted] ...\n").ok();
-    out.push_str(&lines[count - tail..].join("\n"));
-    (out, true)
-}
-
 /// Keeps the first `head` and last `tail` lines, collapsing the middle.
 #[must_use]
-pub fn collapse_middle(text: &str, head: usize, tail: usize) -> String {
+pub(crate) fn collapse_middle(text: &str, head: usize, tail: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() <= head + tail {
         return text.to_string();
@@ -58,64 +39,6 @@ pub fn collapse_middle(text: &str, head: usize, tail: usize) -> String {
     write!(out, "\n... [{omitted} lines omitted] ...\n").ok();
     out.push_str(&lines[lines.len() - tail..].join("\n"));
     out
-}
-
-/// Renders `n: line` prefixed text, matching the read tool's output format.
-#[must_use]
-pub fn format_line_numbers(text: &str, offset: usize) -> String {
-    let mut out = String::new();
-    for (index, line) in text.lines().enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        write!(out, "{}: {}", offset + index + 1, line).ok();
-    }
-    out
-}
-
-/// Short single-line summary of a longer text.
-#[must_use]
-pub fn preview(text: &str, max: usize) -> String {
-    let line = text.lines().next().unwrap_or("").trim();
-    if line.chars().count() <= max {
-        return line.to_string();
-    }
-    let mut out: String = line.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
-#[must_use]
-pub fn render_diff_text(path: &str, before: &str, after: &str) -> String {
-    let mut out = format!("--- {path}\n+++ {path}\n");
-    out.push_str(&unified_diff(before, after, 3));
-    out
-}
-
-/// Folds the characters a model substitutes without noticing.
-///
-/// A model that read `"don’t"` and wrote `"don't"` has made a change it did not
-/// intend, and rejecting it costs a round trip to explain a difference the model
-/// cannot perceive.
-///
-/// Every fold is one character to one character, so a caller can match against
-/// the folded text and still use the offsets it found.
-///
-/// Shared by `edit` and `patch`, because two tools disagreeing about which
-/// quotes are the same character only shows up on the one file a user cares
-/// about.
-#[must_use]
-pub fn fold_typography(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| match c {
-            '\u{2018}'..='\u{201B}' => '\'',
-            '\u{201C}'..='\u{201F}' => '"',
-            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
-            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
-            other => other,
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -129,21 +52,6 @@ mod tests {
         assert!(cut);
         assert!(out.starts_with("hello"));
         assert!(out.contains("truncated"));
-    }
-
-    #[test]
-    fn line_truncation_keeps_head_and_tail() {
-        let text: String = (1..=100).map(|n| format!("line {n}\n")).collect();
-        let (out, cut) = truncate_lines(&text, 10);
-        assert!(cut);
-        assert!(out.starts_with("line 1\n"));
-        assert!(out.contains("[90 lines omitted]"));
-        assert!(out.trim_end().ends_with("line 100"));
-    }
-
-    #[test]
-    fn line_numbers_start_at_the_offset() {
-        assert_eq!(format_line_numbers("a\nb", 9), "10: a\n11: b");
     }
 
     #[test]

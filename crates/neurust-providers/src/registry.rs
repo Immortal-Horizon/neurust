@@ -1,5 +1,5 @@
 use crate::provider::registry::Client;
-use neurust_core::catalog::Catalog;
+use neurust_protocol::Catalog;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 

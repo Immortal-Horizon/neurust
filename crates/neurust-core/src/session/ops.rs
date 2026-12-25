@@ -163,7 +163,7 @@ impl SessionManager {
         );
         // A revert undoes work, so the instructions derived from the work that
         // is no longer there are not valid for the new transcript.
-        crate::instructions::reset_epoch(session_id, self.storage.state().as_ref())?;
+        crate::instructions::reset_epoch(session_id, self.storage.instructions().as_ref())?;
 
         Ok(RevertReport {
             session: session_id.to_string(),

@@ -1,14 +1,13 @@
 //! Turns a `provider/model` reference into a concrete streaming client:
 //! resolves the API dialect, base URL, credential and per-model quirks.
 
-use crate::catalog::{Catalog, ModelRef};
-use crate::config::Config;
-use crate::error::Result;
+use crate::provider::Result;
 use crate::provider::{
     ChatRequest, CredentialResolver, Dialect, ProviderBackend, ProviderCredentials, ProviderStream,
     anthropic, gemini, openai, responses,
 };
 use futures_util::future::BoxFuture;
+use neurust_protocol::{Catalog, ModelRef, ProviderSettings};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -53,7 +52,7 @@ const SPECS: &[(&str, Dialect, &str)] = &[
     ),
 ];
 
-fn spec_for(id: &str, config: &Config, catalog: &Catalog) -> (Dialect, Option<String>) {
+fn spec_for(id: &str, config: &ProviderSettings, catalog: &Catalog) -> (Dialect, Option<String>) {
     if let Some(configured) = config.provider(id)
         && let Some(api) = &configured.api
     {
@@ -65,7 +64,7 @@ fn spec_for(id: &str, config: &Config, catalog: &Catalog) -> (Dialect, Option<St
             "google" => Dialect::Google,
             _ => Dialect::OpenAiCompatible,
         };
-        let base = configured.base();
+        let base = configured.base_url.clone();
         return (dialect, base);
     }
 
@@ -74,7 +73,7 @@ fn spec_for(id: &str, config: &Config, catalog: &Catalog) -> (Dialect, Option<St
             *dialect,
             config
                 .provider(id)
-                .and_then(|entry| entry.base())
+                .and_then(|entry| entry.base_url.clone())
                 .or_else(|| Some((*base).to_string())),
         );
     }
@@ -88,7 +87,7 @@ fn spec_for(id: &str, config: &Config, catalog: &Catalog) -> (Dialect, Option<St
             _ => Dialect::OpenAiCompatible,
         })
         .unwrap_or(Dialect::OpenAiCompatible);
-    (dialect, config.provider(id).and_then(|entry| entry.base()))
+    (dialect, config.provider(id).and_then(|entry| entry.base_url.clone()))
 }
 
 pub enum DialectClient {
@@ -151,17 +150,14 @@ impl Registry {
     ///
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use neurust_core::catalog::Catalog;
-    /// use neurust_core::config::Config;
-    /// use neurust_core::identity::Identity;
+    /// use neurust_protocol::{Catalog, ProviderSettings};
     ///
-    /// let config = Config::default();
-    /// let identity = Identity::anonymous();
+    /// let config = ProviderSettings::default();
     /// let registry =
     ///     neurust_providers::provider::registry::Registry::build(
     ///         &config,
     ///         Catalog::bundled(),
-    ///         &identity,
+    ///         "example/1.0",
     ///     );
     ///
     /// // The bundled catalog is what the registry reads its models from.
@@ -169,27 +165,23 @@ impl Registry {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn build(
-        config: &Config,
-        catalog: &Catalog,
-        identity: &crate::identity::Identity,
-    ) -> Registry {
-        Self::build_with_credential_resolver(config, catalog, identity, None)
+    pub fn build(config: &ProviderSettings, catalog: &Catalog, user_agent: &str) -> Registry {
+        Self::build_with_credential_resolver(config, catalog, user_agent, None)
     }
 
     /// Builds the provider registry with an optional request-time credential
     /// broker. When present, every provider request uses the credentials it
     /// returns instead of the request adapter's construction-time values.
     pub fn build_with_credential_resolver(
-        config: &Config,
+        config: &ProviderSettings,
         catalog: &Catalog,
-        identity: &crate::identity::Identity,
+        user_agent: &str,
         credential_resolver: Option<CredentialResolver>,
     ) -> Registry {
         Self::build_with_credential_resolver_and_available_providers(
             config,
             catalog,
-            identity,
+            user_agent,
             credential_resolver,
             &[],
         )
@@ -198,16 +190,16 @@ impl Registry {
     /// Builds a registry with request-time credentials and host-known
     /// credential availability. Hosts use the additional provider list for
     /// credential sources, such as OAuth profiles, which are not represented
-    /// by an API key in [`Config`].
+    /// by an API key in provider settings.
     pub fn build_with_credential_resolver_and_available_providers(
-        config: &Config,
+        config: &ProviderSettings,
         catalog: &Catalog,
-        identity: &crate::identity::Identity,
+        user_agent: &str,
         credential_resolver: Option<CredentialResolver>,
         additional_available_providers: &[String],
     ) -> Registry {
         let http = reqwest::Client::builder()
-            .user_agent(identity.user_agent())
+            .user_agent(user_agent)
             .pool_max_idle_per_host(8)
             .connect_timeout(Duration::from_secs(30))
             .build()
@@ -220,12 +212,15 @@ impl Registry {
                 return;
             }
             let (dialect, base_url) = spec_for(id, config, catalog);
-            let api_key =
-                config.provider(id).and_then(|entry| entry.key()).or_else(|| env_key(catalog, id));
+            let api_key = config
+                .provider(id)
+                .and_then(|entry| entry.api_key.clone())
+                .or_else(|| env_key(catalog, id));
             let has_key = api_key.is_some()
                 || base_url_is_local(base_url.as_deref())
                 || additional_available_providers.iter().any(|available| available == id);
-            let headers = config.provider(id).map(|entry| entry.headers()).unwrap_or_default();
+            let headers =
+                config.provider(id).map(|entry| entry.headers.clone()).unwrap_or_default();
             let cached_api_key = if credential_resolver.is_some() { None } else { api_key.clone() };
             let cached_headers =
                 if credential_resolver.is_some() { HashMap::new() } else { headers.clone() };
@@ -296,7 +291,7 @@ impl Registry {
         for entry in &catalog.providers {
             register(&entry.id);
         }
-        for id in config.provider.keys() {
+        for id in config.providers.keys() {
             register(id);
         }
 
@@ -323,14 +318,13 @@ impl Registry {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::Error::ModelUnavailable`] if the model is
+    /// Returns a model-unavailable provider error if the model is
     /// not one any configured provider offers, and the provider's own error if the
     /// request itself failed.
     pub async fn stream(&self, model: &ModelRef, request: &ChatRequest) -> Result<ProviderStream> {
-        let client = self
-            .clients
-            .get(&model.provider)
-            .ok_or_else(|| crate::Error::ModelUnavailable { model: model.to_string_ref() })?;
+        let client = self.clients.get(&model.provider).ok_or_else(|| {
+            crate::provider::ProviderError::model_unavailable(model.to_string_ref())
+        })?;
         if let Some(resolver) = &self.credential_resolver {
             let mut credentials = resolver(client.id.clone()).await?;
             if credentials.api_key.is_none()
@@ -341,7 +335,7 @@ impl Registry {
             if credentials.request_profile == crate::provider::ProviderRequestProfile::ChatGptPlan
                 && (client.id != "openai" || client.dialect != Dialect::Responses)
             {
-                return Err(crate::Error::provider(
+                return Err(crate::provider::ProviderError::new(
                     &client.id,
                     "ChatGPT Plan credentials require the OpenAI Responses provider",
                 ));
@@ -383,7 +377,7 @@ impl ProviderBackend for Registry {
         Registry::catalog(self)
     }
 
-    fn default_model(&self, config: &Config) -> Option<ModelRef> {
+    fn default_model(&self, config: &ProviderSettings) -> Option<ModelRef> {
         default_model_from_registry(config, self)
     }
 
@@ -460,7 +454,7 @@ fn is_reasoning_family(catalog: &Catalog, provider: &str, model: Option<&str>) -
 /// Resolves a model reference against the catalog, tolerating the model being
 /// given without a provider or with a well-known alias.
 #[must_use]
-pub fn resolve(catalog: &Catalog, config: &Config, text: &str) -> Option<ModelRef> {
+pub fn resolve(catalog: &Catalog, config: &ProviderSettings, text: &str) -> Option<ModelRef> {
     let trimmed = text.trim();
     if let Some(reference) = ModelRef::parse(trimmed) {
         if catalog.provider(&reference.provider).is_some() {
@@ -493,7 +487,7 @@ pub fn resolve(catalog: &Catalog, config: &Config, text: &str) -> Option<ModelRe
 /// The default model: configured, then the first credentialed provider that
 /// has a tool-capable model.
 #[must_use]
-pub fn default_model(config: &Config, catalog: &Catalog) -> Option<ModelRef> {
+pub fn default_model(config: &ProviderSettings, catalog: &Catalog) -> Option<ModelRef> {
     if let Some(configured) = &config.model
         && let Some(resolved) = resolve(catalog, config, configured)
     {
@@ -518,7 +512,10 @@ pub fn default_model(config: &Config, catalog: &Catalog) -> Option<ModelRef> {
 /// Hosts with request-time credential brokers can keep secrets out of the
 /// long-lived config while still selecting providers whose credentials resolve.
 #[must_use]
-pub fn default_model_from_registry(config: &Config, registry: &Registry) -> Option<ModelRef> {
+pub fn default_model_from_registry(
+    config: &ProviderSettings,
+    registry: &Registry,
+) -> Option<ModelRef> {
     if let Some(configured) = &config.model
         && let Some(resolved) = resolve(registry.catalog(), config, configured)
     {
@@ -590,7 +587,8 @@ mod tests {
     #[test]
     fn resolves_provider_slash_model() {
         let reference =
-            resolve(catalog(), &Config::default(), "anthropic/claude-sonnet-4-6").unwrap();
+            resolve(catalog(), &ProviderSettings::default(), "anthropic/claude-sonnet-4-6")
+                .unwrap();
         assert_eq!(reference.provider, "anthropic");
         assert_eq!(reference.model, "claude-sonnet-4-6");
     }
@@ -623,7 +621,7 @@ mod tests {
             candidates.iter().partition(|id| !id.contains('/'));
 
         for sample in bare {
-            let reference = resolve(catalog, &Config::default(), sample)
+            let reference = resolve(catalog, &ProviderSettings::default(), sample)
                 .unwrap_or_else(|| panic!("bare id `{sample}` failed to resolve"));
             assert_eq!(reference.model, sample, "bare id `{sample}` was rewritten");
             assert!(catalog.provider(&reference.provider).is_some());
@@ -632,24 +630,27 @@ mod tests {
         // itself contain `/`) stays intact.
         for sample in qualified {
             let provider = offers[sample][0];
-            let reference = resolve(catalog, &Config::default(), &format!("{provider}/{sample}"))
-                .unwrap_or_else(|| panic!("qualified id `{provider}/{sample}` failed to resolve"));
+            let reference =
+                resolve(catalog, &ProviderSettings::default(), &format!("{provider}/{sample}"))
+                    .unwrap_or_else(|| {
+                        panic!("qualified id `{provider}/{sample}` failed to resolve")
+                    });
             assert_eq!(reference.provider, provider);
             assert_eq!(reference.model, sample, "qualified id `{sample}` was rewritten");
         }
-        assert!(resolve(catalog, &Config::default(), "claude-sonnet-4-6").is_none());
+        assert!(resolve(catalog, &ProviderSettings::default(), "claude-sonnet-4-6").is_none());
     }
 
     #[test]
     fn unknown_models_are_rejected() {
-        assert!(resolve(catalog(), &Config::default(), "nope/nope").is_none());
+        assert!(resolve(catalog(), &ProviderSettings::default(), "nope/nope").is_none());
     }
 
     #[test]
     fn default_model_prefers_anthropic_when_keyed() {
         // Tests that do not set ANTHROPIC_API_KEY must not depend on ambient env.
         let catalog = Catalog::bundled();
-        let reference = default_model(&Config::default(), catalog);
+        let reference = default_model(&ProviderSettings::default(), catalog);
         if let Some(reference) = reference {
             assert!(catalog.provider(&reference.provider).is_some());
         }
@@ -672,10 +673,10 @@ mod tests {
 
     #[test]
     fn host_known_oauth_credentials_make_only_the_named_provider_available() {
-        let mut config = Config::default();
-        config.provider.insert(
+        let mut config = ProviderSettings::default();
+        config.providers.insert(
             "openai".into(),
-            crate::config::ProviderConfig {
+            neurust_protocol::ProviderEndpointSettings {
                 api: Some("responses".into()),
                 base_url: Some("https://api.openai.com/v1".into()),
                 ..Default::default()
@@ -685,7 +686,7 @@ mod tests {
         let registry = Registry::build_with_credential_resolver_and_available_providers(
             &config,
             catalog(),
-            &crate::identity::Identity::anonymous(),
+            "neurust-test/1",
             None,
             &available,
         );
@@ -703,10 +704,10 @@ mod tests {
 
     #[tokio::test]
     async fn request_time_credentials_are_not_cached_in_provider_clients() {
-        let mut config = Config::default();
-        config.provider.insert(
+        let mut config = ProviderSettings::default();
+        config.providers.insert(
             "credential-test".into(),
-            crate::config::ProviderConfig {
+            neurust_protocol::ProviderEndpointSettings {
                 api: Some("openai-compatible".into()),
                 base_url: Some("http://127.0.0.1:1/v1".into()),
                 api_key: Some("config-secret".into()),
@@ -730,7 +731,7 @@ mod tests {
         let registry = Registry::build_with_credential_resolver(
             &config,
             catalog(),
-            &crate::identity::Identity::anonymous(),
+            "neurust-test/1",
             Some(resolver),
         );
         let client = registry.client("credential-test").unwrap();
@@ -753,10 +754,10 @@ mod tests {
 
     #[tokio::test]
     async fn chatgpt_plan_profile_is_restricted_to_openai_responses() {
-        let mut config = Config::default();
-        config.provider.insert(
+        let mut config = ProviderSettings::default();
+        config.providers.insert(
             "other".into(),
-            crate::config::ProviderConfig {
+            neurust_protocol::ProviderEndpointSettings {
                 api: Some("responses".into()),
                 base_url: Some("https://api.openai.com/v1".into()),
                 ..Default::default()
@@ -774,7 +775,7 @@ mod tests {
         let registry = Registry::build_with_credential_resolver(
             &config,
             catalog(),
-            &crate::identity::Identity::anonymous(),
+            "neurust-test/1",
             Some(resolver),
         );
         let result = registry
@@ -791,10 +792,10 @@ mod tests {
 
     #[test]
     fn brokered_credentials_can_select_a_default_without_config_secrets() {
-        let mut keyed_config = Config::default();
-        keyed_config.provider.insert(
+        let mut keyed_config = ProviderSettings::default();
+        keyed_config.providers.insert(
             "openai".into(),
-            crate::config::ProviderConfig {
+            neurust_protocol::ProviderEndpointSettings {
                 api_key: Some("transient-key".into()),
                 ..Default::default()
             },
@@ -802,10 +803,10 @@ mod tests {
         let registry = Registry::build_with_credential_resolver(
             &keyed_config,
             catalog(),
-            &crate::identity::Identity::anonymous(),
+            "neurust-test/1",
             Some(Arc::new(|_| Box::pin(async { Ok(ProviderCredentials::default()) }))),
         );
-        let default = default_model_from_registry(&Config::default(), &registry).unwrap();
+        let default = default_model_from_registry(&ProviderSettings::default(), &registry).unwrap();
         assert_eq!(default.provider, "openai");
         assert!(catalog().model("openai", &default.model).is_some_and(|model| model.tools));
     }

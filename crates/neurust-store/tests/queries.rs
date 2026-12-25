@@ -144,6 +144,16 @@ fn a_session_mode_change_is_durable_and_advances_its_generation() {
 }
 
 #[test]
+fn the_session_policy_port_round_trips_sandbox_selections() {
+    let store = store();
+    let project = store.ensure_project("/session-policy-port").unwrap();
+    store.create_session(&session("ses_policy", &project)).unwrap();
+
+    let policy_store: &dyn neurust_core::log::SessionPolicyStore = &store;
+    neurust_core::conformance::session_policy(policy_store, "ses_policy");
+}
+
+#[test]
 fn sessions_carry_child_sessions_separately() {
     let store = store();
     let project = store.ensure_project("/repo").unwrap();

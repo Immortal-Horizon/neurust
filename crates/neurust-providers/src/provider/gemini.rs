@@ -1,6 +1,6 @@
 //! Google Gemini dialect (`generateContent` / `streamGenerateContent`).
 
-use crate::error::Result;
+use crate::provider::Result;
 use crate::provider::{
     ChatRequest, FinishReason, ProviderStream, SseEvent, StreamEvent, ToolChoice, Usage,
     WireContent, WireMessage, build_request, error_from_status, sse_events,
@@ -105,7 +105,7 @@ impl Request {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::Error::Http`] if the request could not be made, and [`crate::error::Error::Provider`] if the response was not a usable one.
+    /// Returns a provider error if the request could not be made or the response was not usable.
     pub async fn stream(&self, request: &ChatRequest) -> Result<ProviderStream> {
         let credentials = crate::provider::ProviderCredentials {
             api_key: self.api_key.clone(),
@@ -132,7 +132,10 @@ impl Request {
         if let Some(key) = &credentials.api_key {
             builder = builder.header("x-goog-api-key", key);
         }
-        let response = builder.timeout(self.timeout).send().await?;
+        let response =
+            builder.timeout(self.timeout).send().await.map_err(|error| {
+                crate::provider::ProviderError::new("google", error.to_string())
+            })?;
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
@@ -240,7 +243,7 @@ impl<S> Translator<S> {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| "gemini stream error".to_string());
-            self.pending.push(Err(crate::Error::provider("google", message)));
+            self.pending.push(Err(crate::provider::ProviderError::new("google", message)));
             return;
         }
 

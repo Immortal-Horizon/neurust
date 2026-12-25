@@ -27,6 +27,7 @@
 //!     storage.transcript().as_ref(),
 //!     storage.inbox().as_ref(),
 //!     storage.state().as_ref(),
+//!     storage.permissions().as_ref(),
 //! );
 //!
 //! // The engine sees only the ports.

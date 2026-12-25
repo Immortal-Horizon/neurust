@@ -109,7 +109,6 @@ fn the_tool_context_carries_the_identity() {
         subagent: None,
         interaction: None,
         interrupt: None,
-        shell: None,
         identity,
     };
 

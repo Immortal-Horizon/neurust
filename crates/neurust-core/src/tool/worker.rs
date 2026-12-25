@@ -235,7 +235,7 @@ impl WorkerSpec {
 /// Return existing workspace write targets whose link count makes a write
 /// capable of changing data through another directory entry.
 pub fn hardlinked_write_targets(
-    tool: &dyn super::Tool,
+    tool: &super::ToolRegistration,
     context: &super::ToolContext,
     input: &Value,
 ) -> std::result::Result<Vec<std::path::PathBuf>, String> {
@@ -245,7 +245,7 @@ pub fn hardlinked_write_targets(
 /// Inspect workspace and explicitly admitted external directories for
 /// multiply-linked files before a broad shell write grant is given.
 pub fn hardlinked_write_targets_with_external_dirs(
-    tool: &dyn super::Tool,
+    tool: &super::ToolRegistration,
     context: &super::ToolContext,
     input: &Value,
     external_dirs: &[std::path::PathBuf],
@@ -295,7 +295,7 @@ pub struct HardlinkFileIdentity {
 /// Capture the paths and filesystem identities that a write-capable call may
 /// modify. The returned values remain host-side and must not enter worker IPC.
 pub fn hardlinked_write_approval_snapshot(
-    tool: &dyn super::Tool,
+    tool: &super::ToolRegistration,
     context: &super::ToolContext,
     input: &Value,
     external_dirs: &[std::path::PathBuf],

@@ -53,17 +53,6 @@ pub fn root(identity: &crate::identity::Identity) -> PathBuf {
     identity.paths().data_dir.join("tool-output")
 }
 
-/// Where a given call's output is kept.
-///
-/// The session and call ids are provider-supplied strings, so they are sanitised
-/// rather than trusted: a `../../` in a tool call id would otherwise write
-/// outside the directory the exemption is scoped to, which is precisely the thing
-/// the exemption must not allow.
-#[must_use]
-pub fn path_for(root: &Path, session_id: &str, call_id: &str) -> PathBuf {
-    path_for_in(root, session_id, call_id)
-}
-
 fn path_for_in(root: &Path, session_id: &str, call_id: &str) -> PathBuf {
     root.join(sanitise(session_id)).join(format!("{}.txt", sanitise(call_id)))
 }
@@ -144,6 +133,7 @@ impl Spilled {
 
     /// Total size of what was kept, or the size of what was sent.
     #[must_use]
+    #[cfg(test)]
     pub fn full_len(&self) -> usize {
         if self.path.is_some() { self.total } else { self.text.len() }
     }
@@ -196,18 +186,6 @@ fn sanitise(id: &str) -> String {
         .collect();
     let trimmed = cleaned.trim_matches('_');
     if trimmed.is_empty() { "x".to_string() } else { trimmed.to_string() }
-}
-
-/// Deletes spilled files older than [`RETENTION`], and the session directories
-/// they leave empty.
-///
-/// Bounded by time, not count. A count limit would delete the file a session
-/// spilled an hour ago and is still reading, which is the one file worth
-/// keeping; a time limit deletes files nobody has come back for, which are the
-/// ones costing disk.
-#[must_use]
-pub fn sweep(root: &Path, now_ms: u64) -> usize {
-    sweep_in(root, now_ms)
 }
 
 fn sweep_in(root: &Path, now_ms: u64) -> usize {

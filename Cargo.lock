@@ -863,8 +863,14 @@ name = "neurust"
 version = "1.0.0"
 dependencies = [
  "futures-util",
+ "neurust-coding-agents",
  "neurust-core",
+ "neurust-mcp",
  "neurust-providers",
+ "neurust-shell",
+ "neurust-store",
+ "neurust-tools",
+ "neurust-workspace",
  "reqwest",
  "serde_json",
  "tempfile",
@@ -883,10 +889,8 @@ name = "neurust-core"
 version = "1.0.0"
 dependencies = [
  "futures-util",
- "globset",
- "ignore",
+ "neurust-protocol",
  "rand 0.9.5",
- "reqwest",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -899,15 +903,51 @@ dependencies = [
 ]
 
 [[package]]
-name = "neurust-providers"
+name = "neurust-mcp"
 version = "1.0.0"
 dependencies = [
  "futures-util",
  "neurust-core",
  "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "neurust-protocol"
+version = "1.0.0"
+dependencies = [
+ "futures-util",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "neurust-providers"
+version = "1.0.0"
+dependencies = [
+ "futures-util",
+ "neurust-protocol",
+ "reqwest",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "neurust-shell"
+version = "1.0.0"
+dependencies = [
+ "futures-util",
+ "neurust-core",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -915,6 +955,7 @@ name = "neurust-store"
 version = "1.0.0"
 dependencies = [
  "neurust-core",
+ "neurust-shell",
  "rand 0.9.5",
  "rusqlite",
  "serde",
@@ -930,7 +971,24 @@ version = "1.0.0"
 dependencies = [
  "futures-util",
  "neurust-core",
+ "neurust-providers",
  "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "neurust-workspace"
+version = "1.0.0"
+dependencies = [
+ "globset",
+ "ignore",
+ "neurust-core",
+ "serde",
+ "serde-saphyr",
+ "tempfile",
+ "toml",
+ "tracing",
 ]
 
 [[package]]

@@ -36,9 +36,8 @@
 //!
 //! Quoted arguments stay together: `$1` given `"two words"` is one argument.
 
-use crate::config::markdown;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Frontmatter a command may set.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -78,117 +77,6 @@ impl Command {
             format!("/{} — {}", self.name, self.description)
         }
     }
-}
-
-/// Where commands are looked for, nearest first.
-///
-/// Mirrors `skill_directories`, deliberately: a user who found one convention
-/// should not have to learn a second.
-///
-/// The project's own dot-directory is named by the identity, so a host called
-/// `other` looks in `.other/commands` rather than in a directory named for
-/// somebody else.
-#[must_use]
-pub fn directories(root: &Path, identity: &crate::identity::Identity) -> Vec<PathBuf> {
-    ["commands", "command"]
-        .iter()
-        .map(|name| root.join(name))
-        .chain(std::iter::once(root.join(identity.project_dir()).join("commands")))
-        .collect()
-}
-
-/// Loads every command under `root`, nearest directory first.
-///
-/// Duplicates keep the first, which is the closest, the same rule skills use,
-/// so a project command can shadow a global one on purpose rather than by
-/// accident of ordering.
-#[must_use]
-pub fn load(root: &Path, identity: &crate::identity::Identity) -> Vec<Command> {
-    let mut seen = std::collections::HashSet::new();
-    let mut commands = Vec::new();
-    for directory in directories(root, identity) {
-        if !directory.is_dir() {
-            continue;
-        }
-        for command in walk(&directory, &directory) {
-            if seen.insert(command.name.clone()) {
-                commands.push(command);
-            }
-        }
-    }
-    commands
-}
-
-/// Every `.md` under `base`, named by its path relative to it.
-fn walk(base: &Path, directory: &Path) -> Vec<Command> {
-    let Ok(entries) = std::fs::read_dir(directory) else { return Vec::new() };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            found.extend(walk(base, &path));
-            continue;
-        }
-        if path.extension().and_then(std::ffi::OsStr::to_str) != Some("md") {
-            continue;
-        }
-        let Some(name) = relative_name(base, &path) else { continue };
-        if let Some(command) = load_one(&name, &path) {
-            found.push(command);
-        }
-    }
-    // Sorted so the listing is stable; a command list that reorders between runs
-    // reads as a different set of commands.
-    found.sort_by(|left, right| left.name.cmp(&right.name));
-    found
-}
-
-/// `commands/deploy/prod.md` → `deploy/prod`.
-fn relative_name(base: &Path, path: &Path) -> Option<String> {
-    let relative = path.strip_prefix(base).ok()?;
-    let with_suffix = relative.to_string_lossy().replace('\\', "/");
-    // `strip_suffix` returns a new string; discarding it and using the original
-    // would leave `.md` on every name and match nothing at the call site.
-    let name = with_suffix.strip_suffix(".md")?;
-    if name.is_empty() {
-        return None;
-    }
-    Some(name.to_string())
-}
-
-/// Loads one command file.
-#[must_use]
-pub fn load_one(name: &str, path: &Path) -> Option<Command> {
-    let text = match markdown::read_document(path) {
-        Ok(text) => text,
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "ignoring unreadable command document");
-            return None;
-        }
-    };
-    let parsed = markdown::parse_toml(&text);
-    let meta: CommandMeta = match parsed.data.deserialize() {
-        Ok(meta) => meta,
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "ignoring command with invalid frontmatter");
-            return None;
-        }
-    };
-    let template = parsed.body.trim().to_string();
-    if template.is_empty() {
-        // A command with no body would expand to nothing, and the model would be
-        // handed an empty turn as though the user had said something.
-        return None;
-    }
-    Some(Command {
-        name: name.to_string(),
-        description: meta.description.unwrap_or_default(),
-        template,
-        agent: meta.agent,
-        model: meta.model,
-        subagent: meta.subagent.unwrap_or(false),
-        source: path.to_path_buf(),
-    })
 }
 
 /// What a `/name args…` line turned into.
@@ -594,62 +482,5 @@ mod tests {
     #[test]
     fn shell_interpolation_requires_the_host_admission_path() {
         assert!(expand("!`exit 3`", "").is_none());
-    }
-
-    fn write(root: &Path, name: &str, body: &str) {
-        let path = root.join(name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        std::fs::write(path, body).unwrap();
-    }
-
-    #[test]
-    fn a_command_is_discovered_and_named_by_its_path() {
-        let dir = tempfile::tempdir().unwrap();
-        write(
-            dir.path(),
-            "commands/release.md",
-            "+++\ndescription = 'Cut a release'\n+++\n\nBump and tag.\n",
-        );
-        write(dir.path(), "commands/deploy/prod.md", "Ship it.\n");
-
-        let commands = load(dir.path(), &crate::identity::Identity::anonymous());
-        let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["deploy/prod", "release"], "{names:?}");
-        assert_eq!(commands[1].description, "Cut a release");
-    }
-
-    /// A command with no body expands to nothing, and the model would be handed
-    /// an empty turn as though the user had said something.
-    #[test]
-    fn an_empty_command_is_not_loaded() {
-        let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "commands/blank.md", "+++\ndescription = 'Nothing'\n+++\n\n");
-        assert!(load(dir.path(), &crate::identity::Identity::anonymous()).is_empty());
-    }
-
-    #[test]
-    fn unknown_toml_command_metadata_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        write(
-            dir.path(),
-            "commands/release.md",
-            "+++\ndescription = 'Cut a release'\nunknown_key = true\n+++\n\nTag it.\n",
-        );
-
-        assert!(load(dir.path(), &crate::identity::Identity::anonymous()).is_empty());
-    }
-
-    #[test]
-    fn the_nearest_directory_wins() {
-        let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "commands/release.md", "Global.\n");
-        let nested = dir.path().join("project");
-        std::fs::create_dir_all(&nested).unwrap();
-        write(&nested, "commands/release.md", "Project.\n");
-        let commands = load(&nested, &crate::identity::Identity::anonymous());
-        assert_eq!(commands.len(), 1);
-        assert!(commands[0].template.contains("Project"), "{}", commands[0].template);
     }
 }

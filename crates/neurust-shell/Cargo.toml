@@ -1,0 +1,22 @@
+[package]
+name = "neurust-shell"
+description = "Optional host-managed shell and background process jobs for Neurust applications"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+neurust-core.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "process", "io-util"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+
+[lints]
+workspace = true

@@ -26,8 +26,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// The name the engine must not use.
-const PRODUCT: &str = "picogent";
+/// Product names SDK implementation code must not use.
+const PRODUCTS: &[&str] = &["picogent", "zij"];
 
 /// Source directories for every implementation crate in the SDK workspace.
 fn sdk_src_dirs() -> Vec<PathBuf> {
@@ -215,7 +215,7 @@ fn sdk_implementation_does_not_name_a_product() {
             // Crate identifiers describe SDK dependencies and are not product
             // names, so remove them before checking executable strings.
             let line = line.replace("neurust_store::", "").replace("neurust::", "").to_lowercase();
-            if line.contains(PRODUCT) {
+            if PRODUCTS.iter().any(|product| line.contains(product)) {
                 offenders.push(format!(
                     "{}:{}: {}",
                     file.strip_prefix(&root).unwrap_or(&file).display(),

@@ -1,7 +1,7 @@
 //! OpenAI Chat Completions dialect. Also used for every OpenAI-compatible
 //! gateway (OpenRouter, Groq, DeepSeek, Mistral, Ollama, vLLM, LM Studio...).
 
-use crate::error::Result;
+use crate::provider::Result;
 use crate::provider::{
     ChatRequest, FinishReason, ProviderStream, Role, SseEvent, StreamEvent, ToolChoice, Usage,
     WireContent, WireMessage, build_request, error_from_status, extract_error_message, sse_events,
@@ -95,7 +95,7 @@ impl Request {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::Error::Http`] if the request could not be made, and [`crate::error::Error::Provider`] if the response was not a usable one.
+    /// Returns a provider error if the request could not be made or the response was not usable.
     pub async fn stream(&self, request: &ChatRequest) -> Result<ProviderStream> {
         let credentials = crate::provider::ProviderCredentials {
             api_key: self.api_key.clone(),
@@ -122,7 +122,10 @@ impl Request {
         if let Some(key) = &credentials.api_key {
             builder = builder.header("authorization", format!("Bearer {key}"));
         }
-        let response = builder.timeout(self.timeout).send().await?;
+        let response =
+            builder.timeout(self.timeout).send().await.map_err(|error| {
+                crate::provider::ProviderError::new("openai", error.to_string())
+            })?;
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
@@ -291,7 +294,7 @@ impl<S> Translator<S> {
                 .map(str::to_string)
                 .or_else(|| extract_error_message(&event.data))
                 .unwrap_or_else(|| "provider stream error".to_string());
-            self.pending.push(Err(crate::Error::provider("openai", message)));
+            self.pending.push(Err(crate::provider::ProviderError::new("openai", message)));
             return;
         }
 

@@ -15,9 +15,6 @@ pub enum Error {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 
-    #[error(transparent)]
-    Http(#[from] reqwest::Error),
-
     /// Storage failures are surfaced as text so they can be shown inline.
     #[error("storage failed: {0}")]
     Store(String),
@@ -104,7 +101,6 @@ impl Error {
     pub fn status(&self) -> Option<u16> {
         match self {
             Error::Provider { status, .. } => *status,
-            Error::Http(err) => err.status().map(|status| status.as_u16()),
             _ => None,
         }
     }
@@ -120,6 +116,20 @@ impl Error {
 
     pub fn msg(message: impl Into<String>) -> Self {
         Error::Message(message.into())
+    }
+}
+
+impl From<neurust_protocol::ProviderError> for Error {
+    fn from(error: neurust_protocol::ProviderError) -> Self {
+        if let Some(model) = &error.model_unavailable {
+            return Error::ModelUnavailable { model: model.clone() };
+        }
+        Error::Provider {
+            provider: error.provider,
+            message: error.message,
+            status: error.status,
+            retry_after_ms: error.retry_after_ms,
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 //! OpenAI Responses dialect. Select it with `provider.openai.api = "responses"`.
 
-use crate::error::Result;
+use crate::provider::Result;
 use crate::provider::{
     ChatRequest, FinishReason, ProviderRequestProfile, ProviderStream, Role, SseEvent, StreamEvent,
     ToolChoice, Usage, WireContent, WireMessage, build_request, error_from_status, sse_events,
@@ -125,7 +125,7 @@ impl Request {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::Error::Http`] if the request could not be made, and [`crate::error::Error::Provider`] if the response was not a usable one.
+    /// Returns a provider error if the request could not be made or the response was not usable.
     pub async fn stream(&self, request: &ChatRequest) -> Result<ProviderStream> {
         let credentials = crate::provider::ProviderCredentials {
             api_key: self.api_key.clone(),
@@ -148,7 +148,7 @@ impl Request {
                 .eq_ignore_ascii_case("https://api.openai.com/v1")
                 || !credentials.headers.is_empty())
         {
-            return Err(crate::Error::provider(
+            return Err(crate::provider::ProviderError::new(
                 "openai",
                 "ChatGPT Plan requests require the OpenAI Responses endpoint and no custom headers",
             ));
@@ -156,7 +156,7 @@ impl Request {
         if credentials.request_profile == ProviderRequestProfile::ChatGptPlan
             && credentials.oauth_access_token.as_deref().is_none_or(str::is_empty)
         {
-            return Err(crate::Error::provider(
+            return Err(crate::provider::ProviderError::new(
                 "openai",
                 "ChatGPT Plan access token is unavailable",
             ));
@@ -164,7 +164,7 @@ impl Request {
         if credentials.request_profile == ProviderRequestProfile::ChatGptPlan
             && credentials.api_key.is_some()
         {
-            return Err(crate::Error::provider(
+            return Err(crate::provider::ProviderError::new(
                 "openai",
                 "ChatGPT Plan requests cannot use an API key",
             ));
@@ -186,7 +186,10 @@ impl Request {
         if let Some(token) = bearer {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
-        let response = builder.timeout(self.timeout).send().await?;
+        let response =
+            builder.timeout(self.timeout).send().await.map_err(|error| {
+                crate::provider::ProviderError::new("openai", error.to_string())
+            })?;
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
@@ -344,7 +347,8 @@ impl<S> Translator<S> {
                 .or_else(|| value.pointer("/error/message"))
                 .and_then(Value::as_str)
                 .unwrap_or("responses stream error");
-            self.pending.push(Err(crate::Error::provider("openai", message.to_string())));
+            self.pending
+                .push(Err(crate::provider::ProviderError::new("openai", message.to_string())));
             return;
         }
 

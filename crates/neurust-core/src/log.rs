@@ -193,27 +193,28 @@ impl InstructionState {
     }
 }
 
-/// Everything the engine persists, as one handle.
+/// The persistence capabilities used by the engine, as one handle.
 ///
-/// Four ports and one handle: the engine takes one thing rather than four, and
+/// Seven ports and one handle: the engine takes one thing rather than seven, and
 /// a host supplies an implementation of each. The engine's own in-memory
 /// implementations make a host that wants no persistence possible, and a host
 /// that wants its own supplies its own.
 ///
-/// The ports are separate types rather than one, because they are separately
-/// replaceable. A host with a database but no read model can serve transcripts
-/// by folding the log; a host with a log but no queue loses a prompt admitted
-/// mid-turn and knows it.
+/// The ports are separate by behavioral responsibility. Event appending and
+/// transcript projection remain one atomic `EventLog` operation; generic key
+/// state, saved permissions, instruction tracking, and session policies are independently
+/// replaceable. A host that does not support an optional domain port can
+/// provide an implementation that explicitly reports that limitation.
 ///
 /// # Examples
 ///
-/// The engine takes one handle, so a host supplies four implementations and
-/// nothing else. One implementation can fill all four, because they are four
-/// views of the same thing.
+/// The engine takes one handle, so a host supplies the persistence capabilities
+/// it supports. One implementation can fill all seven, because they are views of
+/// the same underlying database.
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust_core::log::{EventLog, Inbox, State, Storage, Transcript};
+/// use neurust_core::log::{EventLog, Inbox, InstructionStore, PermissionStore, SessionPolicyStore, State, Storage, Transcript};
 /// use neurust_core::memory::Memory;
 /// use std::sync::Arc;
 ///
@@ -223,6 +224,9 @@ impl InstructionState {
 ///     memory.clone() as Arc<dyn Transcript>,
 ///     memory.clone() as Arc<dyn Inbox>,
 ///     memory.clone() as Arc<dyn State>,
+///     memory.clone() as Arc<dyn PermissionStore>,
+///     memory.clone() as Arc<dyn InstructionStore>,
+///     memory.clone() as Arc<dyn SessionPolicyStore>,
 /// );
 ///
 /// assert_eq!(storage.log().cursor("ses_1")?, 0);
@@ -231,12 +235,12 @@ impl InstructionState {
 /// # }
 /// ```
 ///
-/// A host with a database and a queue but no read model fills three and leaves
-/// the fourth to a different implementation:
+/// A host can implement the seven domain ports independently or expose one
+/// database through all seven:
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use neurust_core::log::{EventLog, Inbox, State, Storage, Transcript};
+/// use neurust_core::log::{EventLog, Inbox, InstructionStore, PermissionStore, SessionPolicyStore, State, Storage, Transcript};
 /// use neurust_core::memory::Memory;
 /// use std::sync::Arc;
 ///
@@ -246,6 +250,9 @@ impl InstructionState {
 ///     memory.clone() as Arc<dyn Transcript>,
 ///     memory.clone() as Arc<dyn Inbox>,
 ///     memory.clone() as Arc<dyn State>,
+///     memory.clone() as Arc<dyn PermissionStore>,
+///     memory.clone() as Arc<dyn InstructionStore>,
+///     memory.clone() as Arc<dyn SessionPolicyStore>,
 /// );
 /// let log = storage.log().clone();
 ///
@@ -259,26 +266,24 @@ pub struct Storage {
     transcript: Arc<dyn Transcript>,
     inbox: Arc<dyn Inbox>,
     state: Arc<dyn State>,
-    shell_jobs: Option<Arc<dyn crate::shell::ShellJobStore>>,
+    permissions: Arc<dyn PermissionStore>,
+    instructions: Arc<dyn InstructionStore>,
+    session_policy: Arc<dyn SessionPolicyStore>,
 }
 
 impl Storage {
-    /// A handle over four implementations.
+    /// A handle over seven persistence capabilities.
     #[must_use]
     pub fn new(
         log: Arc<dyn EventLog>,
         transcript: Arc<dyn Transcript>,
         inbox: Arc<dyn Inbox>,
         state: Arc<dyn State>,
+        permissions: Arc<dyn PermissionStore>,
+        instructions: Arc<dyn InstructionStore>,
+        session_policy: Arc<dyn SessionPolicyStore>,
     ) -> Self {
-        Storage { log, transcript, inbox, state, shell_jobs: None }
-    }
-
-    /// Adds durable background-job records supplied by the host.
-    #[must_use]
-    pub fn with_shell_jobs(mut self, shell_jobs: Arc<dyn crate::shell::ShellJobStore>) -> Self {
-        self.shell_jobs = Some(shell_jobs);
-        self
+        Storage { log, transcript, inbox, state, permissions, instructions, session_policy }
     }
 
     /// The durable record.
@@ -305,10 +310,19 @@ impl Storage {
         &self.state
     }
 
-    /// Durable background shell jobs, when the host supports them.
     #[must_use]
-    pub fn shell_jobs(&self) -> Option<&Arc<dyn crate::shell::ShellJobStore>> {
-        self.shell_jobs.as_ref()
+    pub fn permissions(&self) -> &Arc<dyn PermissionStore> {
+        &self.permissions
+    }
+
+    #[must_use]
+    pub fn instructions(&self) -> &Arc<dyn InstructionStore> {
+        &self.instructions
+    }
+
+    #[must_use]
+    pub fn session_policy(&self) -> &Arc<dyn SessionPolicyStore> {
+        &self.session_policy
     }
 }
 
@@ -774,24 +788,6 @@ pub trait Transcript: Send + Sync {
 /// The engine's own implementation is [`crate::memory::Memory`], and what any
 /// implementation owes is checked by [`crate::conformance::inbox`].
 pub trait Inbox: Send + Sync {
-    /// Reads durable per-capability isolation selections for one session.
-    fn session_sandbox_modes(
-        &self,
-        _session_id: &str,
-    ) -> Result<std::collections::BTreeMap<String, crate::permission::SandboxSelection>> {
-        Ok(std::collections::BTreeMap::new())
-    }
-
-    /// Replaces a session's isolation selections and advances the policy
-    /// generation when they change.
-    fn set_session_sandbox_modes(
-        &self,
-        _session_id: &str,
-        _modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
-    ) -> Result<u64> {
-        Err(crate::error::Error::msg("this inbox does not persist session sandbox selections"))
-    }
-
     /// Admits a prompt to the queue.
     ///
     /// Returns `false` when the id is already there, the same prompt admitted
@@ -906,6 +902,23 @@ pub trait Inbox: Send + Sync {
     fn pending_count(&self, session_id: &str) -> Result<usize>;
 }
 
+/// Durable per-session execution-policy selections.
+///
+/// The store owns policy-generation updates; prompt admission reads and
+/// snapshots that generation through `Inbox::admit_prompt`.
+pub trait SessionPolicyStore: Send + Sync {
+    fn session_sandbox_modes(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, crate::permission::SandboxSelection>>;
+
+    fn set_session_sandbox_modes(
+        &self,
+        session_id: &str,
+        modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
+    ) -> Result<u64>;
+}
+
 /// The engine's own persisted state.
 ///
 /// Neither the log nor the read model: the permission rules the user saved,
@@ -914,9 +927,9 @@ pub trait Inbox: Send + Sync {
 ///
 /// # Examples
 ///
-/// A key-value store, plus the rules the user saved. A host that wants none of
-/// this can implement it as a no-op, the engine copes with a state that
-/// forgets.
+/// Generic key-value state. Permission and instruction persistence have
+/// separate ports so an implementation of this trait does not need to support
+/// unrelated agent features.
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -933,9 +946,6 @@ pub trait Inbox: Send + Sync {
 /// state.kv_remove("answer")?;
 /// assert!(state.kv_get("answer")?.is_none());
 ///
-/// assert!(state.saved_permissions("prj_1")?.is_empty());
-/// state.save_permission("prj_1", "edit", &["src/**".to_string()])?;
-/// assert_eq!(state.saved_permissions("prj_1")?.len(), 1);
 /// # Ok(())
 /// # }
 /// ```
@@ -943,115 +953,37 @@ pub trait Inbox: Send + Sync {
 /// The engine's own implementation is [`crate::memory::Memory`], and what any
 /// implementation owes is checked by [`crate::conformance::state`].
 pub trait State: Send + Sync {
-    /// Reads a value from the key-value table.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the value could not be read.
     fn kv_get(&self, key: &str) -> Result<Option<Value>>;
-
-    /// Writes a value to the key-value table.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the value could not be written.
     fn kv_set(&self, key: &str, value: &Value) -> Result<()>;
-
-    /// Removes a value from the key-value table.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the value could not be removed.
     fn kv_remove(&self, key: &str) -> Result<()>;
+}
 
-    /// The permission rules the user saved for a project.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the rules could not be read.
+/// Persisted user-approved permission rules, independent of generic runtime state.
+pub trait PermissionStore: Send + Sync {
     fn saved_permissions(&self, project_id: &str) -> Result<Vec<SavedPermission>>;
-
-    /// Saves a permission rule for a project.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the rule could not be saved.
     fn save_permission(&self, project_id: &str, action: &str, resources: &[String]) -> Result<()>;
-
-    /// Deletes a saved permission rule.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the rule could not be deleted.
     fn delete_saved_permission(&self, id: &str) -> Result<()>;
+}
 
-    /// Exact external instruction files approved for one durable session.
-    ///
-    /// The default supports existing hosts that do not persist this feature:
-    /// they see no prior grant, and the write method below fails closed.
-    fn session_instruction_grants(&self, _session_id: &str) -> Result<Vec<String>> {
-        Ok(Vec::new())
-    }
-
-    /// Records an exact external instruction file approval for one session.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when this state backend does not persist session grants.
-    fn grant_session_instruction_file(&self, _session_id: &str, _path: &str) -> Result<()> {
-        Err(crate::error::Error::msg("state backend does not support session instruction grants"))
-    }
-
-    /// What the engine knows about which instruction blobs it has sent.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the state could not be read.
+/// Durable state used by instruction discovery and change tracking.
+pub trait InstructionStore: Send + Sync {
+    fn session_instruction_grants(&self, session_id: &str) -> Result<Vec<String>>;
+    fn grant_session_instruction_file(&self, session_id: &str, path: &str) -> Result<()>;
     fn instruction_state(&self, session_id: &str) -> Result<Option<InstructionState>>;
-
-    /// Writes the instruction state back.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the state could not be written.
     fn put_instruction_state(&self, state: &InstructionState) -> Result<()>;
-
-    /// Clears the instruction state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the state could not be cleared.
     fn clear_instruction_state(&self, session_id: &str) -> Result<bool>;
-
-    /// Records a new instruction epoch.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the epoch could not be recorded.
     fn advance_instruction_epoch(
         &self,
         session_id: &str,
         epoch_id: &str,
         frozen: Option<&str>,
     ) -> Result<InstructionState>;
-
-    /// The id of an instruction blob already sent.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the blob could not be read.
     fn instruction_blob_id(
         &self,
         session_id: &str,
         key: &str,
         hash: &str,
     ) -> Result<Option<String>>;
-
-    /// Records an instruction blob as sent.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the blob could not be recorded.
     fn insert_instruction_blob(
         &self,
         id: &str,

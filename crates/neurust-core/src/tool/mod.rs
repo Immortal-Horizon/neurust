@@ -98,6 +98,27 @@ pub trait WorkspaceFs: Send + Sync {
     fn rename(&self, from: &WorkspacePath, to: &WorkspacePath) -> io::Result<()>;
 }
 
+/// Rights a tool needs from the host's workspace filesystem capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceFsAccess {
+    Read,
+    Write,
+    Mutate,
+}
+
+/// Resolves a narrowly scoped filesystem capability after a tool call is
+/// admitted. Hosts can return read-only or path-limited implementations rather
+/// than sharing one unrestricted filesystem handle with every tool.
+pub trait WorkspaceFsProvider: Send + Sync {
+    fn grant(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        input: &Value,
+        access: WorkspaceFsAccess,
+    ) -> std::result::Result<Option<Arc<dyn WorkspaceFs>>, String>;
+}
+
 /// Everything a tool needs to run, resolved once per call.
 #[derive(Clone)]
 pub struct ToolContext {
@@ -129,11 +150,6 @@ pub struct ToolContext {
     /// This turn's stop flag, so a question in flight ends when the user
     /// interrupts instead of parking the turn indefinitely.
     pub interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// Where background commands live.
-    ///
-    /// `None` outside a session. The `shell` tool reports that rather than
-    /// pretending it started something it cannot later find.
-    pub shell: Option<Arc<crate::shell::Shell>>,
     /// Who the host is.
     ///
     /// The engine does not know its own name, so a tool that has to name
@@ -226,9 +242,9 @@ pub enum AttachmentKind {
 ///
 /// # Examples
 ///
-/// A tool that answers a question. Four methods are required, the name, the
-/// description, the schema and `execute`, and everything else has a default
-/// that suits most tools.
+/// A tool that answers a question. Its implementation contains only the
+/// model-facing name, description, schema, and behavior. Admission policy and
+/// host execution are attached by a [`ToolRegistration`].
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -266,16 +282,17 @@ pub enum AttachmentKind {
 /// # }
 /// ```
 ///
-/// A tool that touches the filesystem says which paths it acts on, so the
-/// engine can check them against the workspace boundary without the tool
-/// having to remember to:
+/// Authority is attached separately at registration. The implementation stays
+/// focused on its behavior, while a policy describes the paths that the host
+/// must admit:
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use futures_util::future::BoxFuture;
-/// use neurust_core::tool::{Tool, ToolContext, ToolOutput};
+/// use neurust_core::tool::{Tool, ToolContext, ToolOutput, ToolPolicy, ToolRegistration};
 /// use serde_json::Value;
 /// use std::path::PathBuf;
+/// use std::sync::Arc;
 ///
 /// struct Read;
 ///
@@ -292,14 +309,6 @@ pub enum AttachmentKind {
 ///         serde_json::json!({"type": "object"})
 ///     }
 ///
-///     fn permission_action(&self) -> &'static str {
-///         "read"
-///     }
-///
-///     fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<PathBuf> {
-///         input.get("path").and_then(Value::as_str).map(|path| ctx.cwd.join(path))
-///     }
-///
 ///     fn execute<'a>(
 ///         &'a self,
 ///         _ctx: &'a ToolContext,
@@ -310,199 +319,325 @@ pub enum AttachmentKind {
 ///         })
 ///     }
 /// }
+///
+/// struct ReadPolicy;
+/// impl ToolPolicy for ReadPolicy {
+///     fn permission_action(&self, _tool: &dyn Tool) -> &'static str { "read" }
+///     fn boundary_path(&self, _tool: &dyn Tool, ctx: &ToolContext, input: &Value) -> Option<PathBuf> {
+///         input.get("path").and_then(Value::as_str).map(|path| ctx.cwd.join(path))
+///     }
+/// }
+///
+/// let _registration = ToolRegistration::new(Arc::new(Read))
+///     .with_policy(Arc::new(ReadPolicy));
 /// # Ok(())
 /// # }
 /// ```
 pub trait Tool: Send + Sync + std::any::Any {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
-    /// A bounded worker id, nonsecret config, and capability declaration when
-    /// this tool has a worker entry point. Worker ids select only code already
-    /// compiled into the selected worker executable. `None` keeps the tool in
-    /// the compatibility executor.
+    fn schema(&self) -> Value;
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>>;
+}
+
+/// Admission and resource policy associated with a registered tool.
+///
+/// Policy is attached at registration rather than embedded in the model-facing
+/// implementation contract. Tool names are identifiers; the runner applies the
+/// declared requirements to every call.
+pub trait ToolPolicy: Send + Sync {
+    fn permission_action(&self, tool: &dyn Tool) -> &'static str {
+        tool.name()
+    }
+    fn requires_permission(&self) -> bool {
+        true
+    }
+    fn guidance(&self) -> &'static str {
+        ""
+    }
+    fn permission_resources(
+        &self,
+        _tool: &dyn Tool,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> Vec<String> {
+        vec![]
+    }
+    fn task_resources(&self, tool: &dyn Tool, ctx: &ToolContext, input: &Value) -> Vec<String> {
+        self.permission_resources(tool, ctx, input)
+    }
+    fn command_invocation(
+        &self,
+        _tool: &dyn Tool,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> Option<crate::permission::CommandInvocation> {
+        None
+    }
+    fn network_access(
+        &self,
+        _tool: &dyn Tool,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> NetworkAccess {
+        NetworkAccess::Unrestricted
+    }
+    fn egress_policy_scope(&self) -> EgressPolicyScope {
+        EgressPolicyScope::Call
+    }
+    fn boundary_path(
+        &self,
+        _tool: &dyn Tool,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> Option<PathBuf> {
+        None
+    }
+    fn boundary_paths(&self, tool: &dyn Tool, ctx: &ToolContext, input: &Value) -> Vec<PathBuf> {
+        self.boundary_path(tool, ctx, input).into_iter().collect()
+    }
+    fn workspace_write_paths(
+        &self,
+        _tool: &dyn Tool,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    fn may_write_workspace(&self, _tool: &dyn Tool, _input: &Value) -> bool {
+        false
+    }
+    fn workspace_fs_access(&self, _tool: &dyn Tool, _input: &Value) -> Option<WorkspaceFsAccess> {
+        None
+    }
+    fn workspace_read_paths(
+        &self,
+        _tool: &dyn Tool,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    fn can_read_spilled_attachments(&self) -> bool {
+        false
+    }
+    fn escalation_checks(
+        &self,
+        _tool: &dyn Tool,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> Vec<(String, Vec<String>)> {
+        Vec::new()
+    }
+}
+
+/// Execution-specific behavior associated with a registered tool.
+///
+/// Worker and container routes are host implementation details, not part of
+/// the interface every ordinary tool has to implement.
+pub trait ToolExecution: Send + Sync {
     fn worker_spec(&self) -> Option<worker::WorkerSpec> {
         None
     }
-    /// Convert the model-facing input into the worker-specific input envelope.
-    ///
-    /// Most tools use the same shape in both places. Host tools that adapt a
-    /// higher-level schema to a compiled worker contract can override this;
-    /// permission admission always uses the original model-facing input.
     fn worker_input(&self, input: &Value) -> std::result::Result<Value, String> {
         Ok(input.clone())
     }
-    /// Describes a container-backed execution that the host may route through
-    /// its own verified runtime service. Returning a request does not authorize
-    /// it; the host must enforce the session's workspace, egress, and resource
-    /// policy before launching anything.
     fn container_run_request(
         &self,
         _input: &Value,
     ) -> Option<std::result::Result<ContainerRunRequest, String>> {
         None
     }
-    /// Performs a daemon-side interaction required before an isolated worker
-    /// may start. It must not launch the tool or make network requests. A
-    /// returned output completes the call without creating a worker.
     fn prepare_worker<'a>(
         &'a self,
+        _tool: &'a dyn Tool,
         _ctx: &'a ToolContext,
         _input: &'a Value,
         _capabilities: &'a ToolExecutionCapabilities,
     ) -> BoxFuture<'a, Result<Option<ToolOutput>>> {
         Box::pin(async { Ok(None) })
     }
-    /// Whether this call uses an explicitly trusted daemon service path.
-    ///
-    /// Daemon services may coordinate sessions or UI prompts, or perform a
-    /// bounded operation over daemon-owned in-memory state. They must not
-    /// spawn an external process, open arbitrary paths, or make unbrokered
-    /// network requests. Other calls require the host's configured isolation
-    /// profile when that profile requires sandboxed workers.
     fn runs_in_daemon(&self) -> bool {
         false
     }
-    /// Whether this particular input is daemon-owned even when the tool also
-    /// declares worker calls. Shell output reads, for example, only query the
-    /// daemon's job registry and do not start a process.
     fn runs_in_daemon_for_input(&self, input: &Value) -> bool {
         let _ = input;
         self.runs_in_daemon()
     }
-    /// JSON Schema for the tool's input.
-    fn schema(&self) -> Value;
-    /// Permission action this tool is gated by; defaults to the tool name.
-    fn permission_action(&self) -> &'static str {
-        self.name()
-    }
-    /// Whether this tool is gated by the permission system at all.
-    ///
-    /// `false` for a tool whose only effect is to talk to the user. Gating
-    /// `question` behind a permission would put two prompts in front of every
-    /// question, "may I ask you something?" followed by the question, and the
-    /// first one is the kind of thing people learn to answer `a` to without
-    /// reading.
-    fn requires_permission(&self) -> bool {
-        true
-    }
-    /// One-line guidance for the system prompt.
-    fn guidance(&self) -> &'static str {
-        ""
-    }
-    /// Resources the permission check applies to. Empty means "any".
-    ///
-    /// Takes the context because a path resource is only meaningful once it has
-    /// been resolved: the rules are written against paths *relative to the
-    /// workspace* (`src/main.rs`), and the model supplies whatever it likes
-    /// (`./src/main.rs`, `src/../src/main.rs`, `/home/u/work/app/src/main.rs`).
-    /// Without this the ruleset is matching the model's wording of a path
-    /// rather than the path itself.
-    fn permission_resources(&self, ctx: &ToolContext, input: &Value) -> Vec<String> {
-        let _ = (ctx, input);
-        vec![]
-    }
-
-    /// Resources an unattended tool grant constrains. By default these are the
-    /// same resources used by interactive permission rules; tools with a
-    /// separate task boundary, such as a shell working directory, may override
-    /// this method.
-    fn task_resources(&self, ctx: &ToolContext, input: &Value) -> Vec<String> {
-        self.permission_resources(ctx, input)
-    }
-
-    /// Structured executable call, when this tool invocation launches one.
-    /// Task policies match this separately from the tool's resource patterns.
-    fn command_invocation(
-        &self,
-        _ctx: &ToolContext,
-        _input: &Value,
-    ) -> Option<crate::permission::CommandInvocation> {
-        None
-    }
-
-    /// Declares where this call can connect. The conservative default denies
-    /// the tool under an unattended egress policy until the implementation
-    /// explicitly describes its network behavior.
-    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> NetworkAccess {
-        NetworkAccess::Unrestricted
-    }
-
-    /// Declares whether egress comes from this call or a host-managed broker
-    /// allowlist. The host still admits each destination and applies system
-    /// ceilings before dispatch.
-    fn egress_policy_scope(&self) -> EgressPolicyScope {
-        EgressPolicyScope::Call
-    }
-
-    /// The filesystem path this call acts on, if it takes one.
-    ///
-    /// Declared here rather than checked inside the tool so the boundary cannot
-    /// be forgotten: `resolve` is a trait method every path tool gets for free,
-    /// and the runner applies the check to whatever comes back.
-    ///
-    /// Returning `None` means **no boundary is enforced for this tool**, so it
-    /// is not the neutral answer. It is a decision. A tool that takes a path
-    /// must override this, and a tool that knowingly does not (MCP, whose
-    /// arguments are whatever the server declared) must say so in the override,
-    /// so that "forgot" and "decided" do not look the same.
-    fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<PathBuf> {
-        let _ = (ctx, input);
-        None
-    }
-
-    /// Every path this call acts on.
-    ///
-    /// Defaults to the single path [`Self::boundary_path`] reports, so the tools
-    /// that touch one file do not each restate it. `patch` is what this is for:
-    /// it acts on every file in the patch text, and checking only the first would
-    /// leave a file outside the workspace unasked.
-    ///
-    /// Returning empty means no boundary is enforced, for the same reason
-    /// returning `None` from [`Self::boundary_path`] does: a tool that takes
-    /// paths must override one of the two, so "forgot" and "decided" differ.
-    fn boundary_paths(&self, ctx: &ToolContext, input: &Value) -> Vec<PathBuf> {
-        self.boundary_path(ctx, input).into_iter().collect()
-    }
-
-    /// Workspace paths this call may modify. Used for hard-link admission and
-    /// worker-side revalidation; ordinary read tools leave this empty.
-    fn workspace_write_paths(&self, _ctx: &ToolContext, _input: &Value) -> Vec<PathBuf> {
-        Vec::new()
-    }
-    /// Whether this tool can write an input-dependent path anywhere in the
-    /// workspace. Such tools need a bounded workspace scan for hard links.
-    fn may_write_workspace(&self, _input: &Value) -> bool {
-        false
-    }
-
-    /// Extra permission checks this call needs, beyond its own action.
-    ///
-    /// For an escalation that must not ride along on a blanket allow. A
-    /// *resource* cannot express this: a rule of `("sandbox", "*", Allow)`
-    /// matches every resource, so naming the escalation `"network"` and putting
-    /// it in the same list leaves the escalation exactly as permissive as before.
-    /// A separate **action** is what separates them, because a rule's action is
-    /// matched against the action actually taken.
-    fn escalation_checks(&self, _ctx: &ToolContext, _input: &Value) -> Vec<(String, Vec<String>)> {
-        Vec::new()
-    }
-
-    fn execute<'a>(
-        &'a self,
-        ctx: &'a ToolContext,
-        input: Value,
-    ) -> BoxFuture<'a, Result<ToolOutput>>;
-
-    /// Executes a tool with the capabilities captured after permission
-    /// admission. Daemon-coordinated tools can use this to scope brokered
-    /// work to the admitted call; ordinary tools keep their existing entrypoint.
     fn execute_with_capabilities<'a>(
         &'a self,
+        tool: &'a dyn Tool,
         ctx: &'a ToolContext,
         input: Value,
         _capabilities: ToolExecutionCapabilities,
     ) -> BoxFuture<'a, Result<ToolOutput>> {
-        self.execute(ctx, input)
+        tool.execute(ctx, input)
+    }
+}
+
+#[derive(Default)]
+struct DefaultToolPolicy;
+impl ToolPolicy for DefaultToolPolicy {
+    fn network_access(
+        &self,
+        _tool: &dyn Tool,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> NetworkAccess {
+        NetworkAccess::None
+    }
+}
+
+#[derive(Default)]
+struct InProcessToolExecution;
+impl ToolExecution for InProcessToolExecution {}
+
+/// A tool plus the policy and execution contracts required by its host.
+#[derive(Clone)]
+pub struct ToolRegistration {
+    tool: Arc<dyn Tool>,
+    policy: Arc<dyn ToolPolicy>,
+    execution: Arc<dyn ToolExecution>,
+}
+
+impl ToolRegistration {
+    #[must_use]
+    pub fn new(tool: Arc<dyn Tool>) -> Self {
+        Self {
+            tool,
+            policy: Arc::new(DefaultToolPolicy),
+            execution: Arc::new(InProcessToolExecution),
+        }
+    }
+
+    #[must_use]
+    pub fn with_policy(mut self, policy: Arc<dyn ToolPolicy>) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub fn with_execution(mut self, execution: Arc<dyn ToolExecution>) -> Self {
+        self.execution = execution;
+        self
+    }
+
+    #[must_use]
+    pub fn tool(&self) -> &Arc<dyn Tool> {
+        &self.tool
+    }
+    #[must_use]
+    pub fn policy(&self) -> &Arc<dyn ToolPolicy> {
+        &self.policy
+    }
+    #[must_use]
+    pub fn execution(&self) -> &Arc<dyn ToolExecution> {
+        &self.execution
+    }
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        self.tool.name()
+    }
+    #[must_use]
+    pub fn description(&self) -> &'static str {
+        self.tool.description()
+    }
+    #[must_use]
+    pub fn schema(&self) -> Value {
+        self.tool.schema()
+    }
+
+    pub fn permission_action(&self) -> &'static str {
+        self.policy.permission_action(self.tool.as_ref())
+    }
+    pub fn requires_permission(&self) -> bool {
+        self.policy.requires_permission()
+    }
+    pub fn guidance(&self) -> &'static str {
+        self.policy.guidance()
+    }
+    pub fn permission_resources(&self, ctx: &ToolContext, input: &Value) -> Vec<String> {
+        self.policy.permission_resources(self.tool.as_ref(), ctx, input)
+    }
+    pub fn task_resources(&self, ctx: &ToolContext, input: &Value) -> Vec<String> {
+        self.policy.task_resources(self.tool.as_ref(), ctx, input)
+    }
+    pub fn command_invocation(
+        &self,
+        ctx: &ToolContext,
+        input: &Value,
+    ) -> Option<crate::permission::CommandInvocation> {
+        self.policy.command_invocation(self.tool.as_ref(), ctx, input)
+    }
+    pub fn network_access(&self, ctx: &ToolContext, input: &Value) -> NetworkAccess {
+        self.policy.network_access(self.tool.as_ref(), ctx, input)
+    }
+    pub fn egress_policy_scope(&self) -> EgressPolicyScope {
+        self.policy.egress_policy_scope()
+    }
+    pub fn boundary_path(&self, ctx: &ToolContext, input: &Value) -> Option<PathBuf> {
+        self.policy.boundary_path(self.tool.as_ref(), ctx, input)
+    }
+    pub fn boundary_paths(&self, ctx: &ToolContext, input: &Value) -> Vec<PathBuf> {
+        self.policy.boundary_paths(self.tool.as_ref(), ctx, input)
+    }
+    pub fn workspace_write_paths(&self, ctx: &ToolContext, input: &Value) -> Vec<PathBuf> {
+        self.policy.workspace_write_paths(self.tool.as_ref(), ctx, input)
+    }
+    pub fn may_write_workspace(&self, input: &Value) -> bool {
+        self.policy.may_write_workspace(self.tool.as_ref(), input)
+    }
+    pub fn workspace_fs_access(&self, input: &Value) -> Option<WorkspaceFsAccess> {
+        self.policy.workspace_fs_access(self.tool.as_ref(), input)
+    }
+    pub fn workspace_read_paths(&self, ctx: &ToolContext, input: &Value) -> Vec<PathBuf> {
+        self.policy.workspace_read_paths(self.tool.as_ref(), ctx, input)
+    }
+    pub fn can_read_spilled_attachments(&self) -> bool {
+        self.policy.can_read_spilled_attachments()
+    }
+    pub fn escalation_checks(
+        &self,
+        ctx: &ToolContext,
+        input: &Value,
+    ) -> Vec<(String, Vec<String>)> {
+        self.policy.escalation_checks(self.tool.as_ref(), ctx, input)
+    }
+
+    pub fn worker_spec(&self) -> Option<worker::WorkerSpec> {
+        self.execution.worker_spec()
+    }
+    pub fn worker_input(&self, input: &Value) -> std::result::Result<Value, String> {
+        self.execution.worker_input(input)
+    }
+    pub fn container_run_request(
+        &self,
+        input: &Value,
+    ) -> Option<std::result::Result<ContainerRunRequest, String>> {
+        self.execution.container_run_request(input)
+    }
+    pub fn prepare_worker<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: &'a Value,
+        capabilities: &'a ToolExecutionCapabilities,
+    ) -> BoxFuture<'a, Result<Option<ToolOutput>>> {
+        self.execution.prepare_worker(self.tool.as_ref(), ctx, input, capabilities)
+    }
+    pub fn runs_in_daemon_for_input(&self, input: &Value) -> bool {
+        self.execution.runs_in_daemon_for_input(input)
+    }
+    pub fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        input: Value,
+        capabilities: ToolExecutionCapabilities,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
+        self.execution.execute_with_capabilities(self.tool.as_ref(), ctx, input, capabilities)
     }
 }
 
@@ -517,7 +652,7 @@ impl ToolRegistry {
     /// hand over its own. The engine cannot build them itself: it does not
     /// know which tools exist.
     #[must_use]
-    pub fn new(tools: Vec<Arc<dyn Tool>>) -> Self {
+    pub fn new(tools: Vec<Arc<ToolRegistration>>) -> Self {
         ToolRegistry { inner: crate::registry::ToolRegistry::new(tools) }
     }
 
@@ -535,12 +670,12 @@ impl ToolRegistry {
     }
 
     #[must_use]
-    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+    pub fn get(&self, name: &str) -> Option<Arc<ToolRegistration>> {
         self.inner.scope().get(name)
     }
 
     #[must_use]
-    pub fn list(&self) -> Vec<Arc<dyn Tool>> {
+    pub fn list(&self) -> Vec<Arc<ToolRegistration>> {
         self.inner.scope().list().to_vec()
     }
 
@@ -558,22 +693,6 @@ impl ToolRegistry {
     #[must_use]
     pub fn tool_map(&self) -> HashMap<&'static str, bool> {
         self.inner.scope().tool_map()
-    }
-}
-
-/// Alternate names accepted for a tool, for model compatibility.
-#[must_use]
-pub fn aliases(name: &'static str) -> &'static [&'static str] {
-    match name {
-        "shell" => &["bash", "run", "terminal"],
-        "read" => &["view", "cat"],
-        "write" => &["create"],
-        "edit" => &["str_replace", "str_replace_editor"],
-        "glob" => &["find", "search_files"],
-        "grep" => &["search", "search_content"],
-        "webfetch" => &["fetch", "web_fetch"],
-        "sandbox" => &["execute_sandboxed"],
-        _ => &[],
     }
 }
 
@@ -997,7 +1116,6 @@ mod tests {
             subagent: None,
             interaction: None,
             interrupt: None,
-            shell: None,
             session_id: "ses_test".into(),
             message_id: "msg_test".into(),
             call_id: "call_1".into(),
@@ -1016,7 +1134,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for tool in ToolRegistry::new(Vec::new()).list() {
             let ctx = context(dir.path());
-            let Err(err) = tool.execute(&ctx, serde_json::json!({})).await else {
+            let Err(err) = tool
+                .execute(&ctx, serde_json::json!({}), ToolExecutionCapabilities::default())
+                .await
+            else {
                 continue; // covered by the test above
             };
             let message = err.to_string();
@@ -1026,6 +1147,36 @@ mod tests {
                 tool.name()
             );
         }
+    }
+
+    #[test]
+    fn an_unconfigured_tool_registration_has_no_network_access() {
+        struct DummyTool;
+        impl Tool for DummyTool {
+            fn name(&self) -> &'static str {
+                "dummy"
+            }
+            fn description(&self) -> &'static str {
+                "dummy"
+            }
+            fn schema(&self) -> Value {
+                serde_json::json!({"type":"object"})
+            }
+            fn execute<'a>(
+                &'a self,
+                _ctx: &'a ToolContext,
+                _input: Value,
+            ) -> BoxFuture<'a, Result<ToolOutput>> {
+                Box::pin(async { Ok(ToolOutput::default()) })
+            }
+        }
+        let registration = ToolRegistration::new(Arc::new(DummyTool));
+        let dir = tempfile::tempdir().unwrap();
+        let context = context(dir.path());
+        assert!(matches!(
+            registration.network_access(&context, &serde_json::json!({})),
+            NetworkAccess::None
+        ));
     }
 
     #[test]
@@ -1126,11 +1277,5 @@ mod tests {
         let schema = object_schema(json!({"path": {"type": "string"}}), &["path"]);
         assert_eq!(schema["required"], json!(["path"]));
         assert_eq!(schema["additionalProperties"], json!(false));
-    }
-
-    #[test]
-    fn aliases_cover_legacy_names() {
-        assert!(aliases("shell").contains(&"bash"));
-        assert!(!aliases("read").is_empty());
     }
 }

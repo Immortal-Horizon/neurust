@@ -22,7 +22,8 @@ use neurust_core::log::{
     ProjectionSink, State, Transcript, UndoableRevert,
 };
 use neurust_core::model::{MessageWithParts, Project, SavedPermission, Session};
-use neurust_core::shell::{Job, ShellJobStore, StoredJob};
+#[cfg(feature = "shell-jobs")]
+use neurust_shell::{Job, ShellJobStore, StoredJob};
 use std::sync::Arc;
 
 /// An engine error, as SQLite's.
@@ -68,22 +69,23 @@ pub fn state(store: &Arc<Store>) -> Arc<dyn State> {
 
 /// The engine's handle over this store.
 ///
-/// One handle for four ports, because the engine holds one thing. The
-/// projections all read and write the same database, so splitting them into
-/// four handles would mean four connections to one file.
+/// One handle for all persistence ports, because the engine holds one thing.
+/// The ports all read and write the same database, so exposing each as a
+/// separate handle would mean multiple connections to one file.
 #[must_use]
 pub fn storage(store: &Arc<Store>) -> Arc<neurust_core::log::Storage> {
-    Arc::new(
-        neurust_core::log::Storage::new(
-            Arc::clone(store) as Arc<dyn EventLog>,
-            Arc::clone(store) as Arc<dyn Transcript>,
-            Arc::clone(store) as Arc<dyn Inbox>,
-            Arc::clone(store) as Arc<dyn State>,
-        )
-        .with_shell_jobs(Arc::clone(store) as Arc<dyn ShellJobStore>),
-    )
+    Arc::new(neurust_core::log::Storage::new(
+        Arc::clone(store) as Arc<dyn EventLog>,
+        Arc::clone(store) as Arc<dyn Transcript>,
+        Arc::clone(store) as Arc<dyn Inbox>,
+        Arc::clone(store) as Arc<dyn State>,
+        Arc::clone(store) as Arc<dyn neurust_core::log::PermissionStore>,
+        Arc::clone(store) as Arc<dyn neurust_core::log::InstructionStore>,
+        Arc::clone(store) as Arc<dyn neurust_core::log::SessionPolicyStore>,
+    ))
 }
 
+#[cfg(feature = "shell-jobs")]
 impl ShellJobStore for Store {
     fn load(&self) -> neurust_core::Result<Vec<StoredJob>> {
         let rows = self
@@ -324,23 +326,6 @@ impl Transcript for Store {
 }
 
 impl Inbox for Store {
-    fn session_sandbox_modes(
-        &self,
-        session_id: &str,
-    ) -> neurust_core::Result<
-        std::collections::BTreeMap<String, neurust_core::permission::SandboxSelection>,
-    > {
-        self.session_sandbox_modes(session_id).map_err(engine_error)
-    }
-
-    fn set_session_sandbox_modes(
-        &self,
-        session_id: &str,
-        modes: std::collections::BTreeMap<String, neurust_core::permission::SandboxSelection>,
-    ) -> neurust_core::Result<u64> {
-        self.set_session_sandbox_modes(session_id, modes).map_err(engine_error)
-    }
-
     fn admit(
         &self,
         id: &str,
@@ -418,6 +403,25 @@ impl Inbox for Store {
     }
 }
 
+impl neurust_core::log::SessionPolicyStore for Store {
+    fn session_sandbox_modes(
+        &self,
+        session_id: &str,
+    ) -> neurust_core::Result<
+        std::collections::BTreeMap<String, neurust_core::permission::SandboxSelection>,
+    > {
+        self.session_sandbox_modes(session_id).map_err(engine_error)
+    }
+
+    fn set_session_sandbox_modes(
+        &self,
+        session_id: &str,
+        modes: std::collections::BTreeMap<String, neurust_core::permission::SandboxSelection>,
+    ) -> neurust_core::Result<u64> {
+        self.set_session_sandbox_modes(session_id, modes).map_err(engine_error)
+    }
+}
+
 impl State for Store {
     fn kv_get(&self, key: &str) -> neurust_core::Result<Option<serde_json::Value>> {
         self.kv_get(key).map_err(engine_error)
@@ -430,7 +434,9 @@ impl State for Store {
     fn kv_remove(&self, key: &str) -> neurust_core::Result<()> {
         self.kv_remove(key).map_err(engine_error)
     }
+}
 
+impl neurust_core::log::PermissionStore for Store {
     fn saved_permissions(&self, project_id: &str) -> neurust_core::Result<Vec<SavedPermission>> {
         self.saved_permissions(project_id).map_err(engine_error)
     }
@@ -447,7 +453,9 @@ impl State for Store {
     fn delete_saved_permission(&self, id: &str) -> neurust_core::Result<()> {
         self.delete_saved_permission(id).map_err(engine_error)
     }
+}
 
+impl neurust_core::log::InstructionStore for Store {
     fn session_instruction_grants(&self, session_id: &str) -> neurust_core::Result<Vec<String>> {
         self.session_instruction_grants(session_id).map_err(engine_error)
     }
@@ -511,7 +519,7 @@ impl State for Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shell-jobs"))]
 mod shell_job_tests {
     use super::*;
     use std::path::PathBuf;
@@ -528,7 +536,7 @@ mod shell_job_tests {
             started_at: 100,
             sequence: 3,
             elapsed_ms: None,
-            outcome: neurust_core::shell::Outcome::Running,
+            outcome: neurust_shell::Outcome::Running,
             bytes: 0,
         };
 
@@ -538,16 +546,16 @@ mod shell_job_tests {
         assert_eq!(loaded[0].job.id, job.id);
         assert_eq!(loaded[0].job.path, job.path);
         assert_eq!(loaded[0].owner_epoch, "owner-a");
-        assert_eq!(loaded[0].job.outcome, neurust_core::shell::Outcome::Running);
+        assert_eq!(loaded[0].job.outcome, neurust_shell::Outcome::Running);
 
         let mut finished = loaded[0].job.clone();
-        finished.outcome = neurust_core::shell::Outcome::Killed;
+        finished.outcome = neurust_shell::Outcome::Killed;
         finished.elapsed_ms = Some(50);
         finished.bytes = 12;
         store.save(&finished, "owner-b").expect("save terminal job");
         let loaded = store.load().expect("reload terminal job");
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].job.outcome, neurust_core::shell::Outcome::Killed);
+        assert_eq!(loaded[0].job.outcome, neurust_shell::Outcome::Killed);
         assert_eq!(loaded[0].job.elapsed_ms, Some(50));
         assert_eq!(loaded[0].job.bytes, 12);
 

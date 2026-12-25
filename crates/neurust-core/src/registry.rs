@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 pub enum ToolEdit {
     /// Add a tool. A tool with the same name is replaced in place, so a reload
     /// updates rather than accumulating duplicates that shadow each other.
-    Add(Arc<dyn crate::tool::Tool>),
+    Add(Arc<crate::tool::ToolRegistration>),
     /// Remove a tool by name. Removing a tool that is not there is a no-op.
     Remove(&'static str),
     /// An arbitrary transform, for a change that has to compute.
@@ -35,7 +35,7 @@ pub enum ToolEdit {
 impl ToolEdit {
     /// Adds a tool held by reference, which is how `McpRegistry::tools()`
     /// hands them out.
-    pub fn add(tool: &Arc<dyn crate::tool::Tool>) -> Self {
+    pub fn add(tool: &Arc<crate::tool::ToolRegistration>) -> Self {
         ToolEdit::Add(Arc::clone(tool))
     }
 }
@@ -46,27 +46,21 @@ impl ToolEdit {
 /// underneath it while the step runs.
 #[derive(Clone, Default)]
 pub struct ToolSet {
-    tools: Vec<Arc<dyn crate::tool::Tool>>,
+    tools: Vec<Arc<crate::tool::ToolRegistration>>,
 }
 
 impl ToolSet {
     #[must_use]
-    pub fn new(tools: Vec<Arc<dyn crate::tool::Tool>>) -> Self {
+    pub fn new(tools: Vec<Arc<crate::tool::ToolRegistration>>) -> Self {
         ToolSet { tools }
     }
 
-    pub fn get(&self, name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
-        if let Some(tool) = self.tools.iter().find(|tool| tool.name() == name) {
-            return Some(Arc::clone(tool));
-        }
-        self.tools
-            .iter()
-            .find(|tool| crate::tool::aliases(tool.name()).contains(&name))
-            .map(Arc::clone)
+    pub fn get(&self, name: &str) -> Option<Arc<crate::tool::ToolRegistration>> {
+        self.tools.iter().find(|tool| tool.name() == name).map(Arc::clone)
     }
 
     #[must_use]
-    pub fn list(&self) -> &[Arc<dyn crate::tool::Tool>] {
+    pub fn list(&self) -> &[Arc<crate::tool::ToolRegistration>] {
         &self.tools
     }
 
@@ -80,7 +74,7 @@ impl ToolSet {
         self.tools.is_empty()
     }
 
-    pub fn add(&mut self, tool: Arc<dyn crate::tool::Tool>) {
+    pub fn add(&mut self, tool: Arc<crate::tool::ToolRegistration>) {
         if let Some(slot) = self.tools.iter_mut().find(|existing| existing.name() == tool.name()) {
             *slot = tool;
             return;
@@ -134,7 +128,7 @@ impl ToolSet {
 /// The tool registry: a base plus edits, replayed on every read.
 #[derive(Clone)]
 pub struct ToolRegistry {
-    base: Vec<Arc<dyn crate::tool::Tool>>,
+    base: Vec<Arc<crate::tool::ToolRegistration>>,
     edits: Arc<Mutex<Vec<ToolEdit>>>,
     /// Last computed view and the edit count it was built from.
     ///
@@ -171,7 +165,7 @@ impl ToolRegistry {
     /// # }
     /// ```
     #[must_use]
-    pub fn new(base: Vec<Arc<dyn crate::tool::Tool>>) -> Self {
+    pub fn new(base: Vec<Arc<crate::tool::ToolRegistration>>) -> Self {
         ToolRegistry {
             base,
             edits: Arc::new(Mutex::new(Vec::new())),
@@ -301,8 +295,15 @@ mod tests {
         }
     }
 
-    fn named(name: &'static str) -> Arc<dyn Tool> {
-        Arc::new(Named(name))
+    fn named(name: &'static str) -> Arc<crate::tool::ToolRegistration> {
+        Arc::new(crate::tool::ToolRegistration::new(Arc::new(Named(name))))
+    }
+
+    #[test]
+    fn tool_names_are_identifiers_without_implicit_aliases() {
+        let tools = ToolSet::new(vec![named("shell")]);
+        assert!(tools.get("shell").is_some());
+        assert!(tools.get("bash").is_none());
     }
 
     /// The core property: an edit never changes a scope somebody already holds.
@@ -363,8 +364,7 @@ mod tests {
             edits: Arc::new(Mutex::new(Vec::new())),
             cache: Arc::new(Mutex::new(None)),
         };
-        registry
-            .register(ToolEdit::Apply(Arc::new(|set: &mut ToolSet| set.add(Arc::new(Named("c"))))));
+        registry.register(ToolEdit::Apply(Arc::new(|set: &mut ToolSet| set.add(named("c")))));
         registry.register(ToolEdit::Remove("a"));
         assert_eq!(registry.scope().names(), vec!["c"]);
     }
@@ -372,11 +372,7 @@ mod tests {
     #[test]
     fn mcp_tools_are_recognised_and_removable_as_a_set() {
         let registry = ToolRegistry {
-            base: vec![
-                named("read"),
-                Arc::new(Named("mcp__docs__search")),
-                Arc::new(Named("mcp__db__search")),
-            ],
+            base: vec![named("read"), named("mcp__docs__search"), named("mcp__db__search")],
             edits: Arc::new(Mutex::new(Vec::new())),
             cache: Arc::new(Mutex::new(None)),
         };
@@ -424,7 +420,7 @@ mod tests {
     #[test]
     fn a_step_sees_one_consistent_tool_set() {
         let registry = ToolRegistry {
-            base: vec![named("read"), Arc::new(Named("mcp__docs__search"))],
+            base: vec![named("read"), named("mcp__docs__search")],
             edits: Arc::new(Mutex::new(Vec::new())),
             cache: Arc::new(Mutex::new(None)),
         };

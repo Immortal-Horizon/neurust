@@ -35,16 +35,21 @@
 //! One directory per skill; the directory name is the skill name. Files are
 //! discovered and sorted, so the result is deterministic.
 
+#[cfg(test)]
 use crate::config::markdown;
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// Frontmatter fields a skill may set.
 ///
 /// TOML frontmatter uses snake_case field names. Third-party skills
 /// with YAML frontmatter continue to use the bounded YAML reader.
+#[cfg(test)]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SkillMeta {
@@ -68,6 +73,7 @@ pub struct SkillMeta {
     pub source: Option<PathBuf>,
 }
 
+#[cfg(test)]
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct TomlSkillMeta {
@@ -78,6 +84,7 @@ struct TomlSkillMeta {
     autoinvoke: Option<bool>,
 }
 
+#[cfg(test)]
 impl From<TomlSkillMeta> for SkillMeta {
     fn from(meta: TomlSkillMeta) -> Self {
         Self {
@@ -224,6 +231,7 @@ impl Skill {
 /// neither are skipped rather than erroring, because a stray file should not
 /// stop the others loading.
 #[must_use]
+#[cfg(test)]
 pub fn load(root: &Path) -> Vec<Skill> {
     let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
     let mut directories: Vec<PathBuf> =
@@ -241,6 +249,7 @@ pub fn load(root: &Path) -> Vec<Skill> {
 
 /// Loads one skill directory.
 #[must_use]
+#[cfg(test)]
 pub fn load_one(directory: &Path) -> Option<Skill> {
     let mut entry = None;
     for name in ["SKILL.md", "skill.md", "index.md"] {
@@ -295,6 +304,7 @@ pub fn load_one(directory: &Path) -> Option<Skill> {
     })
 }
 
+#[cfg(test)]
 fn deserialize_meta(data: &markdown::FrontmatterData) -> Result<SkillMeta, String> {
     match data {
         markdown::FrontmatterData::Toml(value) => markdown::FrontmatterData::Toml(value.clone())
@@ -931,45 +941,5 @@ mod tests {
             &crate::identity::Identity::anonymous(),
         );
         assert!(!prompt.text().contains("# Skills"), "{prompt}");
-    }
-
-    /// Discovery finds skills in the conventional places and dedupes by name,
-    /// closest first.
-    #[test]
-    fn discovery_dedupes_by_name_closest_first() {
-        let workspace = tempfile::tempdir().unwrap();
-        let nested = tempfile::tempdir().unwrap();
-        // The workspace root copy, and a nested one that should win.
-        write(
-            workspace.path(),
-            "skills/dup/SKILL.md",
-            "---\ndescription: from root\n---\n\nroot body\n",
-        );
-        write(
-            nested.path(),
-            "skills/dup/SKILL.md",
-            "---\ndescription: from nested\n---\n\nnested body\n",
-        );
-
-        let found = crate::session::discover_skills(
-            nested.path(),
-            workspace.path(),
-            &crate::identity::Identity::anonymous(),
-        );
-        let dup: Vec<&crate::skill::Skill> =
-            found.iter().filter(|skill| skill.name == "dup").collect();
-        assert_eq!(dup.len(), 1, "a name must appear once, closest first");
-        assert_eq!(dup[0].description, "from nested", "the closer copy must win");
-
-        // An empty directory is empty, not an error.
-        let empty = tempfile::tempdir().unwrap();
-        assert!(
-            crate::session::discover_skills(
-                empty.path(),
-                empty.path(),
-                &crate::identity::Identity::anonymous()
-            )
-            .is_empty()
-        );
     }
 }

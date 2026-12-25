@@ -269,8 +269,12 @@ pub fn environment_section(env: &Environment<'_>) -> String {
     let mut out = String::from("# Environment\n");
     writeln!(out, "- Platform: {}", env.platform).ok();
     writeln!(out, "- Today's date: {}", env.date).ok();
-    writeln!(out, "- Working directory: {}", env.cwd.display()).ok();
-    writeln!(out, "- Workspace root: {}", env.workspace_root.display()).ok();
+    if !env.cwd.as_os_str().is_empty() {
+        writeln!(out, "- Working directory: {}", env.cwd.display()).ok();
+    }
+    if !env.workspace_root.as_os_str().is_empty() {
+        writeln!(out, "- Workspace root: {}", env.workspace_root.display()).ok();
+    }
     // Only when set. "The user is nobody" is worse than the line being absent,
     // and a model that needs to address someone can still ask.
     if let Some(username) = env.username.map(str::trim).filter(|name| !name.is_empty()) {

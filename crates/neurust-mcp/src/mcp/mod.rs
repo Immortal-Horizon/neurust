@@ -10,12 +10,12 @@ pub mod protocol;
 pub mod transport;
 
 use crate::config::McpServerConfig;
-use crate::error::{Error, Result};
-use crate::tool::{
-    Attachment, AttachmentKind, NetworkAccess, NetworkDestination, Tool, ToolContext,
-    ToolExecutionCapabilities, ToolOutput,
-};
 use futures_util::future::BoxFuture;
+use neurust_core::error::{Error, Result};
+use neurust_core::tool::{
+    Attachment, AttachmentKind, NetworkAccess, NetworkDestination, Tool, ToolContext,
+    ToolExecution, ToolExecutionCapabilities, ToolOutput, ToolPolicy, ToolRegistration,
+};
 use protocol::{CallResult, Content, ToolSpec};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -53,7 +53,7 @@ impl McpClient {
         name: impl Into<String>,
         transport: Box<dyn Transport>,
         call_timeout: Duration,
-        identity: &crate::identity::Identity,
+        identity: &neurust_core::identity::Identity,
     ) -> std::result::Result<Self, String> {
         let name = name.into();
         let mut client = McpClient {
@@ -276,7 +276,7 @@ impl std::fmt::Display for McpFailure {
 #[derive(Clone, Default)]
 pub struct McpRegistry {
     clients: Vec<Arc<McpClient>>,
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Vec<Arc<ToolRegistration>>,
     failures: Vec<McpFailure>,
 }
 
@@ -287,7 +287,7 @@ impl McpRegistry {
     }
 
     #[must_use]
-    pub fn tools(&self) -> &[Arc<dyn Tool>] {
+    pub fn tools(&self) -> &[Arc<ToolRegistration>] {
         &self.tools
     }
 
@@ -312,7 +312,7 @@ impl McpRegistry {
     /// their own usefulness; each is bounded by its own timeout.
     pub async fn connect_all(
         config: &HashMap<String, McpServerConfig>,
-        identity: &crate::identity::Identity,
+        identity: &neurust_core::identity::Identity,
     ) -> Self {
         Self::connect_all_with_transport_factory(config, identity, |_, entry, timeout| {
             transport::transport_for(&entry, timeout)
@@ -328,7 +328,7 @@ impl McpRegistry {
     /// transports until its sandbox is verified.
     pub async fn connect_all_with_transport_factory<F>(
         config: &HashMap<String, McpServerConfig>,
-        identity: &crate::identity::Identity,
+        identity: &neurust_core::identity::Identity,
         transport_factory: F,
     ) -> Self
     where
@@ -429,12 +429,13 @@ impl McpRegistry {
                     }
                     for spec in specs {
                         let egress = tool_egress.get(&spec.name).cloned().unwrap_or_default();
-                        registry.tools.push(Arc::new(McpTool::new_with_egress(
-                            name.clone(),
-                            client.clone(),
-                            spec,
-                            egress,
-                        )));
+                        let tool =
+                            McpTool::new_with_egress(name.clone(), client.clone(), spec, egress);
+                        registry.tools.push(Arc::new(
+                            ToolRegistration::new(Arc::new(tool.clone()))
+                                .with_policy(Arc::new(tool.clone()))
+                                .with_execution(Arc::new(tool)),
+                        ));
                     }
                     let endpoint_egress = server_url
                         .as_deref()
@@ -450,12 +451,17 @@ impl McpRegistry {
                         operations.extend([McpOperation::PromptsList, McpOperation::PromptGet]);
                     }
                     for operation in operations {
-                        registry.tools.push(Arc::new(McpOperationTool::new(
+                        let tool = McpOperationTool::new(
                             name.clone(),
                             client.clone(),
                             operation,
                             endpoint_egress.clone(),
-                        )));
+                        );
+                        registry.tools.push(Arc::new(
+                            ToolRegistration::new(Arc::new(tool.clone()))
+                                .with_policy(Arc::new(tool.clone()))
+                                .with_execution(Arc::new(tool)),
+                        ));
                     }
                     registry.clients.push(client);
                 }
@@ -537,6 +543,7 @@ enum McpOperation {
 }
 
 /// An explicitly permission-gated MCP resources/prompts operation.
+#[derive(Clone)]
 pub struct McpOperationTool {
     name: &'static str,
     description: &'static str,
@@ -585,20 +592,15 @@ impl Tool for McpOperationTool {
     fn description(&self) -> &'static str {
         self.description
     }
-    /// The host-owned MCP transport routes each operation through its already
-    /// supervised worker or brokered HTTP connection.
-    fn runs_in_daemon(&self) -> bool {
-        true
-    }
     fn schema(&self) -> Value {
         match self.operation {
-            McpOperation::ResourceRead => crate::tool::object_schema(
+            McpOperation::ResourceRead => neurust_core::tool::object_schema(
                 json!({
                     "uri": {"type": "string", "minLength": 1}
                 }),
                 &["uri"],
             ),
-            McpOperation::PromptGet => crate::tool::object_schema(
+            McpOperation::PromptGet => neurust_core::tool::object_schema(
                 json!({
                     "name": {"type": "string", "minLength": 1},
                     "arguments": {"type": "object"}
@@ -606,11 +608,31 @@ impl Tool for McpOperationTool {
                 &["name"],
             ),
             McpOperation::ResourcesList | McpOperation::PromptsList => {
-                crate::tool::object_schema(json!({}), &[])
+                neurust_core::tool::object_schema(json!({}), &[])
             }
         }
     }
-    fn permission_resources(&self, _ctx: &ToolContext, input: &Value) -> Vec<String> {
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async {
+            Err(Error::tool(
+                "mcp",
+                "MCP tools must be run through their registered execution contract",
+            ))
+        })
+    }
+}
+
+impl ToolPolicy for McpOperationTool {
+    fn permission_resources(
+        &self,
+        _tool: &dyn Tool,
+        _ctx: &ToolContext,
+        input: &Value,
+    ) -> Vec<String> {
         let resource = match self.operation {
             McpOperation::ResourcesList => "mcp:resources:list".to_owned(),
             McpOperation::ResourceRead => input
@@ -627,22 +649,28 @@ impl Tool for McpOperationTool {
         };
         vec![resource]
     }
-    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> NetworkAccess {
+    fn network_access(
+        &self,
+        _tool: &dyn Tool,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> NetworkAccess {
         if self.egress.is_empty() {
             NetworkAccess::None
         } else {
             NetworkAccess::Destinations(self.egress.clone())
         }
     }
-    fn execute<'a>(
-        &'a self,
-        ctx: &'a ToolContext,
-        input: Value,
-    ) -> BoxFuture<'a, Result<ToolOutput>> {
-        self.execute_with_capabilities(ctx, input, ToolExecutionCapabilities::default())
+}
+
+impl ToolExecution for McpOperationTool {
+    fn runs_in_daemon(&self) -> bool {
+        true
     }
+
     fn execute_with_capabilities<'a>(
         &'a self,
+        _tool: &'a dyn Tool,
         ctx: &'a ToolContext,
         input: Value,
         capabilities: ToolExecutionCapabilities,
@@ -720,6 +748,7 @@ fn validate_remote_tool_egress(
 ///
 /// The name is namespaced `mcp__<server>__<tool>`: two servers may both offer
 /// `search`, and the model has to be able to tell which one it is calling.
+#[derive(Clone)]
 pub struct McpTool {
     /// Owned, then handed out as `&'static str` because the trait contract
     /// asks for one.
@@ -797,23 +826,13 @@ impl Tool for McpTool {
         self.description
     }
 
-    /// The host-owned MCP transport routes calls through its supervised worker
-    /// or brokered HTTP connection; this wrapper does not launch a process.
-    fn runs_in_daemon(&self) -> bool {
-        true
-    }
-
     /// The server's own schema, passed through. Inventing our own would
     /// disagree with what the server actually accepts.
     fn schema(&self) -> Value {
         if self.schema.is_null() {
-            return crate::tool::object_schema(json!({}), &[]);
+            return neurust_core::tool::object_schema(json!({}), &[]);
         }
         self.schema.clone()
-    }
-
-    fn guidance(&self) -> &'static str {
-        ""
     }
 
     /// No workspace boundary, stated rather than inherited.
@@ -829,35 +848,65 @@ impl Tool for McpTool {
     /// The permission gate does hold: `permission_action` is the server's tool
     /// name and `permission_resources` defaults to `["*"]`, so a call is `ask`
     /// unless the user wrote a rule for it.
-    fn boundary_path(&self, _ctx: &ToolContext, _input: &Value) -> Option<std::path::PathBuf> {
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async {
+            Err(Error::tool(
+                "mcp",
+                "MCP tools must be run through their registered execution contract",
+            ))
+        })
+    }
+}
+
+impl ToolPolicy for McpTool {
+    fn guidance(&self) -> &'static str {
+        ""
+    }
+    fn boundary_path(
+        &self,
+        _tool: &dyn Tool,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> Option<std::path::PathBuf> {
         None
     }
-
-    fn permission_resources(&self, _ctx: &ToolContext, _input: &Value) -> Vec<String> {
+    fn permission_resources(
+        &self,
+        _tool: &dyn Tool,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> Vec<String> {
         self.egress
             .iter()
             .map(|destination| format!("network:{}:{}", destination.host, destination.port))
             .collect()
     }
 
-    fn network_access(&self, _ctx: &ToolContext, _input: &Value) -> NetworkAccess {
+    fn network_access(
+        &self,
+        _tool: &dyn Tool,
+        _ctx: &ToolContext,
+        _input: &Value,
+    ) -> NetworkAccess {
         if self.egress.is_empty() {
             NetworkAccess::None
         } else {
             NetworkAccess::Destinations(self.egress.clone())
         }
     }
+}
 
-    fn execute<'a>(
-        &'a self,
-        ctx: &'a ToolContext,
-        input: Value,
-    ) -> BoxFuture<'a, Result<ToolOutput>> {
-        self.execute_with_capabilities(ctx, input, ToolExecutionCapabilities::default())
+impl ToolExecution for McpTool {
+    fn runs_in_daemon(&self) -> bool {
+        true
     }
-
     fn execute_with_capabilities<'a>(
         &'a self,
+        _tool: &'a dyn Tool,
         ctx: &'a ToolContext,
         input: Value,
         capabilities: ToolExecutionCapabilities,
@@ -931,7 +980,7 @@ impl Tool for McpTool {
                     }
                 }
             }
-            let (mut text, truncated) = crate::util::truncate_bytes(&text, MAX_TOOL_TEXT_BYTES);
+            let (mut text, truncated) = truncate_tool_text(&text, MAX_TOOL_TEXT_BYTES);
 
             // Silence about an omission is how a model concludes the server
             // returned three images rather than the one it was handed.
@@ -975,6 +1024,19 @@ impl Tool for McpTool {
 }
 
 const MAX_TOOL_TEXT_BYTES: usize = 256 * 1024;
+
+fn truncate_tool_text(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
+    }
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut output = text[..end].to_owned();
+    output.push_str("\n... [truncated]");
+    (output, true)
+}
 
 /// Ceilings on image blocks in one MCP tool result.
 ///
@@ -1124,7 +1186,7 @@ mod tests {
                 "fake",
                 Box::new(transport),
                 Duration::from_secs(5),
-                &crate::identity::Identity::anonymous(),
+                &neurust_core::identity::Identity::anonymous(),
             )
             .await?,
         ))
@@ -1133,18 +1195,17 @@ mod tests {
     fn context() -> ToolContext {
         ToolContext {
             workspace_fs: None,
-            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
+            identity: std::sync::Arc::new(neurust_core::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
-            shell: None,
             session_id: "ses_1".into(),
             message_id: "msg_1".into(),
             call_id: "call_1".into(),
-            agent: crate::agent::Agent::fallback(),
+            agent: neurust_core::agent::Agent::fallback(),
             cwd: std::path::PathBuf::from("."),
             workspace_root: std::path::PathBuf::from("."),
-            bus: crate::bus::Bus::new(8),
+            bus: neurust_core::bus::Bus::new(8),
             permissions: None,
         }
     }
@@ -1249,10 +1310,15 @@ mod tests {
             McpOperation::ResourceRead,
             vec![],
         );
-        assert!(operation.runs_in_daemon());
+        assert!(ToolExecution::runs_in_daemon(&operation));
         assert_eq!(operation.name(), "mcp__docs__resource_read");
         assert_eq!(
-            operation.permission_resources(&context(), &json!({"uri": "file:///doc"})),
+            ToolPolicy::permission_resources(
+                &operation,
+                &operation,
+                &context(),
+                &json!({"uri": "file:///doc"}),
+            ),
             vec!["mcp:resource:file:///doc"]
         );
         let context = transport::CallContext {
@@ -1260,7 +1326,7 @@ mod tests {
             call_id: "call_1".into(),
             tool: operation.name().into(),
             policy_generation: 1,
-            egress_policy: crate::permission::ToolAccessPolicy::default(),
+            egress_policy: neurust_core::permission::ToolAccessPolicy::default(),
         };
         assert_eq!(
             client.read_resource_with_context("file:///doc", &context).await.unwrap()["contents"]
@@ -1297,7 +1363,7 @@ mod tests {
             "fake",
             Box::new(Arc::clone(&transport)),
             Duration::from_secs(5),
-            &crate::identity::Identity::anonymous(),
+            &neurust_core::identity::Identity::anonymous(),
         )
         .await
         else {
@@ -1317,8 +1383,15 @@ mod tests {
         let tool = McpTool::new("docs".into(), Arc::clone(&client), spec("search"));
 
         assert_eq!(tool.name(), "mcp__docs__search");
-        let output =
-            tool.execute(&context(), json!({"q": "rust"})).await.expect("the call should succeed");
+        let output = ToolExecution::execute_with_capabilities(
+            &tool,
+            &tool,
+            &context(),
+            json!({"q": "rust"}),
+            ToolExecutionCapabilities::default(),
+        )
+        .await
+        .expect("the call should succeed");
         assert_eq!(output.text, "ran search");
 
         // Read back from the fake's own record of what it was sent, so the
@@ -1339,11 +1412,11 @@ mod tests {
         );
 
         assert_eq!(
-            tool.network_access(&context(), &json!({})),
+            ToolPolicy::network_access(&tool, &tool, &context(), &json!({})),
             NetworkAccess::Destinations(vec![destination])
         );
         assert_eq!(
-            tool.permission_resources(&context(), &json!({})),
+            ToolPolicy::permission_resources(&tool, &tool, &context(), &json!({})),
             vec!["network:api.example.test:443"]
         );
     }
@@ -1390,7 +1463,7 @@ mod tests {
         let transport = Arc::new(FakeTransport::new(&["search"]));
         let registry = McpRegistry::connect_all_with_transport_factory(
             &servers,
-            &crate::identity::Identity::anonymous(),
+            &neurust_core::identity::Identity::anonymous(),
             move |_, _, _| {
                 let transport = Arc::clone(&transport);
                 Ok(Box::pin(async move { Ok(Box::new(transport) as Box<dyn Transport>) }))
@@ -1413,7 +1486,7 @@ mod tests {
         let factory_transport = Arc::clone(&transport);
         let registry = McpRegistry::connect_all_with_transport_factory(
             &servers,
-            &crate::identity::Identity::anonymous(),
+            &neurust_core::identity::Identity::anonymous(),
             move |_, _, _| {
                 let transport = Arc::clone(&factory_transport);
                 Ok(Box::pin(async move { Ok(Box::new(transport) as Box<dyn Transport>) }))
@@ -1427,7 +1500,12 @@ mod tests {
         assert!(names.contains(&"mcp__docs__prompts_list"));
         assert!(names.contains(&"mcp__docs__prompt_get"));
         assert!(names.iter().all(|name| {
-            registry.tools().iter().find(|tool| tool.name() == *name).unwrap().runs_in_daemon()
+            registry
+                .tools()
+                .iter()
+                .find(|tool| tool.name() == *name)
+                .unwrap()
+                .runs_in_daemon_for_input(&json!({}))
         }));
     }
 
@@ -1443,7 +1521,7 @@ mod tests {
         let server_transport = Arc::clone(&transport);
         let registry = McpRegistry::connect_all_with_transport_factory(
             &servers,
-            &crate::identity::Identity::anonymous(),
+            &neurust_core::identity::Identity::anonymous(),
             move |_, _, _| {
                 let transport = Arc::clone(&server_transport);
                 Ok(Box::pin(async move { Ok(Box::new(transport) as Box<dyn Transport>) }))
@@ -1464,8 +1542,15 @@ mod tests {
         let client = connect(Arc::new(transport)).await.unwrap();
         let tool = McpTool::new("docs".into(), Arc::clone(&client), spec("search"));
 
-        let err =
-            tool.execute(&context(), json!({})).await.expect_err("must not look like success");
+        let err = ToolExecution::execute_with_capabilities(
+            &tool,
+            &tool,
+            &context(),
+            json!({}),
+            ToolExecutionCapabilities::default(),
+        )
+        .await
+        .expect_err("must not look like success");
         assert!(err.to_string().contains("the server refused"), "{err}");
         assert!(err.to_string().contains("mcp"), "the error must name the tool: {err}");
     }
@@ -1523,7 +1608,7 @@ mod tests {
             },
         );
         let registry =
-            McpRegistry::connect_all(&config, &crate::identity::Identity::anonymous()).await;
+            McpRegistry::connect_all(&config, &neurust_core::identity::Identity::anonymous()).await;
 
         assert!(registry.tools().is_empty());
         assert_eq!(registry.failures().len(), 1);
@@ -1545,7 +1630,7 @@ mod tests {
             },
         );
         let registry =
-            McpRegistry::connect_all(&config, &crate::identity::Identity::anonymous()).await;
+            McpRegistry::connect_all(&config, &neurust_core::identity::Identity::anonymous()).await;
         assert!(registry.failures().is_empty());
         assert_eq!(registry.server_count(), 0);
     }
@@ -1556,7 +1641,7 @@ mod tests {
         let factory_called = Arc::new(AtomicBool::new(false));
         let registry = McpRegistry::connect_all_with_transport_factory(
             &config,
-            &crate::identity::Identity::anonymous(),
+            &neurust_core::identity::Identity::anonymous(),
             {
                 let factory_called = Arc::clone(&factory_called);
                 move |_, _, _| {

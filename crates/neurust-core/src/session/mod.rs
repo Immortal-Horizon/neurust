@@ -198,12 +198,6 @@ pub enum Command {
         providers: Arc<dyn crate::provider::ProviderBackend>,
     },
     SetMode(crate::permission::Mode, u64),
-    /// Run one command-template shell interpolation through normal tool
-    /// admission before its enclosing prompt is admitted.
-    PreflightShell {
-        command: String,
-        reply: oneshot::Sender<Result<String>>,
-    },
     /// Run one host-requested tool call through the session's normal policy
     /// and worker admission path.
     PreflightTool {
@@ -289,7 +283,9 @@ pub struct SessionManager {
     /// Supplies per-turn repository context without baking a host process
     /// launch policy into the session engine.
     repo_state_provider: Arc<dyn crate::vcs::RepoStateProvider>,
+    workspace_context_provider: Option<Arc<dyn crate::workspace::WorkspaceContextProvider>>,
     instruction_workspace_fs: Option<Arc<dyn crate::tool::WorkspaceFs>>,
+    tool_workspace_fs_provider: Option<Arc<dyn crate::tool::WorkspaceFsProvider>>,
     host_prompt_instructions: Arc<str>,
     prompt_layers: Arc<std::sync::RwLock<Arc<crate::prompt::PromptLayers>>>,
     session_prompt_layers: Arc<std::sync::RwLock<HashMap<String, crate::prompt::PromptLayers>>>,
@@ -301,13 +297,9 @@ pub struct SessionManager {
     /// front end is listening and nothing else configures it.
     pub interaction: Arc<crate::interaction::Interaction>,
 
-    /// Background commands started by any turn in this process.
-    ///
-    /// Shared rather than per-session because a cargo build outlives the turn
-    /// that started it, and a process is the right scope for a process.
-    pub shell: Arc<crate::shell::Shell>,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,
+    workspace_enabled: bool,
     /// Who the host is.
     pub identity: Arc<crate::identity::Identity>,
     live: LiveSessions,
@@ -396,7 +388,7 @@ impl SessionManager {
     /// Builds a manager over a host's wiring.
     ///
     /// Everything the engine needs is passed in, and nothing is looked up: the
-    /// configuration, the four ports, the bus, the providers, the tools, the
+    /// configuration, the persistence ports, the bus, the providers, the tools, the
     /// permissions, the workspace and the identity.
     ///
     /// # Examples
@@ -430,7 +422,7 @@ impl SessionManager {
     ///     "/w",
     ///     Mode::DenyAll,
     ///     bus.clone(),
-    ///     storage.state().clone(),
+    ///     storage.permissions().clone(),
     /// ));
     ///
     /// let manager = SessionManager::new(
@@ -464,12 +456,6 @@ impl SessionManager {
         identity: Arc<crate::identity::Identity>,
     ) -> Self {
         let interaction = Arc::new(crate::interaction::Interaction::new(bus.clone()));
-        let shell = crate::shell::Shell::new(bus.clone(), identity.paths().state_dir.join("shell"));
-        let shell = match storage.shell_jobs() {
-            Some(store) => shell.with_job_store(Arc::clone(store)),
-            None => shell,
-        };
-        let shell = Arc::new(shell);
         SessionManager {
             configuration: Arc::new(std::sync::RwLock::new(Arc::new(SessionConfiguration {
                 config: Arc::clone(&config),
@@ -481,8 +467,10 @@ impl SessionManager {
             providers,
             tools,
             tool_executor: Arc::new(InProcessToolExecutor),
-            repo_state_provider: Arc::new(crate::vcs::ProcessRepoStateProvider),
+            repo_state_provider: Arc::new(crate::vcs::UnavailableRepoStateProvider),
+            workspace_context_provider: None,
             instruction_workspace_fs: None,
+            tool_workspace_fs_provider: None,
             host_prompt_instructions: Arc::from(""),
             prompt_layers: Arc::new(std::sync::RwLock::new(Arc::new(
                 crate::prompt::PromptLayers::default(),
@@ -491,9 +479,9 @@ impl SessionManager {
             session_instruction_overrides: Arc::new(std::sync::RwLock::new(HashMap::new())),
             permissions,
             interaction,
-            shell,
             cwd,
             workspace_root,
+            workspace_enabled: true,
             identity,
             live: Arc::new(std::sync::Mutex::new(HashMap::new())),
             idle: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -501,11 +489,46 @@ impl SessionManager {
         }
     }
 
+    /// Creates a session manager without a workspace, repository, or automatic
+    /// project discovery. Registered tools still receive no filesystem
+    /// capability unless the host explicitly installs one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_without_workspace(
+        config: Arc<Config>,
+        storage: Arc<Storage>,
+        bus: Bus,
+        providers: Arc<dyn crate::provider::ProviderBackend>,
+        tools: Arc<ToolRegistry>,
+        permissions: Arc<Permissions>,
+        identity: Arc<crate::identity::Identity>,
+    ) -> Self {
+        Self::new(
+            config,
+            storage,
+            bus,
+            providers,
+            tools,
+            permissions,
+            PathBuf::new(),
+            PathBuf::new(),
+            identity,
+        )
+        .without_workspace()
+    }
+
+    /// Disables project discovery on an existing manager. Use this for hosts
+    /// whose sessions have no filesystem workspace.
+    #[must_use]
+    pub fn without_workspace(mut self) -> Self {
+        self.workspace_enabled = false;
+        self
+    }
+
     /// Returns a host service snapshot for integrations that need to create a
     /// child session or subagent host.
     ///
     /// The returned handle shares this manager's stores, tools, permissions,
-    /// shell registry and shutdown signal. Its configuration snapshot is
+    /// shutdown signal. Its configuration snapshot is
     /// isolated from later reloads, matching the configuration lifetime of a
     /// session actor created at the same point.
     #[must_use]
@@ -519,16 +542,18 @@ impl SessionManager {
             tools: Arc::clone(&self.tools),
             tool_executor: Arc::clone(&self.tool_executor),
             repo_state_provider: Arc::clone(&self.repo_state_provider),
+            workspace_context_provider: self.workspace_context_provider.clone(),
             instruction_workspace_fs: self.instruction_workspace_fs.clone(),
+            tool_workspace_fs_provider: self.tool_workspace_fs_provider.clone(),
             host_prompt_instructions: Arc::clone(&self.host_prompt_instructions),
             prompt_layers: Arc::clone(&self.prompt_layers),
             session_prompt_layers: Arc::clone(&self.session_prompt_layers),
             session_instruction_overrides: Arc::clone(&self.session_instruction_overrides),
             permissions: Arc::clone(&self.permissions),
             interaction: Arc::clone(&self.interaction),
-            shell: Arc::clone(&self.shell),
             cwd: self.cwd.clone(),
             workspace_root: self.workspace_root.clone(),
+            workspace_enabled: self.workspace_enabled,
             identity: Arc::clone(&self.identity),
             shutting_down: Arc::clone(&self.shutting_down),
         })
@@ -556,6 +581,16 @@ impl SessionManager {
         self
     }
 
+    /// Installs the optional host-owned project discovery component.
+    #[must_use]
+    pub fn with_workspace_context_provider(
+        mut self,
+        provider: Arc<dyn crate::workspace::WorkspaceContextProvider>,
+    ) -> Self {
+        self.workspace_context_provider = Some(provider);
+        self
+    }
+
     /// Installs the descriptor-backed workspace capability used for
     /// project instruction discovery. Child sessions inherit the capability.
     #[must_use]
@@ -564,6 +599,19 @@ impl SessionManager {
         workspace_fs: Arc<dyn crate::tool::WorkspaceFs>,
     ) -> Self {
         self.instruction_workspace_fs = Some(workspace_fs);
+        self
+    }
+
+    /// Installs a host-controlled filesystem capability for ordinary tool
+    /// execution. This is intentionally separate from the capability used to
+    /// discover project instructions: reading prompt context does not grant
+    /// tools authority to modify workspace files.
+    #[must_use]
+    pub fn with_tool_workspace_fs_provider(
+        mut self,
+        provider: Arc<dyn crate::tool::WorkspaceFsProvider>,
+    ) -> Self {
+        self.tool_workspace_fs_provider = Some(provider);
         self
     }
 
@@ -696,7 +744,10 @@ impl SessionManager {
             .or_else(|| crate::agent::get(&agents, &agent_id).and_then(|agent| agent.model.clone()))
             .or_else(|| config.model.clone())
             .or_else(|| {
-                configuration.providers.default_model(config).map(|model| model.to_string_ref())
+                configuration
+                    .providers
+                    .default_model(&config.provider_settings())
+                    .map(|model| model.to_string_ref())
             });
 
         let now = crate::time::now_ms_i64();
@@ -799,7 +850,7 @@ impl SessionManager {
         session_id: &str,
     ) -> Result<std::collections::BTreeMap<String, crate::permission::SandboxSelection>> {
         self.get(session_id).await?;
-        self.storage.inbox().session_sandbox_modes(session_id)
+        self.storage.session_policy().session_sandbox_modes(session_id)
     }
 
     /// Replaces the durable per-capability sandbox selections for future turns.
@@ -809,7 +860,8 @@ impl SessionManager {
         modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
     ) -> Result<u64> {
         self.get(session_id).await?;
-        let generation = self.storage.inbox().set_session_sandbox_modes(session_id, modes)?;
+        let generation =
+            self.storage.session_policy().set_session_sandbox_modes(session_id, modes)?;
         self.bus.publish(
             kind::SESSION_UPDATED,
             Some(session_id),
@@ -1086,19 +1138,6 @@ impl SessionManager {
         handle.tx.send(Command::Run).map_err(|_| Error::msg("session is no longer running"))
     }
 
-    /// Runs a slash-command interpolation through the session actor's ordinary
-    /// shell permission and worker path. It completes before the caller admits
-    /// the expanded prompt, and therefore observes the session's current mode.
-    pub async fn preflight_shell(&self, session_id: &str, command: &str) -> Result<String> {
-        let handle = self.actor(session_id).await?;
-        let (reply, result) = oneshot::channel();
-        handle
-            .tx
-            .send(Command::PreflightShell { command: command.to_owned(), reply })
-            .map_err(|_| Error::msg("session is no longer running"))?;
-        result.await.map_err(|_| Error::msg("session ended before shell preflight completed"))?
-    }
-
     /// Runs one host-requested tool call through the session's ordinary
     /// permission, sandbox, and worker path. The tool result is still recorded
     /// in the transcript and can raise normal interactive permission prompts.
@@ -1123,11 +1162,6 @@ impl SessionManager {
     ///
     /// Returns [`crate::error::Error::Message`] describing what was refused.
     pub async fn interrupt(&self, session_id: &str) -> Result<()> {
-        // Stop the session's background commands first. Raising the turn's flag
-        // does not reach a process the turn started ten minutes ago and has
-        // already returned from, so without this /interrupt would report that it
-        // stopped something while the build carried on.
-        let _ = self.shell.kill_session(session_id).await;
         let handle = self.actor(session_id).await?;
         // Raise the flag first: the actor may be mid-turn and will not reach its
         // command queue until the turn ends.
@@ -1277,13 +1311,6 @@ impl SessionManager {
     /// a command, but it can see the flag.
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        // Background work must not outlive the process that was asked to stop.
-        // kill_on_drop only fires if a task is dropped; this asks properly, so
-        // each command winds up and reports an exit code rather than being cut
-        // off. Either way it reaches the direct child and nothing further.
-        if let Err(error) = self.shell.shutdown().await {
-            tracing::error!(%error, "could not stop and persist background shell jobs");
-        }
         let handles: Vec<SessionHandle> =
             self.live.lock().unwrap_or_else(|err| err.into_inner()).values().cloned().collect();
         for handle in handles {
@@ -1378,7 +1405,6 @@ impl SessionManager {
     }
 
     async fn recover_for_project(&self, project_id: Option<&str>) -> Result<Vec<Recovery>> {
-        self.shell.recover().await?;
         let mut out = Vec::new();
         for claim in self.storage.log().execution_claims()? {
             // A deleted session takes its claim with it; nothing to reopen.
@@ -1465,29 +1491,6 @@ impl SessionManager {
         let (tx, rx) = mpsc::unbounded_channel();
         let interrupted = Arc::new(AtomicBool::new(false));
 
-        // A finished background command may outlive its turn, so the notice goes
-        // to the inbox, which survives both the turn and the process. It is
-        // admitted but not resumed, so no turn runs with nobody watching.
-        let manager = SessionManagerRef {
-            inbox: Arc::clone(self.storage.inbox()),
-            bus: self.bus.clone(),
-            prompt_layers: Arc::clone(&self.prompt_layers),
-            session_prompt_layers: Arc::clone(&self.session_prompt_layers),
-        };
-        self.shell.set_notifier(move |session_id, notice| {
-            let input = PromptInput::queued(notice);
-            // A failed admit loses the notice, not the result: the outcome stays
-            // on the spool file, so the loss is recoverable, but it is logged,
-            // because a notice that never arrives looks like a job that finished
-            // silently.
-            if let Err(err) = manager.admit(&session_id, &input, Delivery::Queue) {
-                tracing::warn!(
-                    target: "engine::session",
-                    "a finished background job could not deliver its notice: {err}"
-                );
-            }
-        });
-
         let idle = self
             .idle
             .lock()
@@ -1518,26 +1521,35 @@ impl SessionManager {
                 tools: Arc::clone(&self.tools),
                 tool_executor: Arc::clone(&self.tool_executor),
                 repo_state_provider: Arc::clone(&self.repo_state_provider),
+                workspace_context_provider: self.workspace_context_provider.clone(),
                 instruction_workspace_fs: self.instruction_workspace_fs.clone(),
+                tool_workspace_fs_provider: self.tool_workspace_fs_provider.clone(),
                 host_prompt_instructions: Arc::clone(&self.host_prompt_instructions),
                 prompt_layers: Arc::clone(&self.prompt_layers),
                 session_prompt_layers: Arc::clone(&self.session_prompt_layers),
                 session_instruction_overrides: Arc::clone(&self.session_instruction_overrides),
                 permissions: Arc::clone(&self.permissions),
                 interaction: Arc::clone(&self.interaction),
-                shell: Arc::clone(&self.shell),
                 cwd: self.cwd.clone(),
                 workspace_root: self.workspace_root.clone(),
+                workspace_enabled: self.workspace_enabled,
                 identity: Arc::clone(&self.identity),
                 shutting_down: Arc::clone(&self.shutting_down),
             }),
             idle,
-            skills: discover_skills_with_roots(
-                &self.cwd,
-                &self.workspace_root,
-                &self.identity,
-                &config_roots,
-            ),
+            skills: if self.workspace_enabled {
+                self.workspace_context_provider.as_ref().map_or_else(Vec::new, |provider| {
+                    provider.discover_skills(
+                        &self.cwd,
+                        &self.workspace_root,
+                        &self.identity,
+                        &config_roots,
+                        self.instruction_workspace_fs.as_deref(),
+                    )
+                })
+            } else {
+                Vec::new()
+            },
         };
         tokio::spawn(async move {
             let actor = runtime.actor(session);
@@ -1557,115 +1569,6 @@ pub struct Recovery {
     pub resumed: bool,
     /// Plain-language account, shown to whoever starts the app next.
     pub reason: String,
-}
-
-/// Finds skills in the workspace, in the directories the config lists.
-///
-/// `cwd` first, then up from the workspace root, so a marker in the working
-/// directory wins and a shared one still applies. Duplicates by name keep the
-/// first, which is the closest.
-///
-/// The project's own dot-directory is named by the identity, so a host called
-/// `other` looks in `.other/skills` rather than in a directory named for
-/// somebody else.
-#[must_use]
-pub fn discover_skills(
-    cwd: &std::path::Path,
-    workspace_root: &std::path::Path,
-    identity: &crate::identity::Identity,
-) -> Vec<crate::skill::Skill> {
-    discover_skills_with_roots(cwd, workspace_root, identity, &[])
-}
-
-/// Finds skills in the workspace and host-provided configuration roots.
-///
-/// Workspace roots retain precedence. Hosts can use additional roots for
-/// user, system, or snapshot-backed assets without asking Neurust to infer
-/// operating-system paths.
-#[must_use]
-pub fn discover_skills_with_roots(
-    cwd: &std::path::Path,
-    workspace_root: &std::path::Path,
-    identity: &crate::identity::Identity,
-    additional_roots: &[std::path::PathBuf],
-) -> Vec<crate::skill::Skill> {
-    let mut roots = vec![cwd.to_path_buf(), workspace_root.to_path_buf()];
-    // Their parents, so a skills directory next to the project still applies.
-    if let Some(parent) = cwd.parent() {
-        roots.push(parent.to_path_buf());
-    }
-    if let Some(parent) = workspace_root.parent() {
-        roots.push(parent.to_path_buf());
-    }
-    roots.extend(additional_roots.iter().cloned());
-
-    let mut seen = std::collections::HashSet::new();
-    let mut skills = Vec::new();
-    for root in roots {
-        for directory in skill_directories(&root, identity) {
-            if !directory.is_dir() {
-                continue;
-            }
-            for skill in crate::skill::load(&directory) {
-                if seen.insert(skill.name.clone()) {
-                    skills.push(skill);
-                }
-            }
-        }
-    }
-    skills
-}
-
-/// Conventional locations a skill directory can live in.
-fn skill_directories(
-    root: &std::path::Path,
-    identity: &crate::identity::Identity,
-) -> Vec<std::path::PathBuf> {
-    [root.join("skills"), root.join(identity.project_dir()).join("skills")].into_iter().collect()
-}
-
-/// Finds user-defined commands for a workspace.
-///
-/// `cwd` first, then up from the workspace root, matching [`discover_skills`]:
-/// a project command shadows a global one on purpose rather than by accident of
-/// ordering.
-#[must_use]
-pub fn discover_commands(
-    cwd: &std::path::Path,
-    workspace_root: &std::path::Path,
-    identity: &crate::identity::Identity,
-) -> Vec<crate::command::Command> {
-    discover_commands_with_roots(cwd, workspace_root, identity, &[])
-}
-
-/// Finds commands in the workspace and host-provided configuration roots,
-/// with workspace files taking precedence.
-#[must_use]
-pub fn discover_commands_with_roots(
-    cwd: &std::path::Path,
-    workspace_root: &std::path::Path,
-    identity: &crate::identity::Identity,
-    additional_roots: &[std::path::PathBuf],
-) -> Vec<crate::command::Command> {
-    let mut roots = vec![cwd.to_path_buf(), workspace_root.to_path_buf()];
-    if let Some(parent) = cwd.parent() {
-        roots.push(parent.to_path_buf());
-    }
-    if let Some(parent) = workspace_root.parent() {
-        roots.push(parent.to_path_buf());
-    }
-    roots.extend(additional_roots.iter().cloned());
-
-    let mut seen = std::collections::HashSet::new();
-    let mut commands = Vec::new();
-    for root in roots {
-        for command in crate::command::load(&root, identity) {
-            if seen.insert(command.name.clone()) {
-                commands.push(command);
-            }
-        }
-    }
-    commands
 }
 
 /// Everything a turn needs that a child session inherits unchanged.
@@ -1689,9 +1592,14 @@ pub struct SessionServices {
     pub tool_executor: Arc<dyn ToolExecutor>,
     /// Host-selected source for the repository summary attached to each turn.
     pub repo_state_provider: Arc<dyn crate::vcs::RepoStateProvider>,
+    /// Optional host-owned project context discovery.
+    workspace_context_provider: Option<Arc<dyn crate::workspace::WorkspaceContextProvider>>,
     /// Descriptor-backed workspace capability for bounded project instruction
     /// discovery. Shared with child sessions.
     instruction_workspace_fs: Option<Arc<dyn crate::tool::WorkspaceFs>>,
+    /// Filesystem authority used by tool calls, independently of the
+    /// instruction-discovery capability above.
+    tool_workspace_fs_provider: Option<Arc<dyn crate::tool::WorkspaceFsProvider>>,
     /// Product-specific policy supplied by the embedding host.
     host_prompt_instructions: Arc<str>,
     /// Host-managed system and tool prompt overlays.
@@ -1710,13 +1618,9 @@ pub struct SessionServices {
     /// permissions.
     pub interaction: Arc<crate::interaction::Interaction>,
 
-    /// Background commands started by any turn in this process.
-    ///
-    /// Shared rather than per-session because a cargo build outlives the turn
-    /// that started it, and a process is the right scope for a process.
-    pub shell: Arc<crate::shell::Shell>,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,
+    workspace_enabled: bool,
     /// Who the host is.
     ///
     /// Carried rather than read from a global so that two hosts in one process
@@ -1743,14 +1647,85 @@ impl SessionServices {
     /// capability when one is installed.
     #[must_use]
     pub fn project_instructions(&self) -> Vec<crate::instructions::Instruction> {
-        match &self.instruction_workspace_fs {
-            Some(workspace_fs) => crate::instructions::discover_in_workspace(
-                workspace_fs.as_ref(),
+        if !self.workspace_enabled {
+            return Vec::new();
+        }
+        self.workspace_context_provider.as_ref().map_or_else(Vec::new, |provider| {
+            provider.discover_project_instructions(
+                &self.cwd,
                 &self.workspace_root,
                 &self.identity,
-            ),
-            None => crate::instructions::discover(&self.cwd, &self.identity),
+                self.instruction_workspace_fs.as_deref(),
+            )
+        })
+    }
+
+    /// Loads configured instruction values through the optional host adapter.
+    #[must_use]
+    pub fn configured_instructions(&self) -> Vec<crate::instructions::Instruction> {
+        let Some(provider) = self.workspace_context_provider.as_ref() else {
+            return Vec::new();
+        };
+        let config = self.config_snapshot();
+        let mut roots = config.dirs.clone();
+        if self.workspace_enabled {
+            roots.push(self.workspace_root.clone());
         }
+        provider.discover_configured_instructions(
+            &config,
+            &roots,
+            self.workspace_enabled.then_some(self.workspace_root.as_path()),
+            self.instruction_workspace_fs.as_deref(),
+        )
+    }
+
+    /// Finds exact external instruction files so the session can obtain
+    /// approval before the host adapter reads their contents.
+    #[must_use]
+    pub fn external_instruction_paths(&self) -> Vec<PathBuf> {
+        let Some(provider) = self.workspace_context_provider.as_ref() else {
+            return Vec::new();
+        };
+        let config = self.config_snapshot();
+        let mut roots = config.dirs.clone();
+        if self.workspace_enabled {
+            roots.push(self.workspace_root.clone());
+        }
+        provider.external_instruction_paths(&config, &roots)
+    }
+
+    /// Reads one exact external path after the permission layer approves it.
+    #[must_use]
+    pub fn read_external_instruction(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<crate::instructions::Instruction> {
+        self.workspace_context_provider
+            .as_ref()
+            .and_then(|provider| provider.read_external_instruction(path))
+    }
+
+    /// Expands imports through the optional host adapter. Without it, the
+    /// engine keeps the supplied instruction values as-is.
+    #[must_use]
+    pub fn expand_instruction_imports(
+        &self,
+        instructions: Vec<crate::instructions::Instruction>,
+    ) -> Vec<crate::instructions::Instruction> {
+        let Some(provider) = self.workspace_context_provider.as_ref() else {
+            return instructions;
+        };
+        let config = self.config_snapshot();
+        let mut roots = config.dirs.clone();
+        if self.workspace_enabled {
+            roots.push(self.workspace_root.clone());
+        }
+        provider.expand_instruction_imports(
+            instructions,
+            &roots,
+            self.workspace_enabled.then_some(self.workspace_root.as_path()),
+            self.instruction_workspace_fs.as_deref(),
+        )
     }
 
     /// Returns the active host prompt overlays for this session.
@@ -1882,7 +1857,7 @@ impl SessionRuntime {
                     .and_then(|text| ModelRef::parse(&text))
             })
             .or_else(|| config.model.as_deref().and_then(ModelRef::parse))
-            .or_else(|| providers.default_model(&config))
+            .or_else(|| providers.default_model(&config.provider_settings()))
             .unwrap_or_else(|| ModelRef {
                 provider: "anthropic".to_string(),
                 model: "claude-sonnet-4-6".to_string(),
@@ -1890,7 +1865,7 @@ impl SessionRuntime {
             });
 
         let sandbox_modes =
-            self.storage.inbox().session_sandbox_modes(&session.id).unwrap_or_default();
+            self.storage.session_policy().session_sandbox_modes(&session.id).unwrap_or_default();
         SessionActor {
             runtime: self,
             session,
@@ -2099,10 +2074,6 @@ impl SessionActor<'_> {
                                         turn.session.policy_generation = generation;
                                     }
                                 }
-                                Command::PreflightShell { command, reply } => {
-                                    let result = turn.preflight_shell(&command).await;
-                                    let _ = reply.send(result);
-                                }
                                 Command::PreflightTool { name, input, reply } => {
                                     let result = turn.preflight_tool(&name, input).await;
                                     let _ = reply.send(result);
@@ -2135,10 +2106,6 @@ impl SessionActor<'_> {
                         self.session.permission_mode = mode;
                         self.session.policy_generation = generation;
                     }
-                }
-                Command::PreflightShell { command, reply } => {
-                    let result = self.preflight_shell(&command).await;
-                    let _ = reply.send(result);
                 }
                 Command::PreflightTool { name, input, reply } => {
                     let result = self.preflight_tool(&name, input).await;
@@ -2230,7 +2197,10 @@ mod tests {
             &self.catalog
         }
 
-        fn default_model(&self, _config: &Config) -> Option<ModelRef> {
+        fn default_model(
+            &self,
+            _settings: &neurust_protocol::ProviderSettings,
+        ) -> Option<ModelRef> {
             None
         }
 
@@ -2238,76 +2208,19 @@ mod tests {
             &'a self,
             _model: &'a ModelRef,
             _request: &'a crate::provider::ChatRequest,
-        ) -> BoxFuture<'a, crate::Result<crate::provider::ProviderStream>> {
-            Box::pin(async { Err(crate::Error::msg("provider disabled in engine test")) })
+        ) -> BoxFuture<'a, neurust_protocol::provider::Result<crate::provider::ProviderStream>>
+        {
+            Box::pin(async {
+                Err(neurust_protocol::ProviderError::new(
+                    "test",
+                    "provider disabled in engine test",
+                ))
+            })
         }
     }
 
     fn test_provider_backend() -> Arc<dyn crate::provider::ProviderBackend> {
         Arc::new(TestProviderBackend { catalog: crate::catalog::Catalog::bundled().clone() })
-    }
-
-    #[test]
-    fn discovery_includes_host_roots_after_workspace_roots() {
-        let workspace = tempfile::tempdir().unwrap();
-        let host = tempfile::tempdir().unwrap();
-        let identity = crate::identity::Identity::anonymous();
-        std::fs::create_dir_all(workspace.path().join("skills/shared")).unwrap();
-        std::fs::create_dir_all(host.path().join("skills/shared")).unwrap();
-        std::fs::create_dir_all(host.path().join("skills/host-only")).unwrap();
-        std::fs::create_dir_all(workspace.path().join("commands")).unwrap();
-        std::fs::create_dir_all(host.path().join("commands")).unwrap();
-        std::fs::write(
-            workspace.path().join("skills/shared/SKILL.md"),
-            "+++\nname = 'shared'\n+++\nWorkspace skill.",
-        )
-        .unwrap();
-        std::fs::write(
-            host.path().join("skills/shared/SKILL.md"),
-            "+++\nname = 'shared'\n+++\nHost duplicate.",
-        )
-        .unwrap();
-        std::fs::write(
-            host.path().join("skills/host-only/SKILL.md"),
-            "+++\nname = 'host-only'\n+++\nHost skill.",
-        )
-        .unwrap();
-        std::fs::write(
-            workspace.path().join("commands/shared.md"),
-            "+++\ndescription = 'workspace command'\n+++\nWorkspace prompt.",
-        )
-        .unwrap();
-        std::fs::write(
-            host.path().join("commands/shared.md"),
-            "+++\ndescription = 'host command'\n+++\nHost prompt.",
-        )
-        .unwrap();
-        std::fs::write(
-            host.path().join("commands/host-only.md"),
-            "+++\ndescription = 'host command'\n+++\nHost prompt.",
-        )
-        .unwrap();
-
-        let extra_roots = vec![host.path().to_path_buf()];
-        let skills =
-            discover_skills_with_roots(workspace.path(), workspace.path(), &identity, &extra_roots);
-        assert_eq!(
-            skills.iter().map(|skill| skill.name.as_str()).collect::<Vec<_>>(),
-            ["shared", "host-only"]
-        );
-        assert!(skills[0].instructions.contains("Workspace skill."));
-
-        let commands = discover_commands_with_roots(
-            workspace.path(),
-            workspace.path(),
-            &identity,
-            &extra_roots,
-        );
-        assert_eq!(
-            commands.iter().map(|command| command.name.as_str()).collect::<Vec<_>>(),
-            ["shared", "host-only"]
-        );
-        assert!(commands[0].template.contains("Workspace prompt."));
     }
 
     #[tokio::test]
@@ -2353,7 +2266,7 @@ mod tests {
                 &dir.path().to_string_lossy(),
                 crate::permission::Mode::DenyAll,
                 bus.clone(),
-                crate::memory::storage(&memory).state().clone(),
+                crate::memory::storage(&memory).permissions().clone(),
             )),
             dir.path().to_path_buf(),
             dir.path().to_path_buf(),
@@ -2395,7 +2308,7 @@ mod tests {
                 &dir.path().to_string_lossy(),
                 crate::permission::Mode::DenyAll,
                 bus,
-                storage.state().clone(),
+                storage.permissions().clone(),
             )),
             dir.path().to_path_buf(),
             dir.path().to_path_buf(),
@@ -2420,6 +2333,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspaceless_sessions_do_not_discover_project_files() {
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::with_log(16, Arc::clone(storage.log()));
+        let permissions = Arc::new(crate::permission::Permissions::new(
+            &config,
+            "workspaceless",
+            "",
+            crate::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let manager = SessionManager::new_without_workspace(
+            Arc::new(config),
+            Arc::clone(&storage),
+            bus,
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            permissions,
+            Arc::new(crate::identity::Identity::anonymous()),
+        );
+
+        let session = manager.create(CreateOptions::default()).await.expect("create session");
+        assert!(!session.id.is_empty());
+        assert!(manager.services_snapshot().project_instructions().is_empty());
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn host_preflight_tool_uses_the_session_actor_and_returns_tool_errors() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::default();
@@ -2438,7 +2381,7 @@ mod tests {
                 &dir.path().to_string_lossy(),
                 crate::permission::Mode::DenyAll,
                 bus,
-                storage.state().clone(),
+                storage.permissions().clone(),
             )),
             dir.path().to_path_buf(),
             dir.path().to_path_buf(),
@@ -2480,7 +2423,7 @@ mod tests {
                 &dir.path().to_string_lossy(),
                 Mode::DenyAll,
                 bus,
-                storage.state().clone(),
+                storage.permissions().clone(),
             )),
             dir.path().to_path_buf(),
             dir.path().to_path_buf(),
@@ -2568,7 +2511,7 @@ mod tests {
                 &dir.path().to_string_lossy(),
                 Mode::DenyAll,
                 bus,
-                storage.state().clone(),
+                storage.permissions().clone(),
             )),
             dir.path().to_path_buf(),
             dir.path().to_path_buf(),
@@ -2648,7 +2591,7 @@ mod tests {
                 &dir.path().to_string_lossy(),
                 crate::permission::Mode::DenyAll,
                 bus,
-                storage.state().clone(),
+                storage.permissions().clone(),
             )),
             dir.path().to_path_buf(),
             dir.path().to_path_buf(),
@@ -2694,7 +2637,7 @@ mod tests {
                 &dir.path().to_string_lossy(),
                 crate::permission::Mode::DenyAll,
                 bus.clone(),
-                storage.state().clone(),
+                storage.permissions().clone(),
             )),
             dir.path().to_path_buf(),
             dir.path().to_path_buf(),

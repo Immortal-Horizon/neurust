@@ -1,17 +1,21 @@
-//! Markdown frontmatter parsing for agent, command and skill files.
+//! Markdown frontmatter parsing for agent and command files.
 //!
 //! Native agent and command files use TOML frontmatter fenced by `+++` lines.
-//! Skill files also accept YAML frontmatter for third-party compatibility.
+//! The optional workspace adapter owns third-party skill YAML parsing.
 
 use serde::de::DeserializeOwned;
+#[cfg(test)]
 use serde::de::{IgnoredAny, MapAccess, Visitor};
+#[cfg(test)]
 use serde::{Deserialize, Deserializer};
+#[cfg(test)]
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
-const MAX_SKILL_FRONTMATTER_BYTES: usize = 128 * 1024;
 const MAX_TOML_FRONTMATTER_BYTES: usize = 128 * 1024;
+#[cfg(test)]
+const MAX_SKILL_FRONTMATTER_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_MARKDOWN_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Read an agent, command, or skill document with a bounded allocation.
@@ -37,7 +41,8 @@ pub(crate) fn read_document(path: &Path) -> Result<String, String> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum FrontmatterData {
     Toml(toml::Value),
-    /// Third-party skills may still use bounded YAML frontmatter.
+    /// Test coverage for parsing that lives in the optional workspace crate.
+    #[cfg(test)]
     Yaml(SkillYamlFrontmatter),
     Invalid(String),
 }
@@ -46,6 +51,7 @@ pub enum FrontmatterData {
 ///
 /// Its source stays private so callers can only obtain a value that passed the
 /// skill parser's size, syntax, and root-shape checks.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkillYamlFrontmatter {
     source: String,
@@ -57,6 +63,7 @@ impl FrontmatterData {
     pub fn is_table(&self) -> bool {
         match self {
             Self::Toml(value) => value.is_table(),
+            #[cfg(test)]
             Self::Yaml(_) => true,
             Self::Invalid(_) => false,
         }
@@ -68,6 +75,7 @@ impl FrontmatterData {
             Self::Toml(value) => value.clone().try_into().map_err(|_: toml::de::Error| {
                 "TOML frontmatter does not match the expected metadata schema".to_owned()
             }),
+            #[cfg(test)]
             Self::Yaml(source) => {
                 serde_saphyr::from_str_with_options(&source.source, skill_yaml_options()).map_err(
                     |_| "YAML frontmatter does not match the expected metadata schema".to_owned(),
@@ -116,6 +124,7 @@ fn toml_frontmatter_error(source: &str, error: toml::de::Error) -> String {
 }
 
 /// Parse skill frontmatter, retaining YAML support for third-party skills.
+#[cfg(test)]
 #[must_use]
 pub fn parse_skill(content: &str) -> Parsed {
     let normalized = content.strip_prefix('\u{feff}').unwrap_or(content);
@@ -148,6 +157,7 @@ pub fn parse_skill(content: &str) -> Parsed {
     }
 }
 
+#[cfg(test)]
 fn skill_yaml_options() -> serde_saphyr::Options {
     serde_saphyr::options! {
         reject_unsupported_tags: true,
@@ -166,8 +176,10 @@ fn skill_yaml_options() -> serde_saphyr::Options {
     }
 }
 
+#[cfg(test)]
 struct MappingOnly;
 
+#[cfg(test)]
 impl<'de> Deserialize<'de> for MappingOnly {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -177,8 +189,10 @@ impl<'de> Deserialize<'de> for MappingOnly {
     }
 }
 
+#[cfg(test)]
 struct MappingOnlyVisitor;
 
+#[cfg(test)]
 impl<'de> Visitor<'de> for MappingOnlyVisitor {
     type Value = MappingOnly;
 

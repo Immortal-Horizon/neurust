@@ -9,7 +9,8 @@
 use futures_util::future::BoxFuture;
 use neurust_core::error::{Error, Result};
 use neurust_core::tool::{
-    Tool, ToolContext, ToolOutput, ToolRegistry, WorkspacePath, object_schema,
+    Tool, ToolContext, ToolOutput, ToolPolicy, ToolRegistration, ToolRegistry, WorkspaceFsAccess,
+    WorkspacePath, object_schema,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -17,42 +18,31 @@ use std::sync::Arc;
 /// Example tools intended for SDK users to copy and adapt.
 pub mod sample {
     use super::*;
+    use std::path::PathBuf;
 
     const MAX_READ_BYTES: usize = 1024 * 1024;
     const MAX_WRITE_BYTES: usize = 1024 * 1024;
 
     /// Build the small example toolbox: workspace-scoped `read` and `write`.
-    ///
-    /// Both tools require the host to provide a [`WorkspaceFs`] capability.
-    /// They never fall back to opening paths directly on the host filesystem.
     #[must_use]
     pub fn builtin() -> ToolRegistry {
-        ToolRegistry::new(vec![Arc::new(ReadFile), Arc::new(WriteFile)])
+        ToolRegistry::new(vec![
+            Arc::new(ToolRegistration::new(Arc::new(ReadFile)).with_policy(Arc::new(ReadPolicy))),
+            Arc::new(ToolRegistration::new(Arc::new(WriteFile)).with_policy(Arc::new(WritePolicy))),
+        ])
     }
 
     struct ReadFile;
-
     impl Tool for ReadFile {
         fn name(&self) -> &'static str {
             "read"
         }
-
         fn description(&self) -> &'static str {
             "Read a UTF-8 file inside the host-granted workspace."
         }
-
         fn schema(&self) -> Value {
             object_schema(json!({"path": {"type": "string"}}), &["path"])
         }
-
-        fn permission_action(&self) -> &'static str {
-            "read"
-        }
-
-        fn permission_resources(&self, _ctx: &ToolContext, input: &Value) -> Vec<String> {
-            input.get("path").and_then(Value::as_str).map(str::to_owned).into_iter().collect()
-        }
-
         fn execute<'a>(
             &'a self,
             ctx: &'a ToolContext,
@@ -76,36 +66,57 @@ pub mod sample {
         }
     }
 
-    struct WriteFile;
+    struct ReadPolicy;
+    impl ToolPolicy for ReadPolicy {
+        fn permission_action(&self, _tool: &dyn Tool) -> &'static str {
+            "read"
+        }
+        fn permission_resources(
+            &self,
+            _tool: &dyn Tool,
+            _ctx: &ToolContext,
+            input: &Value,
+        ) -> Vec<String> {
+            input.get("path").and_then(Value::as_str).map(str::to_owned).into_iter().collect()
+        }
+        fn workspace_fs_access(
+            &self,
+            _tool: &dyn Tool,
+            _input: &Value,
+        ) -> Option<WorkspaceFsAccess> {
+            Some(WorkspaceFsAccess::Read)
+        }
+        fn can_read_spilled_attachments(&self) -> bool {
+            true
+        }
+        fn workspace_read_paths(
+            &self,
+            _tool: &dyn Tool,
+            ctx: &ToolContext,
+            input: &Value,
+        ) -> Vec<PathBuf> {
+            input
+                .get("path")
+                .and_then(Value::as_str)
+                .map(|path| vec![ctx.cwd.join(path)])
+                .unwrap_or_default()
+        }
+    }
 
+    struct WriteFile;
     impl Tool for WriteFile {
         fn name(&self) -> &'static str {
             "write"
         }
-
         fn description(&self) -> &'static str {
             "Replace a UTF-8 file inside the host-granted workspace."
         }
-
         fn schema(&self) -> Value {
             object_schema(
                 json!({"path": {"type": "string"}, "content": {"type": "string", "maxLength": MAX_WRITE_BYTES}}),
                 &["path", "content"],
             )
         }
-
-        fn permission_action(&self) -> &'static str {
-            "write"
-        }
-
-        fn permission_resources(&self, _ctx: &ToolContext, input: &Value) -> Vec<String> {
-            input.get("path").and_then(Value::as_str).map(str::to_owned).into_iter().collect()
-        }
-
-        fn may_write_workspace(&self, _input: &Value) -> bool {
-            true
-        }
-
         fn execute<'a>(
             &'a self,
             ctx: &'a ToolContext,
@@ -132,6 +143,31 @@ pub mod sample {
                     metadata: Value::Null,
                 })
             })
+        }
+    }
+
+    struct WritePolicy;
+    impl ToolPolicy for WritePolicy {
+        fn permission_action(&self, _tool: &dyn Tool) -> &'static str {
+            "write"
+        }
+        fn permission_resources(
+            &self,
+            _tool: &dyn Tool,
+            _ctx: &ToolContext,
+            input: &Value,
+        ) -> Vec<String> {
+            input.get("path").and_then(Value::as_str).map(str::to_owned).into_iter().collect()
+        }
+        fn may_write_workspace(&self, _tool: &dyn Tool, _input: &Value) -> bool {
+            true
+        }
+        fn workspace_fs_access(
+            &self,
+            _tool: &dyn Tool,
+            _input: &Value,
+        ) -> Option<WorkspaceFsAccess> {
+            Some(WorkspaceFsAccess::Write)
         }
     }
 

@@ -23,7 +23,6 @@ use crate::log::{
     Projection, ProjectionSink, State, Transcript, UndoableRevert,
 };
 use crate::model::{Message, MessageWithParts, Part, Project, SavedPermission, Session};
-use crate::shell::{Job, ShellJobStore, StoredJob};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -67,32 +66,12 @@ pub struct Memory {
     sequences: Mutex<HashMap<String, i64>>,
     /// The sessions that started a turn and did not finish it.
     claims: Mutex<Vec<ExecutionClaim>>,
-    shell_jobs: Mutex<HashMap<String, StoredJob>>,
     /// The instruction blobs already sent: session, key, hash, blob id.
     ///
     /// Content-addressed, so an unchanged file reuses its row. Without that
     /// every instruction file looks new on every turn, and the epoch never
     /// settles.
     blobs: Mutex<Vec<(String, String, String, String)>>,
-}
-
-impl ShellJobStore for Memory {
-    fn load(&self) -> Result<Vec<StoredJob>> {
-        Ok(lock(&self.shell_jobs).values().cloned().collect())
-    }
-
-    fn save(&self, job: &Job, owner_epoch: &str) -> Result<()> {
-        lock(&self.shell_jobs).insert(
-            job.id.clone(),
-            StoredJob { job: job.clone(), owner_epoch: owner_epoch.to_owned() },
-        );
-        Ok(())
-    }
-
-    fn remove(&self, id: &str) -> Result<()> {
-        lock(&self.shell_jobs).remove(id);
-        Ok(())
-    }
 }
 
 /// A lock that recovers from a poisoned mutex.
@@ -463,47 +442,6 @@ impl Transcript for Memory {
 }
 
 impl Inbox for Memory {
-    fn session_sandbox_modes(
-        &self,
-        session_id: &str,
-    ) -> Result<std::collections::BTreeMap<String, crate::permission::SandboxSelection>> {
-        Ok(lock(&self.sandbox_modes).get(session_id).cloned().unwrap_or_default())
-    }
-
-    fn set_session_sandbox_modes(
-        &self,
-        session_id: &str,
-        modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
-    ) -> Result<u64> {
-        if modes.values().any(|selection| {
-            selection.mode != crate::permission::SandboxMode::Secure && !selection.acknowledged
-        }) {
-            return Err(crate::error::Error::msg(
-                "weaker sandbox selections require explicit acknowledgement",
-            ));
-        }
-        let mut sessions = lock(&self.sessions);
-        let session = sessions
-            .iter_mut()
-            .find(|session| session.id == session_id)
-            .ok_or_else(|| crate::error::Error::SessionNotFound { session: session_id.into() })?;
-        let mut stored = lock(&self.sandbox_modes);
-        let current = stored.get(session_id).cloned().unwrap_or_default();
-        if current == modes {
-            return Ok(session.policy_generation);
-        }
-        session.policy_generation = session
-            .policy_generation
-            .checked_add(1)
-            .ok_or_else(|| crate::error::Error::msg("session policy generation exhausted"))?;
-        if modes.is_empty() {
-            stored.remove(session_id);
-        } else {
-            stored.insert(session_id.to_owned(), modes);
-        }
-        Ok(session.policy_generation)
-    }
-
     fn admit(
         &self,
         id: &str,
@@ -705,6 +643,49 @@ impl Inbox for Memory {
     }
 }
 
+impl crate::log::SessionPolicyStore for Memory {
+    fn session_sandbox_modes(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, crate::permission::SandboxSelection>> {
+        Ok(lock(&self.sandbox_modes).get(session_id).cloned().unwrap_or_default())
+    }
+
+    fn set_session_sandbox_modes(
+        &self,
+        session_id: &str,
+        modes: std::collections::BTreeMap<String, crate::permission::SandboxSelection>,
+    ) -> Result<u64> {
+        if modes.values().any(|selection| {
+            selection.mode != crate::permission::SandboxMode::Secure && !selection.acknowledged
+        }) {
+            return Err(crate::error::Error::msg(
+                "weaker sandbox selections require explicit acknowledgement",
+            ));
+        }
+        let mut sessions = lock(&self.sessions);
+        let session = sessions
+            .iter_mut()
+            .find(|session| session.id == session_id)
+            .ok_or_else(|| crate::error::Error::SessionNotFound { session: session_id.into() })?;
+        let mut stored = lock(&self.sandbox_modes);
+        let current = stored.get(session_id).cloned().unwrap_or_default();
+        if current == modes {
+            return Ok(session.policy_generation);
+        }
+        session.policy_generation = session
+            .policy_generation
+            .checked_add(1)
+            .ok_or_else(|| crate::error::Error::msg("session policy generation exhausted"))?;
+        if modes.is_empty() {
+            stored.remove(session_id);
+        } else {
+            stored.insert(session_id.to_owned(), modes);
+        }
+        Ok(session.policy_generation)
+    }
+}
+
 impl State for Memory {
     fn kv_get(&self, key: &str) -> Result<Option<Value>> {
         Ok(lock(&self.kv).get(key).cloned())
@@ -719,7 +700,9 @@ impl State for Memory {
         lock(&self.kv).remove(key);
         Ok(())
     }
+}
 
+impl crate::log::PermissionStore for Memory {
     fn saved_permissions(&self, project_id: &str) -> Result<Vec<SavedPermission>> {
         Ok(lock(&self.saved).iter().filter(|rule| rule.project_id == project_id).cloned().collect())
     }
@@ -748,7 +731,9 @@ impl State for Memory {
         lock(&self.saved).retain(|rule| rule.id != id);
         Ok(())
     }
+}
 
+impl crate::log::InstructionStore for Memory {
     fn session_instruction_grants(&self, session_id: &str) -> Result<Vec<String>> {
         Ok(lock(&self.instruction_grants).get(session_id).cloned().unwrap_or_default())
     }
@@ -840,16 +825,16 @@ impl State for Memory {
 
 /// The engine's handle over a memory.
 ///
-/// One handle, four ports, nothing durable.
+/// One handle, seven ports, nothing durable.
 #[must_use]
 pub fn storage(memory: &std::sync::Arc<Memory>) -> Arc<crate::log::Storage> {
-    Arc::new(
-        crate::log::Storage::new(
-            Arc::clone(memory) as Arc<dyn EventLog>,
-            Arc::clone(memory) as Arc<dyn Transcript>,
-            Arc::clone(memory) as Arc<dyn Inbox>,
-            Arc::clone(memory) as Arc<dyn State>,
-        )
-        .with_shell_jobs(Arc::clone(memory) as Arc<dyn ShellJobStore>),
-    )
+    Arc::new(crate::log::Storage::new(
+        Arc::clone(memory) as Arc<dyn EventLog>,
+        Arc::clone(memory) as Arc<dyn Transcript>,
+        Arc::clone(memory) as Arc<dyn Inbox>,
+        Arc::clone(memory) as Arc<dyn State>,
+        Arc::clone(memory) as Arc<dyn crate::log::PermissionStore>,
+        Arc::clone(memory) as Arc<dyn crate::log::InstructionStore>,
+        Arc::clone(memory) as Arc<dyn crate::log::SessionPolicyStore>,
+    ))
 }

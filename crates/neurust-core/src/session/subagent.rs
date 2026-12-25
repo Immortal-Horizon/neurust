@@ -243,11 +243,17 @@ impl SubagentHost {
         let runtime = SessionRuntime {
             services: Arc::clone(&self.services),
             idle: Arc::new(IdleSignal::default()),
-            skills: super::discover_skills_with_roots(
-                &self.services.cwd,
-                &self.services.workspace_root,
-                &self.services.identity,
-                &config_roots,
+            skills: self.services.workspace_context_provider.as_ref().map_or_else(
+                Vec::new,
+                |provider| {
+                    provider.discover_skills(
+                        &self.services.cwd,
+                        &self.services.workspace_root,
+                        &self.services.identity,
+                        &config_roots,
+                        self.services.instruction_workspace_fs.as_deref(),
+                    )
+                },
             ),
         };
         let child_id = child.id.clone();
@@ -422,11 +428,17 @@ impl SubagentHost {
         let runtime = SessionRuntime {
             services: Arc::clone(&self.services),
             idle: Arc::new(IdleSignal::default()),
-            skills: super::discover_skills_with_roots(
-                &self.services.cwd,
-                &self.services.workspace_root,
-                &self.services.identity,
-                &config_roots,
+            skills: self.services.workspace_context_provider.as_ref().map_or_else(
+                Vec::new,
+                |provider| {
+                    provider.discover_skills(
+                        &self.services.cwd,
+                        &self.services.workspace_root,
+                        &self.services.identity,
+                        &config_roots,
+                        self.services.instruction_workspace_fs.as_deref(),
+                    )
+                },
             ),
         };
 

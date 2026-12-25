@@ -18,7 +18,7 @@ use crate::provider::{
 
 use crate::log::InboxItem;
 use crate::model::{Message, Part, PartKind, Role as StoreRole, Session, TokenUsage, ToolStatus};
-use crate::tool::{ApprovedExternalPath, Tool, ToolContext, ToolExecutionCapabilities};
+use crate::tool::{ApprovedExternalPath, ToolContext, ToolExecutionCapabilities};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,16 +74,20 @@ impl SessionRuntime {
         actor.runtime.idle.set_running(true);
         actor.turn_prompt_layers = None;
         let session_id = actor.session.id.clone();
-        let repo_start = if actor.runtime.cwd.starts_with(&actor.runtime.workspace_root) {
-            actor.runtime.cwd.as_path()
+        actor.repo = if actor.runtime.workspace_enabled {
+            let repo_start = if actor.runtime.cwd.starts_with(&actor.runtime.workspace_root) {
+                actor.runtime.cwd.as_path()
+            } else {
+                actor.runtime.workspace_root.as_path()
+            };
+            actor
+                .runtime
+                .repo_state_provider
+                .snapshot(repo_start, &actor.runtime.workspace_root)
+                .await
         } else {
-            actor.runtime.workspace_root.as_path()
+            crate::vcs::RepoState::default()
         };
-        actor.repo = actor
-            .runtime
-            .repo_state_provider
-            .snapshot(repo_start, &actor.runtime.workspace_root)
-            .await;
 
         // The claim is projected from this event in the same transaction, so an
         // execution can never be recorded without one.
@@ -423,7 +427,7 @@ impl SessionActor<'_> {
                 sandbox_modes: self
                     .runtime
                     .storage
-                    .inbox()
+                    .session_policy()
                     .session_sandbox_modes(&self.session.id)
                     .unwrap_or_default(),
             },
@@ -447,27 +451,6 @@ impl SessionActor<'_> {
             )),
             _ => Err(Error::tool(name, "tool preflight did not finish")),
         }
-    }
-
-    /// Executes a command-template shell segment through the same policy gate
-    /// and configured executor as a model-requested shell call.
-    pub(crate) async fn preflight_shell(&mut self, command_text: &str) -> Result<String> {
-        let part = self.preflight_tool("shell", json!({"command": command_text})).await?;
-        let metadata = part.tool_metadata.as_ref();
-        if metadata
-            .and_then(|metadata| metadata.get("timedOut"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || metadata.and_then(|metadata| metadata.get("exitCode")).and_then(Value::as_i64)
-                != Some(0)
-        {
-            return Err(Error::tool("shell", "shell interpolation failed"));
-        }
-        metadata
-            .and_then(|metadata| metadata.get("stdout"))
-            .and_then(Value::as_str)
-            .map(|stdout| stdout.trim().to_string())
-            .ok_or_else(|| Error::tool("shell", "shell preflight returned no stdout"))
     }
 
     /// Turns a delivered inbox item into work for the turn.
@@ -773,26 +756,22 @@ impl SessionActor<'_> {
         // workspace or client-supplied asset roots are ordinary instruction
         // inputs. An absolute path outside those roots needs exact-file session
         // approval before its contents can enter the model request.
-        let config = self.runtime.config();
-        let mut roots = config.dirs.clone();
-        roots.push(self.runtime.workspace_root.clone());
-        let mut instructions = match &self.runtime.instruction_workspace_fs {
-            Some(workspace_fs) => instructions::from_config_with_workspace_fs(
-                &config,
-                &roots,
-                &self.runtime.workspace_root,
-                workspace_fs.as_ref(),
-            ),
-            None => instructions::from_config_with_roots(&config, &roots),
-        };
+        let mut instructions = self.runtime.configured_instructions();
         // Scheduled runs install their separately granted live instruction
         // files as session overrides. They must not inherit arbitrary external
         // paths from the interactive config snapshot.
         if permissions.tool_access_policy().is_none() {
-            for path in instructions::external_config_paths(&config, &roots) {
-                match permissions.approve_external_instruction(&path, &self.session.id).await {
+            for path in self.runtime.external_instruction_paths() {
+                match permissions
+                    .approve_external_instruction(
+                        &path,
+                        &self.session.id,
+                        self.runtime.storage.instructions().as_ref(),
+                    )
+                    .await
+                {
                     Ok(()) => {
-                        if let Some(instruction) = instructions::read(&path)
+                        if let Some(instruction) = self.runtime.read_external_instruction(&path)
                             && !instructions::append_bounded(&mut instructions, instruction)
                         {
                             break;
@@ -808,20 +787,17 @@ impl SessionActor<'_> {
                 }
             }
         }
-        instructions.extend(self.runtime.project_instructions());
+        if self.runtime.workspace_enabled {
+            instructions.extend(self.runtime.project_instructions());
+        }
         instructions.extend(self.runtime.session_instruction_overrides(&self.session.id));
-        instructions = instructions::expand_imports(
-            instructions,
-            &roots,
-            Some(&self.runtime.workspace_root),
-            self.runtime.instruction_workspace_fs.as_deref(),
-        );
+        instructions = self.runtime.expand_instruction_imports(instructions);
         let instructions = instructions::limit_set(instructions);
         // Phase 1: durable instruction delta
         match instructions::persist_delta(
             &self.session.id,
             &instructions,
-            self.runtime.storage.state().as_ref(),
+            self.runtime.storage.instructions().as_ref(),
         ) {
             Ok(changed) => {
                 if changed {
@@ -1072,7 +1048,7 @@ impl SessionActor<'_> {
 /// is not a free-standing fact: it is meaningless without the call it numbers.
 #[derive(Clone)]
 struct ToolCallSite {
-    tool: Option<Arc<dyn Tool>>,
+    tool: Option<Arc<crate::tool::ToolRegistration>>,
     call: super::stream::ToolCall,
     ordinal: u32,
 }
@@ -1201,7 +1177,7 @@ async fn run_tool(
     // resource needs the cwd and the workspace root, so a rule can be written
     // against `src/main.rs` rather than against whatever wording of it the model
     // happened to send.
-    let context = ToolContext {
+    let mut context = ToolContext {
         workspace_fs: None,
         session_id: collector.session_id.clone(),
         message_id: collector.message_id.clone(),
@@ -1221,7 +1197,6 @@ async fn run_tool(
         // end is whoever can answer for the whole tree.
         interaction: Some(runtime.interaction.clone()),
         interrupt: Some(interrupt),
-        shell: Some(Arc::clone(&runtime.shell)),
         identity: Arc::clone(&runtime.identity),
     };
 
@@ -1324,13 +1299,13 @@ async fn run_tool(
     // A general read grant must not silently include common credential files.
     // Scheduled runs need a dedicated per-tool opt-in; interactive sessions
     // receive a separate prompt for the exact path.
-    if tool.name() == "read" {
+    {
         let workspace_root = context
             .workspace_root
             .canonicalize()
             .unwrap_or_else(|_| crate::tool::normalize(&context.workspace_root));
         let sensitive: Vec<String> = tool
-            .boundary_paths(&context, &call.input)
+            .workspace_read_paths(&context, &call.input)
             .into_iter()
             .filter_map(|path| {
                 if !crate::tool::worker::is_sensitive_workspace_file(&workspace_root, &path) {
@@ -1574,6 +1549,50 @@ async fn run_tool(
         approved_external_paths,
     };
 
+    // Workspace authority is requested only after permission, task-policy,
+    // external-root, and hard-link checks have admitted this exact call.
+    if let Some(access) = tool.workspace_fs_access(&call.input) {
+        let Some(provider) = &runtime.tool_workspace_fs_provider else {
+            let message = "host did not provide a workspace filesystem grant";
+            collector.finish_tool(
+                &call,
+                ordinal,
+                ToolStatus::Error,
+                None,
+                Some(message.into()),
+                Some(json!({"denied": true, "workspaceFs": true})),
+            );
+            return Ok(());
+        };
+        context.workspace_fs =
+            match provider.grant(&context.session_id, tool.name(), &call.input, access) {
+                Ok(Some(workspace_fs)) => Some(workspace_fs),
+                Ok(None) => {
+                    let message = "host refused the requested workspace filesystem grant";
+                    collector.finish_tool(
+                        &call,
+                        ordinal,
+                        ToolStatus::Error,
+                        None,
+                        Some(message.into()),
+                        Some(json!({"denied": true, "workspaceFs": true})),
+                    );
+                    return Ok(());
+                }
+                Err(message) => {
+                    collector.finish_tool(
+                        &call,
+                        ordinal,
+                        ToolStatus::Error,
+                        None,
+                        Some(message),
+                        Some(json!({"denied": true, "workspaceFs": true})),
+                    );
+                    return Ok(());
+                }
+            };
+    }
+
     collector.tool_started(&call, ordinal);
 
     let started = Instant::now();
@@ -1675,11 +1694,11 @@ fn object_or_default(value: Value) -> serde_json::Map<String, Value> {
 /// the harness writes to, checked on the resolved path so `..` and a symlink both
 /// have to resolve to a real answer.
 fn is_readable_spill(
-    tool: &dyn crate::tool::Tool,
+    tool: &crate::tool::ToolRegistration,
     path: &std::path::Path,
     identity: &crate::identity::Identity,
 ) -> bool {
-    tool.permission_action() == "read"
+    tool.can_read_spilled_attachments()
         && crate::spill::contains(&crate::spill::root(identity), path)
 }
 

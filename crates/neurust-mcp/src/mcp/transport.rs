@@ -2,9 +2,9 @@
 //! and JSON-RPC over HTTP.
 
 use super::protocol::Response;
-use crate::error::Error;
-use crate::permission::ToolAccessPolicy;
 use futures_util::future::BoxFuture;
+use neurust_core::error::Error;
+use neurust_core::permission::ToolAccessPolicy;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -32,7 +32,7 @@ pub trait HttpEgressAuthorizer: Send + Sync {
     fn authorize<'a>(
         &'a self,
         context: &'a CallContext,
-        destination: &'a crate::tool::NetworkDestination,
+        destination: &'a neurust_core::tool::NetworkDestination,
     ) -> BoxFuture<'a, Result<Vec<SocketAddr>, String>>;
 }
 
@@ -45,7 +45,7 @@ pub trait HttpAuthorizationProvider: Send + Sync {
 }
 
 /// The one TCP destination a configured HTTP MCP endpoint contacts.
-pub fn http_destination(url: &str) -> Result<crate::tool::NetworkDestination, String> {
+pub fn http_destination(url: &str) -> Result<neurust_core::tool::NetworkDestination, String> {
     let url = reqwest::Url::parse(url).map_err(|_| "MCP server URL is invalid".to_owned())?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -57,7 +57,7 @@ pub fn http_destination(url: &str) -> Result<crate::tool::NetworkDestination, St
     let host = url.host_str().ok_or_else(|| "MCP server URL has no host".to_owned())?;
     let port =
         url.port_or_known_default().ok_or_else(|| "MCP server URL has no TCP port".to_owned())?;
-    Ok(crate::tool::NetworkDestination { host: host.to_owned(), port })
+    Ok(neurust_core::tool::NetworkDestination { host: host.to_owned(), port })
 }
 
 /// A bidirectional JSON-RPC channel to one MCP server.
@@ -381,7 +381,7 @@ pub fn client_with_timeout(timeout: Duration) -> reqwest::Client {
 
 fn client_with_pinned_addresses(
     timeout: Duration,
-    destination: &crate::tool::NetworkDestination,
+    destination: &neurust_core::tool::NetworkDestination,
     addresses: &[SocketAddr],
 ) -> Result<reqwest::Client, String> {
     if addresses.is_empty()
@@ -750,7 +750,7 @@ pub fn transport_for_http_with_egress_and_authorization(
         return Err("brokered HTTP MCP requires a server URL".to_owned());
     };
     let headers =
-        crate::credential::build_headers(&config.headers, |name| std::env::var(name).ok())
+        neurust_core::credential::build_headers(&config.headers, |name| std::env::var(name).ok())
             .map_err(|unresolved| unresolved.to_string())?;
     let url = url.clone();
     Ok(Box::pin(async move {
@@ -784,9 +784,10 @@ pub fn transport_for(
         // `$EXA_API_KEY` would produce a request that looks authenticated and
         // is not. Only headers, only here; config elsewhere is left alone so a
         // prompt or a shell snippet keeps its dollar signs.
-        let headers =
-            crate::credential::build_headers(&config.headers, |name| std::env::var(name).ok())
-                .map_err(|unresolved| unresolved.to_string())?;
+        let headers = neurust_core::credential::build_headers(&config.headers, |name| {
+            std::env::var(name).ok()
+        })
+        .map_err(|unresolved| unresolved.to_string())?;
         return Ok(Box::pin(async move {
             Ok(Box::new(HttpTransport::new(url, headers, default_timeout)) as Box<dyn Transport>)
         }));
@@ -898,8 +899,8 @@ mod tests {
 
     #[tokio::test]
     async fn brokered_http_tool_calls_use_the_admitted_destination() {
-        use crate::permission::ToolAccessPolicy;
-        use crate::tool::NetworkDestination;
+        use neurust_core::permission::ToolAccessPolicy;
+        use neurust_core::tool::NetworkDestination;
 
         struct FixedAuthorizer {
             address: SocketAddr,
@@ -1019,7 +1020,7 @@ mod tests {
             fn authorize<'a>(
                 &'a self,
                 _context: &'a CallContext,
-                _destination: &'a crate::tool::NetworkDestination,
+                _destination: &'a neurust_core::tool::NetworkDestination,
             ) -> BoxFuture<'a, Result<Vec<SocketAddr>, String>> {
                 Box::pin(async move { Ok(vec![self.0]) })
             }
@@ -1047,7 +1048,7 @@ mod tests {
             call_id: "call".into(),
             tool: "mcp.docs.search".into(),
             policy_generation: 3,
-            egress_policy: crate::permission::ToolAccessPolicy::default(),
+            egress_policy: neurust_core::permission::ToolAccessPolicy::default(),
         };
         let error = transport
             .request_with_context(2, "resources/subscribe", Some(serde_json::json!({})), &context)
@@ -1064,7 +1065,7 @@ mod tests {
             fn authorize<'a>(
                 &'a self,
                 _context: &'a CallContext,
-                _destination: &'a crate::tool::NetworkDestination,
+                _destination: &'a neurust_core::tool::NetworkDestination,
             ) -> BoxFuture<'a, Result<Vec<SocketAddr>, String>> {
                 Box::pin(async move { Ok(vec![self.0]) })
             }
@@ -1091,7 +1092,7 @@ mod tests {
         assert!(http_destination("https://example.test/mcp#fragment").is_err());
         assert_eq!(
             http_destination("https://example.test/mcp").unwrap(),
-            crate::tool::NetworkDestination { host: "example.test".into(), port: 443 }
+            neurust_core::tool::NetworkDestination { host: "example.test".into(), port: 443 }
         );
     }
 

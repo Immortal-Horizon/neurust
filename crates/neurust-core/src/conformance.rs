@@ -298,7 +298,7 @@ pub fn inbox(inbox: &dyn Inbox, transcript: &dyn Transcript) {
     );
 }
 
-/// What every `State` has to do.
+/// What a generic key/value `State` has to do.
 pub fn state(state: &dyn State) {
     // A value is written and read back.
     assert!(state.kv_get("conformance").expect("a value").is_none(), "nothing is stored yet");
@@ -310,19 +310,62 @@ pub fn state(state: &dyn State) {
     );
     state.kv_remove("conformance").expect("a value is removed");
     assert!(state.kv_get("conformance").expect("a value").is_none(), "the value is gone");
-
-    // A saved permission rule is read back.
-    let project = "prj_log";
-    assert!(state.saved_permissions(project).expect("rules").is_empty(), "no rules yet");
-    state.save_permission(project, "edit", &["src/**".to_string()]).expect("a rule is saved");
-    let saved = state.saved_permissions(project).expect("rules");
-    assert_eq!(saved.len(), 1, "the rule was saved");
-    assert_eq!(saved[0].action, "edit");
-    state.delete_saved_permission(&saved[0].id).expect("a rule is deleted");
-    assert!(state.saved_permissions(project).expect("rules").is_empty(), "the rule is gone");
 }
 
-/// The whole suite, for an implementation that has all four.
+/// What every permission store has to do.
+pub fn permission_store(store: &dyn crate::log::PermissionStore) {
+    let project = "prj_log";
+    assert!(store.saved_permissions(project).expect("rules").is_empty(), "no rules yet");
+    store.save_permission(project, "edit", &["src/**".to_string()]).expect("a rule is saved");
+    let saved = store.saved_permissions(project).expect("rules");
+    assert_eq!(saved.len(), 1, "the rule was saved");
+    assert_eq!(saved[0].action, "edit");
+    store.delete_saved_permission(&saved[0].id).expect("a rule is deleted");
+    assert!(store.saved_permissions(project).expect("rules").is_empty(), "the rule is gone");
+}
+
+/// What every instruction store has to do.
+pub fn instruction_store(store: &dyn crate::log::InstructionStore) {
+    let state = store
+        .advance_instruction_epoch("ses_conformance", "epoch_1", Some("frozen"))
+        .expect("instruction epoch is recorded");
+    assert_eq!(state.epoch_id, "epoch_1");
+    assert_eq!(
+        store
+            .instruction_state("ses_conformance")
+            .expect("instruction state")
+            .unwrap()
+            .frozen_update_text
+            .as_deref(),
+        Some("frozen")
+    );
+    store
+        .grant_session_instruction_file("ses_conformance", "/tmp/instructions.md")
+        .expect("instruction grant is recorded");
+    assert_eq!(
+        store.session_instruction_grants("ses_conformance").expect("instruction grants"),
+        vec!["/tmp/instructions.md"]
+    );
+}
+
+/// What every session-policy store has to do. The caller must provide a
+/// session that already exists in the backing store.
+pub fn session_policy(store: &dyn crate::log::SessionPolicyStore, session_id: &str) {
+    let modes = std::collections::BTreeMap::from([(
+        "conformance".to_string(),
+        crate::permission::SandboxSelection::default(),
+    )]);
+    store.set_session_sandbox_modes(session_id, modes.clone()).expect("session policy is saved");
+    assert_eq!(
+        store.session_sandbox_modes(session_id).expect("session policy is read"),
+        modes,
+        "session policy selections round-trip"
+    );
+}
+
+/// The whole general-purpose suite. Instruction-store conformance is separate
+/// because instruction rows are scoped by a session that the host must create
+/// before the suite runs.
 ///
 /// # Examples
 ///
@@ -343,15 +386,23 @@ pub fn state(state: &dyn State) {
 ///     storage.transcript().as_ref(),
 ///     storage.inbox().as_ref(),
 ///     storage.state().as_ref(),
+///     storage.permissions().as_ref(),
 /// );
 /// # Ok(())
 /// # }
 /// ```
-pub fn all(log: &dyn EventLog, read_model: &dyn Transcript, queue: &dyn Inbox, stored: &dyn State) {
+pub fn all(
+    log: &dyn EventLog,
+    read_model: &dyn Transcript,
+    queue: &dyn Inbox,
+    stored: &dyn State,
+    permissions: &dyn crate::log::PermissionStore,
+) {
     event_log(log, read_model);
     transcript(read_model);
     inbox(queue, read_model);
     state(stored);
+    permission_store(permissions);
 }
 
 /// A handle over an implementation, for the suites above.
@@ -361,8 +412,19 @@ pub fn handle(
     transcript: Arc<dyn Transcript>,
     inbox: Arc<dyn Inbox>,
     state: Arc<dyn State>,
+    permissions: Arc<dyn crate::log::PermissionStore>,
+    instructions: Arc<dyn crate::log::InstructionStore>,
+    session_policy: Arc<dyn crate::log::SessionPolicyStore>,
 ) -> Arc<crate::log::Storage> {
-    Arc::new(crate::log::Storage::new(log, transcript, inbox, state))
+    Arc::new(crate::log::Storage::new(
+        log,
+        transcript,
+        inbox,
+        state,
+        permissions,
+        instructions,
+        session_policy,
+    ))
 }
 
 /// The result of a conformance run, for an implementation that wants to

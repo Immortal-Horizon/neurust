@@ -16,8 +16,7 @@
 
 use futures_util::future::BoxFuture;
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::path::Path;
 
 /// Supplies repository context for an agent turn.
 ///
@@ -26,17 +25,6 @@ use std::time::SystemTime;
 /// return an unknown snapshot instead of falling back to a host subprocess.
 pub trait RepoStateProvider: Send + Sync {
     fn snapshot<'a>(&'a self, start: &'a Path, stop: &'a Path) -> BoxFuture<'a, RepoState>;
-}
-
-/// Compatibility provider for library hosts that have not installed a
-/// sandboxed implementation.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ProcessRepoStateProvider;
-
-impl RepoStateProvider for ProcessRepoStateProvider {
-    fn snapshot<'a>(&'a self, start: &'a Path, stop: &'a Path) -> BoxFuture<'a, RepoState> {
-        Box::pin(async move { discover(start, stop) })
-    }
 }
 
 /// A fail-closed provider for hosts that cannot safely launch the query.
@@ -125,57 +113,13 @@ pub struct RepoState {
 /// knowing that there are four hundred. The count is reported either way.
 pub const CHANGE_LIMIT: usize = 40;
 
-/// Reads the repository state for `start`, walking up to `stop` inclusive.
-///
-/// The boundary matters and is not "the filesystem root". Stopping at the root
-/// would find `$HOME/.git` on a machine where home is a repository and cheerfully
-/// report on the user's dotfiles; the project's own tree is the outermost place
-/// we are entitled to look.
-///
-/// Starting from the working directory rather than the workspace root is what
-/// makes a subdirectory work: running in `repo/src/` and being told "not a git
-/// repository" is a lie the model will act on.
-#[must_use]
-pub fn discover(start: &Path, stop: &Path) -> RepoState {
-    match find_root(start, stop) {
-        Some(root) => read_at(&root),
-        None => {
-            RepoState { is_repo: false, cleanliness: Cleanliness::Unknown, ..Default::default() }
-        }
-    }
-}
-
-/// Reads `root` on the assumption that it *is* the repository root.
-///
-/// [`discover`] is the one to call unless the root is already known.
-#[must_use]
-pub fn read_at(root: &Path) -> RepoState {
-    read_at_with_status(root, porcelain(root))
-}
-
-/// Builds repository context from a host-supplied, bounded `git status`
-/// result. `None` means the query could not be run or returned a failure.
-///
-/// This lets a host run Git inside its verified worker boundary while the
-/// engine retains ownership of porcelain parsing and prompt representation.
-#[must_use]
-pub fn from_status_output(start: &Path, stop: &Path, status: Option<&str>) -> RepoState {
-    match find_root(start, stop) {
-        Some(root) => read_at_with_status(&root, status.map(split_porcelain)),
-        None => {
-            RepoState { is_repo: false, cleanliness: Cleanliness::Unknown, ..Default::default() }
-        }
-    }
-}
-
 /// Builds repository context from `git status --porcelain=v1 --branch -z`
 /// output produced by a host-owned query.
 ///
-/// Unlike [`from_status_output`], this parser does not inspect `.git`, `HEAD`,
-/// or any other workspace path. A sandboxed host can therefore return only the
-/// bounded query output, without granting the engine access to repository
-/// metadata outside the sandbox. `None` means the host could not safely obtain
-/// the output, so repository context is omitted.
+/// This parser does not inspect `.git`, `HEAD`, or any workspace path. A
+/// sandboxed host can return only bounded query output without granting the
+/// engine access to repository metadata. `None` means the host could not safely
+/// obtain the output, so repository context is omitted.
 #[must_use]
 pub fn from_porcelain_v1_status_output(status: Option<&str>) -> RepoState {
     let Some(status) = status else { return RepoState::default() };
@@ -202,112 +146,6 @@ pub fn from_porcelain_v1_status_output(status: Option<&str>) -> RepoState {
         changed_total,
         git_missing: false,
     }
-}
-
-fn read_at_with_status(root: &Path, lines: Option<Vec<String>>) -> RepoState {
-    let Some(git_dir) = git_dir(root) else {
-        return RepoState {
-            is_repo: false,
-            cleanliness: Cleanliness::Unknown,
-            ..Default::default()
-        };
-    };
-    let (branch, detached) = read_head(&git_dir);
-    let mut state = RepoState {
-        is_repo: true,
-        branch,
-        detached,
-        cleanliness: Cleanliness::Unknown,
-        changes: Vec::new(),
-        changed_total: 0,
-        git_missing: false,
-    };
-    match lines {
-        None => {
-            state.git_missing = true;
-            state
-        }
-        Some(lines) => {
-            state.changed_total = lines.len();
-            state.changes =
-                lines.into_iter().take(CHANGE_LIMIT).map(|line| parse_line(&line)).collect();
-            state.cleanliness = match state.changed_total {
-                0 => Cleanliness::Clean,
-                _ => Cleanliness::Dirty { truncated: state.changed_total > CHANGE_LIMIT },
-            };
-            state
-        }
-    }
-}
-
-/// Walks up from `start` looking for a repository, never past `stop`.
-fn find_root(start: &Path, stop: &Path) -> Option<PathBuf> {
-    let mut current = Some(start);
-    while let Some(dir) = current {
-        if git_dir(dir).is_some() {
-            return Some(dir.to_path_buf());
-        }
-        if dir == stop {
-            return None;
-        }
-        current = dir.parent();
-    }
-    None
-}
-
-/// Reads the repository state under `root`, which must be the root itself.
-#[must_use]
-pub fn read(root: &Path) -> RepoState {
-    read_at(root)
-}
-
-/// The real git directory for `root`, following a worktree's `gitdir:` pointer.
-///
-/// Returns `None` when this is not a repository at all.
-fn git_dir(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
-    let meta = std::fs::metadata(&dot_git).ok()?;
-    if meta.is_dir() {
-        return Some(dot_git);
-    }
-    // A file: `gitdir: <path>`. The path may be relative to `root`.
-    let text = std::fs::read_to_string(&dot_git).ok()?;
-    let target = text.trim().strip_prefix("gitdir:")?.trim();
-    let path = PathBuf::from(target);
-    let resolved = if path.is_absolute() { path } else { root.join(path) };
-    // Trust the pointer but check it: a stale `gitdir` line should read as "no
-    // repository", not as a panic on the next `.join`.
-    resolved.is_dir().then_some(resolved)
-}
-
-/// Reads `HEAD` out of the git directory.
-fn read_head(git_dir: &Path) -> (Option<String>, bool) {
-    let Ok(text) = std::fs::read_to_string(git_dir.join("HEAD")) else {
-        return (None, false);
-    };
-    let head = text.trim();
-    match head.strip_prefix("ref: refs/heads/") {
-        Some(branch) => (Some(branch.to_string()), false),
-        // A raw object id: detached HEAD. Reporting it as a branch name would
-        // put an opaque hash where a name belongs.
-        _ => (None, head.len() >= 7),
-    }
-}
-
-/// `git status --porcelain -z`, or `None` if git could not be run.
-fn porcelain(root: &Path) -> Option<Vec<String>> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["status", "--porcelain", "-z", "--untracked-files=normal"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Some(split_porcelain(&text))
 }
 
 /// Splits `-z` porcelain output into one entry per record.
@@ -381,37 +219,7 @@ fn parse_line(line: &str) -> Change {
     }
 }
 
-/// Whether the cached snapshot is still current.
-///
-/// Git's own signal: the mtimes of `HEAD` and `index`. Cheap, and it means a
-/// checkout or a stage invalidates the cache without a subprocess.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Fingerprint {
-    head: Option<SystemTime>,
-    index: Option<SystemTime>,
-    branch: Option<String>,
-}
-
-impl Fingerprint {
-    #[must_use]
-    pub fn of(root: &Path) -> Self {
-        let Some(git_dir) = git_dir(root) else {
-            return Self::default();
-        };
-        let mtime = |path: PathBuf| std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        let (branch, _) = read_head(&git_dir);
-        Self { head: mtime(git_dir.join("HEAD")), index: mtime(git_dir.join("index")), branch }
-    }
-}
-
 impl RepoState {
-    /// A stable key for this snapshot, so an unchanged repository is not
-    /// re-read on every turn.
-    #[must_use]
-    pub fn fingerprint(&self, root: &Path) -> Fingerprint {
-        Fingerprint::of(root)
-    }
-
     /// One line for the system prompt, or `None` when there is nothing worth
     /// saying.
     ///
@@ -476,15 +284,6 @@ impl RepoState {
 mod tests {
     use super::*;
 
-    fn temp() -> tempfile::TempDir {
-        tempfile::tempdir().expect("tempdir")
-    }
-
-    fn write(path: &Path, text: &str) {
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-        std::fs::write(path, text).expect("write");
-    }
-
     #[test]
     fn parses_sandbox_status_and_branch_without_reading_workspace_metadata() {
         let state = from_porcelain_v1_status_output(Some(
@@ -519,78 +318,6 @@ mod tests {
         assert!(malformed.is_repo);
         assert_eq!(malformed.cleanliness, Cleanliness::Unknown);
         assert!(malformed.summary(5).expect("unknown repository summary").contains("UNKNOWN"));
-    }
-
-    /// A normal repository: `.git` is a directory.
-    #[test]
-    fn reads_a_plain_repository() {
-        let dir = temp();
-        let root = dir.path();
-        write(&root.join(".git/HEAD"), "ref: refs/heads/main\n");
-
-        let state = read(root);
-        assert!(state.is_repo);
-        assert_eq!(state.branch.as_deref(), Some("main"));
-        assert!(!state.detached);
-    }
-
-    /// The bug this module exists to fix: in a linked worktree `.git` is a file.
-    #[test]
-    fn reads_a_worktree_where_dot_git_is_a_file() {
-        let dir = temp();
-        let root = dir.path().join("wt");
-        // Real git writes `gitdir: <path>` with no space after the colon.
-        write(&root.join(".git"), "gitdir: ../.git/worktrees/wt\n");
-        write(&dir.path().join(".git/worktrees/wt/HEAD"), "ref: refs/heads/feature\n");
-
-        let state = read(&root);
-        assert!(state.is_repo, "a worktree was reported as not a repository");
-        assert_eq!(state.branch.as_deref(), Some("feature"));
-    }
-
-    /// An absolute `gitdir:` is used as-is.
-    #[test]
-    fn reads_an_absolute_gitdir_pointer() {
-        let dir = temp();
-        let real = dir.path().join("real-git");
-        write(&real.join("HEAD"), "ref: refs/heads/abs\n");
-        let root = dir.path().join("wt");
-        write(&root.join(".git"), &format!("gitdir: {}\n", real.display()));
-
-        assert_eq!(read(&root).branch.as_deref(), Some("abs"));
-    }
-
-    /// A stale pointer must read as "not a repository", not panic on the join.
-    #[test]
-    fn a_stale_gitdir_pointer_is_not_a_repository() {
-        let dir = temp();
-        let root = dir.path();
-        write(&root.join(".git"), "gitdir: ../gone/elsewhere\n");
-
-        let state = read(root);
-        assert!(!state.is_repo);
-    }
-
-    /// A detached HEAD is not a branch. Reporting the object id as a name puts
-    /// a hash where a branch name belongs.
-    #[test]
-    fn a_detached_head_is_not_reported_as_a_branch() {
-        let dir = temp();
-        let root = dir.path();
-        write(&root.join(".git/HEAD"), "3f2a1b9c4d5e6f708192a3b4c5d6e7f8091a2b3c\n");
-
-        let state = read(root);
-        assert_eq!(state.branch, None);
-        assert!(state.detached);
-        assert!(state.summary(5).expect("summary").contains("detached HEAD"));
-    }
-
-    #[test]
-    fn not_a_repository_says_nothing() {
-        let dir = temp();
-        let state = read(dir.path());
-        assert!(!state.is_repo);
-        assert_eq!(state.summary(5), None, "a non-repo should produce no summary line");
     }
 
     /// A stale `gitdir` pointer must read as "not a repository", not panic.
@@ -737,42 +464,5 @@ mod tests {
         assert_eq!(parse_line(" M a b.rs").path(), "a b.rs");
         assert_eq!(parse_line("?? two words.txt").path(), "two words.txt");
         assert_eq!(parse_line("A  leading and trailing.txt").path(), "leading and trailing.txt");
-    }
-
-    /// Running from a subdirectory must still find the repository.
-    ///
-    /// This is the ordinary case, a run started in `repo/src/`, and before
-    /// discovery existed it reported "not a git repository", which the model
-    /// would then act on.
-    #[test]
-    fn discovery_walks_up_from_a_subdirectory() {
-        let dir = temp();
-        let root = dir.path();
-        write(&root.join(".git/HEAD"), "ref: refs/heads/main\n");
-        let nested = root.join("src/deep/deeper");
-        std::fs::create_dir_all(&nested).expect("mkdir");
-
-        let state = discover(&nested, root);
-        assert!(state.is_repo, "a subdirectory of a repository was reported as not one");
-        assert_eq!(state.branch.as_deref(), Some("main"));
-    }
-
-    /// The walk stops at the project. Without a boundary it would climb to the
-    /// filesystem root and report on `$HOME/.git` - the user's dotfiles, not the
-    /// project they asked about.
-    #[test]
-    fn discovery_does_not_climb_past_the_project() {
-        let dir = temp();
-        let root = dir.path();
-        // A repository at the top, and a project boundary below it with none.
-        write(&root.join(".git/HEAD"), "ref: refs/heads/home\n");
-        let project = root.join("work/project");
-        std::fs::create_dir_all(&project).expect("mkdir");
-
-        let state = discover(&project, &project);
-        assert!(
-            !state.is_repo,
-            "discovery escaped the project boundary and found an unrelated repository"
-        );
     }
 }

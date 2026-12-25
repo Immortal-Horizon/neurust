@@ -35,7 +35,7 @@ pub const BASE_BACKOFF: Duration = Duration::from_millis(500);
 pub fn is_retryable(err: &Error) -> bool {
     match err.status() {
         Some(status) => is_retryable_status(status),
-        None => matches!(err, Error::Provider { .. } | Error::Http(_)),
+        None => matches!(err, Error::Provider { .. }),
     }
 }
 
@@ -62,8 +62,7 @@ fn is_retryable_status(status: u16) -> bool {
 /// The actual sleep is jittered within this bound; exposing the bound rather
 /// than the sample is what makes the schedule testable.
 ///
-/// Takes the schedule so a configured one applies; the argumentless form is the
-/// previous behaviour and stays available for callers with no config to hand.
+/// Takes the schedule so a configured one applies.
 #[must_use]
 pub fn backoff_ceiling_with(config: crate::config::RetryConfig, attempt: u32) -> Duration {
     // Saturating shift: a long-lived process must not overflow into a panic.
@@ -74,6 +73,7 @@ pub fn backoff_ceiling_with(config: crate::config::RetryConfig, attempt: u32) ->
 }
 
 #[must_use]
+#[cfg(test)]
 pub fn backoff_ceiling(attempt: u32) -> Duration {
     backoff_ceiling_with(crate::config::RetryConfig::default(), attempt)
 }
@@ -92,6 +92,7 @@ pub fn retry_delay_with(config: crate::config::RetryConfig, err: &Error, attempt
 }
 
 #[must_use]
+#[cfg(test)]
 pub fn retry_delay(err: &Error, attempt: u32) -> Duration {
     retry_delay_with(crate::config::RetryConfig::default(), err, attempt)
 }
@@ -102,6 +103,7 @@ pub fn retry_delay(err: &Error, attempt: u32) -> Duration {
 /// it spreads a herd without ever waiting less than half the ceiling, so a
 /// genuinely slow operation still gets a real pause.
 #[must_use]
+#[cfg(test)]
 pub fn jittered_delay(attempt: u32) -> Duration {
     let ceiling = backoff_ceiling(attempt).as_millis().max(2) as u64;
     let floor = ceiling / 2;

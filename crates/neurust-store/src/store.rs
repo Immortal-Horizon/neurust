@@ -606,10 +606,10 @@ mod tests {
     #[test]
     fn namespaced_values_round_trip_and_can_be_updated() {
         let store = Store::memory().unwrap();
-        assert_eq!(store.get_kv("picogent.plan:test").unwrap(), None);
-        store.set_kv("picogent.plan:test", "first").unwrap();
-        store.set_kv("picogent.plan:test", "second").unwrap();
-        assert_eq!(store.get_kv("picogent.plan:test").unwrap().as_deref(), Some("second"));
+        assert_eq!(store.get_kv("host.plan:test").unwrap(), None);
+        store.set_kv("host.plan:test", "first").unwrap();
+        store.set_kv("host.plan:test", "second").unwrap();
+        assert_eq!(store.get_kv("host.plan:test").unwrap().as_deref(), Some("second"));
     }
 
     #[test]

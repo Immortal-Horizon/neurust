@@ -35,7 +35,30 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-use crate::bus::{Bus, kind};
+use neurust_core::bus::{Bus, kind};
+
+/// Host-owned shell configuration. Neurust core intentionally does not parse
+/// or assume a shell configuration schema.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShellConfig {
+    pub path: Option<String>,
+    pub args: Vec<String>,
+    pub timeout_ms: u64,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        Self { path: None, args: Vec::new(), timeout_ms: DEFAULT_TIMEOUT_MS }
+    }
+}
+
+impl ShellConfig {
+    #[must_use]
+    pub fn resolved_timeout_ms(&self) -> u64 {
+        self.timeout_ms.clamp(1_000, 3_600_000)
+    }
+}
 
 /// Default bytes returned by one read of a background job's output.
 ///
@@ -154,13 +177,13 @@ pub struct Chunk {
 /// Durable records for background shell jobs.
 pub trait ShellJobStore: Send + Sync {
     /// Loads records retained from earlier daemon runs.
-    fn load(&self) -> crate::Result<Vec<StoredJob>>;
+    fn load(&self) -> neurust_core::Result<Vec<StoredJob>>;
 
     /// Inserts or replaces one job record.
-    fn save(&self, job: &Job, owner_epoch: &str) -> crate::Result<()>;
+    fn save(&self, job: &Job, owner_epoch: &str) -> neurust_core::Result<()>;
 
     /// Removes a job record whose output spool has expired.
-    fn remove(&self, id: &str) -> crate::Result<()>;
+    fn remove(&self, id: &str) -> neurust_core::Result<()>;
 }
 
 /// A daemon-owned process used for a background shell job.
@@ -266,8 +289,9 @@ pub struct Shell {
 
 type Notifier = Arc<dyn Fn(String, String) + Send + Sync>;
 
-static OWNER_EPOCH: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| format!("{}-{}", std::process::id(), crate::id::ascending()));
+static OWNER_EPOCH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("{}-{}", std::process::id(), neurust_core::id::ascending())
+});
 
 struct Inner {
     bus: Bus,
@@ -337,7 +361,7 @@ impl Shell {
     /// # Errors
     ///
     /// Returns a storage error if job records cannot be read or reconciled.
-    pub async fn recover(&self) -> crate::Result<()> {
+    pub async fn recover(&self) -> neurust_core::Result<()> {
         self.inner
             .recovered
             .get_or_init(|| async {
@@ -355,7 +379,8 @@ impl Shell {
                             continue;
                         }
                         job.outcome = Outcome::Interrupted;
-                        job.elapsed_ms = Some(crate::time::now_ms().saturating_sub(job.started_at));
+                        job.elapsed_ms =
+                            Some(neurust_core::time::now_ms().saturating_sub(job.started_at));
                         job.bytes = tokio::fs::metadata(&job.path)
                             .await
                             .map(|metadata| metadata.len())
@@ -392,7 +417,7 @@ impl Shell {
             })
             .await
             .clone()
-            .map_err(crate::Error::Storage)
+            .map_err(neurust_core::Error::Storage)
     }
 
     /// Sets how a finished job reports back to its session.
@@ -410,8 +435,8 @@ impl Shell {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::Error::Io`] if the command could not be
-    /// spawned, and [`crate::error::Error::Tool`] if it was refused.
+    /// Returns an I/O error if the command could not be spawned, or a tool
+    /// error if it was refused.
     pub async fn start(&self, start: Start) -> Result<Job, String> {
         self.recover().await.map_err(|error| error.to_string())?;
         let mut command = Command::new(&start.shell_program);
@@ -439,7 +464,7 @@ impl Shell {
         mut process: Box<dyn BackgroundProcess>,
     ) -> Result<Job, String> {
         self.recover().await.map_err(|error| error.to_string())?;
-        let id = crate::id::shell();
+        let id = neurust_core::id::shell();
         self.sweep_stale_files().await;
         let dir = self.spool_dir(&start.session_id);
         tokio::fs::create_dir_all(&dir)
@@ -473,7 +498,7 @@ impl Shell {
             command: start.command.clone(),
             workdir: start.workdir.clone(),
             path,
-            started_at: crate::time::now_ms(),
+            started_at: neurust_core::time::now_ms(),
             sequence: self.inner.started.fetch_add(1, Ordering::Relaxed),
             elapsed_ms: None,
             outcome: Outcome::Running,
@@ -548,7 +573,7 @@ impl Shell {
         };
         let finished = Job {
             outcome,
-            elapsed_ms: Some(crate::time::now_ms().saturating_sub(current.started_at)),
+            elapsed_ms: Some(neurust_core::time::now_ms().saturating_sub(current.started_at)),
             bytes: written,
             ..current
         };
@@ -619,9 +644,8 @@ impl Shell {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::Error::Io`] if the spool file could not be
-    /// read, and [`crate::error::Error::Tool`] if the job id is not one this instance
-    /// started.
+    /// Returns an I/O error if the spool file could not be read, or a tool
+    /// error if the job id is not one this instance started.
     pub async fn output(&self, id: &str, cursor: u64, limit: usize) -> Result<Chunk, String> {
         self.recover().await.map_err(|error| error.to_string())?;
         let job = self.get(id).await.ok_or_else(|| {
@@ -733,7 +757,7 @@ impl Shell {
     }
 
     /// Stops all active jobs and waits for each terminal record to be saved.
-    pub async fn shutdown(&self) -> crate::Result<()> {
+    pub async fn shutdown(&self) -> neurust_core::Result<()> {
         self.recover().await?;
         let ids: Vec<String> = self
             .inner
@@ -794,14 +818,14 @@ impl Shell {
     async fn sweep_stale_files(&self) {
         let last = self.inner.swept.load(Ordering::Relaxed);
         if last > 0
-            && crate::time::now_ms().saturating_sub(last) < SWEEP_INTERVAL.as_millis() as u64
+            && neurust_core::time::now_ms().saturating_sub(last) < SWEEP_INTERVAL.as_millis() as u64
         {
             return;
         }
         // Set before the walk: concurrent starts then skip it rather than all of
         // them doing it at once.
-        self.inner.swept.store(crate::time::now_ms(), Ordering::Relaxed);
-        self.sweep_stale_files_at(crate::time::now_ms()).await;
+        self.inner.swept.store(neurust_core::time::now_ms(), Ordering::Relaxed);
+        self.sweep_stale_files_at(neurust_core::time::now_ms()).await;
     }
 
     /// The sweep itself, against a supplied `now`.
@@ -905,7 +929,7 @@ where
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
 #[must_use]
-pub fn shell_program(config: &crate::config::ShellConfig) -> String {
+pub fn shell_program(config: &ShellConfig) -> String {
     match &config.path {
         Some(path) if !path.trim().is_empty() => path.clone(),
         _ => default_shell_program().to_string(),
@@ -919,7 +943,7 @@ pub fn default_shell_program() -> &'static str {
 }
 
 #[must_use]
-pub fn shell_args(config: &crate::config::ShellConfig, command: &str) -> Vec<String> {
+pub fn shell_args(config: &ShellConfig, command: &str) -> Vec<String> {
     if !config.args.is_empty() {
         let mut args = config.args.clone();
         args.push(command.to_string());
@@ -936,6 +960,28 @@ pub fn shell_args(config: &crate::config::ShellConfig, command: &str) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct MemoryJobStore(std::sync::Mutex<HashMap<String, StoredJob>>);
+
+    impl ShellJobStore for MemoryJobStore {
+        fn load(&self) -> neurust_core::Result<Vec<StoredJob>> {
+            Ok(self.0.lock().unwrap_or_else(|error| error.into_inner()).values().cloned().collect())
+        }
+
+        fn save(&self, job: &Job, owner_epoch: &str) -> neurust_core::Result<()> {
+            self.0.lock().unwrap_or_else(|error| error.into_inner()).insert(
+                job.id.clone(),
+                StoredJob { job: job.clone(), owner_epoch: owner_epoch.to_owned() },
+            );
+            Ok(())
+        }
+
+        fn remove(&self, id: &str) -> neurust_core::Result<()> {
+            self.0.lock().unwrap_or_else(|error| error.into_inner()).remove(id);
+            Ok(())
+        }
+    }
 
     struct TestBackgroundProcess {
         stdout: Option<tokio::io::DuplexStream>,
@@ -1153,8 +1199,7 @@ mod tests {
     #[tokio::test]
     async fn clean_shutdown_preserves_job_status_and_output_for_recovery() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let memory = Arc::new(crate::memory::Memory::new());
-        let store: Arc<dyn ShellJobStore> = memory;
+        let store: Arc<dyn ShellJobStore> = Arc::new(MemoryJobStore::default());
         let root = dir.path().join("shell");
         let shell = Shell::new(Bus::new(64), root.clone()).with_job_store(Arc::clone(&store));
         let job = start(&shell, &chain(&["echo retained", &nap("30")]), None).await;
@@ -1182,8 +1227,7 @@ mod tests {
     #[tokio::test]
     async fn recovery_marks_unfinished_records_interrupted_without_replay() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let memory = Arc::new(crate::memory::Memory::new());
-        let store: Arc<dyn ShellJobStore> = memory;
+        let store: Arc<dyn ShellJobStore> = Arc::new(MemoryJobStore::default());
         let root = dir.path().join("shell");
         let path = root.join("ses_1").join("sh_old.out");
         tokio::fs::create_dir_all(path.parent().expect("parent")).await.expect("spool dir");
@@ -1196,7 +1240,7 @@ mod tests {
                     command: "long command".into(),
                     workdir: dir.path().to_path_buf(),
                     path,
-                    started_at: crate::time::now_ms(),
+                    started_at: neurust_core::time::now_ms(),
                     sequence: 7,
                     elapsed_ms: None,
                     outcome: Outcome::Running,
@@ -1218,8 +1262,7 @@ mod tests {
     #[tokio::test]
     async fn a_second_workspace_manager_does_not_interrupt_a_live_daemon_job() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let memory = Arc::new(crate::memory::Memory::new());
-        let store: Arc<dyn ShellJobStore> = memory;
+        let store: Arc<dyn ShellJobStore> = Arc::new(MemoryJobStore::default());
         let root = dir.path().join("shell");
         let job = Job {
             id: "sh_live".into(),
@@ -1227,7 +1270,7 @@ mod tests {
             command: "long command".into(),
             workdir: dir.path().to_path_buf(),
             path: root.join("ses_live").join("sh_live.out"),
-            started_at: crate::time::now_ms(),
+            started_at: neurust_core::time::now_ms(),
             sequence: 1,
             elapsed_ms: None,
             outcome: Outcome::Running,
@@ -1402,7 +1445,7 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(ancient))
             .expect("backdate");
 
-        shell.sweep_stale_files_at(crate::time::now_ms()).await;
+        shell.sweep_stale_files_at(neurust_core::time::now_ms()).await;
 
         assert!(!stale.exists(), "a file past RETENTION survived the sweep");
         assert!(

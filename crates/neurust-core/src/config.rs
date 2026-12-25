@@ -435,59 +435,6 @@ impl AgentConfig {
     }
 }
 
-// MCP
-
-/// Default cgroup memory ceiling for a persistent MCP server when its config
-/// does not override the server-level resource budget.
-pub const DEFAULT_MCP_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
-
-/// Default cgroup process ceiling for a persistent MCP server.
-pub const DEFAULT_MCP_PROCESS_COUNT: u32 = 16;
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct McpServerConfig {
-    pub server_url: Option<String>,
-    /// Public Client ID Metadata Document URL for remote MCP OAuth. When set,
-    /// the host may use this client identity; otherwise it may fall back to
-    /// Dynamic Client Registration. This URL is configuration, not a secret.
-    pub oauth_client_metadata_url: Option<String>,
-    /// Use the host's per-user OAuth credential provider for this server.
-    /// Hosts must not enable this in shared-daemon mode when credentials are
-    /// scoped to an individual user.
-    pub oauth_enabled: bool,
-    pub command: Option<Vec<String>>,
-    pub cwd: Option<String>,
-    pub environment: HashMap<String, String>,
-    pub headers: HashMap<String, String>,
-    /// Shared cgroup memory ceiling for this persistent MCP server. Calls to
-    /// its individual tools still receive separate egress and time fences.
-    pub memory_bytes: Option<u64>,
-    /// Shared cgroup process ceiling for this persistent MCP server.
-    pub process_count: Option<u32>,
-    /// Allow a persistent sandboxed MCP server to write through workspace
-    /// hard links, which can modify an inode also reachable outside the
-    /// workspace. Disabled unless the user explicitly accepts that risk.
-    pub allow_hardlink_writes: bool,
-    /// Per-tool outbound destinations available to an interactive permission
-    /// prompt and the daemon egress broker. Tools omitted here have no network
-    /// access through the sandbox broker.
-    pub tool_egress: HashMap<String, Vec<crate::tool::NetworkDestination>>,
-    pub disabled: bool,
-    /// MCP servers are opt-in. The daemon starts an entry only when this is
-    /// explicitly `true` and `disabled` is false.
-    pub enabled: Option<bool>,
-    pub timeout_ms: Option<u64>,
-    pub r#type: Option<String>,
-}
-
-impl McpServerConfig {
-    #[must_use]
-    pub fn is_enabled(&self) -> bool {
-        self.enabled == Some(true) && !self.disabled
-    }
-}
-
 // Sandbox
 
 /// Model-facing defaults for container sandbox requests.
@@ -800,7 +747,6 @@ pub const STABLE_KEYS: &[&str] = &[
     "username",
     "instructions",
     "disabled_providers",
-    "shell",
     "formatter",
     "websearch",
     "sandbox",
@@ -810,7 +756,6 @@ pub const STABLE_KEYS: &[&str] = &[
     "limits",
     "retry",
     "tools",
-    "mcp",
     "extensions",
     "experimental",
 ];
@@ -818,7 +763,6 @@ pub const STABLE_KEYS: &[&str] = &[
 /// Nested one level, because the sub-structs are where the real settings live and
 /// where a typo is most likely.
 pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
-    ("shell", &["path", "args", "timeout_ms"]),
     ("websearch", &["provider", "providers", "consent"]),
     (
         "sandbox",
@@ -861,7 +805,6 @@ pub struct Config {
     pub username: Option<String>,
     pub instructions: Vec<String>,
     pub disabled_providers: Vec<String>,
-    pub shell: ShellConfig,
     /// Run the project's own formatter after `write` and `edit`.
     ///
     /// `false` (the default) formats nothing. `true` runs every built-in that
@@ -879,7 +822,6 @@ pub struct Config {
     pub provider: HashMap<String, ProviderConfig>,
     pub agent: HashMap<String, AgentConfig>,
     pub permissions: PermissionSpec,
-    pub mcp: HashMap<String, McpServerConfig>,
     /// Host-owned configuration tables keyed by host ID.
     ///
     /// Neurust preserves these bounded TOML values but does not interpret them.
@@ -907,7 +849,6 @@ impl Default for Config {
             username: None,
             instructions: Vec::new(),
             disabled_providers: Vec::new(),
-            shell: ShellConfig::default(),
             formatter: FormatterConfig::Disabled,
             websearch: WebSearchConfig::default(),
             sandbox: SandboxConfig::default(),
@@ -917,7 +858,6 @@ impl Default for Config {
             limits: LimitsConfig::default(),
             retry: RetryConfig::default(),
             tools: ToolsConfig::default(),
-            mcp: HashMap::new(),
             extensions: HashMap::new(),
             experimental: HashMap::new(),
             document: TomlValue::Table(Table::new()),
@@ -927,43 +867,35 @@ impl Default for Config {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ShellConfig {
-    pub path: Option<String>,
-    pub args: Vec<String>,
-    /// Default wall-clock wait for a foreground command, when the model does
-    /// not pass `timeout`.
-    ///
-    /// 120s is short for a cold `cargo build --release` or a full test suite on a
-    /// loaded machine, and the model had to remember to pass `timeout` every
-    /// time. It can still pass one; this only changes what happens when it does
-    /// not.
-    pub timeout_ms: u64,
-}
-
-impl Default for ShellConfig {
-    fn default() -> Self {
-        ShellConfig {
-            path: None,
-            args: Vec::new(),
-            // Named rather than derived: `Default` gives zero, which clamps to
-            // the one-second floor.
-            timeout_ms: crate::shell::DEFAULT_TIMEOUT_MS,
+impl Config {
+    /// Projects only model-provider settings into the provider-neutral
+    /// contract. Agent, permission, workspace, and presentation settings stay
+    /// inside the engine/host boundary.
+    #[must_use]
+    pub fn provider_settings(&self) -> neurust_protocol::ProviderSettings {
+        neurust_protocol::ProviderSettings {
+            model: self.model.clone(),
+            disabled_providers: self.disabled_providers.clone(),
+            providers: self
+                .provider
+                .iter()
+                .map(|(id, provider)| {
+                    (
+                        id.clone(),
+                        neurust_protocol::ProviderEndpointSettings {
+                            api: provider.api.clone(),
+                            api_key: provider.api_key.clone(),
+                            base_url: provider.base_url.clone(),
+                            headers: provider.headers.clone(),
+                            timeout_ms: provider.timeout_ms,
+                            disabled: provider.disabled,
+                        },
+                    )
+                })
+                .collect(),
         }
     }
-}
 
-impl ShellConfig {
-    /// Clamped to a second and an hour: zero would kill every command
-    /// immediately, and an unbounded wait is not a wait.
-    #[must_use]
-    pub fn resolved_timeout_ms(&self) -> u64 {
-        self.timeout_ms.clamp(1_000, 3_600_000)
-    }
-}
-
-impl Config {
     /// Loads and merges every configuration document that applies to `cwd`.
     ///
     /// The host says which files to look for and where the global ones live;
@@ -1368,57 +1300,6 @@ mod tests {
         assert_eq!(merged.tools.get("write"), Some(&true));
     }
 
-    #[test]
-    fn mcp_egress_is_keyed_by_remote_tool_name() {
-        let config: McpServerConfig = toml::from_str(
-            r#"
-memory_bytes = 268435456
-process_count = 8
-oauth_client_metadata_url = "https://client.example.test/.well-known/oauth-client"
-oauth_enabled = true
-
-[tool_egress]
-search = [{ host = "api.example.test", port = 443 }]
-"#,
-        )
-        .expect("MCP tool egress config");
-
-        assert_eq!(
-            config.tool_egress.get("search"),
-            Some(&vec![crate::tool::NetworkDestination {
-                host: "api.example.test".to_owned(),
-                port: 443,
-            }])
-        );
-        assert_eq!(config.memory_bytes, Some(268_435_456));
-        assert_eq!(config.process_count, Some(8));
-        assert_eq!(
-            config.oauth_client_metadata_url.as_deref(),
-            Some("https://client.example.test/.well-known/oauth-client")
-        );
-        assert!(config.oauth_enabled);
-        assert!(!McpServerConfig::default().oauth_enabled);
-        assert_eq!(McpServerConfig::default().memory_bytes, None);
-        assert_eq!(McpServerConfig::default().process_count, None);
-    }
-
-    #[test]
-    fn mcp_servers_require_explicit_enablement() {
-        let omitted = McpServerConfig::default();
-        assert!(!omitted.is_enabled());
-
-        let enabled: McpServerConfig = toml::from_str("enabled = true").expect("enabled config");
-        assert!(enabled.is_enabled());
-
-        let disabled: McpServerConfig =
-            toml::from_str("enabled = true\ndisabled = true").expect("disabled config");
-        assert!(!disabled.is_enabled());
-
-        let explicitly_disabled: McpServerConfig =
-            toml::from_str("enabled = false").expect("disabled config");
-        assert!(!explicitly_disabled.is_enabled());
-    }
-
     /// A config that says nothing must resolve to exactly what the hardcoded
     /// constants said, or every existing user gets different behaviour from an
     /// upgrade that claims only to add settings.
@@ -1477,19 +1358,6 @@ search = [{ host = "api.example.test", port = 443 }]
             "a threshold above 1 would never compact"
         );
         assert_eq!(resolved.history_page_size, 100_000);
-    }
-
-    /// A derived `Default` gives `timeout_ms: 0`, which clamps to the one-second
-    /// floor rather than the intended default.
-    #[test]
-    fn the_default_shell_timeout_is_the_previous_constant() {
-        let config = ShellConfig::default();
-        assert_eq!(config.timeout_ms, crate::shell::DEFAULT_TIMEOUT_MS);
-        assert!(
-            config.resolved_timeout_ms() > 10_000,
-            "a default shell timeout of {}ms would fail any cold start",
-            config.resolved_timeout_ms()
-        );
     }
 
     #[test]
@@ -1564,10 +1432,10 @@ search = [{ host = "api.example.test", port = 443 }]
     /// turning a setting into a no-op.
     #[test]
     fn a_typo_is_reported_rather_than_ignored() {
-        let config = with_document("model = 'a/b'\n[shell]\ntimeout_mss = 100");
+        let config = with_document("model = 'a/b'\n[limits]\nmax_step = 100");
         let problems = config.unrecognised_keys();
         assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("shell.timeout_mss"), "{problems:?}");
+        assert!(problems[0].contains("limits.max_step"), "{problems:?}");
     }
 
     /// A removed key gets different words from a typo.
@@ -1616,10 +1484,6 @@ search = [{ host = "api.example.test", port = 443 }]
                 disabled_providers = ["x"]
                 formatter = true
 
-                [shell]
-                path = "bash"
-                args = ["-c"]
-
                 [websearch]
                 consent = true
 
@@ -1652,14 +1516,6 @@ search = [{ host = "api.example.test", port = 443 }]
     #[test]
     fn a_default_config_is_silent() {
         assert_eq!(Config::default().unrecognised_keys(), Vec::<String>::new());
-    }
-
-    /// A section that is not a table is serde's error to report, not ours.
-    /// `shell = "bash"` fails to deserialize with a message naming the field.
-    #[test]
-    fn a_non_object_section_is_rejected_by_serde_not_reported_here() {
-        let err = toml::from_str::<Config>(r#"shell = "bash""#).expect_err("must not parse");
-        assert!(err.to_string().contains("ShellConfig"), "the error should name the type: {err}");
     }
 
     use tempfile::tempdir;
@@ -1882,7 +1738,6 @@ base_url = "https://x/v1"
             "[tui]\nshowThiniking = false",
             "[tui]\nthinkingExpanded = true",
             "[tui]\nthemeMode = 'dark'",
-            "[shell]\ntimeoutMs = 1000",
             "[provider.example]\napiKey = 'secret'",
             "[provider.example]\ntimeoutMs = 1000",
             "[provider.example]\nunknownOption = true",

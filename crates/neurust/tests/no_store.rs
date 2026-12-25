@@ -19,15 +19,19 @@
 
 use std::path::{Path, PathBuf};
 
-/// The engine's crate directory.
+/// The workspace engine crate, even when this test is compiled as part of the facade.
 fn engine_root() -> PathBuf {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set for tests"));
-    assert!(
-        manifest_dir.join("Cargo.toml").is_file(),
-        "the engine's manifest is not where it should be: {}",
-        manifest_dir.display()
-    );
-    manifest_dir
+    let mut current = manifest_dir.as_path();
+    loop {
+        let engine = current.join("crates/neurust-core");
+        if engine.join("Cargo.toml").is_file() {
+            return engine;
+        }
+        current = current
+            .parent()
+            .unwrap_or_else(|| panic!("no Neurust workspace above {}", manifest_dir.display()));
+    }
 }
 
 /// Every `.rs` file under a directory.

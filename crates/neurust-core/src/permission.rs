@@ -6,7 +6,7 @@ use crate::bus::Bus;
 use crate::config::{AgentMode, Config, Effect, PermissionRule};
 use crate::error::{Error, Result};
 use crate::id;
-use crate::log::State;
+use crate::log::PermissionStore;
 use crate::model::SavedPermission;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -282,7 +282,7 @@ pub struct Permissions {
     project_id: String,
     workspace_root: String,
     bus: Bus,
-    state: Arc<dyn State>,
+    permission_store: Arc<dyn PermissionStore>,
     /// Configured rules, in increasing precedence order.
     rules: Vec<PermissionRule>,
     /// Persisted "always" rules. Scoped views share this snapshot so revocation
@@ -328,7 +328,7 @@ impl Permissions {
         workspace_root: &str,
         mode: Mode,
         bus: Bus,
-        state: Arc<dyn State>,
+        state: Arc<dyn PermissionStore>,
     ) -> Self {
         Self::new_with_tool_access(config, project_id, workspace_root, mode, bus, state, None)
     }
@@ -341,7 +341,7 @@ impl Permissions {
         workspace_root: &str,
         mode: Mode,
         bus: Bus,
-        state: Arc<dyn State>,
+        state: Arc<dyn PermissionStore>,
         tool_access: Option<ToolAccessPolicy>,
     ) -> Self {
         let mut rules = vec![PermissionRule {
@@ -365,7 +365,7 @@ impl Permissions {
             project_id: project_id.to_string(),
             workspace_root: workspace_root.to_string(),
             bus,
-            state,
+            permission_store: state,
             rules,
             saved: Arc::new(std::sync::RwLock::new(Arc::from(saved))),
             approved: std::sync::RwLock::new(Arc::from(Vec::new())),
@@ -437,7 +437,7 @@ impl Permissions {
             return Ok(false);
         }
 
-        self.state.save_permission(&self.project_id, action, &[resource.to_owned()])?;
+        self.permission_store.save_permission(&self.project_id, action, &[resource.to_owned()])?;
 
         let mut next = saved.to_vec();
         next.push(PermissionRule {
@@ -455,14 +455,14 @@ impl Permissions {
     /// allow can therefore continue to authorize the same action/resource.
     pub fn revoke_saved_permission(&self, action: &str, resource: &str) -> Result<bool> {
         let Some(saved) = self
-            .state
+            .permission_store
             .saved_permissions(&self.project_id)?
             .into_iter()
             .find(|saved| saved.action == action && saved.resource == resource)
         else {
             return Ok(false);
         };
-        self.state.delete_saved_permission(&saved.id)?;
+        self.permission_store.delete_saved_permission(&saved.id)?;
 
         let remove_rule = |rule: &PermissionRule| {
             rule.action == action && rule.resource == resource && rule.effect == Effect::Allow
@@ -645,7 +645,7 @@ impl Permissions {
         }
         let resources = request.save.clone();
         let durable = self
-            .state
+            .permission_store
             .save_permission(&self.project_id, &request.action, &resources)
             .err()
             .map(|err| err.to_string());
@@ -699,6 +699,7 @@ impl SessionPermissions {
         &self,
         path: &std::path::Path,
         session_id: &str,
+        instruction_store: &dyn crate::log::InstructionStore,
     ) -> Result<()> {
         let canonical = path.canonicalize().map_err(|error| {
             Error::tool("instructions", format!("cannot resolve instruction file: {error}"))
@@ -707,7 +708,7 @@ impl SessionPermissions {
             return Err(Error::tool("instructions", "external instruction is not a file"));
         }
         let resource = canonical.to_string_lossy().replace('\\', "/");
-        let granted = self.inner.state.session_instruction_grants(session_id)?;
+        let granted = instruction_store.session_instruction_grants(session_id)?;
         if granted.iter().any(|grant| grant == &resource) {
             return Ok(());
         }
@@ -726,7 +727,7 @@ impl SessionPermissions {
         };
         match self.inner.ask(request, Mode::Prompt).await?.as_str() {
             REPLY_ONCE | REPLY_ALWAYS => {
-                self.inner.state.grant_session_instruction_file(session_id, &resource)?;
+                instruction_store.grant_session_instruction_file(session_id, &resource)?;
                 Ok(())
             }
             _ => Err(Error::PermissionDenied {
@@ -1530,7 +1531,7 @@ mod tests {
     #[test]
     fn revoking_a_saved_rule_updates_existing_scopes_and_persistent_state() {
         let memory = memory();
-        let state = crate::memory::storage(&memory).state().clone();
+        let state = crate::memory::storage(&memory).permissions().clone();
         state
             .save_permission(
                 "project",
@@ -1584,7 +1585,7 @@ mod tests {
     #[test]
     fn granting_a_saved_rule_updates_existing_scopes_and_persistent_state() {
         let memory = memory();
-        let state = crate::memory::storage(&memory).state().clone();
+        let state = crate::memory::storage(&memory).permissions().clone();
         let permissions = Arc::new(Permissions::new(
             &Config::default(),
             "project",
@@ -1631,7 +1632,7 @@ mod tests {
     #[test]
     fn revoking_a_saved_rule_keeps_a_matching_configured_allow() {
         let memory = memory();
-        let state = crate::memory::storage(&memory).state().clone();
+        let state = crate::memory::storage(&memory).permissions().clone();
         state.save_permission("project", "mcp__notes__read", &["*".to_owned()]).unwrap();
         let config = Config {
             permissions: crate::config::PermissionSpec(vec![PermissionRule {
@@ -2031,14 +2032,17 @@ mod tests {
         ask.await.expect("join")
     }
 
-    fn prompting(memory: Arc<Memory>) -> (std::sync::Arc<Permissions>, SessionPermissions) {
+    fn prompting(
+        memory: Arc<Memory>,
+    ) -> (std::sync::Arc<Permissions>, SessionPermissions, Arc<crate::log::Storage>) {
+        let storage = crate::memory::storage(&memory);
         let permissions = std::sync::Arc::new(Permissions::new(
             &Config::default(),
             "prj_t",
             "/w",
             Mode::Prompt,
             Bus::new(64),
-            crate::memory::storage(&memory).state().clone(),
+            storage.permissions().clone(),
         ));
         let scoped = Permissions::scoped(
             &permissions,
@@ -2050,13 +2054,14 @@ mod tests {
                 workspace_root: "/w".into(),
             },
         );
-        (permissions, scoped)
+        (permissions, scoped, storage)
     }
 
     #[tokio::test]
     async fn external_instruction_approval_is_exact_and_session_scoped() {
         let memory = Arc::new(Memory::new());
-        let state = crate::memory::storage(&memory).state().clone();
+        let storage = crate::memory::storage(&memory);
+        let state = storage.permissions().clone();
         let permissions = Arc::new(Permissions::new(
             &Config::default(),
             "prj_t",
@@ -2082,8 +2087,11 @@ mod tests {
         let request_permissions = Arc::clone(&permissions);
         let request_path = path.clone();
         let scoped_again = scoped.clone();
+        let instruction_store = Arc::clone(storage.instructions());
         let request = tokio::spawn(async move {
-            scoped.approve_external_instruction(&request_path, "ses_1").await
+            scoped
+                .approve_external_instruction(&request_path, "ses_1", instruction_store.as_ref())
+                .await
         });
         let pending = wait_for_request(&request_permissions, "ses_1").await;
         assert_eq!(pending.action, ACTION_EXTERNAL_INSTRUCTION);
@@ -2093,16 +2101,24 @@ mod tests {
         request_permissions.reply(&pending.id, REPLY_ALWAYS.to_string()).await.unwrap();
         request.await.unwrap().unwrap();
 
-        let grants = request_permissions.state.session_instruction_grants("ses_1").unwrap();
+        let grants = storage.instructions().session_instruction_grants("ses_1").unwrap();
         assert_eq!(grants.len(), 1);
-        assert!(request_permissions.state.saved_permissions("prj_t").unwrap().is_empty());
-        scoped_again.approve_external_instruction(&path, "ses_1").await.unwrap();
+        assert!(
+            request_permissions.permission_store.saved_permissions("prj_t").unwrap().is_empty()
+        );
+        scoped_again
+            .approve_external_instruction(&path, "ses_1", storage.instructions().as_ref())
+            .await
+            .unwrap();
         assert!(permissions.requests("ses_1").await.is_empty());
 
-        let (other_permissions, other_scoped) = prompting(Arc::new(Memory::new()));
+        let (other_permissions, other_scoped, other_storage) = prompting(Arc::new(Memory::new()));
         let other_path = path.clone();
+        let instruction_store = Arc::clone(other_storage.instructions());
         let second = tokio::spawn(async move {
-            other_scoped.approve_external_instruction(&other_path, "ses_2").await
+            other_scoped
+                .approve_external_instruction(&other_path, "ses_2", instruction_store.as_ref())
+                .await
         });
         let second_prompt = wait_for_request(&other_permissions, "ses_2").await;
         other_permissions.reply(&second_prompt.id, REPLY_REJECT.to_string()).await.unwrap();
@@ -2125,7 +2141,7 @@ mod tests {
     #[tokio::test]
     async fn answering_always_writes_a_rule_that_outlives_the_session() {
         let memory = memory();
-        let (permissions, scoped) = prompting(Arc::clone(&memory));
+        let (permissions, scoped, _storage) = prompting(Arc::clone(&memory));
 
         ask_and_reply(&permissions, &scoped, "shell", "git status", REPLY_ALWAYS)
             .await
@@ -2143,7 +2159,7 @@ mod tests {
 
     #[tokio::test]
     async fn permission_request_preserves_host_boundary_metadata() {
-        let (permissions, scoped) = prompting(Arc::new(Memory::new()));
+        let (permissions, scoped, _storage) = prompting(Arc::new(Memory::new()));
         let gate = scoped.clone();
         let metadata = serde_json::json!({
             "schema": PERMISSION_REQUEST_METADATA_SCHEMA,
@@ -2175,7 +2191,7 @@ mod tests {
     #[tokio::test]
     async fn answering_once_persists_nothing() {
         let memory = memory();
-        let (permissions, scoped) = prompting(Arc::clone(&memory));
+        let (permissions, scoped, _storage) = prompting(Arc::clone(&memory));
 
         ask_and_reply(&permissions, &scoped, "shell", "ls", REPLY_ONCE)
             .await
@@ -2189,7 +2205,7 @@ mod tests {
     #[tokio::test]
     async fn a_rejection_denies_and_persists_nothing() {
         let memory = memory();
-        let (permissions, scoped) = prompting(Arc::clone(&memory));
+        let (permissions, scoped, _storage) = prompting(Arc::clone(&memory));
 
         let outcome = ask_and_reply(&permissions, &scoped, "shell", "rm -rf /", REPLY_REJECT).await;
         assert!(outcome.is_err(), "reject must not grant the call");

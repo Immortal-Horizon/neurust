@@ -1,19 +1,39 @@
 [package]
 name = "neurust"
 description = "The Neurust facade with core engine and default providers"
-version = "1.0.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+default = ["providers"]
+providers = ["dep:neurust-providers"]
+sqlite = ["dep:neurust-store"]
+mcp = ["dep:neurust-mcp"]
+sample-tools = ["dep:neurust-tools"]
+coding-agents = ["dep:neurust-coding-agents"]
+shell = ["dep:neurust-shell"]
+workspace = ["dep:neurust-workspace"]
+sqlite-shell-jobs = ["shell", "sqlite", "neurust-store/shell-jobs"]
+
 [dependencies]
 neurust-core = { path = "../neurust-core", version = "1.0.0" }
-neurust-providers = { path = "../neurust-providers", version = "1.0.0" }
+neurust-providers = { path = "../neurust-providers", version = "1.0.0", optional = true }
+neurust-store = { path = "../neurust-store", version = "1.0.0", optional = true }
+neurust-tools = { path = "../neurust-tools", version = "1.0.0", optional = true }
+neurust-mcp = { path = "../neurust-mcp", version = "1.0.0", optional = true }
+neurust-coding-agents = { path = "../neurust-coding-agents", version = "1.0.0", optional = true }
+neurust-shell = { path = "../neurust-shell", version = "1.0.0", optional = true }
+neurust-workspace = { path = "../neurust-workspace", version = "1.0.0", optional = true }
+serde_json.workspace = true
+tokio = { version = "1", default-features = false, features = ["sync", "time"] }
 
 [dev-dependencies]
 futures-util.workspace = true
+neurust-workspace = { path = "../neurust-workspace", version = "1.0.0" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip", "http2"] }
 serde_json.workspace = true
 tempfile = "3"

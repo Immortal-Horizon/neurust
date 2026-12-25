@@ -3,17 +3,19 @@
 //! It knows how to run a turn, read the configuration, offer the model some
 //! tools, gate what it may do, stream the answer back, keep the transcript,
 //! and it knows nothing else. It does not know its own name, where its files
-//! go, which tools exist, or how anything is stored. A host tells it all four.
+//! go, which tools exist, or how anything is stored. A host supplies persistence
+//! capabilities through [`log::Storage`].
 //!
-//! ## The four things a host provides
+//! ## The capabilities a host provides
 //!
 //! - **An [`identity`](identity::Identity)**: the name, the version and the
 //!   paths. Two hosts in one process get two identities and share nothing.
-//! - **[Four ports](log)**: the durable log, the read model, the prompt queue
-//!   and the engine's own small state. The engine names the traits and none of
-//!   the implementation's types.
+//! - **[Persistence ports](log)**: event log, transcript, inbox, key/value
+//!   state, saved permissions, instruction state, and session policy. The
+//!   engine names the traits and none of the implementation's database types.
 //! - **[A tool set](registry::ToolRegistry)**: what the model may call.
-//! - **[A workspace](session::SessionManager)**: where it is working.
+//! - **Optional workspace services**: repository and instruction context are
+//!   disabled for workspaceless sessions.
 //!
 //! ## Example
 //!
@@ -49,7 +51,7 @@
 //!     "/w",
 //!     Mode::DenyAll,
 //!     bus.clone(),
-//!     storage.state().clone(),
+//!     storage.permissions().clone(),
 //! ));
 //!
 //! // And the manager that runs the turns.
@@ -73,7 +75,6 @@
 //! ```
 
 pub mod agent;
-pub mod base64_lite;
 pub mod bus;
 pub mod catalog;
 pub mod command;
@@ -86,7 +87,6 @@ pub mod identity;
 pub mod instructions;
 pub mod interaction;
 pub mod log;
-pub mod mcp;
 pub mod memory;
 pub mod mime;
 pub mod model;
@@ -94,16 +94,16 @@ pub mod permission;
 pub mod prompt;
 pub mod provider;
 pub mod registry;
-pub mod retry;
+mod retry;
 pub mod sandbox;
 pub mod session;
-pub mod shell;
 pub mod skill;
-pub mod spill;
+mod spill;
 pub mod time;
 pub mod tool;
-pub mod util;
+mod util;
 pub mod vcs;
+pub mod workspace;
 
 pub use agent::Agent;
 pub use bus::Bus;

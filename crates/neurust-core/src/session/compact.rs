@@ -106,7 +106,7 @@ impl SessionActor<'_> {
         if !frozen.trim().is_empty()
             && let Err(err) = crate::instructions::advance_epoch(
                 &self.session.id,
-                self.runtime.storage.state().as_ref(),
+                self.runtime.storage.instructions().as_ref(),
                 frozen,
             )
         {

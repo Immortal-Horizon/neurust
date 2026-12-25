@@ -6,6 +6,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTDOCFLAGS: -D warnings
   # Every warning is an error. The workspace lint table denies the correctness
   # group outright; this promotes everything else it does not.
   RUSTFLAGS: -D warnings
@@ -42,7 +43,14 @@ jobs:
 
       - name: Test
         # `--no-fail-fast` so every binary runs even when an earlier one fails.
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo test --workspace --all-features --locked --no-fail-fast
+
+      - name: Check isolated SDK consumers
+        run: |
+          cargo check --manifest-path examples/custom-provider/Cargo.toml --locked
+          cargo check --manifest-path examples/custom-tool/Cargo.toml --locked
+          cargo check --manifest-path examples/local-only-agent/Cargo.toml --locked
+          cargo check --package neurust --no-default-features --locked
 
       - name: Documentation
         # The crate docs carry the runnable examples, so a broken example is a

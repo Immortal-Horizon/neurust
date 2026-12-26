@@ -1,13 +1,67 @@
 <!doctype html>
-<html lang="en" data-root="../"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Model providers · Neurust SDK</title><meta name="description" content="Connect a bundled or custom provider through Neurust’s provider-neutral streaming contract.">
-<link rel="icon" href="../assets/peak.svg" type="image/svg+xml"><script src="../assets/theme.js"></script><link rel="stylesheet" href="../assets/partow.css"><link rel="stylesheet" href="../assets/site.css"><script defer src="../assets/topics.js"></script><script defer src="../assets/site.js"></script></head>
-<body><a class="skip" href="#main">Skip to content</a><header class="mast"><div class="wrap bar"><a class="brand" href="../index.html"><img src="../assets/peak.svg" alt="" width="39" height="34">Neurust</a><nav aria-label="Main"><a href="../index.html">Overview</a><a href="index.html" aria-current="true">Guides</a><a href="../crates/index.html">Crates</a></nav><div class="actions"><button hidden id="find" aria-label="Search docs" aria-keyshortcuts="/" aria-haspopup="dialog">Search docs <kbd>/</kbd></button><button hidden id="theme" aria-label="Toggle dark mode">Theme</button></div></div></header>
-<main id="main" tabindex="-1"><div class="wrap docs"><nav class="side" aria-label="SDK guides"><p class="eyebrow">SDK guides</p><a href="index.html">Quickstart</a><a href="architecture.html">Architecture &amp; mental model</a><a href="sessions.html">Sessions &amp; events</a><a href="providers.html">Providers</a><a href="tools.html">Tools &amp; permissions</a><a href="execution.html">Execution &amp; sandbox</a><a href="workspace.html">Workspace context</a><a href="integrations.html">Optional integrations</a><a href="storage.html">Persistence</a><a href="development.html">Development &amp; testing</a><a href="../crates/index.html">Crates</a></nav><article class="prose"><div class="meta">Neurust SDK guide</div><h1>Model providers</h1><p class="summary">The provider protocol is independent of the engine. A backend turns a neutral request into a stream of neutral events; adapters own wire formats and HTTP behavior.</p>
-<h2 id="protocol">Provider contract</h2><p><code>neurust-protocol</code> defines model references, catalogs, messages, tool definitions, request settings, errors, credentials, and streaming events. It has no dependency on the session engine or HTTP client. <code>neurust-providers</code> implements bundled HTTP dialects and registry behavior. The engine depends on <code>ProviderBackend</code>.</p>
-<h2 id="bundled">Bundled providers and catalog</h2><p>The optional provider crate includes adapters for Anthropic, OpenAI-compatible chat, OpenAI Responses, and Google formats. The catalog describes known metadata; it does not prove credentials, account access, endpoint health, or model availability. Check provider readiness at runtime.</p><p><code>Registry::build</code> combines host <code>Config</code>, <code>Catalog</code>, and <code>Identity</code>. Model references use <code>provider/model</code> with optional variants. Select a known model or specify one deliberately.</p>
-<h2 id="credentials">Credentials and settings</h2><p>Keep credential resolution in the host-controlled configuration/provider layer. Provider settings should contain only what the adapter needs, and errors must not echo secrets. Environment variables can work for development; production storage is the host's choice. <code>Config::provider_settings()</code> projects only provider-related settings across the boundary.</p>
-<h2 id="custom">Write a backend</h2><p>Implement <code>catalog</code>, <code>default_model</code>, and <code>stream</code>. Map provider-specific tool calls, finish reasons, usage, and errors into protocol events. Handle malformed and partial responses deliberately; do not label an incomplete stream as success. See the compiled <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/custom-provider">custom-provider example</a>.</p><pre><code>impl ProviderBackend for MyBackend {
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Model providers · Neurust SDK</title>
+  <meta name="description" content="Connect a bundled or custom provider through Neurust’s provider-neutral streaming contract.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Model providers · Neurust SDK">
+  <meta property="og:description" content="Connect a bundled or custom provider through Neurust’s provider-neutral streaming contract.">
+  <link rel="icon" href="../assets/peak.svg" type="image/svg+xml">
+  <script src="../assets/theme.js"></script>
+  <link rel="stylesheet" href="../assets/partow.css">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script defer src="../assets/topics.js"></script>
+  <script defer src="../assets/site.js"></script>
+</head>
+<body>
+  <!-- Partow functional icons © 2026 Immortal Horizon, Apache-2.0. Inlined and resized. -->
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast">
+    <div class="wrap bar">
+      <a class="brand" href="../index.html" aria-label="Neurust home"><img src="../assets/peak.svg" alt="" width="39" height="34">Neurust</a>
+      <nav aria-label="Main"><a href="../index.html">Overview</a><a href="../guide/index.html" aria-current="true">Guides</a><a href="../crates/index.html">Crates</a></nav>
+      <div class="actions">
+        <button hidden id="find" aria-label="Search docs" aria-keyshortcuts="/" aria-haspopup="dialog"><svg class="i search" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><span>Search docs</span><kbd aria-hidden="true">/</kbd></button>
+        <button hidden id="theme" aria-label="Dark mode" title="Toggle dark mode"><svg class="i moon" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.9 14.1A9 9 0 0 1 9.9 3.1a9 9 0 1 0 11 11Z"/></svg><svg class="i sun" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main id="main" tabindex="-1">
+    <div class="wrap docs">
+      <button class="guide-toggle" hidden aria-expanded="false" aria-controls="guides">SDK guides</button>
+      <nav id="guides" class="side" aria-label="SDK guides">
+        <p class="eyebrow">SDK guides</p>
+        <a href="../guide/index.html">Quickstart</a>
+        <a href="../guide/architecture.html">Architecture</a>
+        <a href="../guide/sessions.html">Sessions &amp; events</a>
+        <a href="../guide/providers.html" aria-current="page">Providers</a>
+        <a href="../guide/tools.html">Tools &amp; permissions</a>
+        <a href="../guide/execution.html">Execution &amp; sandbox</a>
+        <a href="../guide/workspace.html">Workspace context</a>
+        <a href="../guide/integrations.html">Integrations</a>
+        <a href="../guide/storage.html">Persistence</a>
+        <a href="../guide/development.html">Development</a>
+        <a href="../crates/index.html">Crates</a>
+      </nav>
+      <article class="prose">
+        <div class="meta">Neurust SDK · dev</div>
+        <h1>Model providers</h1>
+        <p class="summary">The provider protocol is independent of the engine. A backend turns a neutral request into a stream of neutral events; adapters own wire formats and HTTP behavior.</p>
+        <h2 id="protocol">Provider contract</h2>
+        <p><code>neurust-protocol</code> defines model references, catalogs, messages, tool definitions, request settings, errors, credentials, and streaming events. It has no dependency on the session engine or HTTP client. <code>neurust-providers</code> implements bundled HTTP dialects and registry behavior. The engine depends on <code>ProviderBackend</code>.</p>
+        <h2 id="bundled">Bundled providers and catalog</h2>
+        <p>The optional provider crate includes adapters for Anthropic, OpenAI-compatible chat, OpenAI Responses, and Google formats. The catalog describes known metadata; it does not prove credentials, account access, endpoint health, or model availability. Check provider readiness at runtime.</p>
+        <p><code>Registry::build</code> combines host <code>Config</code>, <code>Catalog</code>, and <code>Identity</code>. Model references use <code>provider/model</code> with optional variants. Select a known model or specify one deliberately.</p>
+        <h2 id="credentials">Credentials and settings</h2>
+        <p>Keep credential resolution in the host-controlled configuration/provider layer. Provider settings should contain only what the adapter needs, and errors must not echo secrets. Environment variables can work for development; production storage is the host's choice. <code>Config::provider_settings()</code> projects only provider-related settings across the boundary.</p>
+        <h2 id="custom">Write a backend</h2>
+        <p>Implement <code>catalog</code>, <code>default_model</code>, and <code>stream</code>. Map provider-specific tool calls, finish reasons, usage, and errors into protocol events. Handle malformed and partial responses deliberately; do not label an incomplete stream as success. See the compiled <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/custom-provider">custom-provider example</a>.</p>
+        <div class="sample">
+          <div class="filebar"><span>Rust</span><button class="copy" hidden><span>Copy</span></button></div>
+          <pre tabindex="0" aria-label="Rust"><code>impl ProviderBackend for MyBackend {
     fn catalog(&amp;self) -&gt; &amp;Catalog { &amp;self.catalog }
     fn default_model(&amp;self, settings: &amp;ProviderSettings) -&gt; Option&lt;ModelRef&gt; {
         self.choose_model(settings)
@@ -17,7 +71,37 @@
         // Encode request, run transport, parse stream, map semantic events.
     }
 }</code></pre>
-<h2 id="completion">One-shot completion</h2><p><code>CompletionClient</code> is a provider-level text helper. It does not run sessions, persist transcripts, or execute tool calls. Use <code>AgentBuilder</code> or <code>RuntimeBuilder</code> for agent lifecycle.</p>
-<h2 id="testing">Test provider behavior</h2><p>Test request translation, partial SSE frames, finish reasons, usage, retryable versus permanent statuses, redaction, malformed JSON, and tool argument decoding. Keep dialect fixtures in the adapter layer so provider tests do not require SQLite or workspace discovery.</p></article></div></main>
-<footer><div class="wrap foot"><div><a class="brand" href="../index.html"><img src="../assets/peak.svg" alt="" width="39" height="34">Neurust</a><p>A Rust SDK by Immortal Horizon.</p></div><nav aria-label="Footer"><a href="index.html">Guides</a><a href="../crates/index.html">Crates</a><a href="https://github.com/Immortal-Horizon/neurust/tree/dev">Source</a><a href="../assets/Neurust-MIT.txt">MIT license</a></nav></div></footer>
-<dialog aria-labelledby="find-title" id="search"><div class="finder"><h2 id="find-title" class="sr">Search Neurust documentation</h2><div class="searchbox"><input type="search" id="query" aria-label="Search docs" placeholder="Search guides and crates…" autocomplete="off"><button aria-label="Close search" id="dismiss">Close</button></div><div id="match-count" role="status"></div><div id="hits"></div></div></dialog><div class="sr" id="notice" role="status"></div></body></html>
+        </div>
+        <h2 id="completion">One-shot completion</h2>
+        <p><code>CompletionClient</code> is a provider-level text helper. It does not run sessions, persist transcripts, or execute tool calls. Use <code>AgentBuilder</code> or <code>RuntimeBuilder</code> for agent lifecycle.</p>
+        <h2 id="testing">Test provider behavior</h2>
+        <p>Test request translation, partial SSE frames, finish reasons, usage, retryable versus permanent statuses, redaction, malformed JSON, and tool argument decoding. Keep dialect fixtures in the adapter layer so provider tests do not require SQLite or workspace discovery.</p>
+      </article>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap foot">
+      <div><a class="brand" href="../index.html" aria-label="Neurust home"><img src="../assets/peak.svg" alt="" width="39" height="34">Neurust</a><p>A Rust SDK by <a href="https://www.immortalhorizon.org/">Immortal Horizon</a>.</p></div>
+      <nav aria-label="Footer">
+        <a href="../guide/index.html">Guides</a>
+        <a href="../crates/index.html">Crates</a>
+        <a href="../assets/Neurust-MIT.txt">SDK license</a>
+        <a href="../assets/credits.txt">Credits</a>
+        <a href="https://github.com/Immortal-Horizon/neurust/tree/dev">GitHub <svg class="i external" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4.5h5.5V10"/>
+  <path d="M19.5 4.5 11 13"/>
+  <path d="M18.5 14v4.25A2.25 2.25 0 0 1 16.25 20.5H6.25A2.25 2.25 0 0 1 4 18.25V8.25A2.25 2.25 0 0 1 6.25 6H10"/></svg></a>
+      </nav>
+    </div>
+  </footer>
+  <dialog aria-labelledby="find-title" id="search">
+    <div class="finder">
+      <h2 id="find-title" class="sr">Search the Neurust documentation</h2>
+      <div class="searchbox"><svg class="i search" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><input type="search" id="query" aria-label="Search docs" placeholder="Search guides and crates…" autocomplete="off" spellcheck="false"><button aria-label="Close search" id="dismiss"><svg class="i close" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <div id="match-count" role="status"></div>
+      <div id="hits"></div>
+    </div>
+  </dialog>
+  <div class="sr" id="notice" role="status"></div>
+</body>
+</html>

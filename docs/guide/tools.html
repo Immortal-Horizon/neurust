@@ -31,47 +31,58 @@
   </header>
   <main id="main" tabindex="-1">
     <div class="wrap docs">
-      <nav class="side" aria-label="SDK guides">
-  <p class="eyebrow">SDK guides</p>
-  <a href="../guide/index.html">Quickstart</a><a href="../guide/architecture.html">Architecture &amp; mental model</a><a href="../guide/sessions.html">Sessions &amp; events</a><a href="../guide/providers.html">Providers</a><a href="../guide/tools.html">Tools &amp; permissions</a><a href="../guide/execution.html">Execution &amp; sandbox</a><a href="../guide/workspace.html">Workspace context</a><a href="../guide/integrations.html">Optional integrations</a><a href="../guide/storage.html">Persistence</a><a href="../guide/development.html">Development &amp; testing</a><a href="../crates/index.html">Crates</a>
-</nav>
+      <button class="guide-toggle" hidden aria-expanded="false" aria-controls="guides">SDK guides</button>
+      <nav id="guides" class="side" aria-label="SDK guides">
+        <p class="eyebrow">SDK guides</p>
+        <a href="../guide/index.html">Quickstart</a>
+        <a href="../guide/architecture.html">Architecture</a>
+        <a href="../guide/sessions.html">Sessions &amp; events</a>
+        <a href="../guide/providers.html">Providers</a>
+        <a href="../guide/tools.html" aria-current="page">Tools &amp; permissions</a>
+        <a href="../guide/execution.html">Execution &amp; sandbox</a>
+        <a href="../guide/workspace.html">Workspace context</a>
+        <a href="../guide/integrations.html">Integrations</a>
+        <a href="../guide/storage.html">Persistence</a>
+        <a href="../guide/development.html">Development</a>
+        <a href="../crates/index.html">Crates</a>
+      </nav>
       <article class="prose">
-<div class="meta">Neurust SDK guide</div>
-<h1>Tools and permission admission</h1>
-<p class="summary">A model can request a registered operation. Neurust validates and admits the request through declared policy; the host supplies the operation and enforces the real execution boundary.</p>
-<h2 id="tool-contract">The tool contract</h2>
-<p><code>Tool</code> describes a model-facing name, description, JSON schema, and asynchronous execution method. Tool output is a structured result returned to the agent loop. The schema is a language-model interface and shape check. It is not proof that an argument is safe or authorized.</p>
-<p><code>ToolRegistration</code> associates the implementation with a <code>ToolPolicy</code> and execution requirements. Keep these concerns separate: changing a tool description must not silently widen its authority. The engine's generic registry dispatches compiled tools; it is not a dynamic plugin loader.</p>
-<h2 id="authority">Policy is not a sandbox</h2>
-<p>Permission modes describe how the host handles an admitted permission request: prompt, automatically accept under an explicit host choice, deny, or bypass where the product supports it. The safe runtime default is <code>DenyAll</code>. A permissive mode can still be bounded by durable grants, per-session policy, administrator ceilings, and the executor's actual controls.</p>
-<p>A successful permission reply means “this semantic operation was admitted by application policy.” It does not mean “the operating system has contained the process.” If a tool starts a process, opens a file, or uses the network, the host must enforce those effects using the appropriate OS boundary. Never use an in-process permission mode as a substitute for sandboxing.</p>
-<h2 id="declarations">Declare the effects</h2>
-<p>Tool policy can describe workspace access, paths/resources, network destinations, command execution, worker requirements, and semantic handling of sensitive data. Be precise and conservative. The default policy installed by <code>ToolRegistration::new</code> disables network access. The default permission action is the tool name and permission is required. A custom policy can choose a stable semantic action and report the concrete resources that the model requested. A custom <code>ToolPolicy</code> method currently defaults <code>network_access</code> to <code>Unrestricted</code>, so explicitly return <code>NetworkAccess::None</code> for a custom offline policy. This default is easy to overlook; review it as part of registration, and do not treat a model-facing tool name as a network rule. A tool should not declare a broad capability because its implementation might someday need it.</p>
-<ul>
-<li>Use bounded destination lists for brokered network tools; validate redirects and resolved addresses in the host broker.</li>
-<li>Use canonical/relative workspace resources rather than accepting arbitrary host paths in model arguments.</li>
-<li>Declare worker identity and resource requirements when execution must leave the engine process.</li>
-<li>Treat prompt attachments, spilled content, secrets, and external instruction files as explicit data classes.</li>
-</ul>
-<h2 id="workspace-fs">WorkspaceFs is a capability</h2>
-<p><code>WorkspacePath</code> normalizes a relative path and rejects absolute paths or traversal above the capability root. The <code>WorkspaceFs</code> trait performs operations against a host-admitted root. A tool receives the capability through its context instead of opening an ambient path itself. This shape supports descriptor-relative implementations and brokered implementations, but the host still needs to provide a correct implementation.</p>
-<p>Symlinks are not permission to escape a root. A host must resolve or represent approved targets as separate capabilities. Exact external file grants should be narrow; in-place writes to a granted file have different semantics from rename/unlink, which require parent-directory authority.</p>
-<h2 id="execution">Execution contracts</h2>
-<p>The tool executor seam lets a host choose in-process execution for suitable tools or a supervised worker for tools that need isolation. Worker requests are bounded protocol values; they must not contain the live <code>ToolContext</code>, credential objects, database handles, or daemon internals. The launcher establishes filesystem, network, resource, and process controls and verifies the controls it can attest.</p>
-<p>Core does not ship one universal sandbox. Linux, Windows, FreeBSD, and OpenBSD controls differ. If a requested capability needs a guarantee that the selected backend cannot provide, the host should reject it or present an accurately labeled weaker profile according to product policy. Do not silently fall back to unsandboxed execution.</p>
-<h2 id="spill">Large tool output and spill files</h2><p>When tool text exceeds the configured response bound, the engine keeps a bounded prefix for the immediate result and writes the full output under the host identity data directory at <code>tool-output/&lt;session&gt;/&lt;call&gt;.txt</code>. The result includes a note and metadata with the spill path and full byte count. Files are retained for seven days and swept opportunistically.</p><p>Spill access is not a general data-directory grant. A tool must explicitly declare that it can read spilled attachments, and the resolved path must be inside the dedicated spill subtree. That exception is read-only; naming the path in a write operation does not grant write access. If storing the spill fails, the output remains bounded and no nonexistent path is presented to the model.</p>
-<h2 id="sample-tools">Sample tools</h2>
-<p>The optional <code>neurust-tools</code> crate is deliberately small. It demonstrates capability-backed workspace reads and writes and the registration surface. It is not a complete coding toolbox. The <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/custom-tool">custom-tool example</a> shows how to implement a new model-facing contract.</p>
-<h2 id="tool-testing">Tool test checklist</h2>
-<ul>
-<li>Reject invalid JSON shape, unknown fields where appropriate, oversized values, and path traversal.</li>
-<li>Test policy denial independently from executor failure.</li>
-<li>Test the real sandbox launcher with filesystem and network probes, not only mocked policy values.</li>
-<li>Revalidate grants at the exact execution boundary, including redirects and worker lifecycle fences.</li>
-<li>Ensure output and errors are bounded and do not leak credentials or private paths.</li>
-<li>Verify that worker crashes become a recorded tool/run outcome and clean up the child process.</li>
-</ul>
-</article>
+        <div class="meta">Neurust SDK · dev</div>
+        <h1>Tools and permission admission</h1>
+        <p class="summary">A model can request a registered operation. Neurust validates and admits the request through declared policy; the host supplies the operation and enforces the real execution boundary.</p>
+        <h2 id="tool-contract">The tool contract</h2>
+        <p><code>Tool</code> describes a model-facing name, description, JSON schema, and asynchronous execution method. Tool output is a structured result returned to the agent loop. The schema is a language-model interface and shape check. It is not proof that an argument is safe or authorized.</p>
+        <p><code>ToolRegistration</code> associates the implementation with a <code>ToolPolicy</code> and execution requirements. Keep these concerns separate: changing a tool description must not silently widen its authority. The engine's generic registry dispatches compiled tools; it is not a dynamic plugin loader.</p>
+        <h2 id="authority">Policy is not a sandbox</h2>
+        <p>Permission modes describe how the host handles an admitted permission request: prompt, automatically accept under an explicit host choice, deny, or bypass where the product supports it. The safe runtime default is <code>DenyAll</code>. A permissive mode can still be bounded by durable grants, per-session policy, administrator ceilings, and the executor's actual controls.</p>
+        <p>A successful permission reply means “this semantic operation was admitted by application policy.” It does not mean “the operating system has contained the process.” If a tool starts a process, opens a file, or uses the network, the host must enforce those effects using the appropriate OS boundary. Never use an in-process permission mode as a substitute for sandboxing.</p>
+        <h2 id="declarations">Declare the effects</h2>
+        <p>Tool policy can describe workspace access, paths/resources, network destinations, command execution, worker requirements, and semantic handling of sensitive data. Be precise and conservative. The default policy installed by <code>ToolRegistration::new</code> disables network access. The default permission action is the tool name and permission is required. A custom policy can choose a stable semantic action and report the concrete resources that the model requested. A custom <code>ToolPolicy</code> method currently defaults <code>network_access</code> to <code>Unrestricted</code>, so explicitly return <code>NetworkAccess::None</code> for a custom offline policy. This default is easy to overlook; review it as part of registration, and do not treat a model-facing tool name as a network rule. A tool should not declare a broad capability because its implementation might someday need it.</p>
+        <ul>
+        <li>Use bounded destination lists for brokered network tools; validate redirects and resolved addresses in the host broker.</li>
+        <li>Use canonical/relative workspace resources rather than accepting arbitrary host paths in model arguments.</li>
+        <li>Declare worker identity and resource requirements when execution must leave the engine process.</li>
+        <li>Treat prompt attachments, spilled content, secrets, and external instruction files as explicit data classes.</li></ul>
+        <h2 id="workspace-fs">WorkspaceFs is a capability</h2>
+        <p><code>WorkspacePath</code> normalizes a relative path and rejects absolute paths or traversal above the capability root. The <code>WorkspaceFs</code> trait performs operations against a host-admitted root. A tool receives the capability through its context instead of opening an ambient path itself. This shape supports descriptor-relative implementations and brokered implementations, but the host still needs to provide a correct implementation.</p>
+        <p>Symlinks are not permission to escape a root. A host must resolve or represent approved targets as separate capabilities. Exact external file grants should be narrow; in-place writes to a granted file have different semantics from rename/unlink, which require parent-directory authority.</p>
+        <h2 id="execution">Execution contracts</h2>
+        <p>The tool executor seam lets a host choose in-process execution for suitable tools or a supervised worker for tools that need isolation. Worker requests are bounded protocol values; they must not contain the live <code>ToolContext</code>, credential objects, database handles, or daemon internals. The launcher establishes filesystem, network, resource, and process controls and verifies the controls it can attest.</p>
+        <p>Core does not ship one universal sandbox. Linux, Windows, FreeBSD, and OpenBSD controls differ. If a requested capability needs a guarantee that the selected backend cannot provide, the host should reject it or present an accurately labeled weaker profile according to product policy. Do not silently fall back to unsandboxed execution.</p>
+        <h2 id="spill">Large tool output and spill files</h2>
+        <p>When tool text exceeds the configured response bound, the engine keeps a bounded prefix for the immediate result and writes the full output under the host identity data directory at <code>tool-output/&lt;session&gt;/&lt;call&gt;.txt</code>. The result includes a note and metadata with the spill path and full byte count. Files are retained for seven days and swept opportunistically.</p>
+        <p>Spill access is not a general data-directory grant. A tool must explicitly declare that it can read spilled attachments, and the resolved path must be inside the dedicated spill subtree. That exception is read-only; naming the path in a write operation does not grant write access. If storing the spill fails, the output remains bounded and no nonexistent path is presented to the model.</p>
+        <h2 id="sample-tools">Sample tools</h2>
+        <p>The optional <code>neurust-tools</code> crate is deliberately small. It demonstrates capability-backed workspace reads and writes and the registration surface. It is not a complete coding toolbox. The <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/custom-tool">custom-tool example</a> shows how to implement a new model-facing contract.</p>
+        <h2 id="tool-testing">Tool test checklist</h2>
+        <ul>
+        <li>Reject invalid JSON shape, unknown fields where appropriate, oversized values, and path traversal.</li>
+        <li>Test policy denial independently from executor failure.</li>
+        <li>Test the real sandbox launcher with filesystem and network probes, not only mocked policy values.</li>
+        <li>Revalidate grants at the exact execution boundary, including redirects and worker lifecycle fences.</li>
+        <li>Ensure output and errors are bounded and do not leak credentials or private paths.</li>
+        <li>Verify that worker crashes become a recorded tool/run outcome and clean up the child process.</li></ul>
+      </article>
     </div>
   </main>
   <footer>

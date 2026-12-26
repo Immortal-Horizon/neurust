@@ -226,7 +226,29 @@ footer { border-top: 1px solid var(--fo-rule) }
 .eyebrow { margin-bottom: 15px; color: var(--fo-muted); font-size: 12px; font-weight: 630; letter-spacing: .075em; text-transform: uppercase }
 .side .eyebrow { margin-left: 14px }
 .side a, .toc a, .local a { display: flex; align-items: center; padding: 10px 14px; gap: 10px; min-height: 44px }
-.side a { font-weight: 500 }
+.side a { font-size: 14px; line-height: 1.4; font-weight: 500 }
+.guide-toggle { display: none }
+.docs:has(.guide-toggle[hidden]) { grid-template-columns: 210px minmax(0, 780px); justify-content: center }
+.prose { min-width: 0 }
+.prose h1 { font-size: clamp(32px, 3.1vw, 46px) }
+.prose > :is(p:not(.summary), ul, ol, .table-wrap, .sample) { margin-block: 16px 0 }
+.prose > h2 { margin-top: 42px; line-height: 1.25 }
+.prose > h2:first-of-type { border-top: 1px solid var(--fo-rule); padding-top: 30px; margin-top: 30px }
+.prose :is(ol, ul) { padding-left: 1.45em }
+.prose li + li { margin-top: 8px }
+.prose li::marker { color: var(--fo-blue); font-weight: 600 }
+.prose :is(li, td) code { font-size: .92em; color: var(--fo-blue) }
+.prose pre { white-space: pre; overflow: auto; line-height: 1.65 }
+.table-wrap { overflow: auto; border: 1px solid var(--fo-line) }
+table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.55; text-align: left }
+.cols-3 { min-width: 540px }
+th, td { padding: 12px 14px; vertical-align: top }
+th { background: var(--fo-pane); font-weight: 610 }
+td { border-top: 1px solid var(--fo-rule) }
+td:first-child { font-weight: 510 }
+.cols-3 td:first-child { width: 28% }
+.cols-2 td:first-child { width: 38% }
+tbody tr:hover { background: var(--fo-pane) }
 .side .i { color: var(--fo-blue) }
 .toc a { font-size: 13px; min-height: 37px; color: var(--fo-muted); border-left: 1px solid var(--fo-line); padding: 8px 8px 8px 16px }
 .toc a[aria-current] { border-color: var(--fo-blue); box-shadow: inset 1px 0 var(--fo-blue); color: var(--fo-blue); font-weight: 570 }
@@ -382,7 +404,15 @@ dialog::backdrop { background: rgb(11 17 33 / .54) }
   .more p { max-width: none }
   .nextup .wrap, .foot { flex-direction: column; align-items: start; gap: 20px }
   .foot { padding-block: 26px }
-  .docs { grid-template-columns: minmax(0, 1fr); gap: 0; padding-top: 24px }
+  .docs, .docs:has(.guide-toggle[hidden]) { grid-template-columns: minmax(0, 1fr); gap: 0; padding-top: 16px }
+  .guide-toggle { display: flex; align-items: center; justify-content: space-between; min-height: 46px; margin-bottom: 24px; border-bottom: 1px solid var(--fo-line); font-weight: 550 }
+  .guide-toggle::after { content: '+'; font-size: 19px }
+  .guide-toggle[aria-expanded=true]::after { content: '−' }
+  .guide-toggle:not([hidden])[aria-expanded=false] + .side { display: none }
+  .local + h2:first-of-type { border: 0; padding: 0 }
+  .prose > h2 { margin-top: 34px }
+  th, td { padding: 10px }
+  .cols-2 { min-width: 330px }
   .side { position: static; max-height: none; display: grid; grid-template-columns: repeat(3, 1fr); margin-bottom: 32px; border-block: 1px solid var(--fo-line) }
   .eyebrow { display: none }
   .side a { padding-inline: 7px; text-wrap: balance; font-size: 13px }
@@ -471,7 +501,23 @@ dialog::backdrop { background: rgb(11 17 33 / .54) }
   .example h3 { margin: 20px 0 10px }
 }
 
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 14px; margin-block: 22px 42px }
-.card { display: block; padding: 20px; border: 1px solid var(--fo-rule); border-radius: 12px; background: var(--fo-pane); text-decoration: none }
-.card:hover { border-color: var(--fo-blue); background: var(--fo-hover) }
-.card p { margin-top: 10px; color: var(--fo-muted) }
+.directory { padding-block: var(--space) }
+.directory .summary { max-width: 68ch }
+.cards { display: grid; grid-template-columns: repeat(3, 1fr); margin-top: 36px; gap: 0 clamp(22px, 3vw, 54px) }
+.card { padding-block: 24px 30px; border-top: 1px solid var(--fo-line); text-decoration: none }
+.card h3 { display: flex; justify-content: space-between; gap: 12px; letter-spacing: -.025em }
+.card h3::after { content: '→'; color: var(--fo-blue); font-weight: 450 }
+.card:hover { border-color: var(--fo-blue) }
+.card p { margin-top: 10px; color: var(--fo-muted); font-size: 15px }
+@media (max-width: 1000px) {
+  .cards { grid-template-columns: repeat(2, 1fr) }
+}
+@media (max-width: 640px) {
+  .cards { grid-template-columns: 1fr; margin-top: 24px }
+  .card { padding-block: 20px }
+}
+@media print {
+  .guide-toggle { display: none }
+  .prose pre { white-space: pre-wrap }
+  .cols-3 { min-width: 0 }
+}

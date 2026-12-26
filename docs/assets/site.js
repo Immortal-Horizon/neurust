@@ -132,6 +132,42 @@
     update();
   }
 
+  function setupGuide(article) {
+    const toggle = $('.guide-toggle');
+    toggle.hidden = false;
+    toggle.addEventListener('click', () => {
+      const expanded = toggle.getAttribute('aria-expanded') === 'true';
+      toggle.setAttribute('aria-expanded', String(!expanded));
+    });
+
+    // Keep the two layouts in sync with the article, without duplicating headings in HTML.
+    const nav = document.createElement('nav');
+    nav.className = 'toc';
+    nav.setAttribute('aria-label', 'On this page');
+    const title = document.createElement('p');
+    title.className = 'eyebrow';
+    title.textContent = 'On this page';
+    nav.append(title);
+    for (const heading of all('h2[id]', article)) {
+      const link = document.createElement('a');
+      link.href = '#' + heading.id;
+      link.textContent = heading.textContent;
+      nav.append(link);
+    }
+    if (!nav.querySelector('a')) return;
+    article.after(nav);
+    const local = document.createElement('details');
+    local.className = 'local';
+    const summary = document.createElement('summary');
+    summary.textContent = title.textContent;
+    const links = nav.cloneNode(true);
+    links.removeAttribute('class');
+    links.firstElementChild.remove();
+    local.append(summary, links);
+    $('.summary', article).after(local);
+    setupContents(nav);
+  }
+
   function setupContents(nav) {
     const links = all('a', nav);
     const headings = links.map(link => $(link.hash));
@@ -204,7 +240,13 @@
       if (event.target === dialog || event.target.closest('a')) dialog.close();
     });
     dialog.addEventListener('keydown', event => {
-      if (event.isComposing || !hits.childElementCount) return;
+      if (event.isComposing) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        dialog.close();
+        return;
+      }
+      if (!hits.childElementCount) return;
       if (event.key === 'Enter' && event.target === input) {
         event.preventDefault();
         hits.firstElementChild.click();
@@ -232,6 +274,6 @@
   if ($('.tabs')) setupExamples($('.tabs'));
   if ($('#build')) setupBuilder($('#build'));
   if ($('#replay')) setupTrace($('#replay'));
-  if ($('.toc')) setupContents($('.toc'));
+  if ($('.docs .prose')) setupGuide($('.docs .prose'));
   setupSearch($('#search'), window.neurustTopics);
 })();

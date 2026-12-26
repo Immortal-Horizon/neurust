@@ -31,39 +31,61 @@
   </header>
   <main id="main" tabindex="-1">
     <div class="wrap docs">
-      <nav class="side" aria-label="SDK guides">
-  <p class="eyebrow">SDK guides</p>
-  <a href="../guide/index.html">Quickstart</a>
-  <a href="../guide/architecture.html">Architecture &amp; mental model</a>
-  <a href="../guide/sessions.html">Sessions &amp; events</a>
-  <a href="../guide/providers.html">Providers</a>
-  <a href="../guide/tools.html">Tools &amp; permissions</a><a href="../guide/execution.html">Execution &amp; sandbox</a>
-  <a href="../guide/workspace.html">Workspace context</a>
-  <a href="../guide/integrations.html">Optional integrations</a>
-  <a href="../guide/storage.html">Persistence</a>
-  <a href="../guide/development.html">Development &amp; testing</a>
-  <a href="../crates/index.html">Crates</a>
-</nav>
+      <button class="guide-toggle" hidden aria-expanded="false" aria-controls="guides">SDK guides</button>
+      <nav id="guides" class="side" aria-label="SDK guides">
+        <p class="eyebrow">SDK guides</p>
+        <a href="../guide/index.html" aria-current="page">Quickstart</a>
+        <a href="../guide/architecture.html">Architecture</a>
+        <a href="../guide/sessions.html">Sessions &amp; events</a>
+        <a href="../guide/providers.html">Providers</a>
+        <a href="../guide/tools.html">Tools &amp; permissions</a>
+        <a href="../guide/execution.html">Execution &amp; sandbox</a>
+        <a href="../guide/workspace.html">Workspace context</a>
+        <a href="../guide/integrations.html">Integrations</a>
+        <a href="../guide/storage.html">Persistence</a>
+        <a href="../guide/development.html">Development</a>
+        <a href="../crates/index.html">Crates</a>
+      </nav>
       <article class="prose">
-<div class="meta">Neurust SDK guide</div>
-<h1>Quickstart</h1>
-<p class="summary">Choose a composition level, add only the integrations your application needs, and make host policy explicit from the first session.</p>
-<h2 id="choose">Choose the right starting point</h2>
-<p>Use <code>AgentBuilder</code> when a prompt-in/final-text-out helper is enough. Use <code>RuntimeBuilder</code> when your app owns session IDs, subscriptions, persistence, workspace services, tool policy, or cancellation. Use <code>neurust-core</code> directly when you need a custom composition without the facade.</p>
-<table><thead><tr><th>Application shape</th><th>Starting point</th></tr></thead><tbody><tr><td>One model call, no agent tools or transcript lifecycle</td><td>Provider <code>CompletionClient</code>.</td></tr><tr><td>One prompt per fresh agent session, return final text</td><td>Facade <code>AgentBuilder</code>.</td></tr><tr><td>Persistent conversation, UI streaming, or durable state</td><td><code>RuntimeBuilder</code> plus chosen storage.</td></tr><tr><td>Custom transport or narrow dependency graph</td><td><code>neurust-protocol</code> and/or <code>neurust-core</code>.</td></tr><tr><td>Offline/local model</td><td>Implement <code>ProviderBackend</code>; see local-only example.</td></tr><tr><td>Coding agent</td><td>Core plus a provider, host-owned tool registrations, optional workspace discovery, and a sandbox executor.</td></tr><tr><td>Enterprise assistant</td><td>Host-owned identity, credentials, access policy, durable storage, and integration lifecycle around the same runtime.</td></tr></tbody></table>
-<h2 id="dependencies">Add the SDK</h2>
-<p>For the simplest provider-backed application, the facade enables the default HTTP provider integration. Add optional features only when you use them:</p>
-<pre><code>[dependencies]
+        <div class="meta">Neurust SDK · dev</div>
+        <h1>Quickstart</h1>
+        <p class="summary">Choose a composition level, add only the integrations your application needs, and make host policy explicit from the first session.</p>
+        <h2 id="choose">Choose the right starting point</h2>
+        <p>Use <code>AgentBuilder</code> when a prompt-in/final-text-out helper is enough. Use <code>RuntimeBuilder</code> when your app owns session IDs, subscriptions, persistence, workspace services, tool policy, or cancellation. Use <code>neurust-core</code> directly when you need a custom composition without the facade.</p>
+        <div class="table-wrap" role="region" tabindex="0" aria-label="Choose the right starting point">
+          <table class="cols-2">
+        <thead>
+        <tr><th>Application shape</th><th>Starting point</th></tr></thead>
+        <tbody>
+        <tr><td>One model call, no agent tools or transcript lifecycle</td><td>Provider <code>CompletionClient</code>.</td></tr>
+        <tr><td>One prompt per fresh agent session, return final text</td><td>Facade <code>AgentBuilder</code>.</td></tr>
+        <tr><td>Persistent conversation, UI streaming, or durable state</td><td><code>RuntimeBuilder</code> plus chosen storage.</td></tr>
+        <tr><td>Custom transport or narrow dependency graph</td><td><code>neurust-protocol</code> and/or <code>neurust-core</code>.</td></tr>
+        <tr><td>Offline/local model</td><td>Implement <code>ProviderBackend</code>; see local-only example.</td></tr>
+        <tr><td>Coding agent</td><td>Core plus a provider, host-owned tool registrations, optional workspace discovery, and a sandbox executor.</td></tr>
+        <tr><td>Enterprise assistant</td><td>Host-owned identity, credentials, access policy, durable storage, and integration lifecycle around the same runtime.</td></tr></tbody></table>
+        </div>
+        <h2 id="dependencies">Add the SDK</h2>
+        <p>For the simplest provider-backed application, the facade enables the default HTTP provider integration. Add optional features only when you use them:</p>
+        <div class="sample">
+          <div class="filebar"><span>Cargo.toml</span><button class="copy" hidden><span>Copy</span></button></div>
+          <pre tabindex="0" aria-label="Cargo.toml"><code>[dependencies]
 neurust = { version = "1", features = ["sqlite", "workspace"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }</code></pre>
-<p>The workspace may also be consumed from its Git repository while developing against unreleased APIs. Keep the SDK crates on one matching revision. See <a href="../crates/index.html#features">feature selection</a> and check your chosen crate version's available features.</p>
-<h2 id="first-agent">Run a first agent</h2>
-<p>An agent needs a backend implementing <code>ProviderBackend</code> and a model reference. This compiled example demonstrates the smallest path with a host-provided local backend; it does not need an API key or network:</p>
-<pre><code>cargo run --manifest-path examples/local-only-agent/Cargo.toml</code></pre>
-<p>Read <a href="https://github.com/Immortal-Horizon/neurust/blob/dev/examples/local-only-agent/src/main.rs">the complete example source</a>. <code>AgentBuilder::run</code> creates a fresh session for each call and returns the final assistant text. Its default tool policy is deny-all. It is a convenience API, not a persistent conversation manager.</p>
-<h2 id="real-provider">Connect a model provider</h2>
-<p>The facade's default <code>providers</code> feature re-exports the bundled HTTP provider registry. Build it from host configuration and identity, then pass it to the same builder:</p>
-<pre><code>use neurust::{AgentBuilder, Catalog, Config, Identity, ModelRef};
+        </div>
+        <p>The workspace may also be consumed from its Git repository while developing against unreleased APIs. Keep the SDK crates on one matching revision. See <a href="../crates/index.html#features">feature selection</a> and check your chosen crate version's available features.</p>
+        <h2 id="first-agent">Run a first agent</h2>
+        <p>An agent needs a backend implementing <code>ProviderBackend</code> and a model reference. This compiled example demonstrates the smallest path with a host-provided local backend; it does not need an API key or network:</p>
+        <div class="sample">
+          <div class="filebar"><span>Terminal</span><button class="copy" hidden><span>Copy</span></button></div>
+          <pre tabindex="0" aria-label="Terminal"><code>cargo run --manifest-path examples/local-only-agent/Cargo.toml</code></pre>
+        </div>
+        <p>Read <a href="https://github.com/Immortal-Horizon/neurust/blob/dev/examples/local-only-agent/src/main.rs">the complete example source</a>. <code>AgentBuilder::run</code> creates a fresh session for each call and returns the final assistant text. Its default tool policy is deny-all. It is a convenience API, not a persistent conversation manager.</p>
+        <h2 id="real-provider">Connect a model provider</h2>
+        <p>The facade's default <code>providers</code> feature re-exports the bundled HTTP provider registry. Build it from host configuration and identity, then pass it to the same builder:</p>
+        <div class="sample">
+          <div class="filebar"><span>Rust</span><button class="copy" hidden><span>Copy</span></button></div>
+          <pre tabindex="0" aria-label="Rust"><code>use neurust::{AgentBuilder, Catalog, Config, Identity, ModelRef};
 use neurust::provider::registry::Registry;
 use std::sync::Arc;
 
@@ -73,17 +95,26 @@ let providers = Arc::new(Registry::build(&amp;config, Catalog::bundled(), &amp;i
 let model = ModelRef::parse("provider/model").expect("valid model reference");
 let agent = AgentBuilder::new(providers, model).with_config(config).build();
 let answer = agent.run("Explain the project briefly").await?;</code></pre>
-<p>Replace the reference with a model present in your provider catalog. Credentials are resolved by the host/provider configuration path; do not put API secrets into prompts or source control. See <a href="providers.html">provider setup and custom backends</a>.</p>
-<h2 id="sqlite-runtime">Add durable storage</h2><p>With the facade <code>sqlite</code> feature enabled, a host can open the SQLite adapter and pass its port bundle into the runtime. Choose and secure the database directory before opening it:</p><pre><code>let store = Arc::new(neurust::store::Store::open("./state/neurust.db")?);
+        </div>
+        <p>Replace the reference with a model present in your provider catalog. Credentials are resolved by the host/provider configuration path; do not put API secrets into prompts or source control. See <a href="providers.html">provider setup and custom backends</a>.</p>
+        <h2 id="sqlite-runtime">Add durable storage</h2>
+        <p>With the facade <code>sqlite</code> feature enabled, a host can open the SQLite adapter and pass its port bundle into the runtime. Choose and secure the database directory before opening it:</p>
+        <div class="sample">
+          <div class="filebar"><span>Rust</span><button class="copy" hidden><span>Copy</span></button></div>
+          <pre tabindex="0" aria-label="Rust"><code>let store = Arc::new(neurust::store::Store::open("./state/neurust.db")?);
 let storage = neurust::store::ports::storage(&amp;store);
 let runtime = neurust::RuntimeBuilder::new(providers)
     .with_config(config)
     .with_identity(Arc::new(identity))
     .with_storage(storage)
-    .build();</code></pre><p>The database handle may need to be retained for non-port queries and shutdown coordination. See the <a href="storage.html">storage guide</a>.</p>
-<h2 id="persistent-runtime">Build a persistent runtime</h2>
-<p>For a UI or service, retain the runtime and manage sessions explicitly. The builder starts with in-memory storage, no selected workspace, no tools, and <code>DenyAll</code> permission mode:</p>
-<pre><code>let runtime = neurust::RuntimeBuilder::new(providers)
+    .build();</code></pre>
+        </div>
+        <p>The database handle may need to be retained for non-port queries and shutdown coordination. See the <a href="storage.html">storage guide</a>.</p>
+        <h2 id="persistent-runtime">Build a persistent runtime</h2>
+        <p>For a UI or service, retain the runtime and manage sessions explicitly. The builder starts with in-memory storage, no selected workspace, no tools, and <code>DenyAll</code> permission mode:</p>
+        <div class="sample">
+          <div class="filebar"><span>Rust</span><button class="copy" hidden><span>Copy</span></button></div>
+          <pre tabindex="0" aria-label="Rust"><code>let runtime = neurust::RuntimeBuilder::new(providers)
     .with_config(config)
     .build();
 let session = runtime.sessions
@@ -95,17 +126,17 @@ let cursor = runtime.storage.log().cursor(&amp;session_id)?;
 runtime.sessions
     .prompt(&amp;session_id, neurust::session::PromptInput::new("Hello"))
     .await?;</code></pre>
-<p>Subscribe before admitting work so the UI does not miss fast notifications. Read the <a href="sessions.html">session lifecycle guide</a> for filtering, replay, terminal outcomes, durable prompt IDs, and recovery.</p>
-<h2 id="feature-map">Select optional components</h2>
-<ul>
-<li><code>sqlite</code> gives you <code>neurust-store</code>; it does not select a database path or open one for you.</li>
-<li><code>workspace</code> gives you filesystem-backed discovery; it does not automatically grant tools file access.</li>
-<li><code>mcp</code> provides MCP adapters; your host configures and supervises the servers.</li>
-<li><code>shell</code> provides process/job primitives; your host admits commands and chooses an OS sandbox.</li>
-<li><code>sample-tools</code> and <code>coding-agents</code> add examples/profiles, not extra runtime authority.</li>
-</ul>
-<p>See <a href="architecture.html">the architecture and mental model</a> before building a host that exposes tools or durable sessions.</p>
-</article>
+        </div>
+        <p>Subscribe before admitting work so the UI does not miss fast notifications. Read the <a href="sessions.html">session lifecycle guide</a> for filtering, replay, terminal outcomes, durable prompt IDs, and recovery.</p>
+        <h2 id="feature-map">Select optional components</h2>
+        <ul>
+        <li><code>sqlite</code> gives you <code>neurust-store</code>; it does not select a database path or open one for you.</li>
+        <li><code>workspace</code> gives you filesystem-backed discovery; it does not automatically grant tools file access.</li>
+        <li><code>mcp</code> provides MCP adapters; your host configures and supervises the servers.</li>
+        <li><code>shell</code> provides process/job primitives; your host admits commands and chooses an OS sandbox.</li>
+        <li><code>sample-tools</code> and <code>coding-agents</code> add examples/profiles, not extra runtime authority.</li></ul>
+        <p>See <a href="architecture.html">the architecture and mental model</a> before building a host that exposes tools or durable sessions.</p>
+      </article>
     </div>
   </main>
   <footer>

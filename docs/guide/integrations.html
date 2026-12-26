@@ -31,32 +31,43 @@
   </header>
   <main id="main" tabindex="-1">
     <div class="wrap docs">
-      <nav class="side" aria-label="SDK guides">
-  <p class="eyebrow">SDK guides</p>
-  <a href="../guide/index.html">Quickstart</a><a href="../guide/architecture.html">Architecture &amp; mental model</a><a href="../guide/sessions.html">Sessions &amp; events</a><a href="../guide/providers.html">Providers</a><a href="../guide/tools.html">Tools &amp; permissions</a><a href="../guide/execution.html">Execution &amp; sandbox</a><a href="../guide/workspace.html">Workspace context</a><a href="../guide/integrations.html">Optional integrations</a><a href="../guide/storage.html">Persistence</a><a href="../guide/development.html">Development &amp; testing</a><a href="../crates/index.html">Crates</a>
-</nav>
+      <button class="guide-toggle" hidden aria-expanded="false" aria-controls="guides">SDK guides</button>
+      <nav id="guides" class="side" aria-label="SDK guides">
+        <p class="eyebrow">SDK guides</p>
+        <a href="../guide/index.html">Quickstart</a>
+        <a href="../guide/architecture.html">Architecture</a>
+        <a href="../guide/sessions.html">Sessions &amp; events</a>
+        <a href="../guide/providers.html">Providers</a>
+        <a href="../guide/tools.html">Tools &amp; permissions</a>
+        <a href="../guide/execution.html">Execution &amp; sandbox</a>
+        <a href="../guide/workspace.html">Workspace context</a>
+        <a href="../guide/integrations.html" aria-current="page">Integrations</a>
+        <a href="../guide/storage.html">Persistence</a>
+        <a href="../guide/development.html">Development</a>
+        <a href="../crates/index.html">Crates</a>
+      </nav>
       <article class="prose">
-<div class="meta">Neurust SDK guide</div>
-<h1>Optional integrations</h1>
-<p class="summary">Optional crates provide useful adapters and primitives. The application remains responsible for configuration, admission, lifecycle, and operating-system authority.</p>
-<h2 id="mcp">MCP</h2>
-<p><code>neurust-mcp</code> adapts Model Context Protocol servers into Neurust tool interfaces. It provides stdio and HTTP transports, tool discovery/calls, and registered operations for listing/reading resources and listing/getting prompts. Enable the facade <code>mcp</code> feature or depend on the crate directly. The host decides which servers may be configured, how they start, how credentials and egress are granted, which operations are exposed, and how servers are stopped.</p>
-<p>MCP server tools are external code/data crossing a trust boundary. Discovery is not consent. Listing tools is bootstrap/discovery; a discovered operation still needs host registration and its ordinary permission flow. Resource list/read and prompt list/get are separate operations with separate permission actions. The transport offers an egress authorizer hook so hosts can bind network calls to their own policy. Apply host execution controls and treat server descriptions, prompt text, resources, and results as untrusted data.</p>
-<h2 id="shell">Shell and background jobs</h2>
-<p><code>neurust-shell</code> owns process/job primitives. It is intentionally outside <code>neurust-core</code>: the engine does not spawn, terminate, or recover operating-system processes. The host must validate and admit a structured command, select a working directory, construct the environment, establish limits/sandbox, supervise stdout/stderr and lifetime, then map process results back to tool output.</p>
-<p>Long-lived background jobs need durable identifiers, bounded output, cancellation, ownership checks, and reconciliation after host restart. When using <code>neurust-store</code>'s optional <code>shell-jobs</code> feature, job records are persisted; the host still supervises actual processes and decides recovery behavior. A stored PID by itself is not proof that a process is the same job after restart.</p>
-<h2 id="sqlite">SQLite</h2>
-<p><code>neurust-store</code> implements core persistence ports using SQLite. It runs database work on its own worker thread to avoid blocking Tokio executor threads. Choose a database path, create its parent securely, decide backup and migration policy, and call the adapter's API from the host. The crate does not silently choose a user directory.</p>
-<p>Shell job persistence is opt-in with the adapter's <code>shell-jobs</code> feature. The application can use a different store implementation or the in-memory store.</p>
-<h2 id="workspace">Workspace discovery</h2>
-<p><code>neurust-workspace</code> provides filesystem-backed instructions, skill and command discovery. Enable it explicitly. It consumes the core context contract and can be given a capability-backed <code>WorkspaceFs</code>; it should not be treated as an OS sandbox or as authorization to read every path mentioned by a config file.</p>
-<h2 id="profiles">Coding-agent profiles</h2>
-<p><code>neurust-coding-agents</code> offers reusable generic agent profiles for coding, planning, and review workflows. A profile is configuration: role text, model/agent selection, and prompt behavior. It grants no tool access and does not install a product-specific toolbox. Hosts remain free to adapt or replace these profiles.</p>
-<h2 id="sample">Sample tools</h2>
-<p><code>neurust-tools</code> is a compact teaching implementation. Use it to learn the API and test a host's capability wiring. Build product-specific tools in the application or a product-owned crate, where their data model and security requirements can be maintained independently.</p>
-<h2 id="combining">Compose only what you use</h2>
-<p>Feature selection affects compile-time dependencies and re-exports. It does not select an operational policy. For example, enabling <code>shell</code> adds process primitives; it does not make shell available to model calls. Enabling <code>sqlite</code> adds an adapter; it does not create a database. Enabling <code>workspace</code> adds discovery; it does not attach a workspace to every runtime.</p>
-</article>
+        <div class="meta">Neurust SDK · dev</div>
+        <h1>Optional integrations</h1>
+        <p class="summary">Optional crates provide useful adapters and primitives. The application remains responsible for configuration, admission, lifecycle, and operating-system authority.</p>
+        <h2 id="mcp">MCP</h2>
+        <p><code>neurust-mcp</code> adapts Model Context Protocol servers into Neurust tool interfaces. It provides stdio and HTTP transports, tool discovery/calls, and registered operations for listing/reading resources and listing/getting prompts. Enable the facade <code>mcp</code> feature or depend on the crate directly. The host decides which servers may be configured, how they start, how credentials and egress are granted, which operations are exposed, and how servers are stopped.</p>
+        <p>MCP server tools are external code/data crossing a trust boundary. Discovery is not consent. Listing tools is bootstrap/discovery; a discovered operation still needs host registration and its ordinary permission flow. Resource list/read and prompt list/get are separate operations with separate permission actions. The transport offers an egress authorizer hook so hosts can bind network calls to their own policy. Apply host execution controls and treat server descriptions, prompt text, resources, and results as untrusted data.</p>
+        <h2 id="shell">Shell and background jobs</h2>
+        <p><code>neurust-shell</code> owns process/job primitives. It is intentionally outside <code>neurust-core</code>: the engine does not spawn, terminate, or recover operating-system processes. The host must validate and admit a structured command, select a working directory, construct the environment, establish limits/sandbox, supervise stdout/stderr and lifetime, then map process results back to tool output.</p>
+        <p>Long-lived background jobs need durable identifiers, bounded output, cancellation, ownership checks, and reconciliation after host restart. When using <code>neurust-store</code>'s optional <code>shell-jobs</code> feature, job records are persisted; the host still supervises actual processes and decides recovery behavior. A stored PID by itself is not proof that a process is the same job after restart.</p>
+        <h2 id="sqlite">SQLite</h2>
+        <p><code>neurust-store</code> implements core persistence ports using SQLite. It runs database work on its own worker thread to avoid blocking Tokio executor threads. Choose a database path, create its parent securely, decide backup and migration policy, and call the adapter's API from the host. The crate does not silently choose a user directory.</p>
+        <p>Shell job persistence is opt-in with the adapter's <code>shell-jobs</code> feature. The application can use a different store implementation or the in-memory store.</p>
+        <h2 id="workspace">Workspace discovery</h2>
+        <p><code>neurust-workspace</code> provides filesystem-backed instructions, skill and command discovery. Enable it explicitly. It consumes the core context contract and can be given a capability-backed <code>WorkspaceFs</code>; it should not be treated as an OS sandbox or as authorization to read every path mentioned by a config file.</p>
+        <h2 id="profiles">Coding-agent profiles</h2>
+        <p><code>neurust-coding-agents</code> offers reusable generic agent profiles for coding, planning, and review workflows. A profile is configuration: role text, model/agent selection, and prompt behavior. It grants no tool access and does not install a product-specific toolbox. Hosts remain free to adapt or replace these profiles.</p>
+        <h2 id="sample">Sample tools</h2>
+        <p><code>neurust-tools</code> is a compact teaching implementation. Use it to learn the API and test a host's capability wiring. Build product-specific tools in the application or a product-owned crate, where their data model and security requirements can be maintained independently.</p>
+        <h2 id="combining">Compose only what you use</h2>
+        <p>Feature selection affects compile-time dependencies and re-exports. It does not select an operational policy. For example, enabling <code>shell</code> adds process primitives; it does not make shell available to model calls. Enabling <code>sqlite</code> adds an adapter; it does not create a database. Enabling <code>workspace</code> adds discovery; it does not attach a workspace to every runtime.</p>
+      </article>
     </div>
   </main>
   <footer>

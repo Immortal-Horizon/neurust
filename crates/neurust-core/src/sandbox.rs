@@ -491,7 +491,7 @@ impl SandboxWorkerLease {
             if self.closed {
                 return Err("sandbox worker lease has been stopped".to_owned());
             }
-            crate::tool::worker::encode_request(request)?;
+            crate::tool::worker::serialize_request(request)?;
             self.requirements.verify_call(request)?;
             let mut call_requirements = call_requirements.clone();
             for control in &self.attestation.unavailable_controls {
@@ -526,7 +526,7 @@ impl SandboxWorkerLease {
             if self.closed {
                 return Err("sandbox worker lease has been stopped".to_owned());
             }
-            crate::tool::worker::encode_mcp_request(request)?;
+            crate::tool::worker::serialize_mcp_request(request)?;
             self.requirements.verify_mcp_call(request)?;
             let mut call_requirements = call_requirements.clone();
             for control in &self.attestation.unavailable_controls {

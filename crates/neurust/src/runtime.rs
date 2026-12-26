@@ -31,6 +31,7 @@ pub struct RuntimeBuilder {
     permission_mode: Mode,
     instruction_workspace_fs: Option<Arc<dyn WorkspaceFs>>,
     tool_workspace_fs: Option<Arc<dyn WorkspaceFsProvider>>,
+    tool_output_store: Option<Arc<dyn neurust_core::tool::ToolOutputStore>>,
     repo_state_provider: Option<Arc<dyn neurust_core::vcs::RepoStateProvider>>,
     workspace_context_provider: Option<Arc<dyn WorkspaceContextProvider>>,
 }
@@ -58,15 +59,64 @@ pub struct AgentBuilder {
 
 /// A small agent client that runs prompts in fresh sessions.
 pub struct AgentClient {
-    runtime: AgentRuntime,
+    runtime: Arc<AgentRuntime>,
     model: ModelRef,
     agent_id: Option<String>,
+}
+
+/// Controls how long a convenience call waits. `None` waits without a caller
+/// deadline; timing out never interrupts the durable session.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunOptions {
+    pub wait_timeout: Option<std::time::Duration>,
+}
+
+/// Result of a convenience run with a caller deadline.
+#[derive(Debug)]
+pub enum RunOutcome {
+    Completed(String),
+    /// The caller stopped waiting. The session remains admitted and can be
+    /// inspected or waited on through this handle.
+    TimedOut(ExecutionHandle),
+}
+
+/// Durable handle to one admitted agent execution.
+pub struct ExecutionHandle {
+    runtime: Arc<AgentRuntime>,
+    session_id: String,
+    replay_cursor: i64,
+}
+
+impl std::fmt::Debug for ExecutionHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExecutionHandle")
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Durable state observed for an execution handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutionStatus {
+    Running,
+    Idle,
+    Succeeded,
+    Failed(String),
+    Interrupted,
 }
 
 impl AgentBuilder {
     #[must_use]
     pub fn new(providers: Arc<dyn ProviderBackend>, model: ModelRef) -> Self {
         Self { runtime: RuntimeBuilder::new(providers), model, agent_id: None }
+    }
+
+    /// Continues from a fully configured runtime builder when the convenience
+    /// builder's forwarding methods do not cover a host capability.
+    #[must_use]
+    pub fn from_runtime(runtime: RuntimeBuilder, model: ModelRef) -> Self {
+        Self { runtime, model, agent_id: None }
     }
 
     #[must_use]
@@ -119,7 +169,11 @@ impl AgentBuilder {
 
     #[must_use]
     pub fn build(self) -> AgentClient {
-        AgentClient { runtime: self.runtime.build(), model: self.model, agent_id: self.agent_id }
+        AgentClient {
+            runtime: Arc::new(self.runtime.build()),
+            model: self.model,
+            agent_id: self.agent_id,
+        }
     }
 }
 
@@ -132,7 +186,12 @@ impl AgentClient {
     /// execution, or transcript retrieval fails. A completed turn without a
     /// textual assistant response is also reported as an error.
     pub async fn run(&self, prompt: impl Into<String>) -> Result<String> {
-        let mut events = self.runtime.bus.subscribe();
+        self.start(prompt).await?.wait().await
+    }
+
+    /// Starts a durable execution and returns its handle as soon as prompt
+    /// admission succeeds. Dropping the handle does not cancel the session.
+    pub async fn start(&self, prompt: impl Into<String>) -> Result<ExecutionHandle> {
         let session = self
             .runtime
             .sessions
@@ -147,9 +206,94 @@ impl AgentClient {
             .sessions
             .prompt(&session.id, neurust_core::session::PromptInput::new(prompt))
             .await?;
-        wait_for_turn(&mut events, &self.runtime.storage, &session.id, cursor).await?;
+        Ok(ExecutionHandle {
+            runtime: Arc::clone(&self.runtime),
+            session_id: session.id,
+            replay_cursor: cursor,
+        })
+    }
+
+    /// Runs a prompt with an optional caller-side wait deadline. A timeout
+    /// returns the live handle; it never implies that execution was cancelled.
+    pub async fn run_with_options(
+        &self,
+        prompt: impl Into<String>,
+        options: RunOptions,
+    ) -> Result<RunOutcome> {
+        let handle = self.start(prompt).await?;
+        if let Some(timeout) = options.wait_timeout {
+            return Ok(match handle.wait_for(timeout).await? {
+                Some(text) => RunOutcome::Completed(text),
+                None => RunOutcome::TimedOut(handle),
+            });
+        }
+        Ok(RunOutcome::Completed(handle.wait().await?))
+    }
+}
+
+impl ExecutionHandle {
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Waits until durable execution state reaches a terminal event.
+    pub async fn wait(&self) -> Result<String> {
+        wait_for_terminal(&self.runtime, &self.session_id, self.replay_cursor, None).await?;
+        self.response_text()
+    }
+
+    /// Waits up to a caller-owned duration. `None` means only that this caller
+    /// stopped waiting; the execution remains active or recoverable.
+    pub async fn wait_for(&self, timeout: std::time::Duration) -> Result<Option<String>> {
+        if wait_for_terminal(&self.runtime, &self.session_id, self.replay_cursor, Some(timeout))
+            .await?
+        {
+            Ok(Some(self.response_text()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Explicitly interrupts the underlying session. This is distinct from a
+    /// wait timeout and is persisted by the session engine.
+    pub async fn cancel(&self) -> Result<()> {
+        self.runtime.sessions.interrupt(&self.session_id).await
+    }
+
+    /// Returns the current durable terminal state, or whether the session is
+    /// currently executing/idle.
+    pub fn status(&self) -> Result<ExecutionStatus> {
+        let mut cursor = self.replay_cursor;
+        loop {
+            let page = self.runtime.storage.log().read_after(&self.session_id, cursor, 4096)?;
+            cursor = page.cursor;
+            for event in page.events {
+                if let Some(status) = terminal_status(&event.kind, &event.payload)? {
+                    return Ok(status);
+                }
+            }
+            if cursor == self.runtime.storage.log().cursor(&self.session_id)? {
+                break;
+            }
+        }
+        Ok(if self.runtime.sessions.is_running(&self.session_id) {
+            ExecutionStatus::Running
+        } else {
+            ExecutionStatus::Idle
+        })
+    }
+
+    /// Subscribes to the runtime's live event bus. Consumers should filter by
+    /// `session_id`; durable replay remains the source of truth.
+    #[must_use]
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<neurust_core::bus::Event> {
+        self.runtime.bus.subscribe()
+    }
+
+    fn response_text(&self) -> Result<String> {
         let messages =
-            self.runtime.storage.transcript().messages_with_parts(&session.id, 10_000)?;
+            self.runtime.storage.transcript().messages_with_parts(&self.session_id, 10_000)?;
         let message = messages
             .into_iter()
             .rev()
@@ -171,63 +315,34 @@ impl AgentClient {
     }
 }
 
-async fn wait_for_turn(
-    events: &mut tokio::sync::broadcast::Receiver<neurust_core::bus::Event>,
-    storage: &Storage,
+async fn wait_for_terminal(
+    runtime: &AgentRuntime,
     session_id: &str,
-    mut cursor: i64,
-) -> Result<()> {
+    cursor: i64,
+    timeout: Option<std::time::Duration>,
+) -> Result<bool> {
+    use neurust_core::session::ExecutionOutcome;
+    match runtime.sessions.wait_for_execution(session_id, cursor, timeout).await? {
+        Some(ExecutionOutcome::Succeeded) => Ok(true),
+        Some(ExecutionOutcome::Failed(error)) => Err(Error::msg(error)),
+        Some(ExecutionOutcome::Interrupted) => Err(Error::msg("agent execution was interrupted")),
+        None => Ok(false),
+    }
+}
+fn terminal_status(kind: &str, payload: &str) -> Result<Option<ExecutionStatus>> {
     use neurust_core::bus::kind;
-
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
-    let terminal = |event: &neurust_core::bus::Event| {
-        event.session_id.as_deref() == Some(session_id)
-            && matches!(
-                event.kind.as_str(),
-                kind::SESSION_EXECUTION_SUCCEEDED
-                    | kind::SESSION_EXECUTION_FAILED
-                    | kind::SESSION_EXECUTION_INTERRUPTED
-            )
-    };
-    let outcome = |kind: &str, data: &serde_json::Value| -> Result<()> {
-        if kind == kind::SESSION_EXECUTION_SUCCEEDED {
-            return Ok(());
+    match kind {
+        kind::SESSION_EXECUTION_SUCCEEDED => Ok(Some(ExecutionStatus::Succeeded)),
+        kind::SESSION_EXECUTION_FAILED => {
+            let data: serde_json::Value = serde_json::from_str(payload)?;
+            let message = data
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("agent turn did not succeed");
+            Ok(Some(ExecutionStatus::Failed(message.to_owned())))
         }
-        let error = data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("agent turn did not succeed");
-        Err(Error::msg(error.to_owned()))
-    };
-
-    loop {
-        match tokio::time::timeout_at(deadline, events.recv()).await {
-            Ok(Ok(event)) if terminal(&event) => return outcome(&event.kind, &event.data),
-            Ok(Ok(_)) => {}
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_)))
-            | Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
-                let page = storage.log().read_after(session_id, cursor, 4096)?;
-                cursor = page.cursor;
-                if let Some(event) = page.events.iter().find(|event| {
-                    matches!(
-                        event.kind.as_str(),
-                        kind::SESSION_EXECUTION_SUCCEEDED
-                            | kind::SESSION_EXECUTION_FAILED
-                            | kind::SESSION_EXECUTION_INTERRUPTED
-                    )
-                }) {
-                    if event.kind == kind::SESSION_EXECUTION_SUCCEEDED {
-                        return Ok(());
-                    }
-                    let data: serde_json::Value = serde_json::from_str(&event.payload)?;
-                    return outcome(&event.kind, &data);
-                }
-                if events.is_closed() {
-                    return Err(Error::msg("agent event stream closed before the turn finished"));
-                }
-            }
-            Err(_) => return Err(Error::msg("agent turn did not finish before the timeout")),
-        }
+        kind::SESSION_EXECUTION_INTERRUPTED => Ok(Some(ExecutionStatus::Interrupted)),
+        _ => Ok(None),
     }
 }
 
@@ -246,6 +361,7 @@ impl RuntimeBuilder {
             permission_mode: Mode::DenyAll,
             instruction_workspace_fs: None,
             tool_workspace_fs: None,
+            tool_output_store: None,
             repo_state_provider: None,
             workspace_context_provider: None,
         }
@@ -329,6 +445,17 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Installs host-owned persistence for oversized tool output. Without this
+    /// capability, results are truncated and the engine performs no filesystem IO.
+    #[must_use]
+    pub fn with_tool_output_store(
+        mut self,
+        store: Arc<dyn neurust_core::tool::ToolOutputStore>,
+    ) -> Self {
+        self.tool_output_store = Some(store);
+        self
+    }
+
     #[must_use]
     pub fn with_repo_state_provider(
         mut self,
@@ -402,6 +529,11 @@ impl RuntimeBuilder {
         } else {
             sessions
         };
+        let sessions = if let Some(store) = self.tool_output_store {
+            sessions.with_tool_output_store(store)
+        } else {
+            sessions
+        };
         AgentRuntime { sessions, storage, bus }
     }
 }
@@ -409,6 +541,7 @@ impl RuntimeBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
     use neurust_core::catalog::Catalog;
     use neurust_core::provider::{ChatRequest, ProviderError, ProviderStream};
     use neurust_core::session::CreateOptions;
@@ -473,6 +606,43 @@ mod tests {
         }
     }
 
+    struct DelayedTextProvider;
+
+    impl ProviderBackend for DelayedTextProvider {
+        fn catalog(&self) -> &Catalog {
+            Catalog::bundled()
+        }
+
+        fn default_model(
+            &self,
+            _config: &neurust_core::provider::ProviderSettings,
+        ) -> Option<neurust_core::ModelRef> {
+            neurust_core::ModelRef::parse("local/test")
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _model: &'a neurust_core::ModelRef,
+            _request: &'a ChatRequest,
+        ) -> futures_util::future::BoxFuture<'a, std::result::Result<ProviderStream, ProviderError>>
+        {
+            Box::pin(async {
+                Ok(Box::pin(
+                    futures_util::stream::once(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                        Ok(neurust_core::provider::StreamEvent::TextDelta("eventually".into()))
+                    })
+                    .chain(futures_util::stream::iter([Ok(
+                        neurust_core::provider::StreamEvent::StepFinish {
+                            usage: None,
+                            finish: Some(neurust_core::provider::FinishReason::Stop),
+                        },
+                    )])),
+                ) as ProviderStream)
+            })
+        }
+    }
+
     #[tokio::test]
     async fn default_builder_creates_a_workspaceless_session_runtime() {
         let runtime = RuntimeBuilder::new(Arc::new(OfflineProvider)).build();
@@ -490,6 +660,42 @@ mod tests {
         .build();
 
         assert_eq!(agent.run("say hello").await.unwrap(), "hello from the agent");
+    }
+
+    #[tokio::test]
+    async fn wait_deadline_does_not_cancel_the_durable_execution() {
+        let agent = AgentBuilder::from_runtime(
+            RuntimeBuilder::new(Arc::new(DelayedTextProvider)),
+            neurust_core::ModelRef::parse("local/test").unwrap(),
+        )
+        .build();
+        let execution = agent.start("continue after I stop waiting").await.unwrap();
+
+        assert!(execution.wait_for(std::time::Duration::from_millis(1)).await.unwrap().is_none());
+        assert_eq!(execution.wait().await.unwrap(), "eventually");
+        assert_eq!(execution.status().unwrap(), ExecutionStatus::Succeeded);
+    }
+
+    #[tokio::test]
+    async fn completion_replay_drains_more_than_one_page_without_a_live_broadcast() {
+        let runtime = RuntimeBuilder::new(Arc::new(OfflineProvider)).build();
+        let session = runtime.sessions.create(CreateOptions::default()).await.unwrap();
+        let cursor = runtime.storage.log().cursor(&session.id).unwrap();
+        for _ in 0..4100 {
+            runtime.storage.log().append(&session.id, "fixture.noop", "{}").unwrap();
+        }
+        runtime
+            .storage
+            .log()
+            .append(&session.id, neurust_core::bus::kind::SESSION_EXECUTION_SUCCEEDED, "{}")
+            .unwrap();
+
+        let outcome = runtime
+            .sessions
+            .wait_for_execution(&session.id, cursor, Some(std::time::Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Some(neurust_core::session::ExecutionOutcome::Succeeded));
     }
 
     #[cfg(feature = "workspace")]

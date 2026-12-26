@@ -912,9 +912,11 @@ impl SessionActor<'_> {
         // This actor's own switches win over the agent's: the subagent depth
         // bound lives here, and it has to beat a subagent profile that leaves
         // every tool enabled.
-        for (tool, enabled) in &self.tool_restrictions {
-            agent.tools.insert(tool.clone(), *enabled);
-        }
+        apply_capability_restrictions(
+            &mut agent,
+            &self.runtime.services.tools,
+            &self.capability_restrictions,
+        );
         agent
     }
 
@@ -1042,6 +1044,20 @@ impl SessionActor<'_> {
     }
 }
 
+fn apply_capability_restrictions(
+    agent: &mut crate::agent::Agent,
+    tools: &crate::tool::ToolRegistry,
+    restrictions: &std::collections::HashMap<crate::tool::ToolCapability, bool>,
+) {
+    for registration in tools.list() {
+        for (capability, enabled) in restrictions {
+            if registration.has_capability(*capability) {
+                agent.tools.insert(registration.name().to_owned(), *enabled);
+            }
+        }
+    }
+}
+
 /// Which tool call is being run, and where in the step it sits.
 ///
 /// The three were separate parameters, and `ordinal`, which tool of the step,
@@ -1153,7 +1169,7 @@ async fn run_tool(
     // one that never saw it.
     //
     // `plan` denies only the `edit` action, so it can still write through the
-    // shell; subagents hit the same gap through `tool_restrictions`.
+    // shell; subagents hit the same gap through capability restrictions.
     if agent.tools.get(tool.name()).copied() == Some(false) {
         let error = Error::tool(
             call.name.clone(),
@@ -1179,6 +1195,7 @@ async fn run_tool(
     // happened to send.
     let mut context = ToolContext {
         workspace_fs: None,
+        output_store: None,
         session_id: collector.session_id.clone(),
         message_id: collector.message_id.clone(),
         call_id: call.id.clone(),
@@ -1199,6 +1216,9 @@ async fn run_tool(
         interrupt: Some(interrupt),
         identity: Arc::clone(&runtime.identity),
     };
+    if tool.can_read_spilled_attachments() {
+        context.output_store = runtime.services().tool_output_store.clone();
+    }
 
     // The unattended policy is independent of interactive permission prompts:
     // every tool, including user-facing tools that opt out of permission
@@ -1416,12 +1436,9 @@ async fn run_tool(
         }
 
         // The boundary is checked here over every path a tool names, because
-        // `patch` lists files in its payload. The spill directory is the one
-        // exemption, read-only, written by the harness for the model to read back.
+        // `patch` lists files in its payload. Oversized output is represented by
+        // an opaque store reference and does not create a filesystem exception.
         for path in tool.boundary_paths(&context, &call.input) {
-            if is_readable_spill(tool.as_ref(), &path, &runtime.identity) {
-                continue;
-            }
             let Some(external) = permissions.external_directory(&path) else { continue };
             let workspace_access = tool
                 .worker_spec()
@@ -1610,7 +1627,7 @@ async fn run_tool(
             // body of wide characters passed the guard and then lost two thirds
             // of itself to the cut.
             let spilled = crate::spill::bounded(
-                &crate::spill::root(&runtime.identity),
+                runtime.services().tool_output_store.as_deref(),
                 &output.text,
                 TOOL_HISTORY_LIMIT,
                 &context.session_id,
@@ -1636,7 +1653,7 @@ async fn run_tool(
             // truncated error is exactly when the model cannot ask for the rest,
             // because the rest is the diagnosis.
             let (text, spilled_meta) = rendered(crate::spill::bounded(
-                &crate::spill::root(&runtime.identity),
+                runtime.services().tool_output_store.as_deref(),
                 &err.to_string(),
                 TOOL_HISTORY_LIMIT,
                 &context.session_id,
@@ -1686,22 +1703,6 @@ fn object_or_default(value: Value) -> serde_json::Map<String, Value> {
     }
 }
 
-/// Whether this read of this path is one the harness handed the model.
-///
-/// Two conditions, both required. The action, because a `write` naming the spill
-/// directory has to fail the boundary like anything else, the model may read
-/// what it was given and may not add to it. And containment in the one directory
-/// the harness writes to, checked on the resolved path so `..` and a symlink both
-/// have to resolve to a real answer.
-fn is_readable_spill(
-    tool: &crate::tool::ToolRegistration,
-    path: &std::path::Path,
-    identity: &crate::identity::Identity,
-) -> bool {
-    tool.can_read_spilled_attachments()
-        && crate::spill::contains(&crate::spill::root(identity), path)
-}
-
 /// USD cost of one step, from catalog pricing.
 #[must_use]
 pub fn cost_of(catalog: &crate::catalog::Catalog, model: &ModelRef, usage: TokenUsage) -> f64 {
@@ -1745,5 +1746,53 @@ mod permission_metadata_tests {
         assert_eq!(metadata["network_scope"], "private_only");
         assert_eq!(metadata["declared_network"]["destinations"][0]["port"], 8443);
         assert_eq!(metadata["policy_generation"], 9);
+    }
+}
+
+#[cfg(test)]
+mod tool_capability_tests {
+    use super::apply_capability_restrictions;
+    use crate::tool::{
+        Tool, ToolCapability, ToolContext, ToolOutput, ToolRegistration, ToolRegistry,
+    };
+    use futures_util::future::BoxFuture;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    struct CustomDelegator;
+
+    impl Tool for CustomDelegator {
+        fn name(&self) -> &'static str {
+            "consult_expert"
+        }
+        fn description(&self) -> &'static str {
+            "Delegate a task to an expert."
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+            _input: Value,
+        ) -> BoxFuture<'a, crate::Result<ToolOutput>> {
+            Box::pin(async { Ok(ToolOutput::default()) })
+        }
+    }
+
+    #[test]
+    fn depth_restrictions_follow_declared_capability_not_tool_name() {
+        let tools = ToolRegistry::new(vec![Arc::new(
+            ToolRegistration::new(Arc::new(CustomDelegator))
+                .with_capability(ToolCapability::Delegation),
+        )]);
+        let mut agent = crate::agent::Agent::fallback();
+        agent.tools.insert("consult_expert".into(), true);
+        apply_capability_restrictions(
+            &mut agent,
+            &tools,
+            &[(ToolCapability::Delegation, false)].into_iter().collect(),
+        );
+        assert_eq!(agent.tools.get("consult_expert"), Some(&false));
     }
 }

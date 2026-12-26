@@ -14,7 +14,7 @@ futures-util.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-neurust-providers = { path = "../neurust-providers", version = "1.0.0" }
+neurust-providers = { path = "../neurust-providers", version = "2.0.0" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

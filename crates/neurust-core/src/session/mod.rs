@@ -286,6 +286,7 @@ pub struct SessionManager {
     workspace_context_provider: Option<Arc<dyn crate::workspace::WorkspaceContextProvider>>,
     instruction_workspace_fs: Option<Arc<dyn crate::tool::WorkspaceFs>>,
     tool_workspace_fs_provider: Option<Arc<dyn crate::tool::WorkspaceFsProvider>>,
+    tool_output_store: Option<Arc<dyn crate::tool::ToolOutputStore>>,
     host_prompt_instructions: Arc<str>,
     prompt_layers: Arc<std::sync::RwLock<Arc<crate::prompt::PromptLayers>>>,
     session_prompt_layers: Arc<std::sync::RwLock<HashMap<String, crate::prompt::PromptLayers>>>,
@@ -471,6 +472,7 @@ impl SessionManager {
             workspace_context_provider: None,
             instruction_workspace_fs: None,
             tool_workspace_fs_provider: None,
+            tool_output_store: None,
             host_prompt_instructions: Arc::from(""),
             prompt_layers: Arc::new(std::sync::RwLock::new(Arc::new(
                 crate::prompt::PromptLayers::default(),
@@ -545,6 +547,7 @@ impl SessionManager {
             workspace_context_provider: self.workspace_context_provider.clone(),
             instruction_workspace_fs: self.instruction_workspace_fs.clone(),
             tool_workspace_fs_provider: self.tool_workspace_fs_provider.clone(),
+            tool_output_store: self.tool_output_store.clone(),
             host_prompt_instructions: Arc::clone(&self.host_prompt_instructions),
             prompt_layers: Arc::clone(&self.prompt_layers),
             session_prompt_layers: Arc::clone(&self.session_prompt_layers),
@@ -612,6 +615,14 @@ impl SessionManager {
         provider: Arc<dyn crate::tool::WorkspaceFsProvider>,
     ) -> Self {
         self.tool_workspace_fs_provider = Some(provider);
+        self
+    }
+
+    /// Installs host-owned storage for oversized tool output. With no store,
+    /// oversized output is truncated and never persisted by the engine.
+    #[must_use]
+    pub fn with_tool_output_store(mut self, store: Arc<dyn crate::tool::ToolOutputStore>) -> Self {
+        self.tool_output_store = Some(store);
         self
     }
 
@@ -1286,6 +1297,70 @@ impl SessionManager {
         self.storage.log().cursor(session_id)
     }
 
+    /// Waits for a durable terminal event, using live broadcasts only as wakeup
+    /// notifications. Replay is drained page by page, including one final drain
+    /// after the broadcast channel closes. A timeout belongs to this caller and
+    /// does not interrupt the session.
+    pub async fn wait_for_execution(
+        &self,
+        session_id: &str,
+        after: i64,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Option<ExecutionOutcome>> {
+        let mut events = self.bus.subscribe();
+        let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
+        let mut cursor = after;
+        let mut receiver_closed = false;
+
+        loop {
+            loop {
+                let page = self.storage.log().read_after(session_id, cursor, 4096)?;
+                cursor = page.cursor;
+                for event in &page.events {
+                    let outcome = match event.kind.as_str() {
+                        kind::SESSION_EXECUTION_SUCCEEDED => Some(ExecutionOutcome::Succeeded),
+                        kind::SESSION_EXECUTION_FAILED => {
+                            let data: serde_json::Value = serde_json::from_str(&event.payload)?;
+                            let error = data
+                                .get("error")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("session execution failed");
+                            Some(ExecutionOutcome::Failed(error.to_owned()))
+                        }
+                        kind::SESSION_EXECUTION_INTERRUPTED => Some(ExecutionOutcome::Interrupted),
+                        _ => None,
+                    };
+                    if outcome.is_some() {
+                        return Ok(outcome);
+                    }
+                }
+                if page.events.is_empty() {
+                    break;
+                }
+            }
+
+            if receiver_closed {
+                return Err(Error::msg(
+                    "execution outcome is unknown after the event stream closed",
+                ));
+            }
+            let received = if let Some(deadline) = deadline {
+                match tokio::time::timeout_at(deadline, events.recv()).await {
+                    Ok(received) => received,
+                    Err(_) => return Ok(None),
+                }
+            } else {
+                events.recv().await
+            };
+            match received {
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    receiver_closed = true;
+                }
+            }
+        }
+    }
+
     /// Rebuilds a session's read model from its durable log.
     ///
     /// This is the recovery path. It clears the projection and replays every event
@@ -1524,6 +1599,7 @@ impl SessionManager {
                 workspace_context_provider: self.workspace_context_provider.clone(),
                 instruction_workspace_fs: self.instruction_workspace_fs.clone(),
                 tool_workspace_fs_provider: self.tool_workspace_fs_provider.clone(),
+                tool_output_store: self.tool_output_store.clone(),
                 host_prompt_instructions: Arc::clone(&self.host_prompt_instructions),
                 prompt_layers: Arc::clone(&self.prompt_layers),
                 session_prompt_layers: Arc::clone(&self.session_prompt_layers),
@@ -1571,6 +1647,15 @@ pub struct Recovery {
     pub reason: String,
 }
 
+/// Terminal state recorded for one execution, as observed through the durable
+/// event log rather than inferred from a live broadcast.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutionOutcome {
+    Succeeded,
+    Failed(String),
+    Interrupted,
+}
+
 /// Everything a turn needs that a child session inherits unchanged.
 ///
 /// Split out of [`SessionRuntime`] for one reason: a subagent has to be able to
@@ -1600,6 +1685,8 @@ pub struct SessionServices {
     /// Filesystem authority used by tool calls, independently of the
     /// instruction-discovery capability above.
     tool_workspace_fs_provider: Option<Arc<dyn crate::tool::WorkspaceFsProvider>>,
+    /// Optional host-owned persistence for oversized tool output.
+    pub tool_output_store: Option<Arc<dyn crate::tool::ToolOutputStore>>,
     /// Product-specific policy supplied by the embedding host.
     host_prompt_instructions: Arc<str>,
     /// Host-managed system and tool prompt overlays.
@@ -1879,7 +1966,7 @@ impl SessionRuntime {
             // disagree about how deep a subagent is.
             depth: ancestors.len() as u32,
             ancestors,
-            tool_restrictions: HashMap::new(),
+            capability_restrictions: HashMap::new(),
             running: false,
             repo: crate::vcs::RepoState::default(),
             sandbox_modes,
@@ -1903,12 +1990,10 @@ pub struct SessionActor<'a> {
     /// child clearing its parent's stop request would resurrect the turn the
     /// user just cancelled.
     pub ancestors: Vec<Arc<AtomicBool>>,
-    /// Tool switches applied on top of the agent's own, for this actor only.
-    ///
-    /// How the subagent depth bound is enforced: the switch removes the
-    /// definition from what the model is sent, rather than letting the model
-    /// call a tool that could only ever refuse.
-    pub tool_restrictions: HashMap<String, bool>,
+    /// Semantic capability switches applied on top of the agent's own, for
+    /// this actor only. Registered tools are filtered by declared capability,
+    /// never by their model-facing name.
+    pub capability_restrictions: HashMap<crate::tool::ToolCapability, bool>,
     /// How many sessions this one is nested inside. `0` is top level.
     pub depth: u32,
     pub running: bool,

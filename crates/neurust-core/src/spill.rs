@@ -1,393 +1,115 @@
-//! Tool output too large to send, kept where the model can come back for it.
-//!
-//! ## Why this exists
-//!
-//! Tool output is bounded, because an unbounded one takes the machine down. The
-//! part that does not fit is kept on disk and the model is told where it is, so
-//! the bound stops costing information: a truncated error keeps the diagnosis
-//! that followed.
-//!
-//! ## Why this directory is readable
-//!
-//! The file lands outside the workspace, where `read` would prompt for
-//! `external_directory` permission per spilled file, and people answer such
-//! prompts without reading. The runner exempts this directory and nothing else,
-//! for the read action only:
-//!
-//! * It is a dedicated subtree, not the data directory; the database and config
-//!   stay outside it.
-//! * Containment is checked after `resolve_path` normalises the path, so `..`
-//!   and symlinks reach a real decision rather than a prefix match.
-//! * No other action is exempt: a `write` here still fails the boundary check.
-//!
-//! ## Why the root is a parameter
-//!
-//! Every function takes the directory it works in so tests can use a temporary
-//! one. An environment variable cannot arrange it, because `std::env::set_var` is
-//! `unsafe` in edition 2024 and a CI gate forbids it.
+//! Bounds model-visible tool output without assuming that the host persists it.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Duration;
+/// Stable reference prefix understood by tools that opt into reading stored
+/// output. The store-specific identifier remains opaque to the engine.
+pub const REFERENCE_PREFIX: &str = "neurust-output://";
 
-/// How long a spilled file is kept.
-///
-/// Matches the shell spool files, because they answer the same question and two
-/// retention policies for two directories holding the same kind of thing is one
-/// more number to get wrong.
-pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-
-/// At most once a minute, so a session that spills fifty times does not walk the
-/// directory fifty times.
-const SWEEP_INTERVAL_MS: i64 = 60_000;
-
-static LAST_SWEEP: AtomicI64 = AtomicI64::new(0);
-
-/// The one directory the model may read without asking.
-///
-/// Under the host's data directory, so two hosts in one process spill into two
-/// places rather than into one shared directory neither of them can account
-/// for.
-#[must_use]
-pub fn root(identity: &crate::identity::Identity) -> PathBuf {
-    identity.paths().data_dir.join("tool-output")
-}
-
-fn path_for_in(root: &Path, session_id: &str, call_id: &str) -> PathBuf {
-    root.join(sanitise(session_id)).join(format!("{}.txt", sanitise(call_id)))
-}
-
-/// Whether a resolved path is inside the spill directory.
-///
-/// Takes an already-resolved path. Callers must normalise first, the whole
-/// point is that this is a containment check on a real path rather than a prefix
-/// match on whatever the model typed.
-#[must_use]
-pub fn contains(root: &Path, path: &Path) -> bool {
-    contains_in(root, path)
-}
-
-#[must_use]
-fn contains_in(root: &Path, path: &Path) -> bool {
-    let root = crate::tool::normalize(root);
-    let path = crate::tool::normalize(path);
-    path.starts_with(&root) && path != root
-}
-
-/// Bounds `text` to `limit` bytes, keeping the whole thing on disk when it does
-/// not fit.
-///
-/// Returns the text to send and, when something was spilled, the path it went to.
-/// The caller puts the path in the text and the metadata: a model told only in
-/// metadata cannot use it, and one told only in prose cannot show it in a
-/// transcript.
-#[must_use]
-pub fn bounded(root: &Path, text: &str, limit: usize, session_id: &str, call_id: &str) -> Spilled {
-    bounded_in(root, text, limit, session_id, call_id)
-}
-
-fn bounded_in(root: &Path, text: &str, limit: usize, session_id: &str, call_id: &str) -> Spilled {
-    if text.len() <= limit {
-        return Spilled { path: None, total: 0, text: text.to_string() };
-    }
-    let total = text.len();
-    // Named `kept`, not `text`: shadowing the parameter here is how the file ends
-    // up holding the truncated head instead of the whole output, which is the
-    // one thing this function exists to prevent.
-    let (kept, truncated) = crate::util::truncate_bytes(text, limit);
-    if !truncated {
-        return Spilled { path: None, total, text: kept };
-    }
-    // A write that fails is not an error. The bound still applies, the model
-    // still gets the head of the output, and the reason it cannot have the rest
-    // is that the disk said no, a different failure from "there is no more",
-    // and one the model cannot act on either way.
-    Spilled { text: kept, total, path: write_in(root, session_id, call_id, text) }
-}
-
-/// A bounded text and where the rest of it went.
+/// A bounded output and optional host-owned reference to its complete value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spilled {
     pub text: String,
-    /// `None` when nothing was spilled, or when the write failed.
-    pub path: Option<PathBuf>,
-    /// Size of the whole output before it was bounded.
+    pub reference: Option<String>,
     total: usize,
 }
 
 impl Spilled {
-    /// The note appended to the text so the model knows the rest exists.
-    ///
-    /// Written as a tool call the model can copy, rather than as a bare path it
-    /// has to guess at: the model has no way to know this directory exists, and
-    /// an unresolvable path is a thing it will try to `read` and fail on.
     #[must_use]
     pub fn note(&self) -> Option<String> {
-        let path = self.path.as_ref()?;
-        Some(format!(
-            "\n\nThe full output ({total} bytes) was saved. Read it with:\n  read(path: \"{path}\")\n",
-            total = self.total,
-            path = path.display()
-        ))
+        self.reference.as_ref().map(|reference| {
+            format!(
+                "\n\nThe full output ({} bytes) is available from the host output store. Read it with:\n  read(path: {:?})\n",
+                self.total, reference
+            )
+        })
     }
 
-    /// Total size of what was kept, or the size of what was sent.
-    #[must_use]
-    #[cfg(test)]
-    pub fn full_len(&self) -> usize {
-        if self.path.is_some() { self.total } else { self.text.len() }
-    }
-
-    /// The metadata half: the same fact, in a place a user is already looking.
     #[must_use]
     pub fn metadata(&self) -> Option<serde_json::Value> {
-        self.path.as_ref().map(|path| {
+        self.reference.as_ref().map(|reference| {
             serde_json::json!({
-                "spilledTo": path.display().to_string(),
-                "spilledBytes": self.total,
+                "outputReference": reference,
+                "outputBytes": self.total,
             })
         })
     }
 }
 
-/// Writes `text`, returning the path on success.
-///
-/// Refuses to overwrite. A retried call reuses its id, and silently replacing the
-/// file would mean the model reads back something other than what the transcript
-/// says it saved.
-fn write_in(root: &Path, session_id: &str, call_id: &str, text: &str) -> Option<PathBuf> {
-    let directory = root.join(sanitise(session_id));
-    crate::util::fs::ensure(&directory).ok()?;
-
-    let base = path_for_in(root, session_id, call_id);
-    let mut chosen = base.clone();
-    for attempt in 1..100 {
-        if !chosen.exists() {
-            break;
-        }
-        chosen = directory
-            .join(format!("{stem}-{attempt}.txt", stem = base.file_stem()?.to_string_lossy()));
+/// Bound output, optionally persisting the complete text through an explicit
+/// host capability. Store failures degrade to truncation, never to implicit IO.
+#[must_use]
+pub fn bounded(
+    store: Option<&dyn crate::tool::ToolOutputStore>,
+    text: &str,
+    limit: usize,
+    session_id: &str,
+    call_id: &str,
+) -> Spilled {
+    if text.len() <= limit {
+        return Spilled { text: text.to_owned(), reference: None, total: text.len() };
     }
-
-    std::fs::write(&chosen, text).ok()?;
-    sweep_throttled(root);
-    Some(chosen)
-}
-
-/// Reduces a provider-supplied id to one safe path segment.
-///
-/// Anything outside `[A-Za-z0-9_-]` becomes `_`, and an id that reduces to
-/// nothing becomes `x`, a path needs a segment, and an empty one would resolve
-/// to the directory rather than to a file inside it.
-fn sanitise(id: &str) -> String {
-    let cleaned: String = id
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
-        .collect();
-    let trimmed = cleaned.trim_matches('_');
-    if trimmed.is_empty() { "x".to_string() } else { trimmed.to_string() }
-}
-
-fn sweep_in(root: &Path, now_ms: u64) -> usize {
-    let Ok(sessions) = std::fs::read_dir(root) else { return 0 };
-    let mut removed = 0;
-    for session in sessions.flatten() {
-        let Ok(entries) = std::fs::read_dir(session.path()) else { continue };
-        let mut empty = true;
-        for entry in entries.flatten() {
-            let Ok(metadata) = entry.metadata() else { continue };
-            let age = now_ms.saturating_sub(modified_ms(&metadata));
-            if age >= RETENTION.as_millis() as u64 {
-                removed += usize::from(std::fs::remove_file(entry.path()).is_ok());
-            } else {
-                empty = false;
-            }
-        }
-        if empty {
-            let _ = std::fs::remove_dir(session.path());
-        }
-    }
-    removed
-}
-
-/// Modification time in epoch milliseconds, or `0` when it cannot be read.
-///
-/// A file with an unreadable timestamp is treated as fresh rather than stale.
-/// Deleting on a failed read would mean a filesystem that cannot answer a
-/// metadata question also loses every spill on it.
-fn modified_ms(metadata: &std::fs::Metadata) -> u64 {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|since| since.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn sweep_throttled(root: &Path) {
-    let now = crate::time::now_ms() as i64;
-    let last = LAST_SWEEP.load(Ordering::Relaxed);
-    if last > 0 && now.saturating_sub(last) < SWEEP_INTERVAL_MS {
-        return;
-    }
-    // Set before the walk, so concurrent spills skip it rather than all of them
-    // doing it at once.
-    LAST_SWEEP.store(now, Ordering::Relaxed);
-    sweep_in(root, now as u64);
+    let (bounded, _) = crate::util::truncate_bytes(text, limit);
+    let reference = store.and_then(|store| {
+        store
+            .store(session_id, call_id, text)
+            .ok()
+            .filter(|reference| !reference.trim().is_empty())
+            .map(|reference| format!("{REFERENCE_PREFIX}{reference}"))
+    });
+    Spilled { text: bounded, reference, total: text.len() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool::ToolOutputStore;
+    use std::sync::Mutex;
 
-    /// Output under the limit is sent whole, with no file and no note.
-    ///
-    /// The note is the thing to watch: a model told to read a file that was
-    /// never written will go looking for it, and a hint about a file that does
-    /// not exist is worse than no hint.
-    #[test]
-    fn output_under_the_limit_is_untouched() {
-        let dir = tempfile::tempdir().unwrap();
-        let spilled = bounded_in(dir.path(), "small", 1_000, "ses_1", "call_1");
-        assert_eq!(spilled.text, "small");
-        assert!(spilled.path.is_none());
-        assert!(spilled.note().is_none());
-        assert!(spilled.metadata().is_none());
-        assert_eq!(spilled.full_len(), 5);
+    #[derive(Default)]
+    struct MemoryStore(Mutex<Vec<(String, String)>>);
+
+    impl crate::tool::ToolOutputStore for MemoryStore {
+        fn store(&self, _session: &str, call: &str, text: &str) -> Result<String, String> {
+            self.0.lock().unwrap().push((call.to_owned(), text.to_owned()));
+            Ok(call.to_owned())
+        }
+
+        fn read(&self, reference: &str) -> Result<Option<String>, String> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(call, _)| call == reference)
+                .map(|(_, text)| text.clone()))
+        }
     }
 
-    /// The whole case: output over the limit is bounded, kept, and pointed at.
     #[test]
-    fn output_over_the_limit_is_kept_and_pointed_at() {
-        let dir = tempfile::tempdir().unwrap();
-        let body = "line of output\n".repeat(5_000);
-        let spilled = bounded_in(dir.path(), &body, 1_000, "ses_1", "call_1");
-
-        assert!(spilled.text.len() < 1_200, "the head was not bounded");
-        assert!(spilled.text.contains("line of output"), "the head was lost");
-
-        let path = spilled.path.as_ref().expect("the rest must go somewhere");
-        let saved = std::fs::read_to_string(path).expect("the spilled file must be readable");
-        assert_eq!(saved, body, "the file does not hold the whole output");
-        assert!(saved.len() > 1_000, "and it is genuinely the bigger one");
-        assert!(contains_in(dir.path(), path), "the file is outside the spill root");
+    fn default_overflow_only_truncates_and_has_no_side_effect() {
+        let spilled = bounded(None, "0123456789", 4, "session", "call");
+        assert!(spilled.text.starts_with("0123"));
+        assert!(spilled.text.contains("[truncated]"));
+        assert_eq!(spilled.reference, None);
+        assert_eq!(spilled.metadata(), None);
     }
 
-    /// The metadata is the same fact in a place a user is looking, and the two
-    /// cannot disagree, a note pointing somewhere other than the transcript is
-    /// worse than either alone.
     #[test]
-    fn the_metadata_and_the_note_agree() {
-        let dir = tempfile::tempdir().unwrap();
-        let spilled = bounded_in(dir.path(), &"x".repeat(4_000), 1_000, "ses_1", "call_1");
-        let metadata = spilled.metadata().expect("metadata");
-        assert_eq!(metadata["spilledBytes"], serde_json::json!(4_000));
-        let note = spilled.note().expect("note");
-        assert!(note.contains("4000 bytes"), "{note}");
-        assert!(
-            note.contains(metadata["spilledTo"].as_str().unwrap_or_default()),
-            "the note and the transcript disagree about the path: {note}"
+    fn explicit_store_produces_a_readable_opaque_reference() {
+        let store = MemoryStore::default();
+        let spilled = bounded(Some(&store), "0123456789", 4, "session", "call");
+        let reference = spilled.reference.as_deref().unwrap();
+        assert_eq!(reference, "neurust-output://call");
+        assert_eq!(
+            store.read(reference.trim_start_matches(REFERENCE_PREFIX)).unwrap().as_deref(),
+            Some("0123456789")
         );
-        assert!(note.contains("read(path:"), "the note must name the call: {note}");
-    }
-
-    /// A retried call reuses its id. Silently overwriting would mean the model
-    /// reads back something other than what the transcript says it saved.
-    #[test]
-    fn a_retried_call_does_not_overwrite_what_it_saved_first() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = bounded_in(dir.path(), &"a".repeat(4_000), 1_000, "ses_1", "call_1");
-        let second = bounded_in(dir.path(), &"b".repeat(4_000), 1_000, "ses_1", "call_1");
-        let first_path = first.path.expect("first");
-        let second_path = second.path.expect("second");
-        assert_ne!(first_path, second_path, "the retry clobbered the first");
-        assert!(std::fs::read_to_string(&first_path).unwrap().starts_with('a'));
-        assert!(std::fs::read_to_string(&second_path).unwrap().starts_with('b'));
-    }
-
-    /// Retention is by time, not count, and tested against a supplied `now` so
-    /// the rule is verified rather than waited for a week to observe.
-    #[test]
-    fn the_sweep_removes_only_what_nobody_came_back_for() {
-        let dir = tempfile::tempdir().unwrap();
-        let spilled = bounded_in(dir.path(), &"x".repeat(4_000), 1_000, "ses_1", "call_1");
-        let stale = spilled.path.expect("spilled");
-
-        let week = crate::time::now_ms() + RETENTION.as_millis() as u64 + 60_000;
-        assert_eq!(sweep_in(dir.path(), week), 1, "the stale file was kept");
-        assert!(!stale.exists(), "{} survived the sweep", stale.display());
-
-        let spilled = bounded_in(dir.path(), &"x".repeat(4_000), 1_000, "ses_1", "call_2");
-        let fresh = spilled.path.expect("spilled");
-        assert_eq!(sweep_in(dir.path(), crate::time::now_ms()), 0, "a fresh file was removed");
-        assert!(fresh.exists(), "{} was removed while still readable", fresh.display());
-    }
-
-    /// Every spill lands under one root, whatever the ids say.
-    ///
-    /// The ids are provider-supplied. A `../../` in one that reached the
-    /// filesystem would write outside the directory the read exemption is
-    /// scoped to, which is the one thing that exemption must never allow.
-    #[test]
-    fn ids_cannot_escape_the_spill_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        for (session, call) in [
-            ("ses_1", "call_1"),
-            ("../../../etc", "../../../etc/passwd"),
-            ("a/b", "c/d"),
-            ("", ""),
-            ("..", ".."),
-            ("ses 1", "call:1"),
-        ] {
-            let path = path_for_in(root, session, call);
-            assert!(path.starts_with(root), "{session}/{call} escaped to {path:?}");
-            // A file inside a real session directory: two segments, never one.
-            assert_eq!(
-                path.strip_prefix(root).ok().map(|rest| rest.components().count()),
-                Some(2),
-                "{session}/{call} produced {path:?}"
-            );
-        }
-    }
-
-    /// Containment is decided on a normalised path, not on the spelling.
-    #[test]
-    fn containment_survives_a_relative_path_back_out_and_back_in() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("tool-output");
-        let real = path_for_in(&root, "ses_1", "call_1");
-        assert!(contains_in(&root, &real), "{real:?}");
-        let roundabout = root.join("ses_1").join("..").join("ses_1").join("call_1.txt");
-        assert!(contains_in(&root, &roundabout), "{roundabout:?}");
-        // The directory itself is not inside itself, or the whole root would be
-        // readable as a file.
-        assert!(!contains_in(&root, &root));
-    }
-
-    /// The exemption is the one directory, not the directory above it.
-    ///
-    /// A sibling named `tool-output.txt` is the trap: a prefix check rather than a
-    /// containment check would call it a match.
-    #[test]
-    fn a_sibling_directory_is_not_inside_the_spill() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("tool-output");
-        for sibling in [
-            dir.path().join("state.db"),
-            dir.path().join("sessions"),
-            dir.path().join("tool-output.txt"),
-            dir.path().join("tool-output-old"),
-        ] {
-            assert!(!contains_in(&root, &sibling), "{sibling:?} was called a match");
-        }
+        assert_eq!(spilled.metadata().unwrap()["outputBytes"], 10);
     }
 
     #[test]
-    fn sanitising_reduces_an_unusable_id_to_a_usable_segment() {
-        assert_eq!(sanitise("ses_1"), "ses_1");
-        assert_eq!(sanitise("a/b"), "a_b");
-        assert_eq!(sanitise(""), "x");
-        assert_eq!(sanitise("///"), "x");
+    fn valid_utf8_truncation_stays_on_character_boundary() {
+        let spilled = bounded(None, "λxy", 1, "session", "call");
+        assert!(std::str::from_utf8(spilled.text.as_bytes()).is_ok());
+        assert!(spilled.text.contains("[truncated]"));
     }
 }

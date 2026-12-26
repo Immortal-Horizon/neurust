@@ -1,4 +1,3 @@
-pub(crate) mod fs;
 mod text;
 pub(crate) mod wildcard;
 

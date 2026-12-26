@@ -1,0 +1,10 @@
+[package]
+name = "neurust-consumer-mcp-no-providers"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+neurust = { path = "../../../crates/neurust", default-features = false, features = ["mcp"] }

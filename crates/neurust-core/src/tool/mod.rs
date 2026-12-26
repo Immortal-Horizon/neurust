@@ -119,6 +119,30 @@ pub trait WorkspaceFsProvider: Send + Sync {
     ) -> std::result::Result<Option<Arc<dyn WorkspaceFs>>, String>;
 }
 
+/// A behavior the engine may need to restrict independently of a tool's name.
+/// Hosts declare these when registering tools; the engine never infers behavior
+/// from model-facing names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolCapability {
+    Delegation,
+}
+
+/// Host-owned persistence for tool output that exceeds the model-visible bound.
+///
+/// The engine supplies bounded identity fields and receives an opaque stable
+/// reference. Storage location, access control, quotas, and retention remain the
+/// host's responsibility. `read` is exposed only to registrations whose policy
+/// opts into `can_read_spilled_attachments`.
+pub trait ToolOutputStore: Send + Sync {
+    fn store(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        text: &str,
+    ) -> std::result::Result<String, String>;
+    fn read(&self, reference: &str) -> std::result::Result<Option<String>, String>;
+}
+
 /// Everything a tool needs to run, resolved once per call.
 #[derive(Clone)]
 pub struct ToolContext {
@@ -131,6 +155,9 @@ pub struct ToolContext {
     /// Present when the host supplied a workspace filesystem capability.
     /// Isolated workers must not substitute path-based host access when absent.
     pub workspace_fs: Option<Arc<dyn WorkspaceFs>>,
+    /// Host-owned store for oversized tool output, granted only to tools whose
+    /// registration policy opts into reading such output.
+    pub output_store: Option<Arc<dyn ToolOutputStore>>,
     pub bus: Bus,
     pub permissions: Option<Arc<crate::permission::SessionPermissions>>,
     /// How to start a child session, when the caller is inside a turn.
@@ -502,6 +529,7 @@ pub struct ToolRegistration {
     tool: Arc<dyn Tool>,
     policy: Arc<dyn ToolPolicy>,
     execution: Arc<dyn ToolExecution>,
+    capabilities: std::collections::HashSet<ToolCapability>,
 }
 
 impl ToolRegistration {
@@ -511,6 +539,7 @@ impl ToolRegistration {
             tool,
             policy: Arc::new(DefaultToolPolicy),
             execution: Arc::new(InProcessToolExecution),
+            capabilities: std::collections::HashSet::new(),
         }
     }
 
@@ -524,6 +553,17 @@ impl ToolRegistration {
     pub fn with_execution(mut self, execution: Arc<dyn ToolExecution>) -> Self {
         self.execution = execution;
         self
+    }
+
+    #[must_use]
+    pub fn with_capability(mut self, capability: ToolCapability) -> Self {
+        self.capabilities.insert(capability);
+        self
+    }
+
+    #[must_use]
+    pub fn has_capability(&self, capability: ToolCapability) -> bool {
+        self.capabilities.contains(&capability)
     }
 
     #[must_use]
@@ -1112,6 +1152,7 @@ mod tests {
     fn context(dir: &std::path::Path) -> ToolContext {
         ToolContext {
             workspace_fs: None,
+            output_store: None,
             identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,

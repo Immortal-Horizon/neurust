@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-neurust-core = { path = "../neurust-core", version = "1.0.0" }
+neurust-core = { path = "../neurust-core", version = "2.0.0" }
 serde.workspace = true
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 globset = "0.4"

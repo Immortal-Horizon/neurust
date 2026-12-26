@@ -1195,6 +1195,7 @@ mod tests {
     fn context() -> ToolContext {
         ToolContext {
             workspace_fs: None,
+            output_store: None,
             identity: std::sync::Arc::new(neurust_core::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,

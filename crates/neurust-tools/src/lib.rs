@@ -22,6 +22,7 @@ pub mod sample {
 
     const MAX_READ_BYTES: usize = 1024 * 1024;
     const MAX_WRITE_BYTES: usize = 1024 * 1024;
+    const OUTPUT_REFERENCE_PREFIX: &str = "neurust-output://";
 
     /// Build the small example toolbox: workspace-scoped `read` and `write`.
     #[must_use]
@@ -49,6 +50,27 @@ pub mod sample {
             input: Value,
         ) -> BoxFuture<'a, Result<ToolOutput>> {
             Box::pin(async move {
+                if let Some(reference) = input
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .and_then(|path| path.strip_prefix(OUTPUT_REFERENCE_PREFIX))
+                {
+                    let store = ctx.output_store.as_ref().ok_or_else(|| {
+                        Error::tool("read", "host did not grant oversized-output access")
+                    })?;
+                    let text =
+                        store
+                            .read(reference)
+                            .map_err(|error| Error::tool("read", error))?
+                            .ok_or_else(|| Error::tool("read", "output reference was not found"))?;
+                    if text.len() > MAX_READ_BYTES {
+                        return Err(Error::tool(
+                            "read",
+                            "stored output exceeds the 1 MiB sample limit",
+                        ));
+                    }
+                    return Ok(ToolOutput { text, attachments: Vec::new(), metadata: Value::Null });
+                }
                 let path = required_path("read", &input)?;
                 let fs = ctx
                     .workspace_fs
@@ -98,6 +120,7 @@ pub mod sample {
             input
                 .get("path")
                 .and_then(Value::as_str)
+                .filter(|path| !path.starts_with(OUTPUT_REFERENCE_PREFIX))
                 .map(|path| vec![ctx.cwd.join(path)])
                 .unwrap_or_default()
         }

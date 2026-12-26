@@ -98,6 +98,7 @@ fn the_tool_context_carries_the_identity() {
 
     let context = |identity: std::sync::Arc<Identity>| neurust::tool::ToolContext {
         workspace_fs: None,
+        output_store: None,
         session_id: "ses_1".to_string(),
         message_id: "msg_1".to_string(),
         call_id: "call_1".to_string(),

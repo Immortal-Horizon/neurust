@@ -12,7 +12,7 @@ readme = "README.md"
 name = "neurust_providers"
 
 [dependencies]
-neurust-protocol = { path = "../neurust-protocol", version = "1.0.0" }
+neurust-protocol = { path = "../neurust-protocol", version = "2.0.0" }
 futures-util.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip", "http2"] }
 serde.workspace = true

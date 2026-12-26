@@ -1,0 +1,10 @@
+[package]
+name = "neurust-consumer-protocol-only"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+neurust-protocol = { path = "../../../crates/neurust-protocol" }

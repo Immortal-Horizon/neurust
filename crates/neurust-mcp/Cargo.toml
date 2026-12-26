@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-neurust-core = { path = "../neurust-core", version = "1.0.0" }
+neurust-core = { path = "../neurust-core", version = "2.0.0" }
 futures-util.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip", "http2"] }
 serde.workspace = true

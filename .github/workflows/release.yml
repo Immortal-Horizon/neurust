@@ -58,6 +58,7 @@ jobs:
           release_order = (
               'neurust-protocol',
               'neurust-core',
+              'neurust-worker',
               'neurust-workspace',
               'neurust-providers',
               'neurust-mcp',
@@ -98,7 +99,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for crate in neurust-protocol neurust-core neurust-workspace neurust-providers neurust-mcp neurust-shell neurust-store neurust-tools neurust-coding-agents neurust; do
+          for crate in neurust-protocol neurust-core neurust-worker neurust-workspace neurust-providers neurust-mcp neurust-shell neurust-store neurust-tools neurust-coding-agents neurust; do
             status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
               --retry 3 "https://crates.io/api/v1/crates/${crate}/${RELEASE_VERSION}")
             case "$status" in

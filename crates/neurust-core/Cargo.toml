@@ -13,14 +13,14 @@ name = "neurust_core"
 
 [dependencies]
 futures-util.workspace = true
-neurust-protocol = { path = "../neurust-protocol", version = "1.0.0" }
+neurust-protocol = { path = "../neurust-protocol", version = "2.0.0" }
 rand = "0.9"
 sha2 = "0.10"
 serde.workspace = true
 serde_json.workspace = true
 thiserror = "2"
 toml.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-util", "net"] }
+tokio = { workspace = true, features = ["rt", "macros", "io-util"] }
 tracing.workspace = true
 
 [dev-dependencies]

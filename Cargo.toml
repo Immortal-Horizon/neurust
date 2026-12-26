@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "1.0.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -11,8 +11,8 @@ repository = "https://github.com/Immortal-Horizon/neurust.git"
 
 [workspace.dependencies]
 
-neurust-core = { path = "crates/neurust-core", version = "1.0.0" }
-neurust-shell = { path = "crates/neurust-shell", version = "1.0.0" }
+neurust-core = { path = "crates/neurust-core", version = "2.0.0" }
+neurust-shell = { path = "crates/neurust-shell", version = "2.0.0" }
 futures-util = "0.3"
 ignore = "0.4"
 serde = { version = "1", features = ["derive"] }

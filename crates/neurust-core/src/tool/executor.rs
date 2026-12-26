@@ -270,7 +270,7 @@ impl ToolExecutionCapabilities {
                 output_bytes: defaults.output_bytes,
             },
         };
-        super::worker::encode_request(&request)?;
+        super::worker::serialize_request(&request)?;
         Ok(request)
     }
 }
@@ -432,6 +432,7 @@ mod tests {
     fn context() -> ToolContext {
         ToolContext {
             workspace_fs: None,
+            output_store: None,
             identity: Arc::new(crate::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,

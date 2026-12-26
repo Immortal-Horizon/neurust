@@ -9,7 +9,18 @@ the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Breaking
+
+- Prepare the modular SDK for a coordinated `2.0.0` release; the published
+  `1.0.0` line predates the crate split. See the Neurust 2.0 migration guide.
+- Add the standalone `neurust-worker` crate for concrete broker proxy runtime.
+
 ### Added
+
+- Add host-owned tool-output storage with truncation-only behavior by default.
+- Add durable application execution handles with explicit caller wait deadlines.
+- Add semantic tool capabilities for engine restrictions such as delegation.
+- Add isolated feature-composition consumers and a non-coding application example.
 
 **The core leaves Picogent and becomes neurust.** The engine, the built-in
 toolbox and the SQLite store were the `picogent-engine`, `picogent-tools` and

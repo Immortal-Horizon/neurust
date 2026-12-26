@@ -7,6 +7,8 @@ pub use neurust_core::{
     Agent, Bus, Catalog, Config, Effect, Error, Identity, ModelRef, Paths, PermissionRequest,
     PermissionRule, Permissions, Reply, Result,
 };
+#[cfg(feature = "worker")]
+pub use neurust_worker as worker;
 mod runtime;
 pub use neurust_core::{
     agent, bus, catalog, command, config, conformance, credential, error, identity, instructions,
@@ -15,7 +17,10 @@ pub use neurust_core::{
 };
 #[cfg(feature = "providers")]
 pub use neurust_providers::CompletionClient;
-pub use runtime::{AgentBuilder, AgentClient, AgentRuntime, RuntimeBuilder};
+pub use runtime::{
+    AgentBuilder, AgentClient, AgentRuntime, ExecutionHandle, ExecutionStatus, RunOptions,
+    RunOutcome, RuntimeBuilder,
+};
 
 pub mod registry {
     pub use neurust_core::registry::*;

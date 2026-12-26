@@ -1,0 +1,18 @@
+[package]
+name = "neurust-worker"
+description = "Worker transport framing and brokered network infrastructure for Neurust hosts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+neurust-core = { path = "../neurust-core", version = "2.0.0" }
+tokio = { workspace = true, features = ["rt", "macros", "io-util", "net", "sync", "time"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

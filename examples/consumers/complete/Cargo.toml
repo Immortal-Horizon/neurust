@@ -1,0 +1,10 @@
+[package]
+name = "neurust-consumer-complete"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+neurust = { path = "../../../crates/neurust", default-features = false, features = ["providers", "sqlite", "mcp", "sample-tools", "coding-agents", "shell", "workspace", "sqlite-shell-jobs", "worker"] }

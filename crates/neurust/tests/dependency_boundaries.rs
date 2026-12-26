@@ -32,6 +32,72 @@ fn workspace_dependencies() -> Value {
     serde_json::from_slice(&output.stdout).expect("cargo metadata is JSON")
 }
 
+fn resolved_workspace() -> Value {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(workspace_root())
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .output()
+        .expect("resolved cargo metadata runs");
+    assert!(
+        output.status.success(),
+        "resolved cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("resolved cargo metadata is JSON")
+}
+
+fn transitive_dependencies(metadata: &Value, root_name: &str) -> BTreeSet<String> {
+    let packages = metadata["packages"].as_array().expect("packages are present");
+    let names: std::collections::HashMap<String, String> = packages
+        .iter()
+        .map(|package| {
+            (
+                package["id"].as_str().expect("package id is a string").to_owned(),
+                package["name"].as_str().expect("package name is a string").to_owned(),
+            )
+        })
+        .collect();
+    let root = packages
+        .iter()
+        .find(|package| package["name"] == root_name)
+        .unwrap_or_else(|| panic!("workspace has no {root_name} package"))["id"]
+        .as_str()
+        .expect("root package id is a string")
+        .to_owned();
+    let nodes: std::collections::HashMap<String, Vec<String>> = metadata["resolve"]["nodes"]
+        .as_array()
+        .expect("resolved dependency nodes are present")
+        .iter()
+        .map(|node| {
+            let id = node["id"].as_str().expect("node id is a string").to_owned();
+            let dependencies = node["deps"]
+                .as_array()
+                .expect("node dependencies are present")
+                .iter()
+                .map(|dependency| {
+                    dependency["pkg"].as_str().expect("dependency id is a string").to_owned()
+                })
+                .collect();
+            (id, dependencies)
+        })
+        .collect();
+
+    let mut pending = vec![root];
+    let mut visited = BTreeSet::new();
+    let mut result = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        if let Some(name) = names.get(&id) {
+            result.insert(name.clone());
+        }
+        pending.extend(nodes.get(&id).into_iter().flatten().cloned());
+    }
+    result.remove(root_name);
+    result
+}
+
 fn dependencies(metadata: &Value, package_name: &str) -> BTreeSet<String> {
     metadata["packages"]
         .as_array()
@@ -134,9 +200,14 @@ fn facade_optional_features_do_not_make_storage_or_tools_mandatory() {
         .iter()
         .find(|package| package["name"] == "neurust")
         .unwrap();
-    for optional in
-        ["neurust-store", "neurust-tools", "neurust-mcp", "neurust-providers", "neurust-shell"]
-    {
+    for optional in [
+        "neurust-store",
+        "neurust-tools",
+        "neurust-mcp",
+        "neurust-providers",
+        "neurust-shell",
+        "neurust-worker",
+    ] {
         let dependency = facade["dependencies"]
             .as_array()
             .unwrap()
@@ -144,5 +215,36 @@ fn facade_optional_features_do_not_make_storage_or_tools_mandatory() {
             .find(|dependency| dependency["name"] == optional)
             .unwrap_or_else(|| panic!("neurust facade has no {optional} feature"));
         assert_eq!(dependency["optional"], true, "{optional} must be optional");
+    }
+}
+
+#[test]
+fn resolved_graph_keeps_worker_networking_out_of_core() {
+    let metadata = resolved_workspace();
+    let core = transitive_dependencies(&metadata, "neurust-core");
+    for forbidden in ["neurust-worker", "neurust-providers", "neurust-store", "reqwest"] {
+        assert!(!core.contains(forbidden), "resolved neurust-core graph includes {forbidden}");
+    }
+    let worker = transitive_dependencies(&metadata, "neurust-worker");
+    assert!(worker.contains("neurust-core"), "worker adapter consumes the core contracts");
+    let protocol = transitive_dependencies(&metadata, "neurust-protocol");
+    assert!(!protocol.contains("neurust-core"), "protocol stays below core in the graph");
+}
+
+#[test]
+fn standalone_consumer_examples_cover_the_feature_compositions() {
+    let root = workspace_root().join("examples/consumers");
+    for name in [
+        "provider-only",
+        "protocol-only",
+        "agent-no-providers",
+        "agent-no-sqlite",
+        "agent-no-workspace",
+        "sqlite-no-shell-jobs",
+        "mcp-no-providers",
+        "complete",
+    ] {
+        assert!(root.join(name).join("Cargo.toml").is_file(), "missing consumer {name}");
+        assert!(root.join(name).join("src/main.rs").is_file(), "missing entry point for {name}");
     }
 }

@@ -446,7 +446,7 @@ impl SubagentHost {
         // The depth bound, applied to the definitions the model is sent. At the
         // limit `task` is simply not offered, so it cannot be called.
         if !self.may_spawn_child() {
-            actor.tool_restrictions.insert("task".to_string(), false);
+            actor.capability_restrictions.insert(crate::tool::ToolCapability::Delegation, false);
         }
         let token = Arc::clone(&actor.interrupted);
         let bus = self.services.bus.clone();
@@ -546,7 +546,7 @@ async fn run_dispatched_child(
     let bus = host.services.bus.clone();
     let mut actor = runtime.actor_with_ancestors(child, host.ancestors.clone());
     if !host.may_spawn_child() {
-        actor.tool_restrictions.insert("task".to_string(), false);
+        actor.capability_restrictions.insert(crate::tool::ToolCapability::Delegation, false);
     }
     let token = Arc::clone(&actor.interrupted);
     let mut events = bus.subscribe();

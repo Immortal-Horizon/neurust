@@ -54,11 +54,11 @@
         <div class="sample">
           <div class="filebar"><span>Cargo.toml</span><button class="copy" hidden><span>Copy</span></button></div>
           <pre tabindex="0" aria-label="Cargo.toml"><code># Facade with default providers and selected integrations
-neurust = { version = "1", features = ["sqlite", "workspace"] }
+neurust = { version = "2", features = ["sqlite", "workspace"] }
 
 # Narrow contracts without the facade provider implementation
-neurust-core = "1"
-neurust-protocol = "1"</code></pre>
+neurust-core = "2"
+neurust-protocol = "2"</code></pre>
         </div>
         <p>For unreleased APIs, keep all Neurust crates on one source revision. For published apps, verify feature names against the exact version in your lockfile.</p>
         <h2 id="crates">Workspace crates</h2>
@@ -69,6 +69,7 @@ neurust-protocol = "1"</code></pre>
         <tbody>
         <tr id="neurust"><td><code>neurust</code></td><td>Optional facade; re-exports core and feature-selected integrations.</td><td>You want a convenient import surface and runtime builder.</td></tr>
         <tr id="neurust-core"><td><code>neurust-core</code></td><td>Session engine, turns, permissions, generic tool protocol, events, persistence ports.</td><td>You want engine contracts without bundled HTTP providers.</td></tr>
+        <tr id="neurust-worker"><td><code>neurust-worker</code></td><td>Length-prefixed worker and MCP transport, bounded framing, broker channel helpers, and loopback HTTP/SOCKS proxies.</td><td>Your host owns worker-process communication or brokered egress.</td></tr>
         <tr id="neurust-protocol"><td><code>neurust-protocol</code></td><td>Provider-neutral catalog, models, requests, credentials, responses, errors, and streams.</td><td>You implement or consume a provider contract.</td></tr>
         <tr id="neurust-providers"><td><code>neurust-providers</code></td><td>Default HTTP adapters, registry, SSE, catalog integration, completion helper.</td><td>You want bundled hosted providers.</td></tr>
         <tr id="neurust-store"><td><code>neurust-store</code></td><td>SQLite adapter for core ports and optional shell-job records.</td><td>You want local durable storage.</td></tr>
@@ -91,11 +92,12 @@ neurust-protocol = "1"</code></pre>
         <tr><td><code>shell</code></td><td>Enables/re-exports <code>neurust-shell</code>.</td></tr>
         <tr><td><code>sample-tools</code></td><td>Enables/re-exports <code>neurust-tools</code>.</td></tr>
         <tr><td><code>coding-agents</code></td><td>Enables/re-exports <code>neurust-coding-agents</code>.</td></tr>
-        <tr><td><code>sqlite-shell-jobs</code></td><td>Enables shell, SQLite, and store shell-job persistence support.</td></tr></tbody></table>
+        <tr><td><code>sqlite-shell-jobs</code></td><td>Enables shell, SQLite, and store shell-job persistence support.</td></tr>
+        <tr><td><code>worker</code></td><td>Enables the optional worker transport and network runtime crate.</td></tr></tbody></table>
         </div>
         <p>Each manifest is the authoritative feature declaration. A feature does not open a database, start a server, launch a shell, attach a workspace, or approve a tool call.</p>
         <h2 id="direction">Dependency direction</h2>
-        <p><code>neurust-providers</code> depends on protocol, not the engine. Core depends on provider-neutral contracts, not the HTTP implementation. Storage, workspace discovery, MCP, shell, profiles, and sample tools stay outside core to keep consumers small and replaceable.</p>
+        <p><code>neurust-providers</code> depends on protocol, not the engine. Core depends on provider-neutral contracts, not the HTTP implementation. Storage, workspace discovery, MCP, shell, profiles, sample tools, and worker transport stay outside core to keep consumers small and replaceable. Core retains typed worker capability envelopes and their validation; the optional worker crate owns byte framing and stream I/O.</p>
         <h2 id="examples">Examples</h2>
         <p>See the <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/local-only-agent">local-only agent</a>, <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/custom-provider">custom provider</a>, and <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/custom-tool">custom tool</a> examples.</p>
       </article>

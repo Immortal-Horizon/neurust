@@ -19,7 +19,8 @@ Then open http://localhost:8000/. The local server exercises relative paths and 
 - guide/workspace.html: identity, config, instructions, skills, commands, and repo context.
 - guide/integrations.html: optional integrations and host responsibilities.
 - guide/storage.html: persistence ports and implementation semantics.
-- guide/development.html: tests, examples, and architecture review.
+- guide/development.html: tests, examples, API levels, and architecture review.
+- guide/migration-2.0.html: migration from the pre-modular Neurust release.
 - crates/index.html: crate responsibilities and features.
 - assets/topics.js: search index; keep synchronized with headings and paths.
 

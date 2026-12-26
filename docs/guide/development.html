@@ -71,7 +71,20 @@ cargo doc --workspace --no-deps</code></pre>
         <h2 id="boundaries">Protect dependency boundaries</h2>
         <p>Keep protocol-only and core-only consumer fixtures. Inspect <code>cargo tree -p neurust-core</code> and <code>cargo tree -p neurust-protocol</code> after dependency changes. Core should not gain reqwest, SQLite, MCP, or shell process dependencies as a shortcut.</p>
         <h2 id="examples">Examples are executable documentation</h2>
-        <p>Examples compile as independent consumers: <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/local-only-agent">local-only-agent</a> shows <code>AgentBuilder</code>; <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/custom-provider">custom-provider</a> shows the provider contract; <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/custom-tool">custom-tool</a> shows the tool contract. Verify snippets against the current API before publishing.</p>
+        <p>Examples compile as independent consumers: <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/local-only-agent">local-only-agent</a> shows <code>AgentBuilder</code>; <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/custom-provider">custom-provider</a> shows the provider contract; <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/custom-tool">custom-tool</a> shows the tool contract; <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/non-coding-assistant">non-coding-assistant</a> demonstrates an ordinary AI application. Run <code>examples/check-consumers.ps1</code> to compile the provider-only, protocol-only, feature-minimal, MCP, SQLite, and complete feature compositions independently.</p>
+        <h2 id="api-levels">Public API levels</h2>
+        <p>Public visibility and intended stability are separate. Neurust keeps advanced APIs available, but classifies them so application authors can build against a smaller mental model:</p>
+        <div class="table-wrap" role="region" tabindex="0" aria-label="Public API levels">
+          <table class="cols-2">
+            <thead><tr><th>Level</th><th>Primary surface</th></tr></thead>
+            <tbody>
+              <tr><td>Application</td><td><code>CompletionClient</code>, <code>AgentBuilder</code>, <code>AgentClient</code>, <code>RuntimeBuilder</code>, <code>AgentRuntime</code>, <code>ExecutionHandle</code>, and <code>ModelRef</code>. Prefer this level for ordinary applications.</td></tr>
+              <tr><td>Extension</td><td><code>ProviderBackend</code>, tool and policy contracts, <code>ToolExecutor</code>, workspace capabilities, storage ports, and sandbox contracts. These are the supported seams for integrations and host implementations.</td></tr>
+              <tr><td>Advanced</td><td>Worker wire protocol, session actor internals, provider dialect helpers, prompt construction, and low-level event/log operations. These remain public for specialized hosts and may require coordinated migration across major releases.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>The facade's high-level types are the recommended application entry points. Crate-specific and low-level APIs are intentionally exposed for composition; using them opts an application into understanding their lifecycle and authority contracts.</p>
         <h2 id="review">Architecture review questions</h2>
         <ul>
         <li>Which crate owns the contract, and which owns the implementation?</li>
@@ -86,7 +99,7 @@ cargo doc --workspace --no-deps</code></pre>
         <h2 id="origin">Origin and license</h2>
         <p>Neurust grew out of an agentic coding harness and was separated into a Rust SDK so other applications could supply identity, configuration, storage, tools, and sandbox backends. The name combines “neuron” and “Rust.” The SDK is MIT licensed; the website’s design assets carry their own bundled notices and terms.</p>
         <h2 id="release">Release and API notes</h2>
-        <p>Crates share a workspace version and publish in dependency order. Keep internal dependency versions aligned and facade re-exports aligned with features. For released applications, consult the docs and feature flags for the exact version in the lockfile. The project <a href="https://github.com/Immortal-Horizon/neurust/blob/dev/CHANGELOG.md">changelog</a> records release history.</p>
+        <p>The modular SDK is prepared as a coordinated <code>2.0.0</code> release because the published <code>1.0.0</code> architecture predates the split. All crates share one version and publish in dependency order. See the <a href="migration-2.0.html">Neurust 2.0 migration guide</a>; this migration concerns Neurust's own SDK API and does not prescribe any downstream application's migration. The project <a href="https://github.com/Immortal-Horizon/neurust/blob/dev/CHANGELOG.md">changelog</a> records release history.</p>
       </article>
     </div>
   </main>

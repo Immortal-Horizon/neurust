@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Neurust 2.0 migration · Neurust SDK</title>
+  <meta name="description" content="Migrate applications from Neurust's pre-modular 1.x architecture to the 2.0 SDK composition.">
+  <link rel="icon" href="../assets/peak.svg" type="image/svg+xml">
+  <script src="../assets/theme.js"></script>
+  <link rel="stylesheet" href="../assets/partow.css">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script defer src="../assets/topics.js"></script>
+  <script defer src="../assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast"><div class="wrap bar"><a class="brand" href="../index.html"><img src="../assets/peak.svg" alt="" width="39" height="34">Neurust</a><nav aria-label="Main"><a href="../index.html">Overview</a><a href="index.html" aria-current="true">Guides</a><a href="../crates/index.html">Crates</a></nav><div class="actions"><button hidden id="find" aria-label="Search docs">Search docs</button><button hidden id="theme" aria-label="Toggle theme">Theme</button></div></div></header>
+  <main id="main" tabindex="-1"><div class="wrap docs"><nav class="side" aria-label="SDK guides"><p class="eyebrow">SDK guides</p><a href="index.html">Quickstart</a><a href="architecture.html">Architecture</a><a href="sessions.html">Sessions &amp; events</a><a href="providers.html">Providers</a><a href="tools.html">Tools &amp; permissions</a><a href="execution.html">Execution &amp; sandbox</a><a href="workspace.html">Workspace context</a><a href="integrations.html">Integrations</a><a href="storage.html">Persistence</a><a href="development.html">Development</a><a href="migration-2.0.html" aria-current="page">Neurust 2.0 migration</a><a href="../crates/index.html">Crates</a></nav>
+  <article class="prose"><div class="meta">Neurust SDK · 2.0.0</div><h1>Neurust 2.0 migration</h1><p class="summary">Neurust 2.0 is the first coordinated release of the modular SDK. The source architecture and dependency model differ from the earlier monolithic 1.x release.</p>
+  <h2 id="scope">What changed</h2><p>Neurust 1.x exposed the earlier combined engine and product-oriented toolbox. Neurust 2.0 separates provider-neutral protocol, session engine, HTTP providers, SQLite storage, workspace discovery, MCP, shell, sample tools, coding-agent profiles, and worker transport/network infrastructure into independently consumable crates. Provider implementations depend on <code>neurust-protocol</code>, while <code>neurust-core</code> does not depend on bundled providers. Core defines typed worker envelopes and their capability validation; the optional <code>neurust-worker</code> crate owns length-prefixed transport and brokered proxy operations.</p>
+  <h2 id="choose">Choose dependencies explicitly</h2><p>Applications that want the convenient facade can enable only the integrations they use:</p><pre><code>neurust = { version = "2", features = ["sqlite", "workspace"] }</code></pre><p>For a local backend without bundled HTTP providers, disable defaults:</p><pre><code>neurust = { version = "2", default-features = false }</code></pre><p>Provider-only applications can use <code>neurust-providers</code>; protocol implementors can depend on only <code>neurust-protocol</code>. Storage, workspace, MCP, shell, sample tools, coding profiles, and worker proxies are separately selected.</p>
+  <h2 id="code">Move to the application builders</h2><p>Use <code>CompletionClient</code> for provider-level text completion. Use <code>AgentBuilder</code> for one fresh session per request. Use <code>RuntimeBuilder</code> when the application owns session identity, persistence, events, workspace capabilities, or cancellation. <code>AgentBuilder::from_runtime</code> provides a path from the convenience API to a fully configured runtime.</p>
+  <p>Tool implementations and provider backends should be registered through the new explicit contracts. Host permissions and execution are separate from model-facing tool definitions. Workspace access is passed as a capability rather than inferred from process current directory. See the <a href="tools.html">tool guide</a> and <a href="execution.html">execution guide</a>.</p>
+  <h2 id="output">Review output persistence</h2><p>Oversized tool output is now truncated by default without engine-owned filesystem writes. If your application needs full output retrieval, implement <code>neurust_core::tool::ToolOutputStore</code>, install it through <code>RuntimeBuilder::with_tool_output_store</code>, and grant the read capability only to appropriate tool registrations. The host is responsible for retention, access, and cleanup.</p>
+  <h2 id="release">Align all crates</h2><p>Keep all Neurust crates on the same 2.0.0 version and update internal dependency requirements together. The release publishes in dependency order. Resolve dependencies from the registry in your release test instead of relying only on workspace path overrides. Run the independent examples and consult the <a href="https://github.com/Immortal-Horizon/neurust/blob/dev/CHANGELOG.md">changelog</a> for exact API changes.</p>
+  <h2 id="principles">Keep host responsibilities explicit</h2><p>Applications now own identity, credentials, storage choice, policy, capability implementations, and operating-system execution controls. The core engine orchestrates these contracts but does not select user directories, open a database, start a process, or persist overflow content unless a host capability explicitly provides that effect.</p>
+  <p>This guide covers Neurust SDK changes only. Each consuming application should plan its own migration and security review based on its runtime and product requirements.</p></article></div></main>
+  <footer><div class="wrap foot"><div><a class="brand" href="../index.html"><img src="../assets/peak.svg" alt="" width="39" height="34">Neurust</a><p>A Rust SDK by <a href="https://www.immortalhorizon.org/">Immortal Horizon</a>.</p></div><nav aria-label="Footer"><a href="index.html">Guides</a><a href="../crates/index.html">Crates</a><a href="https://github.com/Immortal-Horizon/neurust/tree/dev">GitHub</a></nav></div></footer>
+  <div class="sr" id="notice" role="status"></div>
+</body>
+</html>

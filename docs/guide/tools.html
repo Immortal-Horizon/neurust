@@ -44,6 +44,7 @@
         <a href="../guide/integrations.html">Integrations</a>
         <a href="../guide/storage.html">Persistence</a>
         <a href="../guide/development.html">Development</a>
+        <a href="../guide/migration-2.0.html">Neurust 2.0 migration</a>
         <a href="../crates/index.html">Crates</a>
       </nav>
       <article class="prose">
@@ -62,6 +63,7 @@
         <li>Use bounded destination lists for brokered network tools; validate redirects and resolved addresses in the host broker.</li>
         <li>Use canonical/relative workspace resources rather than accepting arbitrary host paths in model arguments.</li>
         <li>Declare worker identity and resource requirements when execution must leave the engine process.</li>
+        <li>Declare semantic capabilities such as delegation so the engine can apply restrictions without interpreting tool names.</li>
         <li>Treat prompt attachments, spilled content, secrets, and external instruction files as explicit data classes.</li></ul>
         <h2 id="workspace-fs">WorkspaceFs is a capability</h2>
         <p><code>WorkspacePath</code> normalizes a relative path and rejects absolute paths or traversal above the capability root. The <code>WorkspaceFs</code> trait performs operations against a host-admitted root. A tool receives the capability through its context instead of opening an ambient path itself. This shape supports descriptor-relative implementations and brokered implementations, but the host still needs to provide a correct implementation.</p>
@@ -69,9 +71,9 @@
         <h2 id="execution">Execution contracts</h2>
         <p>The tool executor seam lets a host choose in-process execution for suitable tools or a supervised worker for tools that need isolation. Worker requests are bounded protocol values; they must not contain the live <code>ToolContext</code>, credential objects, database handles, or daemon internals. The launcher establishes filesystem, network, resource, and process controls and verifies the controls it can attest.</p>
         <p>Core does not ship one universal sandbox. Linux, Windows, FreeBSD, and OpenBSD controls differ. If a requested capability needs a guarantee that the selected backend cannot provide, the host should reject it or present an accurately labeled weaker profile according to product policy. Do not silently fall back to unsandboxed execution.</p>
-        <h2 id="spill">Large tool output and spill files</h2>
-        <p>When tool text exceeds the configured response bound, the engine keeps a bounded prefix for the immediate result and writes the full output under the host identity data directory at <code>tool-output/&lt;session&gt;/&lt;call&gt;.txt</code>. The result includes a note and metadata with the spill path and full byte count. Files are retained for seven days and swept opportunistically.</p>
-        <p>Spill access is not a general data-directory grant. A tool must explicitly declare that it can read spilled attachments, and the resolved path must be inside the dedicated spill subtree. That exception is read-only; naming the path in a write operation does not grant write access. If storing the spill fails, the output remains bounded and no nonexistent path is presented to the model.</p>
+        <h2 id="spill">Large tool output</h2>
+        <p>Tool text is bounded before it enters durable history or the next model request. The default overflow policy truncates and performs no filesystem IO. A host can install <code>ToolOutputStore</code> through <code>RuntimeBuilder::with_tool_output_store</code>; the engine then writes complete text through that capability and exposes an opaque <code>neurust-output://</code> reference with byte-count metadata.</p>
+        <p>Only registrations whose policy opts into <code>can_read_spilled_attachments</code> receive the store's read capability. The sample <code>read</code> tool recognizes these references separately from workspace paths. The host owns location, access control, quotas, retention, and cleanup. If storage fails or is absent, the model receives a truncated result and no unusable reference.</p>
         <h2 id="sample-tools">Sample tools</h2>
         <p>The optional <code>neurust-tools</code> crate is deliberately small. It demonstrates capability-backed workspace reads and writes and the registration surface. It is not a complete coding toolbox. The <a href="https://github.com/Immortal-Horizon/neurust/tree/dev/examples/custom-tool">custom-tool example</a> shows how to implement a new model-facing contract.</p>
         <h2 id="tool-testing">Tool test checklist</h2>

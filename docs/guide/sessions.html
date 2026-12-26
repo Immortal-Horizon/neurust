@@ -44,6 +44,7 @@
         <a href="../guide/integrations.html">Integrations</a>
         <a href="../guide/storage.html">Persistence</a>
         <a href="../guide/development.html">Development</a>
+        <a href="../guide/migration-2.0.html">Neurust 2.0 migration</a>
         <a href="../crates/index.html">Crates</a>
       </nav>
       <article class="prose">
@@ -85,6 +86,19 @@ let cursor = runtime.storage.log().cursor(&amp;session_id)?;
         <li>Tool calls go through validation and permission admission before registered execution.</li>
         <li>Tool output becomes input to the next model step.</li>
         <li>The run reaches a recorded success, failure, or interruption state.</li></ol>
+        <h2 id="execution-handle">Application execution handles</h2>
+        <p>The facade's <code>AgentClient::start</code> admits a prompt and returns an <code>ExecutionHandle</code>. The handle identifies a durable session execution; dropping it only drops this caller's view. <code>wait_for</code> returns <code>None</code> when the caller's deadline expires, while the session continues. <code>cancel</code> is a separate explicit interruption request. <code>status</code> reads the durable log, and <code>subscribe</code> provides best-effort live notifications that can be paired with replay.</p>
+        <div class="sample">
+          <div class="filebar"><span>Rust</span><button class="copy" hidden><span>Copy</span></button></div>
+          <pre tabindex="0" aria-label="Rust"><code>let execution = agent.start("Analyze this document").await?;
+if let Some(answer) = execution.wait_for(Duration::from_secs(20)).await? {
+    println!("{answer}");
+} else {
+    // Waiting timed out. Work still belongs to the session.
+    println!("session {} is still available", execution.session_id());
+    let answer = execution.wait().await?;
+}</code></pre>
+        </div>
         <h2 id="permissions">Permission snapshots</h2>
         <p>Permission requests describe semantic operations and declared resources. Host policy may prompt, accept, or deny. A policy attached at prompt admission should not silently change for a run already underway. Persisted grants, session permission mode, and the host's OS sandbox ceiling are separate layers.</p>
         <h2 id="delivery-semantics">Delivery semantics and external effects</h2>

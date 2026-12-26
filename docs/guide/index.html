@@ -44,6 +44,7 @@
         <a href="../guide/integrations.html">Integrations</a>
         <a href="../guide/storage.html">Persistence</a>
         <a href="../guide/development.html">Development</a>
+        <a href="../guide/migration-2.0.html">Neurust 2.0 migration</a>
         <a href="../crates/index.html">Crates</a>
       </nav>
       <article class="prose">
@@ -70,7 +71,7 @@
         <div class="sample">
           <div class="filebar"><span>Cargo.toml</span><button class="copy" hidden><span>Copy</span></button></div>
           <pre tabindex="0" aria-label="Cargo.toml"><code>[dependencies]
-neurust = { version = "1", features = ["sqlite", "workspace"] }
+neurust = { version = "2", features = ["sqlite", "workspace"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }</code></pre>
         </div>
         <p>The workspace may also be consumed from its Git repository while developing against unreleased APIs. Keep the SDK crates on one matching revision. See <a href="../crates/index.html#features">feature selection</a> and check your chosen crate version's available features.</p>
@@ -80,7 +81,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }</code></pre>
           <div class="filebar"><span>Terminal</span><button class="copy" hidden><span>Copy</span></button></div>
           <pre tabindex="0" aria-label="Terminal"><code>cargo run --manifest-path examples/local-only-agent/Cargo.toml</code></pre>
         </div>
-        <p>Read <a href="https://github.com/Immortal-Horizon/neurust/blob/dev/examples/local-only-agent/src/main.rs">the complete example source</a>. <code>AgentBuilder::run</code> creates a fresh session for each call and returns the final assistant text. Its default tool policy is deny-all. It is a convenience API, not a persistent conversation manager.</p>
+        <p>Read <a href="https://github.com/Immortal-Horizon/neurust/blob/dev/examples/local-only-agent/src/main.rs">the complete example source</a>. <code>AgentBuilder::run</code> creates a fresh session for each call and returns the final assistant text. Its default tool policy is deny-all. Use <code>AgentBuilder::from_runtime</code> when you need runtime capabilities that the convenience builder does not forward.</p>
         <h2 id="real-provider">Connect a model provider</h2>
         <p>The facade's default <code>providers</code> feature re-exports the bundled HTTP provider registry. Build it from host configuration and identity, then pass it to the same builder:</p>
         <div class="sample">

@@ -102,10 +102,10 @@ window.neurustTopics = [
     "WorkspaceFs WorkspacePath relative roots symlink capability"
   ],
   [
-    "Tool output spill",
+    "Tool output storage",
     "Tools",
     "guide/tools.html#spill",
-    "large output read attachment seven days tool-output bounded"
+    "bounded output truncation host OutputStore reference no implicit filesystem write"
   ],
   [
     "Worker and sandbox contract",
@@ -192,6 +192,23 @@ window.neurustTopics = [
     "dependencies authority recovery concurrency extension"
   ],
   [
+    "Application API levels",
+    "Development",
+    "guide/development.html#api-levels",
+    "Application Extension Advanced AgentBuilder RuntimeBuilder API stability"
+  ],
+  [
+    "Durable execution handle",
+    "Sessions",
+    "guide/sessions.html#execution-handle",
+    "ExecutionHandle wait timeout continues status cancel durable replay"
+  ],
+  [
+    "Neurust 2.0 migration",
+    "Development",
+    "guide/migration-2.0.html",
+    "modular crates API release version output store host capabilities"
+  ],  [
     "Crate map",
     "Reference",
     "crates/index.html",

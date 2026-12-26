@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Architecture and mental model · Neurust SDK</title>
+  <meta name="description" content="Learn how Neurust separates contracts, implementations, effects, authority, and durable session state.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Architecture and mental model · Neurust SDK">
+  <meta property="og:description" content="Learn how Neurust separates contracts, implementations, effects, authority, and durable session state.">
+  <link rel="icon" href="../assets/peak.svg" type="image/svg+xml">
+  <script src="../assets/theme.js"></script>
+  <link rel="stylesheet" href="../assets/partow.css">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script defer src="../assets/topics.js"></script>
+  <script defer src="../assets/site.js"></script>
+</head>
+<body>
+  <!-- Partow functional icons © 2026 Immortal Horizon, Apache-2.0. Inlined and resized. -->
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast">
+    <div class="wrap bar">
+      <a class="brand" href="../index.html" aria-label="Neurust home"><img src="../assets/peak.svg" alt="" width="39" height="34">Neurust</a>
+      <nav aria-label="Main"><a href="../index.html">Overview</a><a href="../guide/index.html" aria-current="true">Guides</a><a href="../crates/index.html">Crates</a></nav>
+      <div class="actions">
+        <button hidden id="find" aria-label="Search docs" aria-keyshortcuts="/" aria-haspopup="dialog"><svg class="i search" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><span>Search docs</span><kbd aria-hidden="true">/</kbd></button>
+        <button hidden id="theme" aria-label="Dark mode" title="Toggle dark mode"><svg class="i moon" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.9 14.1A9 9 0 0 1 9.9 3.1a9 9 0 1 0 11 11Z"/></svg><svg class="i sun" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main id="main" tabindex="-1">
+    <div class="wrap docs">
+      <nav class="side" aria-label="SDK guides">
+  <p class="eyebrow">SDK guides</p>
+  <a href="../guide/index.html">Quickstart</a>
+  <a href="../guide/architecture.html">Architecture &amp; mental model</a>
+  <a href="../guide/sessions.html">Sessions &amp; events</a>
+  <a href="../guide/providers.html">Providers</a>
+  <a href="../guide/tools.html">Tools &amp; permissions</a><a href="../guide/execution.html">Execution &amp; sandbox</a>
+  <a href="../guide/workspace.html">Workspace context</a>
+  <a href="../guide/integrations.html">Optional integrations</a>
+  <a href="../guide/storage.html">Persistence</a>
+  <a href="../guide/development.html">Development &amp; testing</a>
+  <a href="../crates/index.html">Crates</a>
+</nav>
+      <article class="prose">
+<div class="meta">Neurust SDK guide</div>
+<h1>Architecture and mental model</h1>
+<p class="summary">Neurust is an engine for coordinating model turns through explicit contracts. It is not an application, a tool bundle, a sandbox, or a database.</p>
+<h2 id="starting-point">Start with the boundary</h2>
+<p>Think of Neurust as the part of an AI application that turns durable user intent into a sequence of model requests, admitted tool calls, and recorded outcomes. The host supplies the environment around that loop: identity, configuration, provider choice, tools, policy, storage, workspace services, and product lifecycle.</p>
+<pre><code>┌──────────────────────── Application host ────────────────────────┐
+│ UI/API · identity · configuration · secrets · policy · lifecycle │
+│ product tools · OS sandbox · storage choice · workspace choice   │
+└─────────────────────────────┬─────────────────────────────────────┘
+                              │ explicit contracts and capabilities
+┌─────────────────────────────▼─────────────────────────────────────┐
+│ neurust-core: sessions · turn loop · admission · event semantics │
+└───────┬──────────────────┬───────────────────┬────────────────────┘
+        │                  │                   │
+ protocol/provider     persistence ports    optional integrations
+        │                  │                   │
+ neurust-protocol     neurust-store       workspace/MCP/shell/etc.</code></pre>
+<p>The facade crate <code>neurust</code> is a convenience composition layer. It is useful when its feature set matches your app. The smaller crates are the architectural contracts: use them directly when you need a narrower dependency graph or a different implementation.</p>
+<h2 id="mindspace">The development mindspace</h2>
+<p>Neurust's boundaries follow a practical form of <strong>dependency inversion</strong>: the engine depends on the meaning of a capability, not on one implementation of it. It also follows the principle of least authority: a value that names a tool or path does not itself grant the right to use it.</p>
+<ul>
+<li><strong>Contracts before adapters.</strong> Model requests, tools, storage, workspace context, and events have explicit contracts. Optional crates implement some contracts; an application can implement others.</li>
+<li><strong>Authority is injected.</strong> Identity and paths are values supplied by the host. Tools receive a <code>ToolContext</code> and capability objects. The engine does not discover ambient user state on its own.</li>
+<li><strong>Policy is data; enforcement belongs to the host boundary.</strong> Neurust admits or denies semantic tool operations. It does not create OS isolation merely because a permission mode says “allow.”</li>
+<li><strong>Durable facts are separated from notifications.</strong> The event log is the record. Broadcast events make the UI responsive. A subscriber can recover missed facts from durable storage.</li>
+<li><strong>Optionality is structural.</strong> A feature flag makes an implementation available at compile time. It does not make that integration mandatory at runtime and does not grant runtime authority.</li>
+</ul>
+<p>This mental model helps avoid a common mistake: treating a coding-agent profile, an agent prompt, or a tool name as a security boundary. A “shell” tool is only a model-facing operation. The host still decides whether it can run, which executable and resources it can reach, and which OS sandbox contains it.</p>
+<h2 id="crate-roles">Crate ownership</h2>
+<table><thead><tr><th>Layer</th><th>Owns</th><th>Does not own</th></tr></thead><tbody>
+<tr><td><code>neurust-protocol</code></td><td>Provider-neutral model, request, response, stream, credential, catalog, and error contracts.</td><td>Agent loop, HTTP clients, storage, tools.</td></tr>
+<tr><td><code>neurust-providers</code></td><td>Bundled HTTP provider dialects, registry, SSE handling, catalog integration, one-shot completion.</td><td>Session lifecycle or host authorization.</td></tr>
+<tr><td><code>neurust-core</code></td><td>Agent/session orchestration, tool contracts and admission, event vocabulary, persistence ports, prompt/context values.</td><td>Concrete HTTP transport, SQLite, Git process, shell execution, product tools.</td></tr>
+<tr><td><code>neurust-store</code></td><td>SQLite implementations of core persistence ports and optional shell-job records.</td><td>Scheduling or application-level lifecycle.</td></tr>
+<tr><td><code>neurust-workspace</code></td><td>Optional filesystem-backed instructions, imports, skills, commands, and context discovery.</td><td>Host-wide identity or OS authorization.</td></tr>
+<tr><td><code>neurust-mcp</code></td><td>MCP client and tool adapter.</td><td>Host configuration, trust decisions, or server policy.</td></tr>
+<tr><td><code>neurust-shell</code></td><td>Shell process and background-job lifecycle primitives.</td><td>Permission decisions or platform sandbox policy.</td></tr>
+<tr><td><code>neurust-tools</code></td><td>Small sample tools for learning the tool contract.</td><td>A production toolkit.</td></tr>
+<tr><td><code>neurust-coding-agents</code></td><td>Reusable generic coding/planning/review agent profiles.</td><td>Tools or privileges implied by those profiles.</td></tr>
+</tbody></table>
+<h2 id="effects">Effects and capability flow</h2>
+<p>Use an effect-oriented reading of the public API. A provider call, durable append, filesystem read, process start, or network request is an effect. Neurust core models the steps and contracts around these effects; adapters or the host perform them. When debugging behavior, ask which boundary owns the effect and what capability was passed across it.</p>
+<p>For example, <code>WorkspacePath</code> is a validated relative name, not an operating-system file handle. <code>WorkspaceFs</code> is the capability that can interpret that name inside an admitted root. Likewise, <code>NetworkAccess</code> describes a tool's declared network needs; the host's executor and sandbox must enforce the actual network boundary.</p>
+<h2 id="persistence-semantics">Persistence semantics</h2>
+<p>A session is a durable conversation aggregate. Its event log records facts in order, while the transcript is a query-friendly projection. The event append and corresponding projection update are one storage operation, so a projection cannot claim a fact whose event was not committed. The inbox records admitted prompts and the policy snapshot associated with admission. This is close to event-sourcing, but it does not require every host read to replay the full log.</p>
+<p>Core persistence ports are synchronous today. The SQLite adapter moves database work onto its own worker thread. That boundary fits in-memory and local durable stores. A remote store needs a deliberate async contract that defines transaction lifetime, cancellation, atomic append/projection, and replay; wrapping a network call in the current synchronous trait would hide those semantics.</p>
+<h2 id="what-not">What Neurust intentionally does not promise</h2>
+<ul>
+<li>In-process permission checks are not process isolation.</li>
+<li>A workspace root is not automatically a safe filesystem sandbox. The host must provide and enforce a capability-backed filesystem.</li>
+<li>Features do not load plugins dynamically. Tools are compiled and registered by the host or an optional crate.</li>
+<li>Model output and tool arguments are untrusted input. Schemas validate shape, not intent.</li>
+<li>A live broadcast is not durable delivery. Persisted event replay is the recovery mechanism.</li>
+<li>A configured provider is not automatically credentialed or available. The host owns credential resolution and provider readiness.</li>
+</ul>
+<p>Continue with the <a href="index.html">quickstart</a>, then read <a href="tools.html">tools and permissions</a> and <a href="sessions.html">sessions and events</a> before exposing model-selected actions to users.</p>
+</article>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap foot">
+      <div><a class="brand" href="../index.html" aria-label="Neurust home"><img src="../assets/peak.svg" alt="" width="39" height="34">Neurust</a><p>A Rust SDK by <a href="https://www.immortalhorizon.org/">Immortal Horizon</a>.</p></div>
+      <nav aria-label="Footer">
+        <a href="../guide/index.html">Guides</a>
+        <a href="../crates/index.html">Crates</a>
+        <a href="../assets/Neurust-MIT.txt">SDK license</a>
+        <a href="../assets/credits.txt">Credits</a>
+        <a href="https://github.com/Immortal-Horizon/neurust/tree/dev">GitHub <svg class="i external" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4.5h5.5V10"/>
+  <path d="M19.5 4.5 11 13"/>
+  <path d="M18.5 14v4.25A2.25 2.25 0 0 1 16.25 20.5H6.25A2.25 2.25 0 0 1 4 18.25V8.25A2.25 2.25 0 0 1 6.25 6H10"/></svg></a>
+      </nav>
+    </div>
+  </footer>
+  <dialog aria-labelledby="find-title" id="search">
+    <div class="finder">
+      <h2 id="find-title" class="sr">Search the Neurust documentation</h2>
+      <div class="searchbox"><svg class="i search" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><input type="search" id="query" aria-label="Search docs" placeholder="Search guides and crates…" autocomplete="off" spellcheck="false"><button aria-label="Close search" id="dismiss"><svg class="i close" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <div id="match-count" role="status"></div>
+      <div id="hits"></div>
+    </div>
+  </dialog>
+  <div class="sr" id="notice" role="status"></div>
+</body>
+</html>

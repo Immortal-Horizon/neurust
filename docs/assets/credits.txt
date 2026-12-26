@@ -1,0 +1,28 @@
+Neurust · Website credits and licenses
+
+Neurust SDK and Rust starter
+https://github.com/Immortal-Horizon/neurust/tree/dev
+The SDK and its documentation are covered by the MIT license. See Neurust-MIT.txt.
+The event stream shown on the site is illustrative, not live output.
+
+Partow · Edition 1.0 · © 2026 Immortal Horizon
+The site implementation, design tokens, CSS and functional interface
+icons use Apache License 2.0. See Apache-2.0.txt and NOTICE. Functional
+icons were resized and inlined. The Neurust palette and page layouts
+are customizations layered over the Partow tokens.
+
+Original web guidance and unbranded artwork
+© 2026 Immortal Horizon. The site's original explanatory text and the
+Neurust illustrations (lookout-day.webp and lookout-night.webp) use
+Creative Commons Attribution 4.0 International. See CC-BY-4.0.txt and
+https://creativecommons.org/licenses/by/4.0/ for attribution and reuse.
+Source location: https://github.com/Immortal-Horizon/neurust/tree/dev/docs
+
+Typography
+Inter uses the SIL Open Font License 1.1. See Inter-OFL.txt.
+Code uses the reader's system monospace font.
+
+Marks
+The Neurust mountain symbol, wordmark, names and other brand identities
+are reserved. The licenses above do not grant rights to use those marks
+or imply endorsement. Third-party marks belong to their respective owners.

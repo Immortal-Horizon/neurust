@@ -1,9 +1,5 @@
 # neurust
 
-Neurust is an AI SDK for developing agentic apps in Rust.
+Convenience facade for the Neurust session engine and feature-selected integrations. Features make integrations available at compile time; they do not grant runtime permission.
 
-The Neurust engine provides the agent loop, provider integrations, permissions,
-sessions, MCP support, and the tool protocol for Rust applications.
-
-See the [Neurust repository README](https://github.com/Immortal-Horizon/neurust#readme)
-for the complete guide, examples, and details on using the other crates.
+Read the full [Neurust developer documentation](https://github.com/Immortal-Horizon/neurust/tree/dev/docs).

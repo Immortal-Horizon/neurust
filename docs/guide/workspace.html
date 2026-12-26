@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Configuration, identity, and workspace context · Neurust SDK</title>
+  <meta name="description" content="Understand identity, host configuration, project instructions, imports, skills, commands, and repository context.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Configuration, identity, and workspace context · Neurust SDK">
+  <meta property="og:description" content="Understand identity, host configuration, project instructions, imports, skills, commands, and repository context.">
+  <link rel="icon" href="../assets/peak.svg" type="image/svg+xml">
+  <script src="../assets/theme.js"></script>
+  <link rel="stylesheet" href="../assets/partow.css">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script defer src="../assets/topics.js"></script>
+  <script defer src="../assets/site.js"></script>
+</head>
+<body>
+  <!-- Partow functional icons © 2026 Immortal Horizon, Apache-2.0. Inlined and resized. -->
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast">
+    <div class="wrap bar">
+      <a class="brand" href="../index.html" aria-label="Neurust home"><img src="../assets/peak.svg" alt="" width="39" height="34">Neurust</a>
+      <nav aria-label="Main"><a href="../index.html">Overview</a><a href="../guide/index.html" aria-current="true">Guides</a><a href="../crates/index.html">Crates</a></nav>
+      <div class="actions">
+        <button hidden id="find" aria-label="Search docs" aria-keyshortcuts="/" aria-haspopup="dialog"><svg class="i search" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><span>Search docs</span><kbd aria-hidden="true">/</kbd></button>
+        <button hidden id="theme" aria-label="Dark mode" title="Toggle dark mode"><svg class="i moon" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.9 14.1A9 9 0 0 1 9.9 3.1a9 9 0 1 0 11 11Z"/></svg><svg class="i sun" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main id="main" tabindex="-1">
+    <div class="wrap docs">
+      <nav class="side" aria-label="SDK guides">
+  <p class="eyebrow">SDK guides</p>
+  <a href="../guide/index.html">Quickstart</a><a href="../guide/architecture.html">Architecture &amp; mental model</a><a href="../guide/sessions.html">Sessions &amp; events</a><a href="../guide/providers.html">Providers</a><a href="../guide/tools.html">Tools &amp; permissions</a><a href="../guide/execution.html">Execution &amp; sandbox</a><a href="../guide/workspace.html">Workspace context</a><a href="../guide/integrations.html">Optional integrations</a><a href="../guide/storage.html">Persistence</a><a href="../guide/development.html">Development &amp; testing</a><a href="../crates/index.html">Crates</a>
+</nav>
+      <article class="prose">
+<div class="meta">Neurust SDK guide</div>
+<h1>Configuration, identity, and workspace context</h1>
+<p class="summary">Configuration and workspace discovery are host choices. Neurust provides values and optional adapters; it does not scan arbitrary paths just because a runtime exists.</p>
+<h2 id="identity">Identity is carried, not global</h2>
+<p><code>Identity</code> describes the host application name/version and its path layout, including home, config, data, state, cache, and database paths. Construct it once from the current OS user and your app's directory policy, then pass it to integrations that need a product identity. Avoid globals: two Neurust hosts in one process should be able to use different identities without changing each other's user agent, storage roots, or configuration.</p>
+<p>Identity is descriptive input, not authorization. A path in <code>Identity</code> does not confer access to that path. The host opens or brokers resources according to its own permissions.</p>
+<h2 id="config">Config and provider projection</h2>
+<p><code>Config</code> carries engine/provider settings and is host-provided. TOML parsing and file selection are application concerns. Merge order, secret handling, reload behavior, and error UX belong to your product. <code>Config::load(identity, cwd)</code> uses the host-provided identity to choose file names and project config directories; <code>load_with_global</code> reads host-selected global config first and project config over it. Current config structs reject unknown keys, so spelling and version drift produce a configuration error instead of being silently ignored. Use <code>Config::provider_settings()</code> to pass a narrow provider-neutral projection into a backend.</p>
+<p>Keep UI theme, daemon endpoint, OS sandbox controls, user authentication, and application-only features outside the provider-neutral config unless they have a real engine contract. Feature flags are compile-time switches, not runtime configuration grants.</p>
+<pre><code>model = "provider/model-id"
+default_agent = "assistant"
+
+[provider.provider]
+base_url = "https://api.example.invalid/v1"
+# Keep secrets in the host credential path, not a checked-in file.
+
+[agent.assistant]
+description = "A concise general assistant"
+mode = "primary"
+system = "Answer clearly and ask when context is missing."
+
+[permissions]
+edit = "ask"
+
+[permissions.shell]
+"*" = "deny"
+"git *" = "ask"</code></pre><p>Permission effects are <code>allow</code>, <code>deny</code>, or <code>ask</code>, optionally scoped by resource patterns. These keys describe the engine configuration shape, not a complete application config-discovery policy. <code>Config::load</code> takes a host identity and working directory; the host selects global/system config locations and remains responsible for secret injection, permissions, and reload semantics. Config structs reject unknown keys, so current snake_case field names are deliberate.</p>
+<h2 id="workspace-provider">Workspace context provider</h2>
+<p>Core defines <code>WorkspaceContextProvider</code> and the values consumed by session orchestration. The optional <code>neurust-workspace</code> crate implements conventional filesystem-backed discovery. <code>RuntimeBuilder</code> is workspaceless unless a workspace is selected or the host installs a provider. A workspace path is not discovered or opened merely because it is the process current directory.</p>
+<p>When a host supplies <code>WorkspaceFs</code>, the adapter uses that capability for project instruction, import, skill, and command reads. The adapter may also own explicitly configured asset roots; granting those roots is the host's responsibility.</p>
+<h2 id="instructions">Instructions and imports</h2>
+<p>Workspace instructions are prompt context, not executable policy. The adapter discovers the configured/conventional instruction files within the selected root, expands supported import directives, and applies bounded traversal/cycle handling. An imported path must remain within allowed roots unless the host explicitly admits an external file. A project instruction cannot grant a tool a capability or override the host's security ceiling.</p>
+<p>Instruction content can be adversarial. Treat it as untrusted model context and preserve provenance. Do not let an instruction file's text become a direct authorization decision.</p>
+<h2 id="skills">Skills and frontmatter</h2>
+<p>The workspace adapter discovers skill metadata and can defer loading full skill instructions until selected. Neurust's own metadata format is TOML; bounded YAML frontmatter remains readable for third-party skills that use the established ecosystem format. Parsing is a compatibility accommodation for data, not a commitment to YAML for Neurust-owned configuration.</p>
+<p>Skills are instructions and resource pointers, not plugins. A skill cannot execute code by being discovered. If a skill points to an external file or tool, the host still resolves and authorizes that access.</p>
+<h2 id="commands">Commands and shell interpolation</h2>
+<p>Workspace command definitions are data used to expand a host command invocation into structured prompt content. Core can represent and expand command values without launching a shell. Shell interpolation, if a product supports it, is an explicit host effect and must run through the host's normal permission and sandbox flow.</p>
+<h2 id="repo-state">Repository context</h2>
+<p>Core owns bounded repository-state value types and parsing, but does not run Git or inspect <code>.git</code>. The default provider can report no repository state. A host that wants status context must run a fixed query inside its approved boundary, limit output, and return the bounded result. Repository configuration can invoke helpers, so “read-only Git status” is not automatically a harmless ambient operation.</p>
+<h2 id="paths">Path rules</h2>
+<p>Keep the distinction between host paths, workspace-relative paths, and display strings. Only host code should canonicalize and admit external roots. Tools should receive relative names plus the capability that interprets them. Never turn untrusted model text directly into a privileged host path.</p>
+</article>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap foot">
+      <div><a class="brand" href="../index.html" aria-label="Neurust home"><img src="../assets/peak.svg" alt="" width="39" height="34">Neurust</a><p>A Rust SDK by <a href="https://www.immortalhorizon.org/">Immortal Horizon</a>.</p></div>
+      <nav aria-label="Footer">
+        <a href="../guide/index.html">Guides</a>
+        <a href="../crates/index.html">Crates</a>
+        <a href="../assets/Neurust-MIT.txt">SDK license</a>
+        <a href="../assets/credits.txt">Credits</a>
+        <a href="https://github.com/Immortal-Horizon/neurust/tree/dev">GitHub <svg class="i external" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4.5h5.5V10"/>
+  <path d="M19.5 4.5 11 13"/>
+  <path d="M18.5 14v4.25A2.25 2.25 0 0 1 16.25 20.5H6.25A2.25 2.25 0 0 1 4 18.25V8.25A2.25 2.25 0 0 1 6.25 6H10"/></svg></a>
+      </nav>
+    </div>
+  </footer>
+  <dialog aria-labelledby="find-title" id="search">
+    <div class="finder">
+      <h2 id="find-title" class="sr">Search the Neurust documentation</h2>
+      <div class="searchbox"><svg class="i search" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><input type="search" id="query" aria-label="Search docs" placeholder="Search guides and crates…" autocomplete="off" spellcheck="false"><button aria-label="Close search" id="dismiss"><svg class="i close" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <div id="match-count" role="status"></div>
+      <div id="hits"></div>
+    </div>
+  </dialog>
+  <div class="sr" id="notice" role="status"></div>
+</body>
+</html>

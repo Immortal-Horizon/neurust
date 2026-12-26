@@ -1,9 +1,5 @@
 # neurust-providers
 
-Default HTTP provider implementations for Neurust. This crate supplies the
-OpenAI, Anthropic, Gemini, and Responses dialect adapters, the provider
-registry, and catalog refresh/cache functions. It depends only on
-`neurust-protocol` for the provider contract; no agent engine is required.
+Default HTTP provider adapters, registry, stream parsing, catalog support, and one-shot completion for Neurust. This crate implements the provider-neutral contracts in neurust-protocol and does not depend on the session engine.
 
-Build your own provider adapter against `neurust-protocol` when you do not need
-the bundled HTTP clients.
+Build a custom backend against neurust-protocol when these HTTP adapters do not fit. Read the [provider guide](https://github.com/Immortal-Horizon/neurust/tree/dev/docs/guide/providers.html).

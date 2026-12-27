@@ -24,6 +24,21 @@ CONSUMERS = (
 
 
 def main() -> int:
+    examples_root = ROOT / "examples"
+    declared = set(CONSUMERS)
+    discovered = {
+        manifest.parent.relative_to(examples_root).as_posix()
+        for manifest in examples_root.rglob("Cargo.toml")
+    }
+    if discovered != declared:
+        missing = sorted(discovered - declared)
+        stale = sorted(declared - discovered)
+        if missing:
+            print(f"Unlisted standalone consumers: {', '.join(missing)}", file=sys.stderr)
+        if stale:
+            print(f"Missing declared consumers: {', '.join(stale)}", file=sys.stderr)
+        return 2
+
     for consumer in CONSUMERS:
         manifest = ROOT / "examples" / consumer / "Cargo.toml"
         print(f"Checking {consumer}", flush=True)

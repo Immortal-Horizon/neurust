@@ -710,7 +710,7 @@ impl ToolExecution for McpOperationTool {
             let metadata = self
                 .client
                 .verified_controls_snapshot()
-                .map_or_else(|| Value::Null, |snapshot| json!({"verified_controls": snapshot}));
+                .map_or(Value::Null, |snapshot| json!({"verified_controls": snapshot}));
             Ok(ToolOutput { text, metadata, ..Default::default() })
         })
     }

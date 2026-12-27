@@ -36,26 +36,22 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --all-features --locked
 
       - name: Build
-        run: cargo build --workspace --locked
+        run: cargo build --workspace --all-features --locked
 
       - name: Test
         # `--no-fail-fast` so every binary runs even when an earlier one fails.
         run: cargo test --workspace --all-features --locked --no-fail-fast
 
       - name: Check isolated SDK consumers
-        run: |
-          cargo check --manifest-path examples/custom-provider/Cargo.toml --locked
-          cargo check --manifest-path examples/custom-tool/Cargo.toml --locked
-          cargo check --manifest-path examples/local-only-agent/Cargo.toml --locked
-          cargo check --package neurust --no-default-features --locked
+        run: python examples/check_consumers.py
 
       - name: Documentation
         # The crate docs carry the runnable examples, so a broken example is a
         # broken front page.
-        run: cargo doc --workspace --no-deps --locked
+        run: cargo doc --workspace --all-features --no-deps --locked
 
   line_endings:
     # Not part of the matrix: this is a property of the repository, not of a

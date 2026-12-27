@@ -535,9 +535,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[patch.unused]]
+name = "neurust-mcp"
+version = "2.0.0"
+
+[[patch.unused]]
 name = "neurust-providers"
 version = "2.0.0"
 
 [[patch.unused]]
+name = "neurust-shell"
+version = "2.0.0"
+
+[[patch.unused]]
 name = "neurust-store"
+version = "2.0.0"
+
+[[patch.unused]]
+name = "neurust-worker"
+version = "2.0.0"
+
+[[patch.unused]]
+name = "neurust-workspace"
 version = "2.0.0"

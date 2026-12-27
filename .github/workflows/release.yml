@@ -78,15 +78,23 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked
+
+      - name: Build workspace
+        run: cargo build --workspace --all-features --locked
+
       - name: Test workspace
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo test --workspace --all-features --locked --no-fail-fast
 
       - name: Check isolated SDK consumers
-        run: |
-          cargo check --manifest-path examples/custom-provider/Cargo.toml
-          cargo check --manifest-path examples/custom-tool/Cargo.toml
-          cargo check --manifest-path examples/local-only-agent/Cargo.toml
-          cargo check --package neurust --no-default-features
+        run: python examples/check_consumers.py
+
+      - name: Documentation
+        run: cargo doc --workspace --all-features --no-deps --locked
+
+      - name: Verify crate packages
+        run: cargo package --workspace --locked --allow-dirty
 
       - name: Authenticate with crates.io
         id: auth

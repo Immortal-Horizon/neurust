@@ -25,7 +25,9 @@
 use crate::id;
 use crate::log::EventLog;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Instant;
 use tokio::sync::broadcast;
 
@@ -43,6 +45,7 @@ pub mod kind {
     pub const SESSION_EXECUTION_SUCCEEDED: &str = "session.execution.succeeded";
     pub const SESSION_EXECUTION_FAILED: &str = "session.execution.failed";
     pub const SESSION_EXECUTION_INTERRUPTED: &str = "session.execution.interrupted";
+    pub const SESSION_EXECUTION_PERSISTENCE_FAILED: &str = "session.execution.persistence_failed";
     pub const SESSION_DELEGATION_STARTED: &str = "session.delegation.started";
     pub const SESSION_DELEGATION_FINISHED: &str = "session.delegation.finished";
     pub const SESSION_DELEGATION_PROGRESS: &str = "session.delegation.progress";
@@ -111,6 +114,7 @@ pub mod kind {
         SHELL_STARTED,
         SHELL_FINISHED,
         SESSION_DELEGATION_PROGRESS,
+        SESSION_EXECUTION_PERSISTENCE_FAILED,
     ];
 
     /// True when this event is a fact that must survive a crash.
@@ -144,6 +148,17 @@ pub struct Bus {
     /// `None` means ephemeral-only, which is the right default for a bus that
     /// has no log: it can never claim to have recorded something.
     log: Option<Arc<dyn EventLog>>,
+    persistence_failures: Arc<Mutex<HashMap<String, PersistenceFailure>>>,
+}
+
+/// A process-local diagnostic for an execution fact that could not be made
+/// durable. It is deliberately not a terminal event: callers must report the
+/// outcome as unknown because execution may already have produced side effects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistenceFailure {
+    pub cursor: i64,
+    pub event_kind: String,
+    pub error: String,
 }
 
 impl Bus {
@@ -151,7 +166,12 @@ impl Bus {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity);
-        Bus { tx, started: Instant::now(), log: None }
+        Bus {
+            tx,
+            started: Instant::now(),
+            log: None,
+            persistence_failures: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     /// A bus that appends durable events to `log`.
@@ -161,7 +181,12 @@ impl Bus {
     #[must_use]
     pub fn with_log(capacity: usize, log: Arc<dyn EventLog>) -> Self {
         let (tx, _) = broadcast::channel(capacity);
-        Bus { tx, started: Instant::now(), log: Some(log) }
+        Bus {
+            tx,
+            started: Instant::now(),
+            log: Some(log),
+            persistence_failures: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     /// Publishes a durable fact: appended to the log, then broadcast.
@@ -186,14 +211,26 @@ impl Bus {
         if !kind::is_durable(kind) {
             return Err(crate::error::Error::msg(format!("event `{kind}` is not durable")));
         }
-        let log = self
-            .log
-            .as_ref()
-            .ok_or_else(|| crate::error::Error::msg("event bus has no durable log"))?;
+        let Some(log) = self.log.as_ref() else {
+            let error = "event bus has no durable log".to_owned();
+            self.record_persistence_failure(kind, session_id, 0, &error);
+            return Err(crate::error::Error::msg(error));
+        };
         let payload = serde_json::to_value(&data)?;
-        let stored = log
-            .append(session_id, kind, &payload.to_string())
-            .map_err(|error| crate::error::Error::Storage(error.to_string()))?;
+        let stored = match log.append(session_id, kind, &payload.to_string()) {
+            Ok(stored) => stored,
+            Err(error) => {
+                let cursor = log.cursor(session_id).unwrap_or_default();
+                self.record_persistence_failure(kind, session_id, cursor, &error.to_string());
+                return Err(crate::error::Error::Storage(error.to_string()));
+            }
+        };
+        if kind == kind::SESSION_EXECUTION_STARTED {
+            self.persistence_failures
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(session_id);
+        }
         self.emit(Event {
             id: id::event(),
             created: crate::time::now_ms(),
@@ -204,6 +241,55 @@ impl Bus {
             durable: true,
         });
         Ok(stored.seq)
+    }
+
+    fn record_persistence_failure(
+        &self,
+        event_kind: &str,
+        session_id: &str,
+        cursor: i64,
+        error: &str,
+    ) {
+        if !is_execution_lifecycle_event(event_kind) {
+            return;
+        }
+        let failure = PersistenceFailure {
+            cursor,
+            event_kind: event_kind.to_owned(),
+            error: error.to_owned(),
+        };
+        self.persistence_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id.to_owned(), failure.clone());
+        self.emit(Event {
+            id: id::event(),
+            created: crate::time::now_ms(),
+            kind: kind::SESSION_EXECUTION_PERSISTENCE_FAILED.to_owned(),
+            session_id: Some(session_id.to_owned()),
+            data: serde_json::json!({
+                "event_kind": failure.event_kind,
+                "error": failure.error,
+            }),
+            seq: None,
+            durable: false,
+        });
+    }
+
+    /// Returns the latest live-process persistence failure for an execution
+    /// lifecycle fact after the caller's replay cursor.
+    #[must_use]
+    pub fn execution_persistence_failure(
+        &self,
+        session_id: &str,
+        after: i64,
+    ) -> Option<PersistenceFailure> {
+        self.persistence_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .filter(|failure| failure.cursor >= after)
+            .cloned()
     }
 
     fn publish_with(&self, kind: &str, session_id: Option<&str>, data: impl Serialize) -> i64 {
@@ -293,10 +379,73 @@ impl Bus {
     }
 }
 
+fn is_execution_lifecycle_event(event_kind: &str) -> bool {
+    matches!(
+        event_kind,
+        kind::SESSION_EXECUTION_STARTED
+            | kind::SESSION_EXECUTION_RECOVERED
+            | kind::SESSION_EXECUTION_SUCCEEDED
+            | kind::SESSION_EXECUTION_FAILED
+            | kind::SESSION_EXECUTION_INTERRUPTED
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log::{Event, EventPage, ExecutionClaim, UndoableRevert};
     use crate::memory::Memory;
+
+    struct FailAppendLog {
+        inner: Arc<Memory>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl EventLog for FailAppendLog {
+        fn append(&self, session: &str, kind: &str, payload: &str) -> crate::Result<Event> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(crate::Error::msg("injected append failure"))
+            } else {
+                EventLog::append(self.inner.as_ref(), session, kind, payload)
+            }
+        }
+
+        fn read_after(&self, session: &str, after: i64, limit: usize) -> crate::Result<EventPage> {
+            EventLog::read_after(self.inner.as_ref(), session, after, limit)
+        }
+
+        fn cursor(&self, session: &str) -> crate::Result<i64> {
+            EventLog::cursor(self.inner.as_ref(), session)
+        }
+
+        fn count_of_kind(&self, session: &str, event_kind: &str) -> crate::Result<i64> {
+            EventLog::count_of_kind(self.inner.as_ref(), session, event_kind)
+        }
+
+        fn count(&self, event_kind: Option<&str>) -> crate::Result<u64> {
+            EventLog::count(self.inner.as_ref(), event_kind)
+        }
+
+        fn rebuild(&self, session: &str) -> crate::Result<usize> {
+            EventLog::rebuild(self.inner.as_ref(), session)
+        }
+
+        fn revert_count(&self, session: &str) -> crate::Result<usize> {
+            EventLog::revert_count(self.inner.as_ref(), session)
+        }
+
+        fn anything_said_since_last_revert(&self, session: &str) -> crate::Result<bool> {
+            EventLog::anything_said_since_last_revert(self.inner.as_ref(), session)
+        }
+
+        fn undoable_revert(&self, session: &str) -> crate::Result<Option<UndoableRevert>> {
+            EventLog::undoable_revert(self.inner.as_ref(), session)
+        }
+
+        fn execution_claims(&self) -> crate::Result<Vec<ExecutionClaim>> {
+            EventLog::execution_claims(self.inner.as_ref())
+        }
+    }
 
     fn bus() -> (Bus, Arc<Memory>) {
         let memory = Arc::new(Memory::new());
@@ -350,10 +499,14 @@ mod tests {
     #[test]
     fn checked_publish_fails_closed_without_persistence_and_returns_sequence() {
         let bus = Bus::new(8);
+        let mut failures = bus.subscribe();
         assert!(
             bus.publish_checked(kind::SESSION_EXECUTION_STARTED, "ses_1", serde_json::json!({}))
                 .is_err()
         );
+        let failure = bus.execution_persistence_failure("ses_1", 0).unwrap();
+        assert_eq!(failure.event_kind, kind::SESSION_EXECUTION_STARTED);
+        assert_eq!(failures.try_recv().unwrap().kind, kind::SESSION_EXECUTION_PERSISTENCE_FAILED);
 
         let (bus, memory) = bus_with_session();
         let mut rx = bus.subscribe();
@@ -369,6 +522,57 @@ mod tests {
         assert!(event.durable);
         assert_eq!(event.seq, Some(sequence));
         assert_eq!(EventLog::read_after(memory.as_ref(), "ses_1", 0, 10).unwrap().events.len(), 1);
+    }
+
+    #[test]
+    fn failed_lifecycle_append_wakes_subscribers_and_records_unknown_state() {
+        let inner = Arc::new(Memory::new());
+        let bus = Bus::with_log(
+            8,
+            Arc::new(FailAppendLog {
+                inner: Arc::clone(&inner),
+                fail: std::sync::atomic::AtomicBool::new(true),
+            }),
+        );
+        let mut receiver = bus.subscribe();
+        assert!(
+            bus.publish_checked(
+                kind::SESSION_EXECUTION_SUCCEEDED,
+                "ses_1",
+                serde_json::json!({"outcome": "succeeded"}),
+            )
+            .is_err()
+        );
+        let event = receiver.try_recv().unwrap();
+        assert_eq!(event.kind, kind::SESSION_EXECUTION_PERSISTENCE_FAILED);
+        assert!(!event.durable);
+        let failure = bus.execution_persistence_failure("ses_1", 0).unwrap();
+        assert_eq!(failure.event_kind, kind::SESSION_EXECUTION_SUCCEEDED);
+        assert_eq!(failure.error, "injected append failure");
+        assert_eq!(EventLog::count(inner.as_ref(), None).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_new_successfully_admitted_execution_clears_an_old_persistence_failure() {
+        let inner = Arc::new(Memory::new());
+        let log = Arc::new(FailAppendLog { inner, fail: std::sync::atomic::AtomicBool::new(true) });
+        let bus = Bus::with_log(8, log.clone());
+
+        assert!(
+            bus.publish_checked(
+                kind::SESSION_EXECUTION_SUCCEEDED,
+                "ses_1",
+                serde_json::json!({"outcome": "succeeded"}),
+            )
+            .is_err()
+        );
+        assert!(bus.execution_persistence_failure("ses_1", 0).is_some());
+
+        log.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        bus.publish_checked(kind::SESSION_EXECUTION_STARTED, "ses_1", serde_json::json!({}))
+            .unwrap();
+
+        assert_eq!(bus.execution_persistence_failure("ses_1", 0), None);
     }
 
     /// Deltas are the whole point of the ephemeral set: broadcast, never stored.
@@ -406,6 +610,7 @@ mod tests {
             kind::SESSION_EXECUTION_SUCCEEDED,
             kind::SESSION_EXECUTION_FAILED,
             kind::SESSION_EXECUTION_INTERRUPTED,
+            kind::SESSION_EXECUTION_PERSISTENCE_FAILED,
             kind::SESSION_DELEGATION_STARTED,
             kind::SESSION_DELEGATION_FINISHED,
             kind::SESSION_DELEGATION_PROGRESS,

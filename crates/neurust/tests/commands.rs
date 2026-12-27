@@ -4,6 +4,8 @@
 //! command file on disk, discovered, expanded, and the expanded text actually
 //! what would be sent.
 
+#![cfg(feature = "workspace")]
+
 use neurust::command;
 
 fn discover_commands(root: &std::path::Path) -> Vec<neurust::command::Command> {

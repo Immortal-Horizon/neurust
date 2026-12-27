@@ -58,11 +58,10 @@ pub mod sample {
                     let store = ctx.output_store.as_ref().ok_or_else(|| {
                         Error::tool("read", "host did not grant oversized-output access")
                     })?;
-                    let text =
-                        store
-                            .read(reference)
-                            .map_err(|error| Error::tool("read", error))?
-                            .ok_or_else(|| Error::tool("read", "output reference was not found"))?;
+                    let text = store
+                        .read(&ctx.session_id, reference)
+                        .map_err(|error| Error::tool("read", error))?
+                        .ok_or_else(|| Error::tool("read", "output reference was not found"))?;
                     if text.len() > MAX_READ_BYTES {
                         return Err(Error::tool(
                             "read",

@@ -94,6 +94,14 @@
         <tr><td><code>neurust-tools</code></td><td>Small sample tools for learning the tool contract.</td><td>A production toolkit.</td></tr>
         <tr><td><code>neurust-coding-agents</code></td><td>Reusable generic coding/planning/review agent profiles.</td><td>Tools or privileges implied by those profiles.</td></tr></tbody></table>
         </div>
+        <h2 id="api-tiers">Public API tiers</h2>
+        <p>Neurust has three public API tiers. These tiers describe intended use and abstraction level; they are not separate compatibility schemes. All published public APIs follow the workspace's SemVer policy, while the higher tiers are the recommended surfaces for new applications.</p>
+        <h3>Application API</h3>
+        <p>Most application authors should start with the <code>neurust</code> facade: <code>AgentBuilder</code>, <code>AgentClient</code>, <code>RuntimeBuilder</code>, <code>CompletionClient</code>, <code>ExecutionHandle</code>, <code>RunOptions</code>, <code>ModelRef</code>, and <code>Error</code>. This tier favors complete, composable application behavior over access to every engine detail.</p>
+        <h3>Extension API</h3>
+        <p>Use the facade's <code>tool</code>, <code>provider</code>, <code>permission</code>, <code>workspace</code>, <code>interaction</code>, and <code>log</code> contracts to implement integrations and host capabilities. These interfaces are intended for third-party adapters and are part of the supported public SDK surface.</p>
+        <h3>Advanced engine API</h3>
+        <p>Use <code>neurust-core</code> modules such as <code>session</code>, <code>bus</code>, <code>sandbox</code>, and <code>model</code> when a host needs direct control over engine mechanics. This tier is public and follows SemVer, but it exposes lower-level lifecycle and persistence semantics, so applications that choose it own more integration work when upgrading between major versions. Zij uses this tier because it implements its own daemon, persistence, policy, and worker boundaries.</p>
         <h2 id="effects">Effects and capability flow</h2>
         <p>Use an effect-oriented reading of the public API. A provider call, durable append, filesystem read, process start, or network request is an effect. Neurust core models the steps and contracts around these effects; adapters or the host perform them. When debugging behavior, ask which boundary owns the effect and what capability was passed across it.</p>
         <p>For example, <code>WorkspacePath</code> is a validated relative name, not an operating-system file handle. <code>WorkspaceFs</code> is the capability that can interpret that name inside an admitted root. Likewise, <code>NetworkAccess</code> describes a tool's declared network needs; the host's executor and sandbox must enforce the actual network boundary.</p>

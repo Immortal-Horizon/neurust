@@ -64,8 +64,6 @@ pub struct Memory {
     projects: Mutex<Vec<Project>>,
     /// The next sequence per session.
     sequences: Mutex<HashMap<String, i64>>,
-    /// The sessions that started a turn and did not finish it.
-    claims: Mutex<Vec<ExecutionClaim>>,
     /// The instruction blobs already sent: session, key, hash, blob id.
     ///
     /// Content-addressed, so an unchanged file reuses its row. Without that
@@ -156,18 +154,9 @@ impl Memory {
                         parts.clear();
                     }
                 }
-                Projection::ExecutionStarted { session_id } => {
-                    let mut claims = lock(&self.claims);
-                    match claims.iter_mut().find(|claim| claim.session_id == session_id) {
-                        Some(claim) => claim.attempt += 1,
-                        None => claims
-                            .push(ExecutionClaim { session_id: session_id.clone(), attempt: 1 }),
-                    }
-                }
-                Projection::ExecutionFinished { session_id }
-                | Projection::ExecutionInterrupted { session_id, .. } => {
-                    lock(&self.claims).retain(|claim| claim.session_id != *session_id);
-                }
+                Projection::ExecutionStarted { .. }
+                | Projection::ExecutionFinished { .. }
+                | Projection::ExecutionInterrupted { .. } => {}
                 Projection::SessionUpdated { .. } | Projection::SessionRevertUndone { .. } => {}
             }
         }
@@ -281,7 +270,29 @@ impl EventLog for Memory {
     }
 
     fn execution_claims(&self) -> Result<Vec<ExecutionClaim>> {
-        Ok(lock(&self.claims).clone())
+        let events = lock(&self.log);
+        let mut claims: Vec<ExecutionClaim> = Vec::new();
+        for event in events.iter() {
+            match event.kind.as_str() {
+                crate::bus::kind::SESSION_EXECUTION_STARTED => {
+                    match claims.iter_mut().find(|claim| claim.session_id == event.aggregate_id) {
+                        Some(claim) => claim.attempt += 1,
+                        None => claims.push(ExecutionClaim {
+                            session_id: event.aggregate_id.clone(),
+                            attempt: 1,
+                        }),
+                    }
+                }
+                crate::bus::kind::SESSION_EXECUTION_SUCCEEDED
+                | crate::bus::kind::SESSION_EXECUTION_FAILED
+                | crate::bus::kind::SESSION_EXECUTION_RECOVERED
+                | crate::bus::kind::SESSION_EXECUTION_INTERRUPTED => {
+                    claims.retain(|claim| claim.session_id != event.aggregate_id);
+                }
+                _ => {}
+            }
+        }
+        Ok(claims)
     }
 }
 

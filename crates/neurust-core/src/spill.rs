@@ -17,7 +17,7 @@ impl Spilled {
     pub fn note(&self) -> Option<String> {
         self.reference.as_ref().map(|reference| {
             format!(
-                "\n\nThe full output ({} bytes) is available from the host output store. Read it with:\n  read(path: {:?})\n",
+                "\n\nThe full output ({} bytes) is retained by the host output store under opaque reference {:?}. A host-provided tool or application operation may retrieve it if authorized.\n",
                 self.total, reference
             )
         })
@@ -65,22 +65,22 @@ mod tests {
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct MemoryStore(Mutex<Vec<(String, String)>>);
+    struct MemoryStore(Mutex<Vec<(String, String, String)>>);
 
     impl crate::tool::ToolOutputStore for MemoryStore {
-        fn store(&self, _session: &str, call: &str, text: &str) -> Result<String, String> {
-            self.0.lock().unwrap().push((call.to_owned(), text.to_owned()));
+        fn store(&self, session: &str, call: &str, text: &str) -> Result<String, String> {
+            self.0.lock().unwrap().push((session.to_owned(), call.to_owned(), text.to_owned()));
             Ok(call.to_owned())
         }
 
-        fn read(&self, reference: &str) -> Result<Option<String>, String> {
+        fn read(&self, session: &str, reference: &str) -> Result<Option<String>, String> {
             Ok(self
                 .0
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|(call, _)| call == reference)
-                .map(|(_, text)| text.clone()))
+                .find(|(owner, call, _)| owner == session && call == reference)
+                .map(|(_, _, text)| text.clone()))
         }
     }
 
@@ -100,8 +100,17 @@ mod tests {
         let reference = spilled.reference.as_deref().unwrap();
         assert_eq!(reference, "neurust-output://call");
         assert_eq!(
-            store.read(reference.trim_start_matches(REFERENCE_PREFIX)).unwrap().as_deref(),
+            store
+                .read("session", reference.trim_start_matches(REFERENCE_PREFIX))
+                .unwrap()
+                .as_deref(),
             Some("0123456789")
+        );
+        assert!(
+            store
+                .read("another-session", reference.trim_start_matches(REFERENCE_PREFIX))
+                .unwrap()
+                .is_none()
         );
         assert_eq!(spilled.metadata().unwrap()["outputBytes"], 10);
     }

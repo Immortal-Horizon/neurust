@@ -10,7 +10,7 @@ use neurust_core::permission::{Mode, Permissions};
 use neurust_core::provider::ProviderBackend;
 use neurust_core::session::SessionManager;
 use neurust_core::tool::ToolRegistry;
-use neurust_core::tool::{ToolRegistration, WorkspaceFs, WorkspaceFsProvider};
+use neurust_core::tool::{ToolExecutor, ToolRegistration, WorkspaceFs, WorkspaceFsProvider};
 use neurust_core::workspace::WorkspaceContextProvider;
 use neurust_core::{Error, ModelRef, Result};
 use std::path::PathBuf;
@@ -34,6 +34,7 @@ pub struct RuntimeBuilder {
     tool_output_store: Option<Arc<dyn neurust_core::tool::ToolOutputStore>>,
     repo_state_provider: Option<Arc<dyn neurust_core::vcs::RepoStateProvider>>,
     workspace_context_provider: Option<Arc<dyn WorkspaceContextProvider>>,
+    tool_executor: Option<Arc<dyn ToolExecutor>>,
 }
 
 /// The assembled runtime and the durable ports it was built over.
@@ -80,7 +81,11 @@ pub enum RunOutcome {
     TimedOut(ExecutionHandle),
 }
 
-/// Durable handle to one admitted agent execution.
+/// Process-local observer for one admitted session execution.
+///
+/// The session and its event log may be durable when the host supplies durable
+/// storage, but this handle itself contains a runtime reference and replay
+/// cursor. It cannot be serialized or resumed in another process.
 pub struct ExecutionHandle {
     runtime: Arc<AgentRuntime>,
     session_id: String,
@@ -104,6 +109,7 @@ pub enum ExecutionStatus {
     Succeeded,
     Failed(String),
     Interrupted,
+    OutcomeUnknown(String),
 }
 
 impl AgentBuilder {
@@ -277,6 +283,14 @@ impl ExecutionHandle {
                 break;
             }
         }
+        if let Some(failure) =
+            self.runtime.bus.execution_persistence_failure(&self.session_id, self.replay_cursor)
+        {
+            return Ok(ExecutionStatus::OutcomeUnknown(format!(
+                "could not persist `{}`: {}",
+                failure.event_kind, failure.error
+            )));
+        }
         Ok(if self.runtime.sessions.is_running(&self.session_id) {
             ExecutionStatus::Running
         } else {
@@ -326,6 +340,9 @@ async fn wait_for_terminal(
         Some(ExecutionOutcome::Succeeded) => Ok(true),
         Some(ExecutionOutcome::Failed(error)) => Err(Error::msg(error)),
         Some(ExecutionOutcome::Interrupted) => Err(Error::msg("agent execution was interrupted")),
+        Some(ExecutionOutcome::OutcomeUnknown(error)) => {
+            Err(Error::msg(format!("agent execution outcome is unknown: {error}")))
+        }
         None => Ok(false),
     }
 }
@@ -339,7 +356,11 @@ fn terminal_status(kind: &str, payload: &str) -> Result<Option<ExecutionStatus>>
                 .get("error")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("agent turn did not succeed");
-            Ok(Some(ExecutionStatus::Failed(message.to_owned())))
+            if data.get("outcome").and_then(serde_json::Value::as_str) == Some("unknown") {
+                Ok(Some(ExecutionStatus::OutcomeUnknown(message.to_owned())))
+            } else {
+                Ok(Some(ExecutionStatus::Failed(message.to_owned())))
+            }
         }
         kind::SESSION_EXECUTION_INTERRUPTED => Ok(Some(ExecutionStatus::Interrupted)),
         _ => Ok(None),
@@ -364,6 +385,7 @@ impl RuntimeBuilder {
             tool_output_store: None,
             repo_state_provider: None,
             workspace_context_provider: None,
+            tool_executor: None,
         }
     }
 
@@ -391,19 +413,24 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Sets the current directory and root for workspace-aware sessions.
+    /// Sets the current directory and root used as workspace identity.
     ///
-    /// Filesystem discovery is installed automatically when the `workspace`
-    /// facade feature is enabled; otherwise the host must provide a context
-    /// component with [`Self::with_workspace_context_provider`].
+    /// This does not enable filesystem discovery. Compose that behavior
+    /// separately with `with_filesystem_workspace` or install a
+    /// host-owned provider with [`Self::with_workspace_context_provider`].
     #[must_use]
     pub fn with_workspace(mut self, cwd: PathBuf, root: PathBuf) -> Self {
         self.workspace = Some((cwd, root));
-        #[cfg(feature = "workspace")]
-        {
-            self.workspace_context_provider =
-                Some(Arc::new(neurust_workspace::FilesystemWorkspaceContext));
-        }
+        self
+    }
+
+    /// Enables Neurust's filesystem-backed workspace discovery when the
+    /// `workspace` facade feature is enabled.
+    #[cfg(feature = "workspace")]
+    #[must_use]
+    pub fn with_filesystem_workspace(mut self) -> Self {
+        self.workspace_context_provider =
+            Some(Arc::new(neurust_workspace::FilesystemWorkspaceContext));
         self
     }
 
@@ -414,6 +441,13 @@ impl RuntimeBuilder {
         provider: Arc<dyn WorkspaceContextProvider>,
     ) -> Self {
         self.workspace_context_provider = Some(provider);
+        self
+    }
+
+    /// Installs the host-owned executor used for all registered tools.
+    #[must_use]
+    pub fn with_tool_executor(mut self, executor: Arc<dyn ToolExecutor>) -> Self {
+        self.tool_executor = Some(executor);
         self
     }
 
@@ -508,6 +542,11 @@ impl RuntimeBuilder {
                 permissions,
                 self.identity,
             ),
+        };
+        let sessions = if let Some(executor) = self.tool_executor {
+            sessions.with_tool_executor(executor)
+        } else {
+            sessions
         };
         let sessions = if let Some(provider) = self.repo_state_provider {
             sessions.with_repo_state_provider(provider)
@@ -698,9 +737,46 @@ mod tests {
         assert_eq!(outcome, Some(neurust_core::session::ExecutionOutcome::Succeeded));
     }
 
+    #[tokio::test]
+    async fn durable_unknown_outcome_is_not_reported_as_failure_or_success() {
+        let runtime = Arc::new(RuntimeBuilder::new(Arc::new(OfflineProvider)).build());
+        let session = runtime.sessions.create(CreateOptions::default()).await.unwrap();
+        let cursor = runtime.storage.log().cursor(&session.id).unwrap();
+        runtime
+            .storage
+            .log()
+            .append(
+                &session.id,
+                neurust_core::bus::kind::SESSION_EXECUTION_FAILED,
+                &serde_json::json!({
+                    "outcome": "unknown",
+                    "error": "actor exited after a possible side effect",
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        let outcome = runtime
+            .sessions
+            .wait_for_execution(&session.id, cursor, Some(std::time::Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            Some(neurust_core::session::ExecutionOutcome::OutcomeUnknown(
+                "actor exited after a possible side effect".into()
+            ))
+        );
+        let handle = ExecutionHandle { runtime, session_id: session.id, replay_cursor: cursor };
+        assert_eq!(
+            handle.status().unwrap(),
+            ExecutionStatus::OutcomeUnknown("actor exited after a possible side effect".into())
+        );
+    }
+
     #[cfg(feature = "workspace")]
     #[test]
-    fn workspace_feature_installs_the_optional_filesystem_discovery_component() {
+    fn filesystem_workspace_discovery_is_an_explicit_composition() {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("AGENTS.md"), "project rules").unwrap();
         std::fs::write(workspace.path().join("EXTRA.md"), "configured rules").unwrap();
@@ -709,6 +785,7 @@ mod tests {
         let runtime = RuntimeBuilder::new(Arc::new(OfflineProvider))
             .with_config(config)
             .with_workspace(workspace.path().to_path_buf(), workspace.path().to_path_buf())
+            .with_filesystem_workspace()
             .build();
 
         let instructions = runtime.sessions.services_snapshot().project_instructions();

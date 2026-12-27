@@ -130,9 +130,10 @@ pub enum ToolCapability {
 /// Host-owned persistence for tool output that exceeds the model-visible bound.
 ///
 /// The engine supplies bounded identity fields and receives an opaque stable
-/// reference. Storage location, access control, quotas, and retention remain the
-/// host's responsibility. `read` is exposed only to registrations whose policy
-/// opts into `can_read_spilled_attachments`.
+/// reference. The reference is not a bearer capability: the host must authorize
+/// reads using the supplied session identity. Storage location, quotas, and
+/// retention remain the host's responsibility. `read` is exposed only to
+/// registrations whose policy opts into `can_read_spilled_attachments`.
 pub trait ToolOutputStore: Send + Sync {
     fn store(
         &self,
@@ -140,7 +141,11 @@ pub trait ToolOutputStore: Send + Sync {
         call_id: &str,
         text: &str,
     ) -> std::result::Result<String, String>;
-    fn read(&self, reference: &str) -> std::result::Result<Option<String>, String>;
+    fn read(
+        &self,
+        session_id: &str,
+        reference: &str,
+    ) -> std::result::Result<Option<String>, String>;
 }
 
 /// Everything a tool needs to run, resolved once per call.

@@ -17,6 +17,7 @@ use crate::log::{Delivery, EventPage, InboxItem, Storage};
 use crate::model::{Session, TokenUsage};
 use crate::permission::{Permissions, SessionPermissions};
 use crate::tool::{InProcessToolExecutor, ToolExecutor, ToolRegistry};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1325,7 +1326,13 @@ impl SessionManager {
                                 .get("error")
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or("session execution failed");
-                            Some(ExecutionOutcome::Failed(error.to_owned()))
+                            if data.get("outcome").and_then(serde_json::Value::as_str)
+                                == Some("unknown")
+                            {
+                                Some(ExecutionOutcome::OutcomeUnknown(error.to_owned()))
+                            } else {
+                                Some(ExecutionOutcome::Failed(error.to_owned()))
+                            }
                         }
                         kind::SESSION_EXECUTION_INTERRUPTED => Some(ExecutionOutcome::Interrupted),
                         _ => None,
@@ -1337,6 +1344,13 @@ impl SessionManager {
                 if page.events.is_empty() {
                     break;
                 }
+            }
+
+            if let Some(failure) = self.bus.execution_persistence_failure(session_id, after) {
+                return Ok(Some(ExecutionOutcome::OutcomeUnknown(format!(
+                    "could not persist `{}`: {}",
+                    failure.event_kind, failure.error
+                ))));
             }
 
             if receiver_closed {
@@ -1490,6 +1504,21 @@ impl SessionManager {
             if self.is_running(&session.id) {
                 continue;
             }
+            if self.recovery_execution_may_have_run_work(&session.id)? {
+                let reason = "execution was interrupted after input delivery; its outcome is unknown and it was not replayed";
+                self.bus.publish_checked(
+                    kind::SESSION_EXECUTION_FAILED,
+                    &session.id,
+                    json!({"outcome": "unknown", "error": reason, "cause": "recovery"}),
+                )?;
+                out.push(Recovery {
+                    session: session.id,
+                    attempt: claim.attempt,
+                    resumed: false,
+                    reason: reason.to_owned(),
+                });
+                continue;
+            }
             let recoveries =
                 self.storage.log().count_of_kind(&session.id, kind::SESSION_EXECUTION_RECOVERED)?;
 
@@ -1499,11 +1528,11 @@ impl SessionManager {
                 );
                 // Close the indeterminate state durably rather than leaving a
                 // claim that nothing will ever release.
-                self.bus.publish(
+                self.bus.publish_checked(
                     kind::SESSION_EXECUTION_FAILED,
-                    Some(&session.id),
+                    &session.id,
                     json!({"outcome": "failed", "error": reason, "recovered": false}),
-                );
+                )?;
                 out.push(Recovery {
                     session: session.id,
                     attempt: claim.attempt,
@@ -1514,16 +1543,16 @@ impl SessionManager {
             }
 
             self.start_actor(session.clone())?;
-            self.bus.publish(
+            self.bus.publish_checked(
                 kind::SESSION_EXECUTION_RECOVERED,
-                Some(&session.id),
+                &session.id,
                 json!({
                     "attempt": claim.attempt,
                     "resumed": true,
                     "recoveries": recoveries + 1,
                     "pending": self.storage.inbox().pending_count(&session.id)?,
                 }),
-            );
+            )?;
             out.push(Recovery {
                 session: session.id,
                 attempt: claim.attempt,
@@ -1535,6 +1564,39 @@ impl SessionManager {
             });
         }
         Ok(out)
+    }
+
+    fn recovery_execution_may_have_run_work(&self, session_id: &str) -> Result<bool> {
+        let mut cursor = 0;
+        let mut started_at = None;
+        loop {
+            let page = self.storage.log().read_after(session_id, cursor, 4096)?;
+            cursor = page.cursor;
+            for event in &page.events {
+                match event.kind.as_str() {
+                    kind::SESSION_EXECUTION_STARTED => started_at = Some(event.created_at),
+                    kind::SESSION_EXECUTION_SUCCEEDED
+                    | kind::SESSION_EXECUTION_FAILED
+                    | kind::SESSION_EXECUTION_INTERRUPTED => started_at = None,
+                    _ => {}
+                }
+            }
+            if page.events.len() < 4096 {
+                break;
+            }
+        }
+
+        let Some(started_at) = started_at else {
+            // A claim without its corresponding durable start is inconsistent;
+            // treating it as safe to retry could repeat an unknown side effect.
+            return Ok(true);
+        };
+        Ok(self
+            .storage
+            .inbox()
+            .items(session_id)?
+            .iter()
+            .any(|item| item.delivered_at.is_some_and(|delivered_at| delivered_at >= started_at)))
     }
 
     #[must_use]
@@ -1627,9 +1689,32 @@ impl SessionManager {
                 Vec::new()
             },
         };
+        let session_id = session.id.clone();
         tokio::spawn(async move {
             let actor = runtime.actor(session);
-            actor.run(rx, interrupted).await;
+            let result =
+                std::panic::AssertUnwindSafe(actor.run(rx, interrupted)).catch_unwind().await;
+            if result.is_err() {
+                runtime.idle.set_running(false);
+                let claimed = runtime
+                    .services
+                    .storage
+                    .log()
+                    .execution_claims()
+                    .map(|claims| claims.iter().any(|claim| claim.session_id == session_id))
+                    .unwrap_or(true);
+                if claimed {
+                    let error = "session actor exited unexpectedly; external side effects may have occurred";
+                    if let Err(persist_error) = runtime.services.bus.publish_checked(
+                        kind::SESSION_EXECUTION_FAILED,
+                        &session_id,
+                        serde_json::json!({"outcome": "unknown", "error": error, "cause": "actor_exit"}),
+                    ) {
+                        tracing::error!(%persist_error, %session_id, "could not persist unexpected actor exit");
+                    }
+                }
+                tracing::error!(%session_id, "session actor panicked and stopped");
+            }
         });
         Ok(handle)
     }
@@ -1654,6 +1739,9 @@ pub enum ExecutionOutcome {
     Succeeded,
     Failed(String),
     Interrupted,
+    /// A lifecycle event could not be persisted. Execution may have already
+    /// produced external side effects, so retrying it automatically is unsafe.
+    OutcomeUnknown(String),
 }
 
 /// Everything a turn needs that a child session inherits unchanged.
@@ -2372,6 +2460,171 @@ mod tests {
         assert_eq!(admitted.permission_mode, Some(crate::permission::Mode::DenyAll));
         assert_eq!(admitted.policy_generation, Some(0));
         assert!(!bus.is_durable(), "the bus still says it is not durable");
+    }
+
+    #[tokio::test]
+    async fn execution_wait_reports_terminal_persistence_failure_as_unknown() {
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::new(16);
+        let permissions = Arc::new(crate::permission::Permissions::new(
+            &config,
+            "prj",
+            "",
+            crate::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let manager = SessionManager::new_without_workspace(
+            Arc::new(config),
+            Arc::clone(&storage),
+            bus.clone(),
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            permissions,
+            Arc::new(crate::identity::Identity::anonymous()),
+        );
+
+        assert!(
+            bus.publish_checked(
+                crate::bus::kind::SESSION_EXECUTION_SUCCEEDED,
+                "ses_persistence_failure",
+                serde_json::json!({"outcome": "succeeded"}),
+            )
+            .is_err()
+        );
+
+        let outcome = manager
+            .wait_for_execution(
+                "ses_persistence_failure",
+                0,
+                Some(std::time::Duration::from_secs(1)),
+            )
+            .await
+            .expect("a known persistence failure must not leave the waiter hanging");
+        assert!(matches!(
+            outcome,
+            Some(ExecutionOutcome::OutcomeUnknown(message))
+                if message.contains(crate::bus::kind::SESSION_EXECUTION_SUCCEEDED)
+                    && message.contains("event bus has no durable log")
+        ));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_marks_delivered_in_flight_work_unknown_instead_of_replaying_it() {
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::with_log(16, Arc::clone(storage.log()));
+        let permissions = Arc::new(crate::permission::Permissions::new(
+            &config,
+            "prj",
+            "",
+            crate::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let manager = SessionManager::new_without_workspace(
+            Arc::new(config),
+            Arc::clone(&storage),
+            bus.clone(),
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            permissions,
+            Arc::new(crate::identity::Identity::anonymous()),
+        );
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        let inbox_id = manager
+            .admit(&session.id, &PromptInput::new("possibly side-effecting work"), Delivery::Steer)
+            .unwrap()
+            .unwrap();
+        bus.publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        assert!(
+            storage.inbox().deliver(&inbox_id, &session.id, crate::time::now_ms_i64()).unwrap()
+        );
+        assert_eq!(storage.log().execution_claims().unwrap().len(), 1);
+        assert!(manager.recovery_execution_may_have_run_work(&session.id).unwrap());
+        // Simulate a crash between the inbox delivery write and its event-log
+        // publication. Recovery must use the durable delivery timestamp too.
+
+        let recovery = manager.recover().await.unwrap();
+        assert_eq!(recovery.len(), 1);
+        assert!(!recovery[0].resumed);
+        assert!(recovery[0].reason.contains("outcome is unknown"));
+        assert!(storage.log().execution_claims().unwrap().is_empty());
+        let events = storage.log().read_after(&session.id, 0, 100).unwrap();
+        let terminal = events
+            .events
+            .iter()
+            .rev()
+            .find(|event| event.kind == kind::SESSION_EXECUTION_FAILED)
+            .expect("recovery writes an explicit unknown terminal event");
+        let payload: serde_json::Value = serde_json::from_str(&terminal.payload).unwrap();
+        assert_eq!(payload["outcome"], "unknown");
+        assert_eq!(payload["cause"], "recovery");
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn replay_recovers_terminal_outcome_after_live_broadcast_lag() {
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::with_log(1, Arc::clone(storage.log()));
+        let permissions = Arc::new(crate::permission::Permissions::new(
+            &config,
+            "prj",
+            "",
+            crate::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let manager = Arc::new(SessionManager::new_without_workspace(
+            Arc::new(config),
+            Arc::clone(&storage),
+            bus.clone(),
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            permissions,
+            Arc::new(crate::identity::Identity::anonymous()),
+        ));
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        let cursor = manager.replay_cursor(&session.id).unwrap();
+        let waiting = {
+            let manager = Arc::clone(&manager);
+            let session_id = session.id.clone();
+            tokio::spawn(async move {
+                manager
+                    .wait_for_execution(
+                        &session_id,
+                        cursor,
+                        Some(std::time::Duration::from_secs(1)),
+                    )
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        for _ in 0..8 {
+            bus.publish(
+                crate::bus::kind::TEXT_DELTA,
+                Some(&session.id),
+                serde_json::json!({"delta": "progress"}),
+            );
+        }
+        bus.publish_checked(
+            crate::bus::kind::SESSION_EXECUTION_SUCCEEDED,
+            &session.id,
+            serde_json::json!({"outcome": "succeeded"}),
+        )
+        .unwrap();
+
+        let outcome = waiting.await.unwrap().unwrap();
+        assert_eq!(outcome, Some(ExecutionOutcome::Succeeded));
+        manager.shutdown().await;
     }
 
     #[tokio::test]

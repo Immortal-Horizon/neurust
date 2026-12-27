@@ -91,12 +91,17 @@ impl SessionRuntime {
 
         // The claim is projected from this event in the same transaction, so an
         // execution can never be recorded without one.
-        if !already_claimed {
-            actor.runtime.bus.publish(
+        if !already_claimed
+            && let Err(error) = actor.runtime.bus.publish_checked(
                 kind::SESSION_EXECUTION_STARTED,
-                Some(&session_id),
+                &session_id,
                 json!({}),
-            );
+            )
+        {
+            tracing::error!(%error, %session_id, "could not persist execution admission");
+            actor.running = false;
+            actor.runtime.idle.set_running(false);
+            return false;
         }
 
         let mut failure: Option<String> = None;
@@ -274,16 +279,18 @@ impl SessionRuntime {
         } else {
             "succeeded"
         };
-        actor.runtime.bus.publish(
+        if let Err(error) = actor.runtime.bus.publish_checked(
             event,
-            Some(&session_id),
+            &session_id,
             json!({
                 "outcome": outcome,
                 "error": failure,
                 "cause": if shutdown { "shutdown" } else { "user" },
                 "steps": actor.step,
             }),
-        );
+        ) {
+            tracing::error!(%error, %session_id, event, "could not persist terminal execution outcome");
+        }
         actor.runtime.idle.set_running(false);
         deferred_policy_group
     }

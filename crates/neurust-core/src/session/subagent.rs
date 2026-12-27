@@ -288,6 +288,8 @@ impl SubagentHost {
         let log = self.services.storage.log();
         let running = log.execution_claims()?.iter().any(|claim| claim.session_id == child.id);
         let cursor = log.cursor(&child.id)?;
+        let persistence_failed =
+            self.services.bus.execution_persistence_failure(&child.id, 0).is_some();
         let events = log.read_after(&child.id, cursor.saturating_sub(1000), 1000)?;
         let last_execution = events.events.iter().rev().find(|event| {
             matches!(
@@ -299,21 +301,8 @@ impl SubagentHost {
         });
         let result = last_assistant_text(self.services.storage.transcript().as_ref(), &child.id);
         let pending = self.services.storage.inbox().pending_count(&child.id)? > 0;
-        let status = if running {
-            "running"
-        } else if let Some(event) = last_execution {
-            match event.kind.as_str() {
-                crate::bus::kind::SESSION_EXECUTION_SUCCEEDED => "succeeded",
-                crate::bus::kind::SESSION_EXECUTION_INTERRUPTED => "interrupted",
-                _ => "failed",
-            }
-        } else if result.is_ok() {
-            "succeeded"
-        } else if pending {
-            "queued"
-        } else {
-            "failed"
-        };
+        let status =
+            child_status(running, persistence_failed, last_execution, result.is_ok(), pending);
         let mut report = json!({
             "session_id": child.id,
             "agent": child.agent_id,
@@ -523,6 +512,45 @@ impl SubagentHost {
     /// Whether a session at this depth may spawn a child.
     fn may_spawn_child(&self) -> bool {
         self.depth + 1 < MAX_SUBAGENT_DEPTH
+    }
+}
+
+fn child_status(
+    running: bool,
+    persistence_failed: bool,
+    last_execution: Option<&crate::log::Event>,
+    result_available: bool,
+    pending: bool,
+) -> &'static str {
+    if persistence_failed {
+        return "outcome_unknown";
+    }
+    if running {
+        return "running";
+    }
+    if let Some(event) = last_execution {
+        return match event.kind.as_str() {
+            crate::bus::kind::SESSION_EXECUTION_SUCCEEDED => "succeeded",
+            crate::bus::kind::SESSION_EXECUTION_INTERRUPTED => "interrupted",
+            crate::bus::kind::SESSION_EXECUTION_FAILED => {
+                let Ok(payload) = serde_json::from_str::<Value>(&event.payload) else {
+                    return "outcome_unknown";
+                };
+                if payload.get("outcome").and_then(Value::as_str) == Some("unknown") {
+                    "outcome_unknown"
+                } else {
+                    "failed"
+                }
+            }
+            _ => "failed",
+        };
+    }
+    if result_available {
+        "succeeded"
+    } else if pending {
+        "queued"
+    } else {
+        "failed"
     }
 }
 
@@ -775,5 +803,45 @@ mod delegation_progress_tests {
             ))
             .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod child_status_tests {
+    use super::child_status;
+    use crate::bus::kind;
+    use crate::log::Event;
+
+    fn event(kind: &str, payload: &str) -> Event {
+        Event {
+            id: "evt_child".into(),
+            aggregate_id: "ses_child".into(),
+            seq: 3,
+            kind: kind.into(),
+            payload: payload.into(),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn persisted_unknown_outcome_is_not_reported_as_an_ordinary_failure() {
+        let event = event(kind::SESSION_EXECUTION_FAILED, r#"{"outcome":"unknown"}"#);
+        assert_eq!(child_status(false, false, Some(&event), false, false), "outcome_unknown");
+    }
+
+    #[test]
+    fn failed_terminal_persistence_overrides_a_still_open_execution_claim() {
+        let event = event(kind::SESSION_EXECUTION_STARTED, "{}");
+        assert_eq!(child_status(true, true, Some(&event), false, false), "outcome_unknown");
+    }
+
+    #[test]
+    fn durable_terminal_states_keep_their_distinct_meanings() {
+        let succeeded = event(kind::SESSION_EXECUTION_SUCCEEDED, "{}");
+        let failed = event(kind::SESSION_EXECUTION_FAILED, r#"{"outcome":"failed"}"#);
+        let interrupted = event(kind::SESSION_EXECUTION_INTERRUPTED, "{}");
+        assert_eq!(child_status(false, false, Some(&succeeded), true, false), "succeeded");
+        assert_eq!(child_status(false, false, Some(&failed), false, false), "failed");
+        assert_eq!(child_status(false, false, Some(&interrupted), false, false), "interrupted");
     }
 }

@@ -72,6 +72,7 @@ impl SessionRuntime {
     ) -> TurnResult {
         actor.running = true;
         actor.interrupted = Arc::clone(&token);
+        actor.execution_id = None;
         token.store(false, Ordering::SeqCst);
         // The step budget belongs to this turn, not to the session's lifetime.
         actor.step = 0;
@@ -116,6 +117,7 @@ impl SessionRuntime {
                 }
             }
         };
+        actor.execution_id = Some(execution_id);
 
         let mut failure: Option<String> = None;
         let mut interrupted = false;

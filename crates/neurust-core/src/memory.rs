@@ -47,6 +47,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 #[derive(Default)]
 pub struct Memory {
     log: Mutex<Vec<Event>>,
+    /// Serializes execution-claim transitions with execution-fenced inbox
+    /// delivery. The individual data locks remain short-lived.
+    recovery_lock: Mutex<()>,
     /// The queue, with the session each item is for.
     ///
     /// The item type does not carry its session, the durable one does not
@@ -70,6 +73,27 @@ pub struct Memory {
     /// every instruction file looks new on every turn, and the epoch never
     /// settles.
     blobs: Mutex<Vec<(String, String, String, String)>>,
+}
+
+impl Memory {
+    fn append_event_locked(&self, session_id: &str, kind: &str, payload: &str) -> Result<Event> {
+        let mut sequences = lock(&self.sequences);
+        let seq = sequences.entry(session_id.to_string()).or_insert(0);
+        *seq += 1;
+        let seq = *seq;
+        drop(sequences);
+
+        let event = Event {
+            id: format!("evt_{session_id}_{seq}"),
+            aggregate_id: session_id.to_string(),
+            seq,
+            kind: kind.to_string(),
+            payload: payload.to_string(),
+            created_at: crate::time::now_ms_i64(),
+        };
+        lock(&self.log).push(event.clone());
+        Ok(event)
+    }
 }
 
 /// A lock that recovers from a poisoned mutex.
@@ -180,22 +204,8 @@ fn upsert(messages: &mut Vec<Message>, message: Message) {
 
 impl EventLog for Memory {
     fn append(&self, session_id: &str, kind: &str, payload: &str) -> Result<Event> {
-        let mut sequences = lock(&self.sequences);
-        let seq = sequences.entry(session_id.to_string()).or_insert(0);
-        *seq += 1;
-        let seq = *seq;
-        drop(sequences);
-
-        let event = Event {
-            id: format!("evt_{session_id}_{seq}"),
-            aggregate_id: session_id.to_string(),
-            seq,
-            kind: kind.to_string(),
-            payload: payload.to_string(),
-            created_at: crate::time::now_ms_i64(),
-        };
-        lock(&self.log).push(event.clone());
-        Ok(event)
+        let _recovery_guard = lock(&self.recovery_lock);
+        self.append_event_locked(session_id, kind, payload)
     }
 
     fn read_after(&self, session_id: &str, after: i64, limit: usize) -> Result<EventPage> {
@@ -276,28 +286,110 @@ impl EventLog for Memory {
             match event.kind.as_str() {
                 crate::bus::kind::SESSION_EXECUTION_STARTED => {
                     match claims.iter_mut().find(|claim| claim.session_id == event.aggregate_id) {
-                        Some(claim) => claim.attempt += 1,
+                        Some(claim) => {
+                            claim.attempt += 1;
+                            claim.execution_id = event.seq;
+                            claim.started_at = event.created_at;
+                        }
                         None => claims.push(ExecutionClaim {
                             session_id: event.aggregate_id.clone(),
                             attempt: 1,
+                            execution_id: event.seq,
+                            started_at: event.created_at,
                         }),
                     }
                 }
                 crate::bus::kind::SESSION_EXECUTION_INTERRUPTED => {
                     let payload: Value =
                         serde_json::from_str(&event.payload).unwrap_or(Value::Null);
-                    if payload.get("cause").and_then(Value::as_str) != Some("shutdown") {
+                    let execution_id = payload.get("execution_id").and_then(Value::as_i64);
+                    if payload.get("cause").and_then(Value::as_str) != Some("shutdown")
+                        && claims.iter().any(|claim| {
+                            claim.session_id == event.aggregate_id
+                                && execution_id.is_none_or(|id| id == claim.execution_id)
+                        })
+                    {
                         claims.retain(|claim| claim.session_id != event.aggregate_id);
                     }
                 }
                 crate::bus::kind::SESSION_EXECUTION_SUCCEEDED
                 | crate::bus::kind::SESSION_EXECUTION_FAILED => {
-                    claims.retain(|claim| claim.session_id != event.aggregate_id);
+                    let payload: Value =
+                        serde_json::from_str(&event.payload).unwrap_or(Value::Null);
+                    let execution_id = payload.get("execution_id").and_then(Value::as_i64);
+                    claims.retain(|claim| {
+                        claim.session_id != event.aggregate_id
+                            || execution_id.is_some_and(|id| id != claim.execution_id)
+                    });
                 }
                 _ => {}
             }
         }
         Ok(claims)
+    }
+
+    fn resume_execution_claim(
+        &self,
+        session_id: &str,
+        expected_execution_id: i64,
+        pending_input_id: &str,
+        payload: &str,
+    ) -> Result<Option<Event>> {
+        let _recovery_guard = lock(&self.recovery_lock);
+        let claims = self.execution_claims()?;
+        let Some(claim) = claims.into_iter().find(|claim| {
+            claim.session_id == session_id && claim.execution_id == expected_execution_id
+        }) else {
+            return Ok(None);
+        };
+        let inbox = lock(&self.inbox);
+        if !inbox.iter().any(|(owner, item)| {
+            owner == session_id && item.id == pending_input_id && item.is_pending()
+        }) {
+            return Ok(None);
+        }
+        if inbox.iter().any(|(owner, item)| {
+            owner == session_id
+                && (item.execution_id == Some(expected_execution_id)
+                    || (item.execution_id.is_none()
+                        && item.delivered_at.is_some_and(|at| at >= claim.started_at)))
+        }) {
+            return Ok(None);
+        }
+        drop(inbox);
+        Ok(Some(self.append_event_locked(
+            session_id,
+            crate::bus::kind::SESSION_EXECUTION_STARTED,
+            payload,
+        )?))
+    }
+
+    fn abandon_execution_claim(
+        &self,
+        session_id: &str,
+        expected_execution_id: i64,
+        undelivered_payload: &str,
+        delivered_payload: &str,
+    ) -> Result<Option<Event>> {
+        let _recovery_guard = lock(&self.recovery_lock);
+        let claims = self.execution_claims()?;
+        let Some(claim) = claims.into_iter().find(|claim| {
+            claim.session_id == session_id && claim.execution_id == expected_execution_id
+        }) else {
+            return Ok(None);
+        };
+        let delivered = lock(&self.inbox).iter().any(|(owner, item)| {
+            owner == session_id
+                && (item.execution_id == Some(expected_execution_id)
+                    || (item.execution_id.is_none()
+                        && item.delivered_at.is_some_and(|at| at >= claim.started_at)))
+        });
+        let payload = if delivered { delivered_payload } else { undelivered_payload };
+        Ok(Some(self.append_event_locked(
+            session_id,
+            crate::bus::kind::SESSION_EXECUTION_FAILED,
+            payload,
+        )?))
     }
 }
 
@@ -481,6 +573,7 @@ impl Inbox for Memory {
                 delivery,
                 enqueued_at: at,
                 delivered_at: None,
+                execution_id: None,
                 cancelled_at: None,
             },
         ));
@@ -525,6 +618,7 @@ impl Inbox for Memory {
                 delivery,
                 enqueued_at: at,
                 delivered_at: None,
+                execution_id: None,
                 cancelled_at: None,
             },
         ));
@@ -576,6 +670,7 @@ impl Inbox for Memory {
                 delivery,
                 enqueued_at: at,
                 delivered_at: None,
+                execution_id: None,
                 cancelled_at: None,
             },
         ));
@@ -608,10 +703,43 @@ impl Inbox for Memory {
     }
 
     fn deliver(&self, id: &str, session_id: &str, delivered_at: i64) -> Result<bool> {
+        let _recovery_guard = lock(&self.recovery_lock);
+        if self.execution_claims()?.iter().any(|claim| claim.session_id == session_id) {
+            return Ok(false);
+        }
         let mut items = lock(&self.inbox);
         match items.iter_mut().find(|(session, item)| session == session_id && item.id == id) {
             Some((_, item)) => {
                 item.delivered_at = Some(delivered_at);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn deliver_for_execution(
+        &self,
+        id: &str,
+        session_id: &str,
+        execution_id: i64,
+        delivered_at: i64,
+    ) -> Result<bool> {
+        let _recovery_guard = lock(&self.recovery_lock);
+        if !self
+            .execution_claims()?
+            .iter()
+            .any(|claim| claim.session_id == session_id && claim.execution_id == execution_id)
+        {
+            return Ok(false);
+        }
+        let mut items = lock(&self.inbox);
+        match items
+            .iter_mut()
+            .find(|(owner, item)| owner == session_id && item.id == id && item.is_pending())
+        {
+            Some((_, item)) => {
+                item.delivered_at = Some(delivered_at);
+                item.execution_id = Some(execution_id);
                 Ok(true)
             }
             None => Ok(false),
@@ -634,6 +762,7 @@ impl Inbox for Memory {
         match items.iter_mut().find(|(session, item)| session == session_id && item.id == id) {
             Some((_, item)) => {
                 item.delivered_at = None;
+                item.execution_id = None;
                 Ok(true)
             }
             None => Ok(false),

@@ -131,7 +131,20 @@ CREATE INDEX session_project_pinned_updated
     ON session(project_id, pinned DESC, updated_at DESC);
 "##;
 
-pub const VERSION: u32 = 15;
+/// Associates the active claim with its start event and records which
+/// execution actually delivered each inbox item.
+const MIGRATIONS_V16: &str = r##"
+ALTER TABLE execution_claim ADD COLUMN execution_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session_inbox ADD COLUMN execution_id INTEGER;
+UPDATE execution_claim
+SET execution_id = COALESCE((
+    SELECT MAX(event.seq) FROM event
+    WHERE event.aggregate_id = execution_claim.session_id
+      AND event.type = 'session.execution.started'
+), 0);
+"##;
+
+pub const VERSION: u32 = 16;
 
 /// The initial schema. Frozen at version 1: never edit this again.
 const BASE: &str = r#"
@@ -346,6 +359,7 @@ const STEPS: &[&str] = &[
     MIGRATIONS_V13,
     MIGRATIONS_V14,
     MIGRATIONS_V15,
+    MIGRATIONS_V16,
 ];
 
 /// Applies every migration that has not run yet, in order, each in its own
@@ -431,6 +445,8 @@ mod tests {
             assert_eq!(exists, 1, "missing table {table}");
         }
         assert!(columns(&connection, "session_inbox").contains(&"delivery".to_string()));
+        assert!(columns(&connection, "session_inbox").contains(&"execution_id".to_string()));
+        assert!(columns(&connection, "execution_claim").contains(&"execution_id".to_string()));
         assert!(
             columns(&connection, "session").contains(&"forked_from".to_string()),
             "a fork must record its origin somewhere other than parent_id"
@@ -489,6 +505,14 @@ mod tests {
             assert!(
                 columns(&connection, "session").contains(&"pinned".to_string()),
                 "upgrade from v{from} left session without pinned"
+            );
+            assert!(
+                columns(&connection, "session_inbox").contains(&"execution_id".to_string()),
+                "upgrade from v{from} left inbox without execution identity"
+            );
+            assert!(
+                columns(&connection, "execution_claim").contains(&"execution_id".to_string()),
+                "upgrade from v{from} left claim without execution identity"
             );
         }
     }

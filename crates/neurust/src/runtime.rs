@@ -89,7 +89,7 @@ pub enum RunOutcome {
 pub struct ExecutionHandle {
     runtime: Arc<AgentRuntime>,
     session_id: String,
-    replay_cursor: i64,
+    wait_cursor: neurust_core::session::ExecutionWaitCursor,
 }
 
 impl std::fmt::Debug for ExecutionHandle {
@@ -207,7 +207,7 @@ impl AgentClient {
                 ..Default::default()
             })
             .await?;
-        let cursor = self.runtime.storage.log().cursor(&session.id)?;
+        let wait_cursor = self.runtime.sessions.execution_wait_cursor(&session.id)?;
         self.runtime
             .sessions
             .prompt(&session.id, neurust_core::session::PromptInput::new(prompt))
@@ -215,7 +215,7 @@ impl AgentClient {
         Ok(ExecutionHandle {
             runtime: Arc::clone(&self.runtime),
             session_id: session.id,
-            replay_cursor: cursor,
+            wait_cursor,
         })
     }
 
@@ -245,14 +245,14 @@ impl ExecutionHandle {
 
     /// Waits until durable execution state reaches a terminal event.
     pub async fn wait(&self) -> Result<String> {
-        wait_for_terminal(&self.runtime, &self.session_id, self.replay_cursor, None).await?;
+        wait_for_terminal(&self.runtime, &self.session_id, self.wait_cursor, None).await?;
         self.response_text()
     }
 
     /// Waits up to a caller-owned duration. `None` means only that this caller
     /// stopped waiting; the execution remains active or recoverable.
     pub async fn wait_for(&self, timeout: std::time::Duration) -> Result<Option<String>> {
-        if wait_for_terminal(&self.runtime, &self.session_id, self.replay_cursor, Some(timeout))
+        if wait_for_terminal(&self.runtime, &self.session_id, self.wait_cursor, Some(timeout))
             .await?
         {
             Ok(Some(self.response_text()?))
@@ -270,10 +270,16 @@ impl ExecutionHandle {
     /// Returns the current durable terminal state, or whether the session is
     /// currently executing/idle.
     pub fn status(&self) -> Result<ExecutionStatus> {
-        let mut cursor = self.replay_cursor;
+        let mut cursor = self.wait_cursor.replay_after();
         let mut execution_id = None;
         loop {
             let page = self.runtime.storage.log().read_after(&self.session_id, cursor, 4096)?;
+            if !page.events.is_empty()
+                && (page.cursor <= cursor
+                    || page.events.iter().any(|event| event.seq > page.cursor))
+            {
+                return Err(Error::msg("event log pagination did not make valid forward progress"));
+            }
             cursor = page.cursor;
             for event in page.events {
                 if event.kind == neurust_core::bus::kind::SESSION_EXECUTION_STARTED
@@ -302,6 +308,17 @@ impl ExecutionHandle {
         }) {
             return Ok(ExecutionStatus::OutcomeUnknown(format!(
                 "could not persist `{}`: {}",
+                failure.event_kind, failure.error
+            )));
+        }
+        if execution_id.is_none()
+            && let Some(failure) = self
+                .runtime
+                .bus
+                .execution_admission_failure(&self.session_id, self.wait_cursor.failure_sequence())
+        {
+            return Ok(ExecutionStatus::Failed(format!(
+                "could not persist `{}` before execution began: {}",
                 failure.event_kind, failure.error
             )));
         }
@@ -346,7 +363,7 @@ impl ExecutionHandle {
 async fn wait_for_terminal(
     runtime: &AgentRuntime,
     session_id: &str,
-    cursor: i64,
+    cursor: neurust_core::session::ExecutionWaitCursor,
     timeout: Option<std::time::Duration>,
 ) -> Result<bool> {
     use neurust_core::session::ExecutionOutcome;
@@ -601,6 +618,34 @@ mod tests {
 
     struct OfflineProvider;
 
+    fn client_with_storeless_bus() -> AgentClient {
+        let config = Arc::new(Config::default());
+        let storage = memory::storage(&Arc::new(Memory::new()));
+        let bus = Bus::new(16);
+        let permissions = Arc::new(Permissions::new(
+            &config,
+            "prj",
+            "",
+            Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let sessions = SessionManager::new_without_workspace(
+            Arc::clone(&config),
+            Arc::clone(&storage),
+            bus.clone(),
+            Arc::new(OfflineProvider),
+            Arc::new(ToolRegistry::new(Vec::new())),
+            permissions,
+            Arc::new(Identity::anonymous()),
+        );
+        AgentClient {
+            runtime: Arc::new(AgentRuntime { sessions, storage, bus }),
+            model: neurust_core::ModelRef::parse("local/test").unwrap(),
+            agent_id: None,
+        }
+    }
+
     impl ProviderBackend for OfflineProvider {
         fn catalog(&self) -> &Catalog {
             Catalog::bundled()
@@ -705,6 +750,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_client_and_handle_report_failed_execution_start_persistence() {
+        let client = client_with_storeless_bus();
+        let error = client
+            .run("this must stop before provider execution")
+            .await
+            .expect_err("failed durable admission is an explicit error");
+        assert!(error.to_string().contains("before execution began"));
+
+        let handle = client.start("this also must stop before provider execution").await.unwrap();
+        let wait_error = handle.wait().await.expect_err("the observer must not wait forever");
+        assert!(wait_error.to_string().contains("before execution began"));
+        assert!(matches!(handle.status().unwrap(), ExecutionStatus::Failed(message)
+            if message.contains("before execution began")));
+
+        let session = client.runtime.storage.transcript().session(&handle.session_id).unwrap();
+        assert!(session.is_some());
+        assert!(client.runtime.storage.log().execution_claims().unwrap().is_empty());
+        let inbox = client.runtime.storage.inbox().items(&handle.session_id).unwrap();
+        assert!(inbox.iter().all(neurust_core::log::InboxItem::is_pending));
+    }
+
+    #[tokio::test]
     async fn agent_builder_runs_through_the_session_engine() {
         let agent = AgentBuilder::new(
             Arc::new(TextProvider),
@@ -733,7 +800,7 @@ mod tests {
     async fn completion_replay_drains_more_than_one_page_without_a_live_broadcast() {
         let runtime = RuntimeBuilder::new(Arc::new(OfflineProvider)).build();
         let session = runtime.sessions.create(CreateOptions::default()).await.unwrap();
-        let cursor = runtime.storage.log().cursor(&session.id).unwrap();
+        let cursor = runtime.sessions.execution_wait_cursor(&session.id).unwrap();
         let execution_id = runtime
             .bus
             .publish_checked(
@@ -767,7 +834,7 @@ mod tests {
     async fn durable_unknown_outcome_is_not_reported_as_failure_or_success() {
         let runtime = Arc::new(RuntimeBuilder::new(Arc::new(OfflineProvider)).build());
         let session = runtime.sessions.create(CreateOptions::default()).await.unwrap();
-        let cursor = runtime.storage.log().cursor(&session.id).unwrap();
+        let cursor = runtime.sessions.execution_wait_cursor(&session.id).unwrap();
         let execution_id = runtime
             .bus
             .publish_checked(
@@ -802,7 +869,7 @@ mod tests {
                 "actor exited after a possible side effect".into()
             ))
         );
-        let handle = ExecutionHandle { runtime, session_id: session.id, replay_cursor: cursor };
+        let handle = ExecutionHandle { runtime, session_id: session.id, wait_cursor: cursor };
         assert_eq!(
             handle.status().unwrap(),
             ExecutionStatus::OutcomeUnknown("actor exited after a possible side effect".into())

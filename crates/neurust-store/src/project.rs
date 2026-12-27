@@ -72,14 +72,18 @@ pub fn write_projection(connection: &Connection, projection: &Projection) -> rus
         Projection::ExecutionStarted { session_id } => {
             project_execution_started(connection, session_id)
         }
-        Projection::ExecutionFinished { session_id } => {
-            release_execution_claim(connection, session_id)
+        Projection::ExecutionFinished { session_id, execution_id } => {
+            release_execution_claim(connection, session_id, *execution_id)
         }
-        Projection::ExecutionInterrupted { session_id, shutdown } => {
+        Projection::ExecutionInterrupted { session_id, shutdown, execution_id } => {
             // An interrupted execution is normally finished, so its claim is
             // released, except when the process was shut down mid-turn, where
             // the claim is the only evidence that something was in flight.
-            if *shutdown { Ok(()) } else { release_execution_claim(connection, session_id) }
+            if *shutdown {
+                Ok(())
+            } else {
+                release_execution_claim(connection, session_id, *execution_id)
+            }
         }
     }
 }
@@ -361,17 +365,40 @@ pub fn project_execution_started(
     connection: &Connection,
     session_id: &str,
 ) -> rusqlite::Result<()> {
+    let execution_id: i64 = connection.query_row(
+        "SELECT MAX(seq) FROM event
+         WHERE aggregate_id = ?1 AND type = 'session.execution.started'",
+        [session_id],
+        |row| row.get(0),
+    )?;
     connection.execute(
-        "INSERT INTO execution_claim (session_id, claimed_at, attempt) VALUES (?1, ?2, 1)
-         ON CONFLICT(session_id) DO UPDATE SET claimed_at = ?2, attempt = attempt + 1",
-        params![session_id, now_ms()],
+        "INSERT INTO execution_claim (session_id, claimed_at, attempt, execution_id)
+         VALUES (?1, ?2, 1, ?3)
+         ON CONFLICT(session_id) DO UPDATE
+         SET claimed_at = ?2, attempt = attempt + 1, execution_id = ?3",
+        params![session_id, now_ms(), execution_id],
     )?;
     Ok(())
 }
 
 /// Releases the session's execution claim.
-pub fn release_execution_claim(connection: &Connection, session_id: &str) -> rusqlite::Result<()> {
-    connection.execute("DELETE FROM execution_claim WHERE session_id = ?1", [session_id])?;
+pub fn release_execution_claim(
+    connection: &Connection,
+    session_id: &str,
+    execution_id: Option<i64>,
+) -> rusqlite::Result<()> {
+    match execution_id {
+        Some(execution_id) => {
+            connection.execute(
+                "DELETE FROM execution_claim WHERE session_id = ?1 AND execution_id = ?2",
+                params![session_id, execution_id],
+            )?;
+        }
+        None => {
+            connection
+                .execute("DELETE FROM execution_claim WHERE session_id = ?1", [session_id])?;
+        }
+    }
     Ok(())
 }
 

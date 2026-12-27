@@ -1180,24 +1180,32 @@ impl SessionManager {
             .send(Command::Interrupt)
             .map_err(|_| Error::msg("session is no longer running"))?;
 
-        // Durable child cancellation follows the parent command. This keeps
-        // the parent interrupt effective even if a child event cannot be
-        // persisted, while the inherited interruption flag still stops the
-        // child in the current process.
+        // Cancellation intent is not completion. Descendants inherit the
+        // parent's in-process interrupt flag and persist their own terminal
+        // interruption only after they stop. The intent event remains useful
+        // if shutdown lands before that acknowledgement.
         let mut descendants = self.storage.transcript().children_of(session_id)?;
         while let Some(child) = descendants.pop() {
-            if self
+            // A recovered actor has no inherited process-local ancestor flags.
+            // Signal every currently hosted descendant directly as well as
+            // recording the durable request below.
+            let child_handle =
+                self.live.lock().unwrap_or_else(|error| error.into_inner()).get(&child.id).cloned();
+            if let Some(handle) = child_handle {
+                handle.interrupted.store(true, Ordering::SeqCst);
+                handle.tx.send(Command::Interrupt).ok();
+            }
+            if let Some(claim) = self
                 .storage
                 .log()
                 .execution_claims()?
-                .iter()
-                .any(|claim| claim.session_id == child.id)
+                .into_iter()
+                .find(|claim| claim.session_id == child.id)
             {
-                let execution_id = latest_execution_id(self.storage.log().as_ref(), &child.id)?;
                 self.bus.publish_checked(
-                    kind::SESSION_EXECUTION_INTERRUPTED,
+                    kind::SESSION_EXECUTION_CANCEL_REQUESTED,
                     &child.id,
-                    serde_json::json!({"execution_id": execution_id, "cause": "parent_cancel"}),
+                    serde_json::json!({"execution_id": claim.execution_id, "cause": "parent_cancel"}),
                 )?;
             }
             descendants.extend(self.storage.transcript().children_of(&child.id)?);
@@ -1296,6 +1304,16 @@ impl SessionManager {
         self.storage.log().cursor(session_id)
     }
 
+    /// Captures the replay position and persistence-failure generation before
+    /// prompt admission, so a delayed waiter cannot confuse an earlier failed
+    /// start with a later submission.
+    pub fn execution_wait_cursor(&self, session_id: &str) -> Result<ExecutionWaitCursor> {
+        Ok(ExecutionWaitCursor {
+            replay_after: self.storage.log().cursor(session_id)?,
+            failure_sequence: self.bus.persistence_failure_sequence(),
+        })
+    }
+
     /// Waits for a durable terminal event, using live broadcasts only as wakeup
     /// notifications. Replay is drained page by page, including one final drain
     /// after the broadcast channel closes. A timeout belongs to this caller and
@@ -1303,18 +1321,26 @@ impl SessionManager {
     pub async fn wait_for_execution(
         &self,
         session_id: &str,
-        after: i64,
+        after: ExecutionWaitCursor,
         timeout: Option<std::time::Duration>,
     ) -> Result<Option<ExecutionOutcome>> {
         let mut events = self.bus.subscribe();
         let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
-        let mut cursor = after;
+        let mut cursor = after.replay_after;
         let mut execution_id = None;
         let mut receiver_closed = false;
 
         loop {
             loop {
                 let page = self.storage.log().read_after(session_id, cursor, 4096)?;
+                if !page.events.is_empty()
+                    && (page.cursor <= cursor
+                        || page.events.iter().any(|event| event.seq > page.cursor))
+                {
+                    return Err(Error::msg(
+                        "event log pagination did not make valid forward progress",
+                    ));
+                }
                 cursor = page.cursor;
                 for event in &page.events {
                     if event.kind == kind::SESSION_EXECUTION_STARTED && execution_id.is_none() {
@@ -1365,6 +1391,15 @@ impl SessionManager {
                     failure.event_kind, failure.error
                 ))));
             }
+            if execution_id.is_none()
+                && let Some(failure) =
+                    self.bus.execution_admission_failure(session_id, after.failure_sequence)
+            {
+                return Err(Error::msg(format!(
+                    "could not persist `{}` before execution began: {}",
+                    failure.event_kind, failure.error
+                )));
+            }
 
             if receiver_closed {
                 return Err(Error::msg(
@@ -1386,6 +1421,45 @@ impl SessionManager {
                 }
             }
         }
+    }
+
+    /// Resolves the durable terminal state of one execution ID. A live-process
+    /// persistence failure is reported as `OutcomeUnknown`; absence of a
+    /// terminal event remains unresolved rather than being inferred from time.
+    pub fn execution_outcome(
+        &self,
+        session_id: &str,
+        execution_id: i64,
+    ) -> Result<Option<ExecutionOutcome>> {
+        if let Some(failure) = self.bus.execution_persistence_failure(session_id, execution_id) {
+            return Ok(Some(ExecutionOutcome::OutcomeUnknown(format!(
+                "could not persist `{}`: {}",
+                failure.event_kind, failure.error
+            ))));
+        }
+        let Some(event) = self.storage.log().execution_terminal_event(session_id, execution_id)?
+        else {
+            return Ok(None);
+        };
+        let data: serde_json::Value = serde_json::from_str(&event.payload)?;
+        let outcome = match event.kind.as_str() {
+            kind::SESSION_EXECUTION_SUCCEEDED => ExecutionOutcome::Succeeded,
+            kind::SESSION_EXECUTION_INTERRUPTED => ExecutionOutcome::Interrupted,
+            kind::SESSION_EXECUTION_FAILED => {
+                let error = data
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("session execution failed")
+                    .to_owned();
+                if data.get("outcome").and_then(serde_json::Value::as_str) == Some("unknown") {
+                    ExecutionOutcome::OutcomeUnknown(error)
+                } else {
+                    ExecutionOutcome::Failed(error)
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(outcome))
     }
 
     /// Rebuilds a session's read model from its durable log.
@@ -1510,7 +1584,7 @@ impl SessionManager {
             if self.is_running(&session.id) {
                 continue;
             }
-            let (execution_id, may_have_run_work) = self.recovery_execution(&session.id)?;
+            let (may_have_run_work, pending_input_id) = self.recovery_execution(&claim)?;
             let reason = if may_have_run_work {
                 "input was delivered; the execution may have produced side effects and must be abandoned as unknown"
             } else {
@@ -1518,10 +1592,11 @@ impl SessionManager {
             };
             out.push(Recovery {
                 session: session.id,
-                execution_id,
+                execution_id: claim.execution_id,
                 attempt: claim.attempt,
                 may_have_run_work,
                 pending_inputs: self.storage.inbox().pending_count(&claim.session_id)?,
+                pending_input_id,
                 reason: reason.to_owned(),
             });
         }
@@ -1534,26 +1609,23 @@ impl SessionManager {
         if recovery.may_have_run_work {
             return Err(Error::msg("cannot resume an execution whose input may already have run"));
         }
-        let (execution_id, may_have_run_work) = self.recovery_execution(&recovery.session)?;
-        if execution_id != recovery.execution_id || may_have_run_work {
-            return Err(Error::msg("recovery candidate changed or is no longer safe to resume"));
-        }
         if self.is_running(&recovery.session) {
             return Err(Error::msg("recovery candidate is already executing"));
         }
-        if self.storage.inbox().pending_count(&recovery.session)? == 0 {
-            return Err(Error::msg("recovery candidate has no pending input to resume"));
-        }
+        let pending_input_id = recovery
+            .pending_input_id
+            .as_deref()
+            .ok_or_else(|| Error::msg("recovery candidate has no pending input to resume"))?;
+        let execution_id = self.bus.resume_execution_claim(
+            &recovery.session,
+            recovery.execution_id,
+            pending_input_id,
+        )?;
         let session = self.get(&recovery.session).await?;
         let handle = self.start_actor(session)?;
-        self.bus.publish_checked(
-            kind::SESSION_EXECUTION_RECOVERED,
-            &recovery.session,
-            json!({"execution_id": recovery.execution_id, "attempt": recovery.attempt, "resumed": true}),
-        )?;
         handle
             .tx
-            .send(Command::Resume { execution_id: recovery.execution_id })
+            .send(Command::Resume { execution_id })
             .map_err(|_| Error::msg("session is no longer running"))?;
         Ok(())
     }
@@ -1561,65 +1633,40 @@ impl SessionManager {
     /// Explicitly closes a recovery candidate, preserving uncertainty when
     /// input had already been delivered.
     pub fn abandon_recovery(&self, recovery: &Recovery) -> Result<()> {
-        let (execution_id, may_have_run_work) = self.recovery_execution(&recovery.session)?;
-        if execution_id != recovery.execution_id {
-            return Err(Error::msg("recovery candidate changed before it could be abandoned"));
-        }
-        let (outcome, error) = if may_have_run_work {
-            (
-                "unknown",
-                "execution was abandoned after input delivery; external effects may have occurred",
-            )
-        } else {
-            ("failed", "execution was abandoned by the host before input delivery")
-        };
-        self.bus.publish_checked(
-            kind::SESSION_EXECUTION_FAILED,
+        self.bus.abandon_execution_claim(
             &recovery.session,
-            json!({"execution_id": recovery.execution_id, "outcome": outcome, "error": error, "cause": "host_abandoned"}),
+            recovery.execution_id,
+            json!({
+                "execution_id": recovery.execution_id,
+                "outcome": "failed",
+                "error": "execution was abandoned by the host before input delivery",
+                "cause": "host_abandoned",
+            }),
+            json!({
+                "execution_id": recovery.execution_id,
+                "outcome": "unknown",
+                "error": "execution was abandoned after input delivery; external effects may have occurred",
+                "cause": "host_abandoned",
+            }),
         )?;
         Ok(())
     }
 
-    fn recovery_execution(&self, session_id: &str) -> Result<(i64, bool)> {
-        let mut cursor = 0;
-        let mut started = None;
-        loop {
-            let page = self.storage.log().read_after(session_id, cursor, 4096)?;
-            cursor = page.cursor;
-            for event in &page.events {
-                match event.kind.as_str() {
-                    kind::SESSION_EXECUTION_STARTED => {
-                        started = Some((event.seq, event.created_at))
-                    }
-                    kind::SESSION_EXECUTION_SUCCEEDED | kind::SESSION_EXECUTION_FAILED => {
-                        started = None;
-                    }
-                    kind::SESSION_EXECUTION_INTERRUPTED => {
-                        let data: serde_json::Value = serde_json::from_str(&event.payload)?;
-                        if data.get("cause").and_then(serde_json::Value::as_str) != Some("shutdown")
-                        {
-                            started = None;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if page.events.len() < 4096 {
-                break;
-            }
-        }
-
-        let Some((execution_id, started_at)) = started else {
-            // A claim without its corresponding durable start is inconsistent;
-            // treating it as safe to retry could repeat an unknown side effect.
-            return Err(Error::msg("execution claim has no durable start event"));
-        };
-        let delivered =
-            self.storage.inbox().items(session_id)?.iter().any(|item| {
-                item.delivered_at.is_some_and(|delivered_at| delivered_at >= started_at)
-            });
-        Ok((execution_id, delivered))
+    fn recovery_execution(
+        &self,
+        claim: &crate::log::ExecutionClaim,
+    ) -> Result<(bool, Option<String>)> {
+        let items = self.storage.inbox().items(&claim.session_id)?;
+        let delivered = items.iter().any(|item| {
+            item.execution_id == Some(claim.execution_id)
+                || (item.execution_id.is_none()
+                    && item
+                        .delivered_at
+                        .is_some_and(|delivered_at| delivered_at >= claim.started_at))
+        });
+        let pending_input_id =
+            items.iter().find(|item| item.is_pending()).map(|item| item.id.clone());
+        Ok((delivered, pending_input_id))
     }
 
     #[must_use]
@@ -1647,7 +1694,34 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Rebuilds durable delegation depth from the persisted parent chain. The
+    /// process-local interrupt flags are deliberately not part of this walk.
+    fn delegation_depth(&self, session: &Session) -> Result<u32> {
+        let mut depth = 0_u32;
+        let mut parent_id = session.parent_id.clone();
+        let mut visited = std::collections::HashSet::from([session.id.clone()]);
+        while let Some(id) = parent_id {
+            if !visited.insert(id.clone()) {
+                return Err(Error::msg("session delegation ancestry contains a cycle"));
+            }
+            let parent = self
+                .storage
+                .transcript()
+                .session(&id)?
+                .ok_or_else(|| Error::msg("session delegation parent is unavailable"))?;
+            if parent.project_id != session.project_id {
+                return Err(Error::msg("session delegation ancestry crosses projects"));
+            }
+            depth = depth
+                .checked_add(1)
+                .ok_or_else(|| Error::msg("session delegation depth overflowed"))?;
+            parent_id = parent.parent_id;
+        }
+        Ok(depth)
+    }
+
     fn start_actor(&self, session: Session) -> Result<SessionHandle> {
+        let delegation_depth = self.delegation_depth(&session)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let interrupted = Arc::new(AtomicBool::new(false));
 
@@ -1699,7 +1773,7 @@ impl SessionManager {
         let runtime = SessionRuntime { services, idle, skills };
         let session_id = session.id.clone();
         tokio::spawn(async move {
-            let actor = runtime.actor(session);
+            let actor = runtime.actor_with_context(session, Vec::new(), delegation_depth);
             let result =
                 std::panic::AssertUnwindSafe(actor.run(rx, interrupted)).catch_unwind().await;
             if result.is_err() {
@@ -1714,9 +1788,12 @@ impl SessionManager {
                 if claimed {
                     let error = "session actor exited unexpectedly; external side effects may have occurred";
                     let execution_id =
-                        latest_execution_id(runtime.services.storage.log().as_ref(), &session_id)
-                            .ok()
-                            .flatten();
+                        runtime.services.storage.log().execution_claims().ok().and_then(|claims| {
+                            claims
+                                .into_iter()
+                                .find(|claim| claim.session_id == session_id)
+                                .map(|claim| claim.execution_id)
+                        });
                     if let Err(persist_error) = runtime.services.bus.publish_checked(
                         kind::SESSION_EXECUTION_FAILED,
                         &session_id,
@@ -1729,23 +1806,6 @@ impl SessionManager {
             }
         });
         Ok(handle)
-    }
-}
-
-fn latest_execution_id(log: &dyn crate::log::EventLog, session_id: &str) -> Result<Option<i64>> {
-    let mut cursor = 0;
-    let mut execution_id = None;
-    loop {
-        let page = log.read_after(session_id, cursor, 4096)?;
-        cursor = page.cursor;
-        for event in &page.events {
-            if event.kind == kind::SESSION_EXECUTION_STARTED {
-                execution_id = Some(event.seq);
-            }
-        }
-        if page.events.len() < 4096 {
-            return Ok(execution_id);
-        }
     }
 }
 
@@ -1762,6 +1822,9 @@ pub struct Recovery {
     pub may_have_run_work: bool,
     /// Number of durable inbox items still eligible for delivery.
     pub pending_inputs: usize,
+    /// One pending input selected for atomic recovery handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_input_id: Option<String>,
     /// Plain-language account, shown to the host that must decide what to do.
     pub reason: String,
 }
@@ -1785,6 +1848,26 @@ pub enum ExecutionOutcome {
     /// A lifecycle event could not be persisted. Execution may have already
     /// produced external side effects, so retrying it automatically is unsafe.
     OutcomeUnknown(String),
+}
+
+/// Replay position paired with a process-local fence for execution-start
+/// persistence failures that have no durable event sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionWaitCursor {
+    replay_after: i64,
+    failure_sequence: u64,
+}
+
+impl ExecutionWaitCursor {
+    #[must_use]
+    pub fn replay_after(self) -> i64 {
+        self.replay_after
+    }
+
+    #[must_use]
+    pub fn failure_sequence(self) -> u64 {
+        self.failure_sequence
+    }
 }
 
 /// Everything a turn needs that a child session inherits unchanged.
@@ -2060,7 +2143,7 @@ impl SessionRuntime {
 
     #[must_use]
     pub fn actor(&self, session: Session) -> SessionActor<'_> {
-        self.actor_with_ancestors(session, Vec::new())
+        self.actor_with_context(session, Vec::new(), 0)
     }
 
     /// An actor for a child session, which inherits its ancestors' interrupt
@@ -2073,6 +2156,19 @@ impl SessionRuntime {
         &self,
         session: Session,
         ancestors: Vec<Arc<AtomicBool>>,
+    ) -> SessionActor<'_> {
+        let depth = u32::try_from(ancestors.len()).unwrap_or(u32::MAX);
+        self.actor_with_context(session, ancestors, depth)
+    }
+
+    /// Constructs an actor with durable delegation depth and process-local
+    /// interruption ancestry supplied independently.
+    #[must_use]
+    pub fn actor_with_context(
+        &self,
+        session: Session,
+        ancestors: Vec<Arc<AtomicBool>>,
+        depth: u32,
     ) -> SessionActor<'_> {
         let config = self.config();
         let providers = self.providers();
@@ -2101,20 +2197,24 @@ impl SessionRuntime {
 
         let sandbox_modes =
             self.storage.session_policy().session_sandbox_modes(&session.id).unwrap_or_default();
+        let capability_restrictions = if depth >= subagent::MAX_SUBAGENT_DEPTH {
+            HashMap::from([(crate::tool::ToolCapability::Delegation, false)])
+        } else {
+            HashMap::new()
+        };
         SessionActor {
             runtime: self,
             session,
             agent_id,
             model,
             step: 0,
+            execution_id: None,
             interrupted: Arc::new(AtomicBool::new(false)),
-            // Depth *is* the number of sessions nested above: a top-level
-            // session has no ancestors, a child has one. Deriving it from the
-            // flags rather than threading a second counter means the two cannot
-            // disagree about how deep a subagent is.
-            depth: ancestors.len() as u32,
+            // Depth is durable logical context. Ancestor flags are process-local
+            // cancellation wiring and are reconstructed separately after restart.
+            depth,
             ancestors,
-            capability_restrictions: HashMap::new(),
+            capability_restrictions,
             running: false,
             repo: crate::vcs::RepoState::default(),
             sandbox_modes,
@@ -2132,6 +2232,8 @@ pub struct SessionActor<'a> {
     /// Logical steps taken **in the current turn**. Reset when a turn starts:
     /// this is the agent's step budget for one request, not a lifetime total.
     pub step: u32,
+    /// Durable execution currently owning inbox delivery for this actor.
+    pub execution_id: Option<i64>,
     /// This session's own interrupt flag.
     pub interrupted: Arc<AtomicBool>,
     /// Ancestors' interrupt flags, inherited by a subagent. Read-only here: a
@@ -2210,9 +2312,13 @@ impl SessionActor<'_> {
         // Claiming the row is what makes the delivery real; if it was taken in
         // between the read and the write, another writer got there first and
         // running the prompt now would run it twice.
-        if !self.runtime.storage.inbox().deliver(
+        let execution_id = self
+            .execution_id
+            .ok_or_else(|| Error::msg("session has no active durable execution claim"))?;
+        if !self.runtime.storage.inbox().deliver_for_execution(
             &item.id,
             &self.session.id,
+            execution_id,
             crate::time::now_ms_i64(),
         )? {
             return Ok(None);
@@ -2627,6 +2733,207 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_execution_admission_is_terminal_for_waiters_and_leaves_input_undelivered() {
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        // The session store can admit the prompt, but this bus cannot persist
+        // an execution start. The actor must stop before delivering input.
+        let bus = Bus::new(16);
+        let permissions = Arc::new(crate::permission::Permissions::new(
+            &config,
+            "prj",
+            "",
+            crate::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let manager = SessionManager::new_without_workspace(
+            Arc::new(config),
+            Arc::clone(&storage),
+            bus.clone(),
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            permissions,
+            Arc::new(crate::identity::Identity::anonymous()),
+        );
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        assert!(
+            bus.publish_checked(
+                kind::SESSION_EXECUTION_STARTED,
+                &session.id,
+                serde_json::json!({})
+            )
+            .is_err()
+        );
+        let cursor = manager.execution_wait_cursor(&session.id).unwrap();
+        assert_eq!(
+            manager
+                .wait_for_execution(&session.id, cursor, Some(std::time::Duration::from_millis(5)),)
+                .await
+                .unwrap(),
+            None,
+            "an earlier start failure is outside this wait ticket",
+        );
+        let inbox_id = manager
+            .admit(&session.id, &PromptInput::new("must not execute"), Delivery::Steer)
+            .unwrap()
+            .unwrap();
+        manager.resume(&session.id).await.unwrap();
+        manager.await_idle_timeout(&session.id, std::time::Duration::from_secs(1)).await.unwrap();
+
+        assert!(!manager.is_running(&session.id));
+        assert!(storage.log().execution_claims().unwrap().is_empty());
+        assert!(storage.transcript().messages_with_parts(&session.id, 10).unwrap().is_empty());
+        let inbox = storage.inbox().item(&inbox_id, &session.id).unwrap().unwrap();
+        assert!(inbox.is_pending(), "the failed admission must not deliver the prompt");
+
+        for _ in 0..2 {
+            let error = manager
+                .wait_for_execution(&session.id, cursor, Some(std::time::Duration::from_millis(50)))
+                .await
+                .expect_err("a failed start is an admission error, not a pending run");
+            assert!(error.to_string().contains("before execution began"));
+        }
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn parent_cancellation_is_intent_until_the_child_acknowledges_interruption() {
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::with_log(16, Arc::clone(storage.log()));
+        let permissions = Arc::new(crate::permission::Permissions::new(
+            &config,
+            "prj",
+            "",
+            crate::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let manager = SessionManager::new_without_workspace(
+            Arc::new(config),
+            Arc::clone(&storage),
+            bus.clone(),
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            permissions,
+            Arc::new(crate::identity::Identity::anonymous()),
+        );
+        let parent = manager.create(CreateOptions::default()).await.unwrap();
+        let child = manager
+            .create(CreateOptions { parent_id: Some(parent.id.clone()), ..Default::default() })
+            .await
+            .unwrap();
+        let child_handle = manager.actor(&child.id).await.unwrap();
+        bus.publish_checked(kind::SESSION_EXECUTION_STARTED, &child.id, serde_json::json!({}))
+            .unwrap();
+
+        manager.interrupt(&parent.id).await.unwrap();
+
+        let child_events = storage.log().read_after(&child.id, 0, 100).unwrap().events;
+        assert!(
+            child_events.iter().any(|event| event.kind == kind::SESSION_EXECUTION_CANCEL_REQUESTED)
+        );
+        assert!(
+            !child_events.iter().any(|event| event.kind == kind::SESSION_EXECUTION_INTERRUPTED)
+        );
+        assert!(child_handle.interrupted.load(Ordering::SeqCst));
+        assert_eq!(storage.log().execution_claims().unwrap().len(), 1);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn recovered_max_depth_subagent_keeps_its_durable_delegation_restriction() {
+        let config = Arc::new(Config::default());
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::with_log(16, Arc::clone(storage.log()));
+        let make_manager = || {
+            let permissions = Arc::new(crate::permission::Permissions::new(
+                &config,
+                "prj",
+                "",
+                crate::permission::Mode::DenyAll,
+                bus.clone(),
+                storage.permissions().clone(),
+            ));
+            SessionManager::new_without_workspace(
+                Arc::clone(&config),
+                Arc::clone(&storage),
+                bus.clone(),
+                test_provider_backend(),
+                Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+                permissions,
+                Arc::new(crate::identity::Identity::anonymous()),
+            )
+        };
+        let first = make_manager();
+        let root = first.create(CreateOptions::default()).await.unwrap();
+        let child = first
+            .create(CreateOptions { parent_id: Some(root.id), ..Default::default() })
+            .await
+            .unwrap();
+        let grandchild = first
+            .create(CreateOptions { parent_id: Some(child.id), ..Default::default() })
+            .await
+            .unwrap();
+        let inbox_id = first
+            .admit(&grandchild.id, &PromptInput::new("recover without widening"), Delivery::Steer)
+            .unwrap()
+            .unwrap();
+        let old_execution = bus
+            .publish_checked(kind::SESSION_EXECUTION_STARTED, &grandchild.id, serde_json::json!({}))
+            .unwrap();
+        first.shutdown().await;
+
+        let recovered_manager = make_manager();
+        let candidates = recovered_manager.recover().await.unwrap();
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.session == grandchild.id)
+            .expect("the undelivered child is recoverable");
+        assert!(!candidate.may_have_run_work);
+        assert_eq!(candidate.pending_input_id.as_deref(), Some(inbox_id.as_str()));
+
+        let session = recovered_manager.get(&grandchild.id).await.unwrap();
+        let depth = recovered_manager.delegation_depth(&session).unwrap();
+        assert_eq!(depth, 2);
+        let services = recovered_manager.services_snapshot();
+        let runtime = SessionRuntime {
+            skills: services.discover_skills(),
+            services,
+            idle: Arc::new(IdleSignal::default()),
+        };
+        let actor = runtime.actor_with_context(session, Vec::new(), depth);
+        assert_eq!(
+            actor.capability_restrictions.get(&crate::tool::ToolCapability::Delegation),
+            Some(&false),
+        );
+
+        recovered_manager.resume_recovery(candidate).await.unwrap();
+        let claim = storage
+            .log()
+            .execution_claims()
+            .unwrap()
+            .into_iter()
+            .find(|claim| claim.session_id == grandchild.id)
+            .expect("recovered execution remains claimed until it finishes");
+        assert!(claim.execution_id > old_execution);
+        assert!(
+            storage
+                .inbox()
+                .item(&inbox_id, &grandchild.id)
+                .unwrap()
+                .unwrap()
+                .execution_id
+                .is_none_or(|delivered_by| delivered_by == claim.execution_id)
+        );
+        recovered_manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn recovery_marks_delivered_in_flight_work_unknown_instead_of_replaying_it() {
         let config = Config::default();
         let memory = Arc::new(Memory::new());
@@ -2654,14 +2961,24 @@ mod tests {
             .admit(&session.id, &PromptInput::new("possibly side-effecting work"), Delivery::Steer)
             .unwrap()
             .unwrap();
-        bus.publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
+        let execution_id = bus
+            .publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         assert!(
-            storage.inbox().deliver(&inbox_id, &session.id, crate::time::now_ms_i64()).unwrap()
+            storage
+                .inbox()
+                .deliver_for_execution(
+                    &inbox_id,
+                    &session.id,
+                    execution_id,
+                    crate::time::now_ms_i64(),
+                )
+                .unwrap()
         );
         assert_eq!(storage.log().execution_claims().unwrap().len(), 1);
-        let (_, delivered) = manager.recovery_execution(&session.id).unwrap();
+        let claim = storage.log().execution_claims().unwrap().remove(0);
+        let (delivered, _) = manager.recovery_execution(&claim).unwrap();
         assert!(delivered);
         // Simulate a crash between the inbox delivery write and its event-log
         // publication. Recovery must use the durable delivery timestamp too.
@@ -2711,7 +3028,7 @@ mod tests {
             Arc::new(crate::identity::Identity::anonymous()),
         ));
         let session = manager.create(CreateOptions::default()).await.unwrap();
-        let cursor = manager.replay_cursor(&session.id).unwrap();
+        let cursor = manager.execution_wait_cursor(&session.id).unwrap();
         let execution_id = bus
             .publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
             .unwrap();
@@ -2772,7 +3089,7 @@ mod tests {
             Arc::new(crate::identity::Identity::anonymous()),
         );
         let session = manager.create(CreateOptions::default()).await.unwrap();
-        let cursor = manager.replay_cursor(&session.id).unwrap();
+        let cursor = manager.execution_wait_cursor(&session.id).unwrap();
         let first = bus
             .publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
             .unwrap();
@@ -3179,6 +3496,7 @@ mod tests {
             delivery: Delivery::Steer,
             enqueued_at: 0,
             delivered_at: None,
+            execution_id: None,
             cancelled_at: None,
         };
         assert_eq!(

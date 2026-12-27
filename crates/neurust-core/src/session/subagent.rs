@@ -275,29 +275,15 @@ impl SubagentHost {
             return Err(Error::msg("session is not a child of this session"));
         }
         let log = self.services.storage.log();
-        let running = log.execution_claims()?.iter().any(|claim| claim.session_id == child.id);
-        let cursor = log.cursor(&child.id)?;
-        let events = log.read_after(&child.id, cursor.saturating_sub(1000), 1000)?;
-        let execution_id = events
-            .events
-            .iter()
-            .rev()
-            .find(|event| event.kind == crate::bus::kind::SESSION_EXECUTION_STARTED)
-            .map(|event| event.seq);
-        let persistence_failed = execution_id.is_some_and(|execution_id| {
-            self.services.bus.execution_persistence_failure(&child.id, execution_id).is_some()
+        let claim = log.execution_claims()?.into_iter().find(|claim| claim.session_id == child.id);
+        let running = claim.is_some();
+        let persistence_failed = claim.as_ref().is_some_and(|claim| {
+            self.services.bus.execution_persistence_failure(&child.id, claim.execution_id).is_some()
         });
-        let last_execution = events.events.iter().rev().find(|event| {
-            matches!(
-                event.kind.as_str(),
-                crate::bus::kind::SESSION_EXECUTION_SUCCEEDED
-                    | crate::bus::kind::SESSION_EXECUTION_FAILED
-                    | crate::bus::kind::SESSION_EXECUTION_INTERRUPTED
-            )
-        });
+        let last_execution = log.latest_execution_event(&child.id)?;
         let result = last_assistant_text(self.services.storage.transcript().as_ref(), &child.id);
         let pending = self.services.storage.inbox().pending_count(&child.id)? > 0;
-        let status = child_status(running, persistence_failed, last_execution, pending);
+        let status = child_status(running, persistence_failed, last_execution.as_ref(), pending);
         let mut report = json!({
             "session_id": child.id,
             "agent": child.agent_id,

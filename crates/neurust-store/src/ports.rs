@@ -223,6 +223,33 @@ impl EventLog for Store {
     fn execution_claims(&self) -> neurust_core::Result<Vec<ExecutionClaim>> {
         self.execution_claims().map_err(engine_error)
     }
+
+    fn resume_execution_claim(
+        &self,
+        session_id: &str,
+        expected_execution_id: i64,
+        pending_input_id: &str,
+        payload: &str,
+    ) -> neurust_core::Result<Option<Event>> {
+        self.resume_execution_claim(session_id, expected_execution_id, pending_input_id, payload)
+            .map_err(engine_error)
+    }
+
+    fn abandon_execution_claim(
+        &self,
+        session_id: &str,
+        expected_execution_id: i64,
+        undelivered_payload: &str,
+        delivered_payload: &str,
+    ) -> neurust_core::Result<Option<Event>> {
+        self.abandon_execution_claim(
+            session_id,
+            expected_execution_id,
+            undelivered_payload,
+            delivered_payload,
+        )
+        .map_err(engine_error)
+    }
 }
 
 impl ProjectionSink for Store {
@@ -379,6 +406,17 @@ impl Inbox for Store {
 
     fn deliver(&self, id: &str, session_id: &str, delivered_at: i64) -> neurust_core::Result<bool> {
         self.deliver_inbox(id, session_id, delivered_at).map_err(engine_error)
+    }
+
+    fn deliver_for_execution(
+        &self,
+        id: &str,
+        session_id: &str,
+        execution_id: i64,
+        delivered_at: i64,
+    ) -> neurust_core::Result<bool> {
+        self.deliver_inbox_for_execution(id, session_id, execution_id, delivered_at)
+            .map_err(engine_error)
     }
 
     fn cancel(&self, id: &str, session_id: &str, cancelled_at: i64) -> neurust_core::Result<bool> {

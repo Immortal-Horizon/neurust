@@ -22,7 +22,8 @@ use crate::store::{Result, Store};
 pub use neurust_core::log::{Delivery, InboxItem};
 use rusqlite::OptionalExtension;
 
-const COLUMNS: &str = "id, type, payload, delivery, enqueued_at, delivered_at, cancelled_at";
+const COLUMNS: &str =
+    "id, type, payload, delivery, enqueued_at, delivered_at, execution_id, cancelled_at";
 
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxItem> {
     Ok(InboxItem {
@@ -32,7 +33,8 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxItem> {
         delivery: Delivery::parse(&row.get::<_, String>(3)?),
         enqueued_at: row.get(4)?,
         delivered_at: row.get(5)?,
-        cancelled_at: row.get(6)?,
+        execution_id: row.get(6)?,
+        cancelled_at: row.get(7)?,
     })
 }
 
@@ -314,7 +316,47 @@ impl Store {
     /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
     /// answer within its deadline.
     pub fn deliver_inbox(&self, id: &str, session_id: &str, delivered_at: i64) -> Result<bool> {
-        self.finish_inbox(id, session_id, "delivered_at", delivered_at)
+        let id = id.to_owned();
+        let session_id = session_id.to_owned();
+        self.transaction(move |connection| {
+            let changed = connection.execute(
+                "UPDATE session_inbox SET delivered_at = ?3
+                 WHERE id = ?1 AND session_id = ?2
+                   AND delivered_at IS NULL AND cancelled_at IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM execution_claim WHERE session_id = ?2
+                   )",
+                rusqlite::params![id, session_id, delivered_at],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
+    /// Marks an item delivered by the execution that currently owns the
+    /// session. Recovery and delivery serialize through one SQLite transaction.
+    pub fn deliver_inbox_for_execution(
+        &self,
+        id: &str,
+        session_id: &str,
+        execution_id: i64,
+        delivered_at: i64,
+    ) -> Result<bool> {
+        let id = id.to_owned();
+        let session_id = session_id.to_owned();
+        self.transaction(move |connection| {
+            let changed = connection.execute(
+                "UPDATE session_inbox
+                 SET delivered_at = ?4, execution_id = ?3
+                 WHERE id = ?1 AND session_id = ?2
+                   AND delivered_at IS NULL AND cancelled_at IS NULL
+                   AND EXISTS (
+                       SELECT 1 FROM execution_claim
+                       WHERE session_id = ?2 AND execution_id = ?3
+                   )",
+                rusqlite::params![id, session_id, execution_id, delivered_at],
+            )?;
+            Ok(changed == 1)
+        })
     }
 
     /// Cancels a pending item. Delivered or cancelled items are untouched.
@@ -343,7 +385,7 @@ impl Store {
     /// if the database worker has stopped, and [`crate::Error::Timeout`] if it did not
     /// answer within its deadline.
     pub fn release_inbox(&self, id: &str, session_id: &str) -> Result<bool> {
-        let sql = "UPDATE session_inbox SET delivered_at = NULL
+        let sql = "UPDATE session_inbox SET delivered_at = NULL, execution_id = NULL
                    WHERE id = ?1 AND session_id = ?2 AND delivered_at IS NOT NULL AND cancelled_at IS NULL";
         let id = id.to_string();
         let session_id = session_id.to_string();

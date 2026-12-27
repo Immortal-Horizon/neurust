@@ -45,6 +45,9 @@ pub mod kind {
     pub const SESSION_EXECUTION_SUCCEEDED: &str = "session.execution.succeeded";
     pub const SESSION_EXECUTION_FAILED: &str = "session.execution.failed";
     pub const SESSION_EXECUTION_INTERRUPTED: &str = "session.execution.interrupted";
+    /// Durable intent to cancel an execution. It is not a terminal outcome;
+    /// only the execution itself may persist `interrupted` after it stops.
+    pub const SESSION_EXECUTION_CANCEL_REQUESTED: &str = "session.execution.cancel_requested";
     pub const SESSION_EXECUTION_PERSISTENCE_FAILED: &str = "session.execution.persistence_failed";
     pub const SESSION_DELEGATION_STARTED: &str = "session.delegation.started";
     pub const SESSION_DELEGATION_FINISHED: &str = "session.delegation.finished";
@@ -148,7 +151,8 @@ pub struct Bus {
     /// `None` means ephemeral-only, which is the right default for a bus that
     /// has no log: it can never claim to have recorded something.
     log: Option<Arc<dyn EventLog>>,
-    persistence_failures: Arc<Mutex<HashMap<(String, i64), PersistenceFailure>>>,
+    persistence_failures: Arc<Mutex<HashMap<String, Vec<PersistenceFailure>>>>,
+    persistence_failure_sequence: Arc<Mutex<u64>>,
 }
 
 /// A process-local diagnostic for an execution fact that could not be made
@@ -156,6 +160,7 @@ pub struct Bus {
 /// outcome as unknown because execution may already have produced side effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersistenceFailure {
+    pub failure_sequence: u64,
     pub cursor: i64,
     pub execution_id: Option<i64>,
     pub event_kind: String,
@@ -172,6 +177,7 @@ impl Bus {
             started: Instant::now(),
             log: None,
             persistence_failures: Arc::new(Mutex::new(HashMap::new())),
+            persistence_failure_sequence: Arc::new(Mutex::new(0)),
         }
     }
 
@@ -187,6 +193,7 @@ impl Bus {
             started: Instant::now(),
             log: Some(log),
             persistence_failures: Arc::new(Mutex::new(HashMap::new())),
+            persistence_failure_sequence: Arc::new(Mutex::new(0)),
         }
     }
 
@@ -259,18 +266,25 @@ impl Bus {
         if !is_execution_lifecycle_event(event_kind) {
             return;
         }
+        let mut sequence = self
+            .persistence_failure_sequence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *sequence += 1;
         let failure = PersistenceFailure {
+            failure_sequence: *sequence,
             cursor,
             execution_id,
             event_kind: event_kind.to_owned(),
             error: error.to_owned(),
         };
-        if let Some(execution_id) = execution_id {
-            self.persistence_failures
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert((session_id.to_owned(), execution_id), failure.clone());
-        }
+        self.persistence_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(session_id.to_owned())
+            .or_default()
+            .push(failure.clone());
+        drop(sequence);
         self.emit(Event {
             id: id::event(),
             created: crate::time::now_ms(),
@@ -297,8 +311,106 @@ impl Bus {
         self.persistence_failures
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&(session_id.to_owned(), execution_id))
+            .get(session_id)
+            .and_then(|failures| {
+                failures.iter().rev().find(|failure| failure.execution_id == Some(execution_id))
+            })
             .cloned()
+    }
+
+    /// Returns a failed execution-start append after the caller's durable
+    /// cursor. This covers the interval before any durable execution ID exists.
+    #[must_use]
+    pub fn execution_admission_failure(
+        &self,
+        session_id: &str,
+        after_failure_sequence: u64,
+    ) -> Option<PersistenceFailure> {
+        self.persistence_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .and_then(|failures| {
+                failures.iter().rev().find(|failure| {
+                    failure.event_kind == kind::SESSION_EXECUTION_STARTED
+                        && failure.execution_id.is_none()
+                        && failure.failure_sequence > after_failure_sequence
+                })
+            })
+            .cloned()
+    }
+
+    /// Monotonic process-local fence for failures that have no durable event
+    /// sequence, such as a failed `session.execution.started` append.
+    #[must_use]
+    pub fn persistence_failure_sequence(&self) -> u64 {
+        *self.persistence_failure_sequence.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Atomically claims a safe recovery attempt and broadcasts its new
+    /// execution-start event after persistence succeeds.
+    pub fn resume_execution_claim(
+        &self,
+        session_id: &str,
+        expected_execution_id: i64,
+        pending_input_id: &str,
+    ) -> crate::Result<i64> {
+        let log = self.log.as_ref().ok_or_else(|| {
+            crate::error::Error::msg("execution recovery requires durable storage")
+        })?;
+        let payload = serde_json::json!({"recovered_from": expected_execution_id}).to_string();
+        let event = log
+            .resume_execution_claim(session_id, expected_execution_id, pending_input_id, &payload)?
+            .ok_or_else(|| {
+                crate::error::Error::msg(
+                    "recovery candidate changed or is no longer safe to resume",
+                )
+            })?;
+        let execution_id = event.seq;
+        self.emit(Event {
+            id: id::event(),
+            created: crate::time::now_ms(),
+            kind: kind::SESSION_EXECUTION_STARTED.to_owned(),
+            session_id: Some(session_id.to_owned()),
+            data: serde_json::json!({"recovered_from": expected_execution_id}),
+            seq: Some(event.seq),
+            durable: true,
+        });
+        Ok(execution_id)
+    }
+
+    /// Atomically abandons the expected claim and broadcasts its terminal fact.
+    pub fn abandon_execution_claim(
+        &self,
+        session_id: &str,
+        expected_execution_id: i64,
+        undelivered_payload: serde_json::Value,
+        delivered_payload: serde_json::Value,
+    ) -> crate::Result<()> {
+        let log = self.log.as_ref().ok_or_else(|| {
+            crate::error::Error::msg("execution recovery requires durable storage")
+        })?;
+        let event = log
+            .abandon_execution_claim(
+                session_id,
+                expected_execution_id,
+                &undelivered_payload.to_string(),
+                &delivered_payload.to_string(),
+            )?
+            .ok_or_else(|| {
+                crate::error::Error::msg("recovery candidate changed before it could be abandoned")
+            })?;
+        let data = serde_json::from_str(&event.payload)?;
+        self.emit(Event {
+            id: id::event(),
+            created: crate::time::now_ms(),
+            kind: kind::SESSION_EXECUTION_FAILED.to_owned(),
+            session_id: Some(session_id.to_owned()),
+            data,
+            seq: Some(event.seq),
+            durable: true,
+        });
+        Ok(())
     }
 
     fn publish_with(&self, kind: &str, session_id: Option<&str>, data: impl Serialize) -> i64 {

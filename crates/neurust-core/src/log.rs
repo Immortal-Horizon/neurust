@@ -79,6 +79,11 @@ pub struct UndoableRevert {
 pub struct ExecutionClaim {
     /// The session.
     pub session_id: String,
+    /// Sequence of the durable start event that currently owns the claim.
+    pub execution_id: i64,
+    /// Timestamp of the current start event, used only to classify legacy inbox
+    /// deliveries that predate execution-aware delivery records.
+    pub started_at: i64,
     /// How many times it has been tried.
     pub attempt: i32,
 }
@@ -124,6 +129,10 @@ pub struct InboxItem {
     pub delivery: Delivery,
     pub enqueued_at: i64,
     pub delivered_at: Option<i64>,
+    /// Execution that durably claimed delivery, when delivered by an actor.
+    /// `None` is retained for admissions written by older hosts or direct
+    /// storage operations that do not belong to an execution.
+    pub execution_id: Option<i64>,
     pub cancelled_at: Option<i64>,
 }
 
@@ -551,6 +560,101 @@ pub trait EventLog: Send + Sync {
     ///
     /// Returns an error if the log could not be read.
     fn execution_claims(&self) -> Result<Vec<ExecutionClaim>>;
+
+    /// Returns the last durable lifecycle fact for a session, paging until the
+    /// storage implementation explicitly returns an empty page. Page size is
+    /// intentionally not assumed: custom stores may cap reads below `limit`.
+    fn latest_execution_event(&self, session_id: &str) -> Result<Option<Event>> {
+        let mut cursor = 0;
+        let mut latest = None;
+        loop {
+            let page = self.read_after(session_id, cursor, 1000)?;
+            if page.events.is_empty() {
+                break;
+            }
+            if page.cursor <= cursor || page.events.iter().any(|event| event.seq > page.cursor) {
+                return Err(crate::error::Error::msg(
+                    "event log pagination did not make valid forward progress",
+                ));
+            }
+            for event in page.events {
+                if matches!(
+                    event.kind.as_str(),
+                    crate::bus::kind::SESSION_EXECUTION_STARTED
+                        | crate::bus::kind::SESSION_EXECUTION_SUCCEEDED
+                        | crate::bus::kind::SESSION_EXECUTION_FAILED
+                        | crate::bus::kind::SESSION_EXECUTION_INTERRUPTED
+                ) {
+                    latest = Some(event);
+                }
+            }
+            cursor = page.cursor;
+        }
+        Ok(latest)
+    }
+
+    /// Finds the durable terminal fact for one execution identity, draining
+    /// pages without relying on the store's requested page size.
+    fn execution_terminal_event(
+        &self,
+        session_id: &str,
+        execution_id: i64,
+    ) -> Result<Option<Event>> {
+        let mut cursor = execution_id;
+        loop {
+            let page = self.read_after(session_id, cursor, 1000)?;
+            if page.events.is_empty() {
+                return Ok(None);
+            }
+            if page.cursor <= cursor || page.events.iter().any(|event| event.seq > page.cursor) {
+                return Err(crate::error::Error::msg(
+                    "event log pagination did not make valid forward progress",
+                ));
+            }
+            for event in &page.events {
+                if matches!(
+                    event.kind.as_str(),
+                    crate::bus::kind::SESSION_EXECUTION_SUCCEEDED
+                        | crate::bus::kind::SESSION_EXECUTION_FAILED
+                        | crate::bus::kind::SESSION_EXECUTION_INTERRUPTED
+                ) {
+                    let payload: Value = serde_json::from_str(&event.payload)?;
+                    if payload.get("execution_id").and_then(Value::as_i64) == Some(execution_id) {
+                        return Ok(Some(event.clone()));
+                    }
+                }
+            }
+            cursor = page.cursor;
+        }
+    }
+
+    /// Atomically replace a recoverable execution claim with a new execution
+    /// start, but only while the expected claim still owns the session and the
+    /// specified inbox item remains pending. Implementations must serialize
+    /// this transition with inbox delivery. Returning `None` means the
+    /// candidate became stale. Implementations without a shared transactional
+    /// log/inbox boundary should return an error and leave recovery pending.
+    fn resume_execution_claim(
+        &self,
+        _session_id: &str,
+        _expected_execution_id: i64,
+        _pending_input_id: &str,
+        _payload: &str,
+    ) -> Result<Option<Event>> {
+        Err(crate::error::Error::msg("storage does not support atomic execution recovery"))
+    }
+
+    /// Atomically abandon the current execution claim only if it still belongs
+    /// to `expected_execution_id`.
+    fn abandon_execution_claim(
+        &self,
+        _session_id: &str,
+        _expected_execution_id: i64,
+        _undelivered_payload: &str,
+        _delivered_payload: &str,
+    ) -> Result<Option<Event>> {
+        Err(crate::error::Error::msg("storage does not support atomic execution recovery"))
+    }
 }
 
 /// An implementation's own transaction, and the projections written through it.
@@ -873,6 +977,20 @@ pub trait Inbox: Send + Sync {
     /// Returns an error if the queue could not be written.
     fn deliver(&self, id: &str, session_id: &str, delivered_at: i64) -> Result<bool>;
 
+    /// Marks an inbox item delivered only while `execution_id` still owns the
+    /// session's active execution claim. Implementations must serialize this
+    /// with `EventLog::resume_execution_claim` so an old actor cannot deliver
+    /// input after recovery transfers ownership.
+    fn deliver_for_execution(
+        &self,
+        _id: &str,
+        _session_id: &str,
+        _execution_id: i64,
+        _delivered_at: i64,
+    ) -> Result<bool> {
+        Err(crate::error::Error::msg("storage does not support execution-fenced inbox delivery"))
+    }
+
     /// Cancels an item.
     ///
     /// # Errors
@@ -1082,6 +1200,8 @@ pub enum Projection {
     ExecutionFinished {
         /// The session it finished in.
         session_id: String,
+        /// Execution whose terminal event was persisted, when present.
+        execution_id: Option<i64>,
     },
     /// A turn was interrupted.
     ExecutionInterrupted {
@@ -1092,6 +1212,8 @@ pub enum Projection {
         /// A shutdown leaves the claim in place on purpose: it is the only
         /// evidence that something was in flight.
         shutdown: bool,
+        /// Execution whose interruption was persisted, when present.
+        execution_id: Option<i64>,
     },
 }
 
@@ -1216,11 +1338,15 @@ pub fn project(session_id: &str, kind: &str, payload: &str) -> Result<Option<Pro
             Projection::ExecutionStarted { session_id: session_id.to_string() }
         }
         kind::SESSION_EXECUTION_SUCCEEDED | kind::SESSION_EXECUTION_FAILED => {
-            Projection::ExecutionFinished { session_id: session_id.to_string() }
+            Projection::ExecutionFinished {
+                session_id: session_id.to_string(),
+                execution_id: value.get("execution_id").and_then(Value::as_i64),
+            }
         }
         kind::SESSION_EXECUTION_INTERRUPTED => Projection::ExecutionInterrupted {
             session_id: session_id.to_string(),
             shutdown: value.get("cause").and_then(Value::as_str) == Some("shutdown"),
+            execution_id: value.get("execution_id").and_then(Value::as_i64),
         },
         _ => return Ok(None),
     };

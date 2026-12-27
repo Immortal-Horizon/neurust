@@ -50,11 +50,18 @@ pub fn bounded(
             render_limit: limit,
         };
     }
-    let (bounded, _) = crate::util::truncate_bytes(text, limit);
     let reference = store.and_then(|store| {
         store.store(session_id, call_id, text).ok().filter(|reference| !reference.trim().is_empty())
     });
-    Spilled { text: bounded, reference, total: text.len(), render_limit: limit }
+    let mut spilled =
+        Spilled { text: String::new(), reference, total: text.len(), render_limit: limit };
+    // The runner appends `note()` after the preview. Reserve its full rendered
+    // size here so truncating the preview cannot consume the bytes needed to
+    // tell the model how to retrieve the host-retained output.
+    let note_bytes = spilled.note(limit).map_or(0, |note| note.len());
+    let preview_limit = limit.saturating_sub(note_bytes);
+    spilled.text = crate::util::truncate_bytes(text, preview_limit).0;
+    spilled
 }
 
 #[cfg(test)]
@@ -95,12 +102,18 @@ mod tests {
     #[test]
     fn explicit_store_produces_a_readable_opaque_reference() {
         let store = MemoryStore::default();
-        let spilled = bounded(Some(&store), "0123456789", 4, "session", "call");
+        let body = "0123456789".repeat(64);
+        let spilled = bounded(Some(&store), &body, 256, "session", "call");
         let reference = spilled.reference.as_deref().unwrap();
         assert_eq!(reference, "call");
-        assert_eq!(store.read("session", reference).unwrap().as_deref(), Some("0123456789"));
+        assert_eq!(store.read("session", reference).unwrap().as_deref(), Some(body.as_str()));
         assert!(store.read("another-session", reference).unwrap().is_none());
-        assert_eq!(spilled.metadata().unwrap()["outputBytes"], 10);
+        assert_eq!(spilled.metadata().unwrap()["outputBytes"], body.len());
+        assert_eq!(spilled.metadata().unwrap()["outputReference"], reference);
+        let remaining = spilled.render_limit.saturating_sub(spilled.text.len());
+        let note = spilled.note(remaining).unwrap();
+        assert!(note.contains(reference));
+        assert!(spilled.text.len() + note.len() <= spilled.render_limit);
     }
 
     #[test]

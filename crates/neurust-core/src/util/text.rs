@@ -18,12 +18,20 @@ pub(crate) fn truncate_bytes(text: &str, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text.to_string(), false);
     }
-    let mut end = max_bytes.min(text.len());
+    const MARKER: &str = "\n... [truncated]";
+    if max_bytes == 0 {
+        return (String::new(), true);
+    }
+    let content_budget =
+        if max_bytes >= MARKER.len() { max_bytes - MARKER.len() } else { max_bytes };
+    let mut end = content_budget.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
     let mut out = text[..end].to_string();
-    out.push_str("\n... [truncated]");
+    if max_bytes >= MARKER.len() {
+        out.push_str(MARKER);
+    }
     (out, true)
 }
 
@@ -50,8 +58,20 @@ mod tests {
         assert_eq!(truncate_bytes("hello", 10), ("hello".to_string(), false));
         let (out, cut) = truncate_bytes("hello world", 5);
         assert!(cut);
-        assert!(out.starts_with("hello"));
-        assert!(out.contains("truncated"));
+        assert!(out.len() <= 5);
+    }
+
+    #[test]
+    fn truncation_never_exceeds_the_rendered_byte_budget() {
+        for budget in 0.."λabcdefghijk".len() {
+            let (out, cut) = truncate_bytes("λabcdefghijk", budget);
+            assert!(cut);
+            assert!(out.len() <= budget);
+            assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+        }
+        let (out, cut) = truncate_bytes("0123456789", 20);
+        assert!(!cut);
+        assert_eq!(out, "0123456789");
     }
 
     #[test]

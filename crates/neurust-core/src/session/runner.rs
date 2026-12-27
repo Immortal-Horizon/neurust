@@ -2,8 +2,8 @@
 
 use super::stream::StreamCollector;
 use super::{
-    PromptInput, PromptResponseStyle, SessionActor, SessionRuntime, history, prompt_policy,
-    prompt_response_style, prompt_sandbox_modes, session_permissions,
+    ExecutionOutcome, PromptInput, PromptResponseStyle, SessionActor, SessionRuntime, TurnResult,
+    history, prompt_policy, prompt_response_style, prompt_sandbox_modes, session_permissions,
 };
 use crate::agent::Agent;
 use crate::bus::kind;
@@ -49,23 +49,27 @@ impl SessionRuntime {
     /// steer may cut in, at the step boundary; a queued item is delivered when
     /// the model says it is finished, one per step, so a backlog drains a turn at
     /// a time.
-    pub async fn run_prompt(actor: &mut SessionActor<'_>, token: Arc<AtomicBool>) -> bool {
-        Self::run_prompt_with_claim(actor, token, false).await
+    pub async fn run_prompt(actor: &mut SessionActor<'_>, token: Arc<AtomicBool>) -> TurnResult {
+        Self::run_prompt_with_claim(actor, token, None).await
     }
 
     /// Runs a turn whose execution claim was durably recorded before scheduling.
     ///
     /// Used by detached delegation so the child is recoverable even if the
     /// process exits before its background future is first polled.
-    pub async fn run_claimed_prompt(actor: &mut SessionActor<'_>, token: Arc<AtomicBool>) -> bool {
-        Self::run_prompt_with_claim(actor, token, true).await
+    pub async fn run_claimed_prompt(
+        actor: &mut SessionActor<'_>,
+        token: Arc<AtomicBool>,
+        execution_id: i64,
+    ) -> TurnResult {
+        Self::run_prompt_with_claim(actor, token, Some(execution_id)).await
     }
 
     async fn run_prompt_with_claim(
         actor: &mut SessionActor<'_>,
         token: Arc<AtomicBool>,
-        already_claimed: bool,
-    ) -> bool {
+        claimed_execution: Option<i64>,
+    ) -> TurnResult {
         actor.running = true;
         actor.interrupted = Arc::clone(&token);
         token.store(false, Ordering::SeqCst);
@@ -91,18 +95,27 @@ impl SessionRuntime {
 
         // The claim is projected from this event in the same transaction, so an
         // execution can never be recorded without one.
-        if !already_claimed
-            && let Err(error) = actor.runtime.bus.publish_checked(
+        let execution_id = if let Some(execution_id) = claimed_execution {
+            execution_id
+        } else {
+            match actor.runtime.bus.publish_checked(
                 kind::SESSION_EXECUTION_STARTED,
                 &session_id,
                 json!({}),
-            )
-        {
-            tracing::error!(%error, %session_id, "could not persist execution admission");
-            actor.running = false;
-            actor.runtime.idle.set_running(false);
-            return false;
-        }
+            ) {
+                Ok(execution_id) => execution_id,
+                Err(error) => {
+                    tracing::error!(%error, %session_id, "could not persist execution admission");
+                    actor.running = false;
+                    actor.runtime.idle.set_running(false);
+                    return TurnResult {
+                        execution_id: None,
+                        outcome: ExecutionOutcome::Failed(error.to_string()),
+                        deferred_work: false,
+                    };
+                }
+            }
+        };
 
         let mut failure: Option<String> = None;
         let mut interrupted = false;
@@ -249,16 +262,26 @@ impl SessionRuntime {
         //
         // A failed read skips the write and says so, rather than carrying a stale
         // title back over a rename.
-        match actor.runtime.storage.transcript().session(&session_id) {
-            Ok(Some(current)) => actor.session = current,
-            Ok(None) => {}
-            Err(err) => tracing::warn!(
-                target: "engine::session",
-                "could not re-read session {session_id}; leaving its metadata unwritten this turn: {err}"
-            ),
+        let refreshed = match actor.runtime.storage.transcript().session(&session_id) {
+            Ok(Some(current)) => {
+                actor.session = current;
+                true
+            }
+            Ok(None) => false,
+            Err(err) => {
+                tracing::warn!(
+                    target: "engine::session",
+                    "could not re-read session {session_id}; leaving its metadata unwritten this turn: {err}"
+                );
+                false
+            }
+        };
+        if refreshed {
+            actor.session.updated_at = crate::time::now_ms_i64();
         }
-        actor.session.updated_at = crate::time::now_ms_i64();
-        if let Err(err) = actor.runtime.storage.transcript().update_session(&actor.session) {
+        if refreshed
+            && let Err(err) = actor.runtime.storage.transcript().update_session(&actor.session)
+        {
             tracing::warn!(
                 target: "engine::session",
                 "could not update session {session_id}: {err}"
@@ -279,20 +302,41 @@ impl SessionRuntime {
         } else {
             "succeeded"
         };
-        if let Err(error) = actor.runtime.bus.publish_checked(
-            event,
-            &session_id,
-            json!({
-                "outcome": outcome,
-                "error": failure,
-                "cause": if shutdown { "shutdown" } else { "user" },
-                "steps": actor.step,
-            }),
-        ) {
+        let terminal_error = actor
+            .runtime
+            .bus
+            .publish_checked(
+                event,
+                &session_id,
+                json!({
+                    "execution_id": execution_id,
+                    "outcome": outcome,
+                    "error": failure,
+                    "cause": if shutdown { "shutdown" } else { "user" },
+                    "steps": actor.step,
+                }),
+            )
+            .err();
+        if let Some(error) = &terminal_error {
             tracing::error!(%error, %session_id, event, "could not persist terminal execution outcome");
         }
         actor.runtime.idle.set_running(false);
-        deferred_policy_group
+        let outcome = if let Some(error) = terminal_error {
+            ExecutionOutcome::OutcomeUnknown(format!(
+                "could not persist execution {execution_id} terminal outcome: {error}"
+            ))
+        } else if interrupted {
+            ExecutionOutcome::Interrupted
+        } else if let Some(error) = failure {
+            ExecutionOutcome::Failed(error)
+        } else {
+            ExecutionOutcome::Succeeded
+        };
+        TurnResult {
+            execution_id: Some(execution_id),
+            outcome,
+            deferred_work: deferred_policy_group,
+        }
     }
 }
 
@@ -1690,7 +1734,8 @@ async fn run_tool(
 /// disagree about where the output went.
 fn rendered(spilled: crate::spill::Spilled) -> (String, serde_json::Map<String, Value>) {
     let mut text = spilled.text.clone();
-    if let Some(note) = spilled.note() {
+    let remaining = spilled.render_limit.saturating_sub(text.len());
+    if let Some(note) = spilled.note(remaining) {
         text.push_str(&note);
     }
     let metadata =

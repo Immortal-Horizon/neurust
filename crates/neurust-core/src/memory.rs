@@ -283,10 +283,15 @@ impl EventLog for Memory {
                         }),
                     }
                 }
+                crate::bus::kind::SESSION_EXECUTION_INTERRUPTED => {
+                    let payload: Value =
+                        serde_json::from_str(&event.payload).unwrap_or(Value::Null);
+                    if payload.get("cause").and_then(Value::as_str) != Some("shutdown") {
+                        claims.retain(|claim| claim.session_id != event.aggregate_id);
+                    }
+                }
                 crate::bus::kind::SESSION_EXECUTION_SUCCEEDED
-                | crate::bus::kind::SESSION_EXECUTION_FAILED
-                | crate::bus::kind::SESSION_EXECUTION_RECOVERED
-                | crate::bus::kind::SESSION_EXECUTION_INTERRUPTED => {
+                | crate::bus::kind::SESSION_EXECUTION_FAILED => {
                     claims.retain(|claim| claim.session_id != event.aggregate_id);
                 }
                 _ => {}
@@ -848,4 +853,21 @@ pub fn storage(memory: &std::sync::Arc<Memory>) -> Arc<crate::log::Storage> {
         Arc::clone(memory) as Arc<dyn crate::log::InstructionStore>,
         Arc::clone(memory) as Arc<dyn crate::log::SessionPolicyStore>,
     ))
+}
+
+#[cfg(test)]
+mod execution_claim_tests {
+    use super::Memory;
+    use crate::log::EventLog;
+
+    #[test]
+    fn shutdown_interruption_preserves_a_claim_like_sqlite() {
+        let memory = Memory::new();
+        memory.append("ses_1", "session.execution.started", "{}").unwrap();
+        memory.append("ses_1", "session.execution.interrupted", r#"{"cause":"shutdown"}"#).unwrap();
+        assert_eq!(memory.execution_claims().unwrap().len(), 1);
+
+        memory.append("ses_1", "session.execution.interrupted", r#"{"cause":"user"}"#).unwrap();
+        assert!(memory.execution_claims().unwrap().is_empty());
+    }
 }

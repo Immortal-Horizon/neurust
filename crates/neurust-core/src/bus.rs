@@ -148,7 +148,7 @@ pub struct Bus {
     /// `None` means ephemeral-only, which is the right default for a bus that
     /// has no log: it can never claim to have recorded something.
     log: Option<Arc<dyn EventLog>>,
-    persistence_failures: Arc<Mutex<HashMap<String, PersistenceFailure>>>,
+    persistence_failures: Arc<Mutex<HashMap<(String, i64), PersistenceFailure>>>,
 }
 
 /// A process-local diagnostic for an execution fact that could not be made
@@ -157,6 +157,7 @@ pub struct Bus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersistenceFailure {
     pub cursor: i64,
+    pub execution_id: Option<i64>,
     pub event_kind: String,
     pub error: String,
 }
@@ -213,7 +214,7 @@ impl Bus {
         }
         let Some(log) = self.log.as_ref() else {
             let error = "event bus has no durable log".to_owned();
-            self.record_persistence_failure(kind, session_id, 0, &error);
+            self.record_persistence_failure(kind, session_id, 0, None, &error);
             return Err(crate::error::Error::msg(error));
         };
         let payload = serde_json::to_value(&data)?;
@@ -221,16 +222,20 @@ impl Bus {
             Ok(stored) => stored,
             Err(error) => {
                 let cursor = log.cursor(session_id).unwrap_or_default();
-                self.record_persistence_failure(kind, session_id, cursor, &error.to_string());
+                let execution_id =
+                    serde_json::from_value::<serde_json::Value>(payload.clone()).ok().and_then(
+                        |value| value.get("execution_id").and_then(serde_json::Value::as_i64),
+                    );
+                self.record_persistence_failure(
+                    kind,
+                    session_id,
+                    cursor,
+                    execution_id,
+                    &error.to_string(),
+                );
                 return Err(crate::error::Error::Storage(error.to_string()));
             }
         };
-        if kind == kind::SESSION_EXECUTION_STARTED {
-            self.persistence_failures
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(session_id);
-        }
         self.emit(Event {
             id: id::event(),
             created: crate::time::now_ms(),
@@ -248,6 +253,7 @@ impl Bus {
         event_kind: &str,
         session_id: &str,
         cursor: i64,
+        execution_id: Option<i64>,
         error: &str,
     ) {
         if !is_execution_lifecycle_event(event_kind) {
@@ -255,13 +261,16 @@ impl Bus {
         }
         let failure = PersistenceFailure {
             cursor,
+            execution_id,
             event_kind: event_kind.to_owned(),
             error: error.to_owned(),
         };
-        self.persistence_failures
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(session_id.to_owned(), failure.clone());
+        if let Some(execution_id) = execution_id {
+            self.persistence_failures
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert((session_id.to_owned(), execution_id), failure.clone());
+        }
         self.emit(Event {
             id: id::event(),
             created: crate::time::now_ms(),
@@ -269,6 +278,7 @@ impl Bus {
             session_id: Some(session_id.to_owned()),
             data: serde_json::json!({
                 "event_kind": failure.event_kind,
+                "execution_id": failure.execution_id,
                 "error": failure.error,
             }),
             seq: None,
@@ -282,13 +292,12 @@ impl Bus {
     pub fn execution_persistence_failure(
         &self,
         session_id: &str,
-        after: i64,
+        execution_id: i64,
     ) -> Option<PersistenceFailure> {
         self.persistence_failures
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(session_id)
-            .filter(|failure| failure.cursor >= after)
+            .get(&(session_id.to_owned(), execution_id))
             .cloned()
     }
 
@@ -504,9 +513,9 @@ mod tests {
             bus.publish_checked(kind::SESSION_EXECUTION_STARTED, "ses_1", serde_json::json!({}))
                 .is_err()
         );
-        let failure = bus.execution_persistence_failure("ses_1", 0).unwrap();
-        assert_eq!(failure.event_kind, kind::SESSION_EXECUTION_STARTED);
-        assert_eq!(failures.try_recv().unwrap().kind, kind::SESSION_EXECUTION_PERSISTENCE_FAILED);
+        let event = failures.try_recv().unwrap();
+        assert_eq!(event.kind, kind::SESSION_EXECUTION_PERSISTENCE_FAILED);
+        assert!(event.data["execution_id"].is_null());
 
         let (bus, memory) = bus_with_session();
         let mut rx = bus.subscribe();
@@ -539,21 +548,21 @@ mod tests {
             bus.publish_checked(
                 kind::SESSION_EXECUTION_SUCCEEDED,
                 "ses_1",
-                serde_json::json!({"outcome": "succeeded"}),
+                serde_json::json!({"execution_id": 7, "outcome": "succeeded"}),
             )
             .is_err()
         );
         let event = receiver.try_recv().unwrap();
         assert_eq!(event.kind, kind::SESSION_EXECUTION_PERSISTENCE_FAILED);
         assert!(!event.durable);
-        let failure = bus.execution_persistence_failure("ses_1", 0).unwrap();
+        let failure = bus.execution_persistence_failure("ses_1", 7).unwrap();
         assert_eq!(failure.event_kind, kind::SESSION_EXECUTION_SUCCEEDED);
         assert_eq!(failure.error, "injected append failure");
         assert_eq!(EventLog::count(inner.as_ref(), None).unwrap(), 0);
     }
 
     #[test]
-    fn a_new_successfully_admitted_execution_clears_an_old_persistence_failure() {
+    fn a_new_execution_does_not_clear_an_older_execution_persistence_failure() {
         let inner = Arc::new(Memory::new());
         let log = Arc::new(FailAppendLog { inner, fail: std::sync::atomic::AtomicBool::new(true) });
         let bus = Bus::with_log(8, log.clone());
@@ -562,17 +571,18 @@ mod tests {
             bus.publish_checked(
                 kind::SESSION_EXECUTION_SUCCEEDED,
                 "ses_1",
-                serde_json::json!({"outcome": "succeeded"}),
+                serde_json::json!({"execution_id": 99, "outcome": "succeeded"}),
             )
             .is_err()
         );
-        assert!(bus.execution_persistence_failure("ses_1", 0).is_some());
+        assert!(bus.execution_persistence_failure("ses_1", 99).is_some());
 
         log.fail.store(false, std::sync::atomic::Ordering::SeqCst);
         bus.publish_checked(kind::SESSION_EXECUTION_STARTED, "ses_1", serde_json::json!({}))
             .unwrap();
 
-        assert_eq!(bus.execution_persistence_failure("ses_1", 0), None);
+        assert!(bus.execution_persistence_failure("ses_1", 99).is_some());
+        assert_eq!(bus.execution_persistence_failure("ses_1", 1), None);
     }
 
     /// Deltas are the whole point of the ephemeral set: broadcast, never stored.

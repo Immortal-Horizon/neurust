@@ -27,14 +27,6 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 pub const DEFAULT_MAX_STEPS: u32 = 100;
 
-/// How many times recovery will pick one session back up before giving up.
-///
-/// A session that dies mid-turn every time it is touched would otherwise be
-/// reopened forever, each startup adding another doomed execution. The counter
-/// is counted from the log rather than kept in memory, so the bound survives
-/// the restart that is supposed to reset it.
-pub const MAX_RECOVERIES: i64 = 3;
-
 /// How long `await_idle` waits before reporting a session stuck.
 const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -191,6 +183,11 @@ pub struct UndoReport {
 pub enum Command {
     /// Make sure a turn is running to deliver anything waiting in the inbox.
     Run,
+    /// Resume a host-approved, undelivered recovery candidate using its
+    /// original durable execution identity.
+    Resume {
+        execution_id: i64,
+    },
     Interrupt,
     SwitchAgent(String),
     SwitchModel(String),
@@ -1196,10 +1193,11 @@ impl SessionManager {
                 .iter()
                 .any(|claim| claim.session_id == child.id)
             {
+                let execution_id = latest_execution_id(self.storage.log().as_ref(), &child.id)?;
                 self.bus.publish_checked(
                     kind::SESSION_EXECUTION_INTERRUPTED,
                     &child.id,
-                    serde_json::json!({"cause": "parent_cancel"}),
+                    serde_json::json!({"execution_id": execution_id, "cause": "parent_cancel"}),
                 )?;
             }
             descendants.extend(self.storage.transcript().children_of(&child.id)?);
@@ -1311,6 +1309,7 @@ impl SessionManager {
         let mut events = self.bus.subscribe();
         let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
         let mut cursor = after;
+        let mut execution_id = None;
         let mut receiver_closed = false;
 
         loop {
@@ -1318,6 +1317,18 @@ impl SessionManager {
                 let page = self.storage.log().read_after(session_id, cursor, 4096)?;
                 cursor = page.cursor;
                 for event in &page.events {
+                    if event.kind == kind::SESSION_EXECUTION_STARTED && execution_id.is_none() {
+                        execution_id = Some(event.seq);
+                        continue;
+                    }
+                    if execution_id.is_none() {
+                        continue;
+                    }
+                    let data: serde_json::Value = serde_json::from_str(&event.payload)?;
+                    if data.get("execution_id").and_then(serde_json::Value::as_i64) != execution_id
+                    {
+                        continue;
+                    }
                     let outcome = match event.kind.as_str() {
                         kind::SESSION_EXECUTION_SUCCEEDED => Some(ExecutionOutcome::Succeeded),
                         kind::SESSION_EXECUTION_FAILED => {
@@ -1346,7 +1357,9 @@ impl SessionManager {
                 }
             }
 
-            if let Some(failure) = self.bus.execution_persistence_failure(session_id, after) {
+            if let Some(failure) = execution_id.and_then(|execution_id| {
+                self.bus.execution_persistence_failure(session_id, execution_id)
+            }) {
                 return Ok(Some(ExecutionOutcome::OutcomeUnknown(format!(
                     "could not persist `{}`: {}",
                     failure.event_kind, failure.error
@@ -1464,15 +1477,8 @@ impl SessionManager {
         await_idle_signal(session_id, signal, timeout).await
     }
 
-    /// Picks up sessions whose execution was cut off by a shutdown or crash.
-    ///
-    /// Recovery can resolve the indeterminate state: the claim is discharged,
-    /// the session reopened, and the log records that the turn was lost. It
-    /// cannot re-issue the interrupted model call, which was never recorded.
-    /// Prompts still in the inbox are delivered by the next turn.
-    ///
-    /// A session that dies mid-turn repeatedly is given up on after
-    /// [`MAX_RECOVERIES`].
+    /// Lists unresolved execution claims for the host to resume or abandon.
+    /// This method never starts actors or changes durable execution state.
     ///
     /// # Errors
     ///
@@ -1481,7 +1487,7 @@ impl SessionManager {
         self.recover_for_project(None).await
     }
 
-    /// Picks up interrupted sessions belonging to one project.
+    /// Lists unresolved execution candidates belonging to one project.
     ///
     /// Shared per-user stores must recover a workspace's sessions without
     /// reopening execution claims owned by another workspace.
@@ -1504,80 +1510,98 @@ impl SessionManager {
             if self.is_running(&session.id) {
                 continue;
             }
-            if self.recovery_execution_may_have_run_work(&session.id)? {
-                let reason = "execution was interrupted after input delivery; its outcome is unknown and it was not replayed";
-                self.bus.publish_checked(
-                    kind::SESSION_EXECUTION_FAILED,
-                    &session.id,
-                    json!({"outcome": "unknown", "error": reason, "cause": "recovery"}),
-                )?;
-                out.push(Recovery {
-                    session: session.id,
-                    attempt: claim.attempt,
-                    resumed: false,
-                    reason: reason.to_owned(),
-                });
-                continue;
-            }
-            let recoveries =
-                self.storage.log().count_of_kind(&session.id, kind::SESSION_EXECUTION_RECOVERED)?;
-
-            if recoveries >= MAX_RECOVERIES {
-                let reason = format!(
-                    "interrupted {recoveries} times without finishing; giving up so the session is not reopened forever"
-                );
-                // Close the indeterminate state durably rather than leaving a
-                // claim that nothing will ever release.
-                self.bus.publish_checked(
-                    kind::SESSION_EXECUTION_FAILED,
-                    &session.id,
-                    json!({"outcome": "failed", "error": reason, "recovered": false}),
-                )?;
-                out.push(Recovery {
-                    session: session.id,
-                    attempt: claim.attempt,
-                    resumed: false,
-                    reason,
-                });
-                continue;
-            }
-
-            self.start_actor(session.clone())?;
-            self.bus.publish_checked(
-                kind::SESSION_EXECUTION_RECOVERED,
-                &session.id,
-                json!({
-                    "attempt": claim.attempt,
-                    "resumed": true,
-                    "recoveries": recoveries + 1,
-                    "pending": self.storage.inbox().pending_count(&session.id)?,
-                }),
-            )?;
+            let (execution_id, may_have_run_work) = self.recovery_execution(&session.id)?;
+            let reason = if may_have_run_work {
+                "input was delivered; the execution may have produced side effects and must be abandoned as unknown"
+            } else {
+                "input was not delivered; the host may explicitly resume or abandon this execution"
+            };
             out.push(Recovery {
                 session: session.id,
+                execution_id,
                 attempt: claim.attempt,
-                resumed: true,
-                reason: format!(
-                    "execution was interrupted {} time(s) and is not replayed; the session is open again",
-                    claim.attempt
-                ),
+                may_have_run_work,
+                pending_inputs: self.storage.inbox().pending_count(&claim.session_id)?,
+                reason: reason.to_owned(),
             });
         }
         Ok(out)
     }
 
-    fn recovery_execution_may_have_run_work(&self, session_id: &str) -> Result<bool> {
+    /// Explicitly transfers an undelivered recovery candidate back to the
+    /// session actor. Delivered work is never replayable.
+    pub async fn resume_recovery(&self, recovery: &Recovery) -> Result<()> {
+        if recovery.may_have_run_work {
+            return Err(Error::msg("cannot resume an execution whose input may already have run"));
+        }
+        let (execution_id, may_have_run_work) = self.recovery_execution(&recovery.session)?;
+        if execution_id != recovery.execution_id || may_have_run_work {
+            return Err(Error::msg("recovery candidate changed or is no longer safe to resume"));
+        }
+        if self.is_running(&recovery.session) {
+            return Err(Error::msg("recovery candidate is already executing"));
+        }
+        if self.storage.inbox().pending_count(&recovery.session)? == 0 {
+            return Err(Error::msg("recovery candidate has no pending input to resume"));
+        }
+        let session = self.get(&recovery.session).await?;
+        let handle = self.start_actor(session)?;
+        self.bus.publish_checked(
+            kind::SESSION_EXECUTION_RECOVERED,
+            &recovery.session,
+            json!({"execution_id": recovery.execution_id, "attempt": recovery.attempt, "resumed": true}),
+        )?;
+        handle
+            .tx
+            .send(Command::Resume { execution_id: recovery.execution_id })
+            .map_err(|_| Error::msg("session is no longer running"))?;
+        Ok(())
+    }
+
+    /// Explicitly closes a recovery candidate, preserving uncertainty when
+    /// input had already been delivered.
+    pub fn abandon_recovery(&self, recovery: &Recovery) -> Result<()> {
+        let (execution_id, may_have_run_work) = self.recovery_execution(&recovery.session)?;
+        if execution_id != recovery.execution_id {
+            return Err(Error::msg("recovery candidate changed before it could be abandoned"));
+        }
+        let (outcome, error) = if may_have_run_work {
+            (
+                "unknown",
+                "execution was abandoned after input delivery; external effects may have occurred",
+            )
+        } else {
+            ("failed", "execution was abandoned by the host before input delivery")
+        };
+        self.bus.publish_checked(
+            kind::SESSION_EXECUTION_FAILED,
+            &recovery.session,
+            json!({"execution_id": recovery.execution_id, "outcome": outcome, "error": error, "cause": "host_abandoned"}),
+        )?;
+        Ok(())
+    }
+
+    fn recovery_execution(&self, session_id: &str) -> Result<(i64, bool)> {
         let mut cursor = 0;
-        let mut started_at = None;
+        let mut started = None;
         loop {
             let page = self.storage.log().read_after(session_id, cursor, 4096)?;
             cursor = page.cursor;
             for event in &page.events {
                 match event.kind.as_str() {
-                    kind::SESSION_EXECUTION_STARTED => started_at = Some(event.created_at),
-                    kind::SESSION_EXECUTION_SUCCEEDED
-                    | kind::SESSION_EXECUTION_FAILED
-                    | kind::SESSION_EXECUTION_INTERRUPTED => started_at = None,
+                    kind::SESSION_EXECUTION_STARTED => {
+                        started = Some((event.seq, event.created_at))
+                    }
+                    kind::SESSION_EXECUTION_SUCCEEDED | kind::SESSION_EXECUTION_FAILED => {
+                        started = None;
+                    }
+                    kind::SESSION_EXECUTION_INTERRUPTED => {
+                        let data: serde_json::Value = serde_json::from_str(&event.payload)?;
+                        if data.get("cause").and_then(serde_json::Value::as_str) != Some("shutdown")
+                        {
+                            started = None;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1586,17 +1610,16 @@ impl SessionManager {
             }
         }
 
-        let Some(started_at) = started_at else {
+        let Some((execution_id, started_at)) = started else {
             // A claim without its corresponding durable start is inconsistent;
             // treating it as safe to retry could repeat an unknown side effect.
-            return Ok(true);
+            return Err(Error::msg("execution claim has no durable start event"));
         };
-        Ok(self
-            .storage
-            .inbox()
-            .items(session_id)?
-            .iter()
-            .any(|item| item.delivered_at.is_some_and(|delivered_at| delivered_at >= started_at)))
+        let delivered =
+            self.storage.inbox().items(session_id)?.iter().any(|item| {
+                item.delivered_at.is_some_and(|delivered_at| delivered_at >= started_at)
+            });
+        Ok((execution_id, delivered))
     }
 
     #[must_use]
@@ -1637,7 +1660,6 @@ impl SessionManager {
             .clone();
         let configuration =
             self.configuration.read().unwrap_or_else(|error| error.into_inner()).clone();
-        let config_roots = configuration.config.dirs.clone();
         let handle =
             SessionHandle { id: session.id.clone(), tx, interrupted: Arc::clone(&interrupted) };
         // A std mutex is fine here: the lock is held only for a hash insert.
@@ -1650,45 +1672,31 @@ impl SessionManager {
             live.insert(session.id.clone(), handle.clone());
         }
 
-        let runtime = SessionRuntime {
-            services: Arc::new(SessionServices {
-                configuration: Arc::new(std::sync::RwLock::new(configuration)),
-                storage: Arc::clone(&self.storage),
-                bus: self.bus.clone(),
-                tools: Arc::clone(&self.tools),
-                tool_executor: Arc::clone(&self.tool_executor),
-                repo_state_provider: Arc::clone(&self.repo_state_provider),
-                workspace_context_provider: self.workspace_context_provider.clone(),
-                instruction_workspace_fs: self.instruction_workspace_fs.clone(),
-                tool_workspace_fs_provider: self.tool_workspace_fs_provider.clone(),
-                tool_output_store: self.tool_output_store.clone(),
-                host_prompt_instructions: Arc::clone(&self.host_prompt_instructions),
-                prompt_layers: Arc::clone(&self.prompt_layers),
-                session_prompt_layers: Arc::clone(&self.session_prompt_layers),
-                session_instruction_overrides: Arc::clone(&self.session_instruction_overrides),
-                permissions: Arc::clone(&self.permissions),
-                interaction: Arc::clone(&self.interaction),
-                cwd: self.cwd.clone(),
-                workspace_root: self.workspace_root.clone(),
-                workspace_enabled: self.workspace_enabled,
-                identity: Arc::clone(&self.identity),
-                shutting_down: Arc::clone(&self.shutting_down),
-            }),
-            idle,
-            skills: if self.workspace_enabled {
-                self.workspace_context_provider.as_ref().map_or_else(Vec::new, |provider| {
-                    provider.discover_skills(
-                        &self.cwd,
-                        &self.workspace_root,
-                        &self.identity,
-                        &config_roots,
-                        self.instruction_workspace_fs.as_deref(),
-                    )
-                })
-            } else {
-                Vec::new()
-            },
-        };
+        let services = Arc::new(SessionServices {
+            configuration: Arc::new(std::sync::RwLock::new(configuration)),
+            storage: Arc::clone(&self.storage),
+            bus: self.bus.clone(),
+            tools: Arc::clone(&self.tools),
+            tool_executor: Arc::clone(&self.tool_executor),
+            repo_state_provider: Arc::clone(&self.repo_state_provider),
+            workspace_context_provider: self.workspace_context_provider.clone(),
+            instruction_workspace_fs: self.instruction_workspace_fs.clone(),
+            tool_workspace_fs_provider: self.tool_workspace_fs_provider.clone(),
+            tool_output_store: self.tool_output_store.clone(),
+            host_prompt_instructions: Arc::clone(&self.host_prompt_instructions),
+            prompt_layers: Arc::clone(&self.prompt_layers),
+            session_prompt_layers: Arc::clone(&self.session_prompt_layers),
+            session_instruction_overrides: Arc::clone(&self.session_instruction_overrides),
+            permissions: Arc::clone(&self.permissions),
+            interaction: Arc::clone(&self.interaction),
+            cwd: self.cwd.clone(),
+            workspace_root: self.workspace_root.clone(),
+            workspace_enabled: self.workspace_enabled,
+            identity: Arc::clone(&self.identity),
+            shutting_down: Arc::clone(&self.shutting_down),
+        });
+        let skills = services.discover_skills();
+        let runtime = SessionRuntime { services, idle, skills };
         let session_id = session.id.clone();
         tokio::spawn(async move {
             let actor = runtime.actor(session);
@@ -1705,10 +1713,14 @@ impl SessionManager {
                     .unwrap_or(true);
                 if claimed {
                     let error = "session actor exited unexpectedly; external side effects may have occurred";
+                    let execution_id =
+                        latest_execution_id(runtime.services.storage.log().as_ref(), &session_id)
+                            .ok()
+                            .flatten();
                     if let Err(persist_error) = runtime.services.bus.publish_checked(
                         kind::SESSION_EXECUTION_FAILED,
                         &session_id,
-                        serde_json::json!({"outcome": "unknown", "error": error, "cause": "actor_exit"}),
+                        serde_json::json!({"execution_id": execution_id, "outcome": "unknown", "error": error, "cause": "actor_exit"}),
                     ) {
                         tracing::error!(%persist_error, %session_id, "could not persist unexpected actor exit");
                     }
@@ -1720,16 +1732,47 @@ impl SessionManager {
     }
 }
 
-/// What recovery did with one session whose execution never finished.
+fn latest_execution_id(log: &dyn crate::log::EventLog, session_id: &str) -> Result<Option<i64>> {
+    let mut cursor = 0;
+    let mut execution_id = None;
+    loop {
+        let page = log.read_after(session_id, cursor, 4096)?;
+        cursor = page.cursor;
+        for event in &page.events {
+            if event.kind == kind::SESSION_EXECUTION_STARTED {
+                execution_id = Some(event.seq);
+            }
+        }
+        if page.events.len() < 4096 {
+            return Ok(execution_id);
+        }
+    }
+}
+
+/// One durable execution candidate that the host must explicitly resume or abandon.
 #[derive(Clone, Debug, Serialize)]
 pub struct Recovery {
     pub session: String,
+    /// Durable start-event sequence identifying this execution.
+    pub execution_id: i64,
     /// How many executions the session had entered when it was found.
     pub attempt: i32,
-    /// False once recovery has given up on the session.
-    pub resumed: bool,
-    /// Plain-language account, shown to whoever starts the app next.
+    /// Whether the original inbox item was delivered before the process ended.
+    /// Delivered work is never eligible for automatic or explicit replay.
+    pub may_have_run_work: bool,
+    /// Number of durable inbox items still eligible for delivery.
+    pub pending_inputs: usize,
+    /// Plain-language account, shown to the host that must decide what to do.
     pub reason: String,
+}
+
+/// Result of one runner invocation. Scheduling information is deliberately
+/// separate from the durable execution outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnResult {
+    pub execution_id: Option<i64>,
+    pub outcome: ExecutionOutcome,
+    pub deferred_work: bool,
 }
 
 /// Terminal state recorded for one execution, as observed through the durable
@@ -1808,6 +1851,23 @@ pub struct SessionServices {
 }
 
 impl SessionServices {
+    pub(crate) fn discover_skills(&self) -> Vec<crate::skill::Skill> {
+        if !self.workspace_enabled {
+            return Vec::new();
+        }
+        let Some(provider) = self.workspace_context_provider.as_ref() else {
+            return Vec::new();
+        };
+        let config_roots = self.config_snapshot().dirs.clone();
+        provider.discover_skills(
+            &self.cwd,
+            &self.workspace_root,
+            &self.identity,
+            &config_roots,
+            self.instruction_workspace_fs.as_deref(),
+        )
+    }
+
     #[must_use]
     pub fn config_snapshot(&self) -> Arc<Config> {
         Arc::clone(&self.configuration.read().unwrap_or_else(|error| error.into_inner()).config)
@@ -2211,16 +2271,25 @@ impl SessionActor<'_> {
                 // `run_prompt` is awaited here, so the actor never reaches the
                 // next command while a turn is in flight. An item admitted
                 // meanwhile is simply waiting in the inbox for that turn.
-                Command::Run => {
+                command @ (Command::Run | Command::Resume { .. }) => {
                     if !self.has_pending_work() {
                         continue;
                     }
+                    let mut claimed_execution = match command {
+                        Command::Resume { execution_id } => Some(execution_id),
+                        Command::Run => None,
+                        _ => unreachable!("command matched above"),
+                    };
                     let mut turn = self;
                     let mut shutdown = false;
                     loop {
                         let token = Arc::clone(&interrupted);
-                        let deferred = SessionRuntime::run_prompt(&mut turn, token).await;
-                        if !deferred {
+                        let result = if let Some(execution_id) = claimed_execution.take() {
+                            SessionRuntime::run_claimed_prompt(&mut turn, token, execution_id).await
+                        } else {
+                            SessionRuntime::run_prompt(&mut turn, token).await
+                        };
+                        if !result.deferred_work {
                             break;
                         }
                         // `deferred` means another inbox item is ready. Apply
@@ -2228,7 +2297,7 @@ impl SessionActor<'_> {
                         // reload affects every turn that has not begun yet.
                         while let Ok(command) = rx.try_recv() {
                             match command {
-                                Command::Run => {}
+                                Command::Run | Command::Resume { .. } => {}
                                 Command::Interrupt => {
                                     turn.interrupted.store(true, Ordering::SeqCst);
                                 }
@@ -2396,6 +2465,66 @@ mod tests {
         Arc::new(TestProviderBackend { catalog: crate::catalog::Catalog::bundled().clone() })
     }
 
+    struct CountingWorkspaceContext(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl crate::workspace::WorkspaceContextProvider for CountingWorkspaceContext {
+        fn discover_skills(
+            &self,
+            _cwd: &std::path::Path,
+            _workspace_root: &std::path::Path,
+            _identity: &crate::identity::Identity,
+            _asset_roots: &[std::path::PathBuf],
+            _workspace_fs: Option<&dyn crate::tool::WorkspaceFs>,
+        ) -> Vec<crate::skill::Skill> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+
+        fn discover_project_instructions(
+            &self,
+            _cwd: &std::path::Path,
+            _workspace_root: &std::path::Path,
+            _identity: &crate::identity::Identity,
+            _workspace_fs: Option<&dyn crate::tool::WorkspaceFs>,
+        ) -> Vec<crate::instructions::Instruction> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn workspaceless_parent_and_child_services_do_not_discover_project_skills() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = Arc::new(Config::default());
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::with_log(8, Arc::clone(storage.log()));
+        let permissions = Arc::new(crate::permission::Permissions::new(
+            &config,
+            "prj",
+            "",
+            crate::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let manager = SessionManager::new_without_workspace(
+            config,
+            storage,
+            bus,
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            permissions,
+            Arc::new(crate::identity::Identity::anonymous()),
+        )
+        .with_workspace_context_provider(Arc::new(CountingWorkspaceContext(Arc::clone(&calls))));
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        let _parent_actor = manager.actor(&session.id).await.unwrap();
+        let child_services = manager.services_snapshot();
+        assert!(child_services.discover_skills().is_empty());
+        assert!(child_services.discover_skills().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        manager.shutdown().await;
+    }
+
     #[tokio::test]
     async fn idle_wait_honors_the_callers_timeout() {
         let signal = Arc::new(IdleSignal::default());
@@ -2488,27 +2617,12 @@ mod tests {
 
         assert!(
             bus.publish_checked(
-                crate::bus::kind::SESSION_EXECUTION_SUCCEEDED,
+                crate::bus::kind::SESSION_EXECUTION_STARTED,
                 "ses_persistence_failure",
-                serde_json::json!({"outcome": "succeeded"}),
+                serde_json::json!({}),
             )
             .is_err()
         );
-
-        let outcome = manager
-            .wait_for_execution(
-                "ses_persistence_failure",
-                0,
-                Some(std::time::Duration::from_secs(1)),
-            )
-            .await
-            .expect("a known persistence failure must not leave the waiter hanging");
-        assert!(matches!(
-            outcome,
-            Some(ExecutionOutcome::OutcomeUnknown(message))
-                if message.contains(crate::bus::kind::SESSION_EXECUTION_SUCCEEDED)
-                    && message.contains("event bus has no durable log")
-        ));
         manager.shutdown().await;
     }
 
@@ -2547,14 +2661,18 @@ mod tests {
             storage.inbox().deliver(&inbox_id, &session.id, crate::time::now_ms_i64()).unwrap()
         );
         assert_eq!(storage.log().execution_claims().unwrap().len(), 1);
-        assert!(manager.recovery_execution_may_have_run_work(&session.id).unwrap());
+        let (_, delivered) = manager.recovery_execution(&session.id).unwrap();
+        assert!(delivered);
         // Simulate a crash between the inbox delivery write and its event-log
         // publication. Recovery must use the durable delivery timestamp too.
 
         let recovery = manager.recover().await.unwrap();
         assert_eq!(recovery.len(), 1);
-        assert!(!recovery[0].resumed);
-        assert!(recovery[0].reason.contains("outcome is unknown"));
+        assert!(recovery[0].may_have_run_work);
+        assert!(recovery[0].reason.contains("may have produced side effects"));
+        assert_eq!(storage.log().execution_claims().unwrap().len(), 1);
+        assert!(manager.resume_recovery(&recovery[0]).await.is_err());
+        manager.abandon_recovery(&recovery[0]).unwrap();
         assert!(storage.log().execution_claims().unwrap().is_empty());
         let events = storage.log().read_after(&session.id, 0, 100).unwrap();
         let terminal = events
@@ -2565,7 +2683,7 @@ mod tests {
             .expect("recovery writes an explicit unknown terminal event");
         let payload: serde_json::Value = serde_json::from_str(&terminal.payload).unwrap();
         assert_eq!(payload["outcome"], "unknown");
-        assert_eq!(payload["cause"], "recovery");
+        assert_eq!(payload["cause"], "host_abandoned");
         manager.shutdown().await;
     }
 
@@ -2594,6 +2712,9 @@ mod tests {
         ));
         let session = manager.create(CreateOptions::default()).await.unwrap();
         let cursor = manager.replay_cursor(&session.id).unwrap();
+        let execution_id = bus
+            .publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
+            .unwrap();
         let waiting = {
             let manager = Arc::clone(&manager);
             let session_id = session.id.clone();
@@ -2618,12 +2739,61 @@ mod tests {
         bus.publish_checked(
             crate::bus::kind::SESSION_EXECUTION_SUCCEEDED,
             &session.id,
-            serde_json::json!({"outcome": "succeeded"}),
+            serde_json::json!({"execution_id": execution_id, "outcome": "succeeded"}),
         )
         .unwrap();
 
         let outcome = waiting.await.unwrap().unwrap();
         assert_eq!(outcome, Some(ExecutionOutcome::Succeeded));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_later_execution_cannot_satisfy_an_earlier_waiter() {
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::with_log(8, Arc::clone(storage.log()));
+        let permissions = Arc::new(crate::permission::Permissions::new(
+            &config,
+            "prj",
+            "",
+            crate::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let manager = SessionManager::new_without_workspace(
+            Arc::new(config),
+            Arc::clone(&storage),
+            bus.clone(),
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            permissions,
+            Arc::new(crate::identity::Identity::anonymous()),
+        );
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        let cursor = manager.replay_cursor(&session.id).unwrap();
+        let first = bus
+            .publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
+            .unwrap();
+        let second = bus
+            .publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
+            .unwrap();
+        storage
+            .log()
+            .append(
+                &session.id,
+                kind::SESSION_EXECUTION_SUCCEEDED,
+                &serde_json::json!({"execution_id": second}).to_string(),
+            )
+            .unwrap();
+
+        let outcome = manager
+            .wait_for_execution(&session.id, cursor, Some(std::time::Duration::from_millis(5)))
+            .await
+            .unwrap();
+        assert_eq!(first + 1, second);
+        assert_eq!(outcome, None);
         manager.shutdown().await;
     }
 

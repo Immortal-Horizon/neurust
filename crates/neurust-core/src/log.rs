@@ -1215,9 +1215,7 @@ pub fn project(session_id: &str, kind: &str, payload: &str) -> Result<Option<Pro
         kind::SESSION_EXECUTION_STARTED => {
             Projection::ExecutionStarted { session_id: session_id.to_string() }
         }
-        kind::SESSION_EXECUTION_SUCCEEDED
-        | kind::SESSION_EXECUTION_FAILED
-        | kind::SESSION_EXECUTION_RECOVERED => {
+        kind::SESSION_EXECUTION_SUCCEEDED | kind::SESSION_EXECUTION_FAILED => {
             Projection::ExecutionFinished { session_id: session_id.to_string() }
         }
         kind::SESSION_EXECUTION_INTERRUPTED => Projection::ExecutionInterrupted {
@@ -1245,7 +1243,6 @@ const FOLDED: &[&str] = &[
     crate::bus::kind::SESSION_EXECUTION_SUCCEEDED,
     crate::bus::kind::SESSION_EXECUTION_FAILED,
     crate::bus::kind::SESSION_EXECUTION_INTERRUPTED,
-    crate::bus::kind::SESSION_EXECUTION_RECOVERED,
 ];
 
 /// The token usage of a payload.

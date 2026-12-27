@@ -1,25 +1,23 @@
 //! Bounds model-visible tool output without assuming that the host persists it.
 
-/// Stable reference prefix understood by tools that opt into reading stored
-/// output. The store-specific identifier remains opaque to the engine.
-pub const REFERENCE_PREFIX: &str = "neurust-output://";
-
 /// A bounded output and optional host-owned reference to its complete value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spilled {
     pub text: String,
     pub reference: Option<String>,
     total: usize,
+    pub(crate) render_limit: usize,
 }
 
 impl Spilled {
     #[must_use]
-    pub fn note(&self) -> Option<String> {
+    pub fn note(&self, max_bytes: usize) -> Option<String> {
         self.reference.as_ref().map(|reference| {
-            format!(
+            let note = format!(
                 "\n\nThe full output ({} bytes) is retained by the host output store under opaque reference {:?}. A host-provided tool or application operation may retrieve it if authorized.\n",
                 self.total, reference
-            )
+            );
+            crate::util::truncate_bytes(&note, max_bytes).0
         })
     }
 
@@ -45,17 +43,18 @@ pub fn bounded(
     call_id: &str,
 ) -> Spilled {
     if text.len() <= limit {
-        return Spilled { text: text.to_owned(), reference: None, total: text.len() };
+        return Spilled {
+            text: text.to_owned(),
+            reference: None,
+            total: text.len(),
+            render_limit: limit,
+        };
     }
     let (bounded, _) = crate::util::truncate_bytes(text, limit);
     let reference = store.and_then(|store| {
-        store
-            .store(session_id, call_id, text)
-            .ok()
-            .filter(|reference| !reference.trim().is_empty())
-            .map(|reference| format!("{REFERENCE_PREFIX}{reference}"))
+        store.store(session_id, call_id, text).ok().filter(|reference| !reference.trim().is_empty())
     });
-    Spilled { text: bounded, reference, total: text.len() }
+    Spilled { text: bounded, reference, total: text.len(), render_limit: limit }
 }
 
 #[cfg(test)]
@@ -87,8 +86,8 @@ mod tests {
     #[test]
     fn default_overflow_only_truncates_and_has_no_side_effect() {
         let spilled = bounded(None, "0123456789", 4, "session", "call");
-        assert!(spilled.text.starts_with("0123"));
-        assert!(spilled.text.contains("[truncated]"));
+        assert_eq!(spilled.text, "0123");
+        assert!(spilled.text.len() <= 4);
         assert_eq!(spilled.reference, None);
         assert_eq!(spilled.metadata(), None);
     }
@@ -98,20 +97,9 @@ mod tests {
         let store = MemoryStore::default();
         let spilled = bounded(Some(&store), "0123456789", 4, "session", "call");
         let reference = spilled.reference.as_deref().unwrap();
-        assert_eq!(reference, "neurust-output://call");
-        assert_eq!(
-            store
-                .read("session", reference.trim_start_matches(REFERENCE_PREFIX))
-                .unwrap()
-                .as_deref(),
-            Some("0123456789")
-        );
-        assert!(
-            store
-                .read("another-session", reference.trim_start_matches(REFERENCE_PREFIX))
-                .unwrap()
-                .is_none()
-        );
+        assert_eq!(reference, "call");
+        assert_eq!(store.read("session", reference).unwrap().as_deref(), Some("0123456789"));
+        assert!(store.read("another-session", reference).unwrap().is_none());
         assert_eq!(spilled.metadata().unwrap()["outputBytes"], 10);
     }
 
@@ -119,6 +107,31 @@ mod tests {
     fn valid_utf8_truncation_stays_on_character_boundary() {
         let spilled = bounded(None, "λxy", 1, "session", "call");
         assert!(std::str::from_utf8(spilled.text.as_bytes()).is_ok());
-        assert!(spilled.text.contains("[truncated]"));
+        assert!(spilled.text.is_empty());
+    }
+
+    #[test]
+    fn final_render_with_oversized_opaque_reference_stays_within_limit() {
+        struct LongReference;
+        impl ToolOutputStore for LongReference {
+            fn store(&self, _: &str, _: &str, _: &str) -> Result<String, String> {
+                Ok("opaque".repeat(100))
+            }
+            fn read(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+        }
+
+        let store = LongReference;
+        for limit in [0, 5, 16, 40, 128] {
+            let spilled = bounded(Some(&store), &"λlarge output".repeat(100), limit, "s", "c");
+            let mut rendered = spilled.text.clone();
+            let remaining = limit.saturating_sub(rendered.len());
+            if let Some(note) = spilled.note(remaining) {
+                rendered.push_str(&note);
+            }
+            assert!(rendered.len() <= limit, "{} exceeds {limit}", rendered.len());
+            assert!(std::str::from_utf8(rendered.as_bytes()).is_ok());
+        }
     }
 }

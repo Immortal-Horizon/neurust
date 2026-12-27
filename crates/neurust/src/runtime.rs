@@ -271,10 +271,24 @@ impl ExecutionHandle {
     /// currently executing/idle.
     pub fn status(&self) -> Result<ExecutionStatus> {
         let mut cursor = self.replay_cursor;
+        let mut execution_id = None;
         loop {
             let page = self.runtime.storage.log().read_after(&self.session_id, cursor, 4096)?;
             cursor = page.cursor;
             for event in page.events {
+                if event.kind == neurust_core::bus::kind::SESSION_EXECUTION_STARTED
+                    && execution_id.is_none()
+                {
+                    execution_id = Some(event.seq);
+                    continue;
+                }
+                if execution_id.is_none() {
+                    continue;
+                }
+                let data: serde_json::Value = serde_json::from_str(&event.payload)?;
+                if data.get("execution_id").and_then(serde_json::Value::as_i64) != execution_id {
+                    continue;
+                }
                 if let Some(status) = terminal_status(&event.kind, &event.payload)? {
                     return Ok(status);
                 }
@@ -283,9 +297,9 @@ impl ExecutionHandle {
                 break;
             }
         }
-        if let Some(failure) =
-            self.runtime.bus.execution_persistence_failure(&self.session_id, self.replay_cursor)
-        {
+        if let Some(failure) = execution_id.and_then(|execution_id| {
+            self.runtime.bus.execution_persistence_failure(&self.session_id, execution_id)
+        }) {
             return Ok(ExecutionStatus::OutcomeUnknown(format!(
                 "could not persist `{}`: {}",
                 failure.event_kind, failure.error
@@ -720,13 +734,25 @@ mod tests {
         let runtime = RuntimeBuilder::new(Arc::new(OfflineProvider)).build();
         let session = runtime.sessions.create(CreateOptions::default()).await.unwrap();
         let cursor = runtime.storage.log().cursor(&session.id).unwrap();
+        let execution_id = runtime
+            .bus
+            .publish_checked(
+                neurust_core::bus::kind::SESSION_EXECUTION_STARTED,
+                &session.id,
+                serde_json::json!({}),
+            )
+            .unwrap();
         for _ in 0..4100 {
             runtime.storage.log().append(&session.id, "fixture.noop", "{}").unwrap();
         }
         runtime
             .storage
             .log()
-            .append(&session.id, neurust_core::bus::kind::SESSION_EXECUTION_SUCCEEDED, "{}")
+            .append(
+                &session.id,
+                neurust_core::bus::kind::SESSION_EXECUTION_SUCCEEDED,
+                &serde_json::json!({"execution_id": execution_id}).to_string(),
+            )
             .unwrap();
 
         let outcome = runtime
@@ -742,6 +768,14 @@ mod tests {
         let runtime = Arc::new(RuntimeBuilder::new(Arc::new(OfflineProvider)).build());
         let session = runtime.sessions.create(CreateOptions::default()).await.unwrap();
         let cursor = runtime.storage.log().cursor(&session.id).unwrap();
+        let execution_id = runtime
+            .bus
+            .publish_checked(
+                neurust_core::bus::kind::SESSION_EXECUTION_STARTED,
+                &session.id,
+                serde_json::json!({}),
+            )
+            .unwrap();
         runtime
             .storage
             .log()
@@ -749,6 +783,7 @@ mod tests {
                 &session.id,
                 neurust_core::bus::kind::SESSION_EXECUTION_FAILED,
                 &serde_json::json!({
+                    "execution_id": execution_id,
                     "outcome": "unknown",
                     "error": "actor exited after a possible side effect",
                 })

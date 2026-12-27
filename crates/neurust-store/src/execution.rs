@@ -163,13 +163,22 @@ mod tests {
         assert!(!store.has_execution_claim("ses_1").unwrap());
     }
 
-    /// Recovery discharges the claim too. Left in place it would wedge the
-    /// session: every later startup would "recover" it again, forever.
+    /// Host acknowledgement does not discharge the claim. The host must keep
+    /// recovery discoverable until it records a terminal result or abandons it.
     #[test]
-    fn recovery_discharges_the_claim() {
+    fn recovery_acknowledgement_keeps_the_claim_until_a_terminal_decision() {
         let store = seeded();
         store.append("ses_1", "session.execution.started", "{}").unwrap();
         store.append("ses_1", "session.execution.recovered", "{}").unwrap();
+        assert!(store.has_execution_claim("ses_1").unwrap());
+
+        store
+            .append(
+                "ses_1",
+                "session.execution.failed",
+                r#"{"execution_id":1,"outcome":"unknown"}"#,
+            )
+            .unwrap();
         assert!(!store.has_execution_claim("ses_1").unwrap());
     }
 

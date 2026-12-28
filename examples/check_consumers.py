@@ -39,6 +39,7 @@ def main() -> int:
             print(f"Missing declared consumers: {', '.join(stale)}", file=sys.stderr)
         return 2
 
+    failures = []
     for consumer in CONSUMERS:
         manifest = ROOT / "examples" / consumer / "Cargo.toml"
         print(f"Checking {consumer}", flush=True)
@@ -48,12 +49,21 @@ def main() -> int:
             check=False,
         )
         if result.returncode:
-            return result.returncode
-    return subprocess.run(
+            failures.append((consumer, result.returncode))
+    print("Checking neurust without default features", flush=True)
+    result = subprocess.run(
         ["cargo", "check", "--package", "neurust", "--no-default-features", "--locked"],
         cwd=ROOT,
         check=False,
-    ).returncode
+    )
+    if result.returncode:
+        failures.append(("neurust --no-default-features", result.returncode))
+    if failures:
+        print("Consumer checks failed:", file=sys.stderr)
+        for consumer, code in failures:
+            print(f"  {consumer}: exit {code}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

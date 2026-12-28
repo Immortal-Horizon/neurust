@@ -247,21 +247,24 @@ impl ExecutionHandle {
 
     /// Waits until durable execution state reaches a terminal event.
     pub async fn wait(&self) -> Result<String> {
-        wait_for_terminal(
+        let Some(execution_id) = wait_for_terminal(
             &self.runtime,
             &self.session_id,
             &self.submission_id,
             self.admission_failure_sequence,
             None,
         )
-        .await?;
-        self.response_text()
+        .await?
+        else {
+            return Err(Error::msg("execution wait ended without a terminal result"));
+        };
+        self.response_text(execution_id)
     }
 
     /// Waits up to a caller-owned duration. `None` means only that this caller
     /// stopped waiting; the execution remains active or recoverable.
     pub async fn wait_for(&self, timeout: std::time::Duration) -> Result<Option<String>> {
-        if wait_for_terminal(
+        if let Some(execution_id) = wait_for_terminal(
             &self.runtime,
             &self.session_id,
             &self.submission_id,
@@ -270,7 +273,7 @@ impl ExecutionHandle {
         )
         .await?
         {
-            Ok(Some(self.response_text()?))
+            Ok(Some(self.response_text(execution_id)?))
         } else {
             Ok(None)
         }
@@ -332,13 +335,17 @@ impl ExecutionHandle {
         self.runtime.bus.subscribe()
     }
 
-    fn response_text(&self) -> Result<String> {
+    fn response_text(&self, execution_id: i64) -> Result<String> {
+        let message_ids =
+            execution_assistant_message_ids(&self.runtime.storage, &self.session_id, execution_id)?;
         let messages =
             self.runtime.storage.transcript().messages_with_parts(&self.session_id, 10_000)?;
         let message = messages
             .into_iter()
             .rev()
-            .find(|message| message.message.role == Role::Assistant)
+            .find(|message| {
+                message.message.role == Role::Assistant && message_ids.contains(&message.message.id)
+            })
             .ok_or_else(|| Error::msg("agent turn completed without an assistant message"))?;
         if let Some(error) = message.message.error {
             return Err(Error::msg(error));
@@ -356,26 +363,89 @@ impl ExecutionHandle {
     }
 }
 
+fn execution_assistant_message_ids(
+    storage: &Storage,
+    session_id: &str,
+    execution_id: i64,
+) -> Result<Vec<String>> {
+    use neurust_core::bus::kind;
+
+    let mut cursor = 0;
+    let mut in_execution = false;
+    let mut terminal_seen = false;
+    let mut message_ids = Vec::new();
+    loop {
+        let page = storage.log().read_after(session_id, cursor, 4096)?;
+        for event in &page.events {
+            if event.kind == kind::SESSION_EXECUTION_STARTED && event.seq == execution_id {
+                in_execution = true;
+                continue;
+            }
+            if !in_execution {
+                continue;
+            }
+            if matches!(
+                event.kind.as_str(),
+                kind::SESSION_EXECUTION_SUCCEEDED
+                    | kind::SESSION_EXECUTION_FAILED
+                    | kind::SESSION_EXECUTION_INTERRUPTED
+            ) {
+                let payload: serde_json::Value = serde_json::from_str(&event.payload)?;
+                if payload.get("execution_id").and_then(serde_json::Value::as_i64)
+                    == Some(execution_id)
+                {
+                    terminal_seen = true;
+                    break;
+                }
+            }
+            if event.kind == kind::MESSAGE_UPDATED {
+                let payload: serde_json::Value = serde_json::from_str(&event.payload)?;
+                let message = payload.get("info").unwrap_or(&payload);
+                if let Some(id) = message.get("id").and_then(serde_json::Value::as_str)
+                    && !message_ids.iter().any(|existing| existing == id)
+                {
+                    message_ids.push(id.to_owned());
+                }
+            }
+        }
+        if terminal_seen || page.events.is_empty() {
+            break;
+        }
+        if page.cursor <= cursor {
+            return Err(Error::msg("event log pagination did not make forward progress"));
+        }
+        cursor = page.cursor;
+    }
+    if !terminal_seen {
+        return Err(Error::msg(format!("execution {execution_id} has no durable terminal event")));
+    }
+    Ok(message_ids)
+}
+
 async fn wait_for_terminal(
     runtime: &AgentRuntime,
     session_id: &str,
     submission_id: &str,
     admission_failure_sequence: u64,
     timeout: Option<std::time::Duration>,
-) -> Result<bool> {
+) -> Result<Option<i64>> {
     use neurust_core::session::ExecutionOutcome;
     match runtime
         .sessions
         .wait_for_submission(session_id, submission_id, admission_failure_sequence, timeout)
         .await?
     {
-        Some(ExecutionOutcome::Succeeded) => Ok(true),
+        Some(ExecutionOutcome::Succeeded) => runtime
+            .sessions
+            .submission_execution_id(session_id, submission_id)?
+            .map(Some)
+            .ok_or_else(|| Error::msg("completed submission has no current execution owner")),
         Some(ExecutionOutcome::Failed(error)) => Err(Error::msg(error)),
         Some(ExecutionOutcome::Interrupted) => Err(Error::msg("agent execution was interrupted")),
         Some(ExecutionOutcome::OutcomeUnknown(error)) => {
             Err(Error::msg(format!("agent execution outcome is unknown: {error}")))
         }
-        None => Ok(false),
+        None => Ok(None),
     }
 }
 impl RuntimeBuilder {
@@ -760,6 +830,83 @@ mod tests {
         .build();
 
         assert_eq!(agent.run("say hello").await.unwrap(), "hello from the agent");
+    }
+
+    #[tokio::test]
+    async fn execution_handle_returns_its_own_response_when_session_continues() {
+        use neurust_core::bus::kind;
+        use neurust_core::model::{Message, Part};
+
+        let runtime = Arc::new(RuntimeBuilder::new(Arc::new(OfflineProvider)).build());
+        let session = runtime.sessions.create(CreateOptions::default()).await.unwrap();
+        let mut executions = Vec::new();
+
+        for (message_id, text, at) in
+            [("assistant_a", "first response", 1), ("assistant_b", "later response", 2)]
+        {
+            let execution_id = runtime
+                .bus
+                .publish_checked(
+                    kind::SESSION_EXECUTION_STARTED,
+                    &session.id,
+                    serde_json::json!({}),
+                )
+                .unwrap();
+            let message = Message {
+                id: message_id.to_owned(),
+                session_id: session.id.clone(),
+                role: Role::Assistant,
+                created_at: at,
+                completed_at: Some(at),
+                agent_id: None,
+                model_ref: None,
+                finish: Some("stop".to_owned()),
+                error: None,
+                tokens: Default::default(),
+                cost: 0.0,
+            };
+            runtime.bus.publish(
+                kind::MESSAGE_UPDATED,
+                Some(&session.id),
+                serde_json::json!({"info": message}),
+            );
+            let part = Part {
+                id: format!("part_{message_id}"),
+                message_id: message_id.to_owned(),
+                session_id: session.id.clone(),
+                ordinal: 0,
+                kind: PartKind::Text,
+                text: Some(text.to_owned()),
+                tool_call_id: None,
+                tool_name: None,
+                tool_input: None,
+                tool_output: None,
+                tool_error: None,
+                tool_status: None,
+                tool_metadata: None,
+                created_at: at,
+                completed_at: Some(at),
+            };
+            runtime.bus.publish(kind::MESSAGE_PART_UPDATED, Some(&session.id), part);
+            runtime
+                .bus
+                .publish_checked(
+                    kind::SESSION_EXECUTION_SUCCEEDED,
+                    &session.id,
+                    serde_json::json!({"execution_id": execution_id, "outcome": "succeeded"}),
+                )
+                .unwrap();
+            executions.push(execution_id);
+        }
+
+        let handle = ExecutionHandle {
+            runtime,
+            session_id: session.id,
+            submission_id: "completed_submission".to_owned(),
+            admission_failure_sequence: 0,
+        };
+        assert_eq!(handle.response_text(executions[0]).unwrap(), "first response");
+        assert_eq!(handle.response_text(executions[1]).unwrap(), "later response");
     }
 
     #[tokio::test]

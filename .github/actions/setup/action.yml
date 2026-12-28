@@ -1,0 +1,22 @@
+name: Rust setup
+description: Install stable with lint tools or the workspace MSRV
+inputs:
+  toolchain:
+    description: stable or msrv
+    default: stable
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+      run: |
+        if [[ $TOOLCHAIN == msrv ]]; then
+          TOOLCHAIN=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+        else
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+        fi
+        rustup default "$TOOLCHAIN"
+        rustc -Vv
+        cargo -V

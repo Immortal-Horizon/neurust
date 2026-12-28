@@ -1,8 +1,14 @@
-name: Publish crates
+name: release
 
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable workspace tag (vX.Y.Z)
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -11,108 +17,67 @@ concurrency:
   group: crates-io-publish
   cancel-in-progress: false
 
+env:
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  RUSTFLAGS: -D warnings
+
 jobs:
+  verify:
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      revision: ${{ steps.validate.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - id: validate
+        run: python3 .github/scripts/check-release.py
+
+  checks:
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+    with:
+      revision: ${{ needs.verify.outputs.revision }}
+
+  package:
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: cargo package --workspace --locked
+
   publish:
-    if: ${{ !github.event.release.prerelease }}
-    runs-on: ubuntu-latest
+    needs: [verify, checks, package]
+    runs-on: ubuntu-24.04
     environment: crates-io
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: refs/tags/${{ github.event.release.tag_name }}
-
-      - name: Install stable Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt
-          rustup default stable
-
-      - name: Validate release tag and crate versions
-        id: version
+          ref: ${{ needs.verify.outputs.revision }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check tag still points to the tested commit
+        run: test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
+      - uses: ./.github/actions/setup
+      - run: cargo fetch --locked
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@8bec23ae68d59e9c9944e46ae0f5d31a4bc5cc71
+      - name: Publish workspace in dependency order
+        uses: release-plz/action@5ac2683976440a10fed8c1109f171806d6258ecf
+        with:
+          command: release
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          import tomllib
-
-          tag = os.environ['RELEASE_TAG']
-          if not re.fullmatch(r'v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)', tag):
-              raise SystemExit(f'Expected a stable release tag like v1.0.1, got {tag!r}')
-          version = tag[1:]
-          with open('Cargo.toml', 'rb') as manifest:
-              workspace_version = tomllib.load(manifest)['workspace']['package']['version']
-          if version != workspace_version:
-              raise SystemExit(f'Tag {tag} does not match workspace version {workspace_version}')
-
-          metadata = json.loads(subprocess.check_output(
-              ['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], text=True
-          ))
-          packages = {package['name']: package['version'] for package in metadata['packages']
-                      if package['id'] in metadata['workspace_members'] and package['publish'] is None}
-          release_order = (
-              'neurust-protocol',
-              'neurust-core',
-              'neurust-worker',
-              'neurust-workspace',
-              'neurust-providers',
-              'neurust-mcp',
-              'neurust-shell',
-              'neurust-store',
-              'neurust-tools',
-              'neurust-coding-agents',
-              'neurust',
-          )
-          expected = {name: version for name in release_order}
-          if packages != expected:
-              raise SystemExit(f'Expected crates {expected}, found {packages}')
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write(f'version={version}\n')
-          PY
-
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features --locked
-
-      - name: Build workspace
-        run: cargo build --workspace --all-features --locked
-
-      - name: Test workspace
-        run: cargo test --workspace --all-features --locked --no-fail-fast
-
-      - name: Check isolated SDK consumers
-        run: python examples/check_consumers.py
-
-      - name: Documentation
-        run: cargo doc --workspace --all-features --no-deps --locked
-
-      - name: Verify crate packages
-        run: cargo package --workspace --locked --allow-dirty
-
-      - name: Authenticate with crates.io
-        id: auth
-        uses: rust-lang/crates-io-auth-action@v1
-
-      - name: Publish crates in dependency order
-        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          for crate in neurust-protocol neurust-core neurust-worker neurust-workspace neurust-providers neurust-mcp neurust-shell neurust-store neurust-tools neurust-coding-agents neurust; do
-            status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
-              --retry 3 "https://crates.io/api/v1/crates/${crate}/${RELEASE_VERSION}")
-            case "$status" in
-              200) echo "$crate ${RELEASE_VERSION} is already published; skipping." ;;
-              404) cargo publish --package "$crate" --locked ;;
-              *) echo "Could not check $crate: crates.io returned HTTP $status." >&2; exit 1 ;;
-            esac
-          done

@@ -1,0 +1,9 @@
+[workspace]
+# GitHub owns the existing vX.Y.Z workspace tag and the release notes.
+# Use distinct internal names: release-plz skips packages with existing tags.
+git_tag_name = "cargo-{{ package }}-v{{ version }}"
+git_tag_enable = false
+git_release_enable = false
+release_always = true
+publish = true
+publish_no_verify = false

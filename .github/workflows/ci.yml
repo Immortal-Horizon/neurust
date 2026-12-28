@@ -3,102 +3,108 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTDOCFLAGS: -D warnings
-  # Every warning is an error. The workspace lint table denies the correctness
-  # group outright; this promotes everything else it does not.
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
   RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
+  RUST_BACKTRACE: '1'
 
 jobs:
   check:
     strategy:
-      # `fail-fast: false` so one broken platform does not cancel the others:
-      # a cancellation reads as "not run", which hides the real failure.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install the pinned toolchain
-        # There is no `rust-toolchain.toml`, so CI exercises current stable. The
-        # declared minimum is covered by the separate `msrv` job.
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Formatting
-        run: cargo fmt --all --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features --locked
-
-      - name: Build
-        run: cargo build --workspace --all-features --locked
-
-      - name: Test
-        # `--no-fail-fast` so every binary runs even when an earlier one fails.
-        run: cargo test --workspace --all-features --locked --no-fail-fast
-
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo build --workspace --all-features --locked
+      - run: cargo test --workspace --all-features --locked --no-fail-fast
       - name: Check isolated SDK consumers
         run: python examples/check_consumers.py
-
-      - name: Documentation
-        # The crate docs carry the runnable examples, so a broken example is a
-        # broken front page.
-        run: cargo doc --workspace --all-features --no-deps --locked
-
-  line_endings:
-    # Not part of the matrix: this is a property of the repository, not of a
-    # platform, and it only has to be checked once.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Line endings
-        run: |
-          # `cargo fmt` does not descend into `include!`d files, so a tracked
-          # .rs file can hold CRLF among LF while the format gates still pass.
-          found=$(git ls-files '*.rs' | xargs grep -l $'\r' || true)
-          if [ -n "$found" ]; then
-            echo "CR byte in tracked .rs files, which must be LF:"
-            echo "$found"
-            exit 1
-          fi
-
-  no_unsafe:
-    # Unsafe operations live only in the reviewed Windows file-identity helper.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: No unsafe
-        run: |
-          # Match the keyword, not the word: `\bunsafe\b` alone fires on doc
-          # comments and error messages that merely say "unsafe".
-          found=$(git grep -nE '\bunsafe[[:space:]]+(fn|impl|trait|extern)\b|\bunsafe[[:space:]]*\{' -- 'crates/*/src/**/*.rs' ':!crates/neurust-core/src/tool/worker.rs' || true)
-          if [ -n "$found" ]; then
-            echo "unsafe introduced:"
-            echo "$found"
-            exit 1
-          fi
+      - run: cargo doc --workspace --all-features --no-deps --locked
 
   msrv:
-    # Tests the declared `rust-version`, so a dependency cannot raise the floor
-    # while the stated minimum quietly stops building.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - name: Install the declared MSRV
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          toolchain: msrv
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: cargo build --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
+
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        with:
+          arch: x86_64
+          release: '15.1'
+          mem: 8192
+          copyback: false
+          prepare: pkg install -y rust git pkgconf ca_root_nss cmake ninja nasm gmake python3
+          run: sh .github/scripts/bsd.sh
+
+  openbsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
+        with:
+          arch: x86_64
+          release: '8.0'
+          mem: 8192
+          copyback: false
+          prepare: pkg_add rust git cmake ninja nasm gmake
+          run: sh .github/scripts/bsd.sh
+
+  source:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - name: Line endings and audited worker boundary
+        shell: bash
         run: |
-          rustup toolchain install 1.98 --profile minimal
-          rustup default 1.98
-      - uses: Swatinem/rust-cache@v2
-      - name: Build at the declared minimum
-        run: cargo build --workspace --locked
-      - name: Test at the declared minimum
-        run: cargo test --workspace --locked --no-fail-fast
+          reject() {
+            git grep -nE "$@" && return 1
+            test "$?" -eq 1
+          }
+          reject $'\r' -- '*.rs'
+          reject '\bunsafe[[:space:]]+(fn|impl|trait|extern)\b|\bunsafe[[:space:]]*\{' -- '*.rs' \
+            ':!crates/neurust-core/src/tool/worker.rs'

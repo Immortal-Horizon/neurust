@@ -172,7 +172,7 @@ impl EventLog for Store {
 
             // The projection, in the same transaction. A failure here rolls
             // the fact back with it.
-            let projection = neurust_core::log::project(&session_id, &kind, &payload)
+            let projection = neurust_core::log::project(&session_id, seq, &kind, &payload)
                 .map_err(|err| json_error(err.to_string()))?;
             if let Some(projection) = projection {
                 crate::project::write_projection(connection, &projection)?;
@@ -423,8 +423,13 @@ impl Inbox for Store {
         self.cancel_inbox(id, session_id, cancelled_at).map_err(engine_error)
     }
 
-    fn release(&self, id: &str, session_id: &str) -> neurust_core::Result<bool> {
-        self.release_inbox(id, session_id).map_err(engine_error)
+    fn release_for_execution(
+        &self,
+        id: &str,
+        session_id: &str,
+        execution_id: i64,
+    ) -> neurust_core::Result<bool> {
+        self.release_inbox_for_execution(id, session_id, execution_id).map_err(engine_error)
     }
 
     fn set_delivery(

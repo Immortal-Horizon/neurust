@@ -151,16 +151,16 @@ impl SessionManager {
         // Read *before* the revert, because the revert is what opens the window.
         let undoable = self.revert_guard(session_id).undoable;
 
-        self.bus.publish(
+        self.bus.publish_checked(
             kind::SESSION_REVERTED,
-            Some(session_id),
+            session_id,
             json!({
                 "at": from,
                 "removedMessages": removed_messages,
                 "removedParts": removed_parts,
                 "pendingPrompts": pending_prompts,
             }),
-        );
+        )?;
         // A revert undoes work, so the instructions derived from the work that
         // is no longer there are not valid for the new transcript.
         crate::instructions::reset_epoch(session_id, self.storage.instructions().as_ref())?;
@@ -203,11 +203,11 @@ impl SessionManager {
         // The projection replays the log up to the revert's own sequence number.
         // Passing that instead of the messages themselves is what keeps one
         // source of truth for the transcript.
-        self.bus.publish(
+        self.bus.publish_checked(
             kind::SESSION_REVERT_UNDONE,
-            Some(session_id),
+            session_id,
             json!({"undoing": undoable.seq, "from": undoable.from}),
-        );
+        )?;
         let (messages, parts) = self.storage.transcript().transcript_counts(session_id)?;
 
         Ok(UndoReport {

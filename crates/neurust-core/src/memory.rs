@@ -122,7 +122,9 @@ impl Memory {
         let mut parts: HashMap<String, Vec<Part>> = HashMap::new();
         for event in self.events_of(session_id) {
             let Some(projection) =
-                crate::log::project(session_id, &event.kind, &event.payload).ok().flatten()
+                crate::log::project(session_id, event.seq, &event.kind, &event.payload)
+                    .ok()
+                    .flatten()
             else {
                 continue;
             };
@@ -757,16 +759,22 @@ impl Inbox for Memory {
         }
     }
 
-    fn release(&self, id: &str, session_id: &str) -> Result<bool> {
+    fn release_for_execution(&self, id: &str, session_id: &str, execution_id: i64) -> Result<bool> {
         let mut items = lock(&self.inbox);
-        match items.iter_mut().find(|(session, item)| session == session_id && item.id == id) {
-            Some((_, item)) => {
-                item.delivered_at = None;
-                item.execution_id = None;
-                Ok(true)
-            }
-            None => Ok(false),
+        let Some((_, item)) =
+            items.iter_mut().find(|(session, item)| session == session_id && item.id == id)
+        else {
+            return Ok(false);
+        };
+        if item.execution_id != Some(execution_id)
+            || item.delivered_at.is_none()
+            || item.cancelled_at.is_some()
+        {
+            return Ok(false);
         }
+        item.delivered_at = None;
+        item.execution_id = None;
+        Ok(true)
     }
 
     fn set_delivery(&self, id: &str, session_id: &str, delivery: Delivery) -> Result<bool> {

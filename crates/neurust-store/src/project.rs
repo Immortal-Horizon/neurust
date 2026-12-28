@@ -69,8 +69,8 @@ pub fn write_projection(connection: &Connection, projection: &Projection) -> rus
         Projection::StepFailed { message_id, error } => {
             project_step_failed(connection, message_id, error)
         }
-        Projection::ExecutionStarted { session_id } => {
-            project_execution_started(connection, session_id)
+        Projection::ExecutionStarted { session_id, execution_id, recovery_from } => {
+            project_execution_started(connection, session_id, *execution_id, *recovery_from)
         }
         Projection::ExecutionFinished { session_id, execution_id } => {
             release_execution_claim(connection, session_id, *execution_id)
@@ -218,15 +218,15 @@ fn project_revert_undone(
     // replays a strictly shorter prefix. Terminates; bounded by how many reverts
     // have been undone, which is a handful.
     let mut statement = connection.prepare(
-        "SELECT type, payload FROM event WHERE aggregate_id = ?1 AND seq < ?2 ORDER BY seq ASC",
+        "SELECT seq, type, payload FROM event WHERE aggregate_id = ?1 AND seq < ?2 ORDER BY seq ASC",
     )?;
     let rows = statement.query_map(params![session_id, undoing], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
     })?;
     let mut applied = 0usize;
     for row in rows {
-        let (kind, payload) = row?;
-        let Some(projection) = neurust_core::log::project(session_id, &kind, &payload)
+        let (event_seq, kind, payload) = row?;
+        let Some(projection) = neurust_core::log::project(session_id, event_seq, &kind, &payload)
             .map_err(|err| json_err_message(err.to_string()))?
         else {
             continue;
@@ -364,20 +364,27 @@ pub fn derive_title(text: &str) -> Option<String> {
 pub fn project_execution_started(
     connection: &Connection,
     session_id: &str,
+    execution_id: i64,
+    recovery_from: Option<i64>,
 ) -> rusqlite::Result<()> {
-    let execution_id: i64 = connection.query_row(
-        "SELECT MAX(seq) FROM event
-         WHERE aggregate_id = ?1 AND type = 'session.execution.started'",
-        [session_id],
-        |row| row.get(0),
-    )?;
-    connection.execute(
-        "INSERT INTO execution_claim (session_id, claimed_at, attempt, execution_id)
-         VALUES (?1, ?2, 1, ?3)
-         ON CONFLICT(session_id) DO UPDATE
-         SET claimed_at = ?2, attempt = attempt + 1, execution_id = ?3",
-        params![session_id, now_ms(), execution_id],
-    )?;
+    if let Some(expected_execution_id) = recovery_from {
+        let updated = connection.execute(
+            "UPDATE execution_claim SET claimed_at = ?2, attempt = attempt + 1, execution_id = ?3
+             WHERE session_id = ?1 AND execution_id = ?4",
+            params![session_id, now_ms(), execution_id, expected_execution_id],
+        )?;
+        if updated != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    } else {
+        // Ordinary starts can claim only an idle session. An unresolved claim
+        // is evidence of an uncertain outcome and cannot be overwritten.
+        connection.execute(
+            "INSERT INTO execution_claim (session_id, claimed_at, attempt, execution_id)
+             VALUES (?1, ?2, 1, ?3)",
+            params![session_id, now_ms(), execution_id],
+        )?;
+    }
     Ok(())
 }
 

@@ -73,6 +73,7 @@ impl SessionRuntime {
         actor.running = true;
         actor.interrupted = Arc::clone(&token);
         actor.execution_id = None;
+        actor.active_execution_id.store(0, Ordering::SeqCst);
         token.store(false, Ordering::SeqCst);
         // The step budget belongs to this turn, not to the session's lifetime.
         actor.step = 0;
@@ -118,6 +119,7 @@ impl SessionRuntime {
             }
         };
         actor.execution_id = Some(execution_id);
+        actor.active_execution_id.store(execution_id, Ordering::SeqCst);
 
         let mut failure: Option<String> = None;
         let mut interrupted = false;
@@ -146,6 +148,7 @@ impl SessionRuntime {
                                         true
                                     }
                                     Err(err) => {
+                                        batch.push(item.clone());
                                         drain_error = Some(err.to_string());
                                         false
                                     }
@@ -170,11 +173,13 @@ impl SessionRuntime {
                                         Some(item)
                                     }
                                     Err(err) => {
+                                        batch.push(item.clone());
                                         drain_error = Some(err.to_string());
                                         None
                                     }
                                 },
                                 Err(err) => {
+                                    batch.push(item.clone());
                                     drain_error = Some(err.to_string());
                                     None
                                 }
@@ -193,6 +198,7 @@ impl SessionRuntime {
                 batch.push(item);
             }
             if let Some(err) = drain_error {
+                actor.release_unapplied(&batch);
                 failure = Some(err);
                 break;
             }
@@ -200,19 +206,19 @@ impl SessionRuntime {
             if batch.is_empty() && !stepped {
                 break;
             }
-            // Everything is claimed as it is drained and applied afterwards; a
-            // failure part-way through releases each unapplied item back into the
-            // queue, rather than leaving it stamped delivered and invisible to
-            // `next_inbox`.
-            let mut applied = 0usize;
-            for item in &batch {
+            // Everything is claimed as it is drained and applied afterwards.
+            // A failure before application releases the full batch above; once
+            // application begins, only later items are known to be unapplied.
+            for (index, item) in batch.iter().enumerate() {
                 if let Err(err) = actor.apply_inbox_item(item).await {
+                    // Application may have written some durable state before
+                    // failing. Keep this item claimed for recovery; only later
+                    // items are known not to have been applied.
+                    actor.release_unapplied(&batch[index + 1..]);
                     failure = Some(err.to_string());
                     break;
                 }
-                applied += 1;
             }
-            actor.release_unapplied(&batch[applied..]);
             if failure.is_some() {
                 break;
             }
@@ -321,6 +327,9 @@ impl SessionRuntime {
             .err();
         if let Some(error) = &terminal_error {
             tracing::error!(%error, %session_id, event, "could not persist terminal execution outcome");
+        }
+        if terminal_error.is_none() {
+            actor.active_execution_id.store(0, Ordering::SeqCst);
         }
         actor.runtime.idle.set_running(false);
         let outcome = if let Some(error) = terminal_error {

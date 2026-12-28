@@ -686,10 +686,11 @@ pub trait ProjectionSink: Send + Sync {
         &self,
         tx: &mut Self::Tx,
         session_id: &str,
+        event_seq: i64,
         kind: &str,
         payload: &str,
     ) -> Result<()> {
-        if let Some(projection) = project(session_id, kind, payload)? {
+        if let Some(projection) = project(session_id, event_seq, kind, payload)? {
             self.write_projection(tx, &projection)?;
         }
         Ok(())
@@ -998,12 +999,17 @@ pub trait Inbox: Send + Sync {
     /// Returns an error if the queue could not be written.
     fn cancel(&self, id: &str, session_id: &str, cancelled_at: i64) -> Result<bool>;
 
-    /// Puts an item back, undelivered.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the queue could not be written.
-    fn release(&self, id: &str, session_id: &str) -> Result<bool>;
+    /// Releases a delivered item only while the same execution still owns its
+    /// delivery. This prevents a stale actor from making another execution's
+    /// item pending again after recovery transfers the session claim.
+    fn release_for_execution(
+        &self,
+        _id: &str,
+        _session_id: &str,
+        _execution_id: i64,
+    ) -> Result<bool> {
+        Err(crate::error::Error::msg("storage does not support execution-fenced inbox release"))
+    }
 
     /// Changes how an item reaches the turn.
     ///
@@ -1195,6 +1201,10 @@ pub enum Projection {
     ExecutionStarted {
         /// The session it started in.
         session_id: String,
+        /// Sequence of the durable start event that owns the claim.
+        execution_id: i64,
+        /// Existing claim that an explicit recovery start must replace.
+        recovery_from: Option<i64>,
     },
     /// A turn finished, one way or another.
     ExecutionFinished {
@@ -1238,7 +1248,7 @@ pub enum Projection {
 /// // A message update carries the message itself, under `info`.
 /// let payload = r#"{"info":{"id":"msg_1","sessionId":"ses_1"},"parts":[]}"#;
 /// let Some(Projection::MessageUpdated { info, .. }) =
-///     project("ses_1", kind::MESSAGE_UPDATED, payload)?
+///     project("ses_1", 1, kind::MESSAGE_UPDATED, payload)?
 /// else {
 ///     panic!("a message update projects a message");
 /// };
@@ -1255,7 +1265,7 @@ pub enum Projection {
 /// use neurust_core::bus::kind;
 /// use neurust_core::log::project;
 ///
-/// assert!(project("ses_1", kind::TEXT_DELTA, "{}")?.is_none());
+/// assert!(project("ses_1", 2, kind::TEXT_DELTA, "{}")?.is_none());
 /// # Ok(())
 /// # }
 /// ```
@@ -1263,7 +1273,12 @@ pub enum Projection {
 /// # Errors
 ///
 /// Returns an error if the payload is not valid JSON.
-pub fn project(session_id: &str, kind: &str, payload: &str) -> Result<Option<Projection>> {
+pub fn project(
+    session_id: &str,
+    event_seq: i64,
+    kind: &str,
+    payload: &str,
+) -> Result<Option<Projection>> {
     use crate::bus::kind;
     // Only the kinds that are folded are read. The rest are facts for replay.
     if !FOLDED.contains(&kind) {
@@ -1334,9 +1349,11 @@ pub fn project(session_id: &str, kind: &str, payload: &str) -> Result<Option<Pro
                 .to_string(),
             error: value.get("error").and_then(Value::as_str).unwrap_or("step failed").to_string(),
         },
-        kind::SESSION_EXECUTION_STARTED => {
-            Projection::ExecutionStarted { session_id: session_id.to_string() }
-        }
+        kind::SESSION_EXECUTION_STARTED => Projection::ExecutionStarted {
+            session_id: session_id.to_string(),
+            execution_id: event_seq,
+            recovery_from: value.get("recovered_from").and_then(Value::as_i64),
+        },
         kind::SESSION_EXECUTION_SUCCEEDED | kind::SESSION_EXECUTION_FAILED => {
             Projection::ExecutionFinished {
                 session_id: session_id.to_string(),

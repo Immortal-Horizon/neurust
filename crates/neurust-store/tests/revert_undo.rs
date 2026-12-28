@@ -151,6 +151,30 @@ fn an_undo_puts_the_messages_and_the_bill_back() {
     assert!((restored.cost - bill.cost).abs() < 1e-9, "cost did not come back");
 }
 
+#[test]
+fn undo_replays_each_execution_claim_with_its_own_event_sequence() {
+    let store = store();
+    turn(&store, 0);
+
+    for _ in 0..2 {
+        let started =
+            store.append_event_and_project("ses_1", "session.execution.started", "{}").unwrap();
+        store
+            .append_event_and_project(
+                "ses_1",
+                "session.execution.succeeded",
+                &json!({"execution_id": started.seq}).to_string(),
+            )
+            .unwrap();
+    }
+
+    revert(&store, None);
+    undo(&store);
+
+    assert_eq!(ids(&store).len(), 2);
+    assert!(!store.has_execution_claim("ses_1").unwrap());
+}
+
 /// The parts too. A restored message with no text renders as an empty bubble,
 /// which looks like data loss even though the text is still in the log.
 #[test]

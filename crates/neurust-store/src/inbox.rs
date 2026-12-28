@@ -393,6 +393,26 @@ impl Store {
             .map(|updated| updated > 0)
     }
 
+    /// Releases an item only while its delivery is still owned by the given
+    /// execution. A recovery handoff or redelivery changes `execution_id` and
+    /// makes a stale release a no-op.
+    pub fn release_inbox_for_execution(
+        &self,
+        id: &str,
+        session_id: &str,
+        execution_id: i64,
+    ) -> Result<bool> {
+        let sql = "UPDATE session_inbox SET delivered_at = NULL, execution_id = NULL
+                   WHERE id = ?1 AND session_id = ?2 AND execution_id = ?3
+                     AND delivered_at IS NOT NULL AND cancelled_at IS NULL";
+        let id = id.to_owned();
+        let session_id = session_id.to_owned();
+        self.exec(move |connection| {
+            connection.execute(sql, rusqlite::params![id, session_id, execution_id])
+        })
+        .map(|updated| updated > 0)
+    }
+
     fn finish_inbox(&self, id: &str, session_id: &str, column: &str, at: i64) -> Result<bool> {
         // `column` is a literal from this module, never caller input.
         let sql = format!(
@@ -458,6 +478,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::store::now_ms;
+    use neurust_core::log::EventLog;
 
     fn session(store: &Store) -> String {
         store
@@ -861,5 +882,30 @@ mod tests {
 
         // Releasing an item that was never claimed changes nothing.
         assert!(!store.release_inbox("never-existed", &session_id).unwrap());
+    }
+
+    #[test]
+    fn release_is_fenced_to_the_execution_that_acquired_the_item() {
+        let store = Store::memory().unwrap();
+        let session_id = session(&store);
+        let first = store.append(&session_id, "session.execution.started", "{}").unwrap().seq;
+        admit(&store, &session_id, "owned", Delivery::Queue);
+        assert!(store.deliver_inbox_for_execution("owned", &session_id, first, 10).unwrap());
+        assert!(store.release_inbox_for_execution("owned", &session_id, first).unwrap());
+
+        let second = store
+            .resume_execution_claim(
+                &session_id,
+                first,
+                "owned",
+                &serde_json::json!({"recovered_from": first}).to_string(),
+            )
+            .unwrap()
+            .unwrap()
+            .seq;
+        assert!(store.deliver_inbox_for_execution("owned", &session_id, second, 11).unwrap());
+        assert!(!store.release_inbox_for_execution("owned", &session_id, first).unwrap());
+        assert!(store.release_inbox_for_execution("owned", &session_id, second).unwrap());
+        assert_eq!(store.pending_inbox_count(&session_id).unwrap(), 1);
     }
 }

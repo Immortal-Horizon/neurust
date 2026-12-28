@@ -281,18 +281,28 @@ pub fn inbox(inbox: &dyn Inbox, transcript: &dyn Transcript) {
         "a cancelled item is not pending"
     );
 
-    // A released item is pending again.
+    // An unfenced delivery cannot be released by an execution owner.
     inbox
         .admit("inb_3", "ses_log", "prompt", "{\"text\":\"again\"}", None, Delivery::Queue, 6)
         .expect("an item is admitted");
     inbox.deliver("inb_3", "ses_log", 7).expect("a delivery");
-    assert!(inbox.release("inb_3", "ses_log").expect("a release"));
-    assert_eq!(inbox.pending_count("ses_log").expect("a count"), 1, "a released item is pending");
-
-    // The delivery mode can be changed.
-    assert!(inbox.set_delivery("inb_3", "ses_log", Delivery::Steer).expect("a change"));
+    assert!(
+        !inbox.release_for_execution("inb_3", "ses_log", 1).expect("release check"),
+        "unfenced legacy delivery cannot be released"
+    );
     assert_eq!(
-        inbox.item("inb_3", "ses_log").expect("an item").map(|item| item.delivery),
+        inbox.pending_count("ses_log").expect("a count"),
+        0,
+        "the delivered item stays claimed"
+    );
+
+    // Delivery mode can be changed while an item is still pending.
+    inbox
+        .admit("inb_4", "ses_log", "prompt", "{\"text\":\"change mode\"}", None, Delivery::Queue, 8)
+        .expect("an item is admitted");
+    assert!(inbox.set_delivery("inb_4", "ses_log", Delivery::Steer).expect("a change"));
+    assert_eq!(
+        inbox.item("inb_4", "ses_log").expect("an item").map(|item| item.delivery),
         Some(Delivery::Steer),
         "the mode was changed"
     );

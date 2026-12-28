@@ -261,6 +261,39 @@ impl Store {
         })
     }
 
+    /// Finds the latest scheduled occurrence associated with a session. Hosts
+    /// use this to keep session recovery under scheduler ownership even after
+    /// the occurrence has reached a terminal or cancellation state.
+    pub fn task_run_for_session(&self, session_id: &str) -> Result<Option<Run>> {
+        let session_id = session_id.to_owned();
+        self.exec(move |connection| {
+            connection
+                .query_row(
+                    "SELECT id, task_id, generation, occurrence_utc, state, created_at,
+                            session_id, effective_policy_json, error
+                     FROM scheduled_task_run WHERE session_id = ?1
+                     ORDER BY created_at DESC, id DESC LIMIT 1",
+                    [session_id],
+                    |row| {
+                        let generation: i64 = row.get(2)?;
+                        Ok(Run {
+                            id: row.get(0)?,
+                            task_id: row.get(1)?,
+                            generation: u64::try_from(generation)
+                                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                            occurrence_utc: row.get(3)?,
+                            state: RunState::from_str(&row.get::<_, String>(4)?)?,
+                            created_at: row.get(5)?,
+                            session_id: row.get(6)?,
+                            effective_policy_json: row.get(7)?,
+                            error: row.get(8)?,
+                        })
+                    },
+                )
+                .optional()
+        })
+    }
+
     /// Returns recent scheduled occurrences without their prompt or policy
     /// payloads. The limit is deliberately bounded for status surfaces.
     pub fn recent_task_runs(&self, limit: usize) -> Result<Vec<Run>> {
@@ -654,6 +687,27 @@ mod tests {
         assert!(!store.record_task_occurrence(run("run_retry"), Some(200)).expect("retry"));
         assert_eq!(store.task_run("run_1").expect("run").expect("exists"), run("run_1"));
         assert_eq!(store.active_task_generation().expect("config").1[0].next_fire_utc, Some(200));
+    }
+
+    #[test]
+    fn scheduled_session_lookup_returns_its_occurrence_after_terminal_state() {
+        let store = Store::memory().expect("a store");
+        store.activate_task_generation(1, vec![definition("daily")], 10).expect("activation");
+        let mut occurrence = run("run_1");
+        occurrence.session_id = Some("ses_scheduled".to_owned());
+        assert!(store.record_task_occurrence(occurrence.clone(), Some(200)).expect("occurrence"));
+        let claim =
+            store.claim_task_run("run_1", "scheduler", 100_000, 30).expect("claim").expect("owned");
+        assert!(
+            store
+                .finish_task_run(&claim, RunState::OutcomeUnknown, 100_001, Some("uncertain"))
+                .expect("terminal state")
+        );
+
+        occurrence.state = RunState::OutcomeUnknown;
+        occurrence.error = Some("uncertain".to_owned());
+        assert_eq!(store.task_run_for_session("ses_scheduled").expect("lookup"), Some(occurrence));
+        assert!(store.task_run_for_session("ses_unknown").expect("missing lookup").is_none());
     }
 
     #[test]

@@ -1423,6 +1423,129 @@ impl SessionManager {
         }
     }
 
+    /// Waits for the execution that actually delivered one durable inbox item.
+    /// This remains correct when an already-running execution consumes the
+    /// prompt, several prompts share one execution, or a later execution starts
+    /// before the caller resumes after admission.
+    pub async fn wait_for_submission(
+        &self,
+        session_id: &str,
+        submission_id: &str,
+        admission_failure_sequence: u64,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Option<ExecutionOutcome>> {
+        let mut events = self.bus.subscribe();
+        let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
+        loop {
+            if let Some(execution_id) = self.submission_execution_id(session_id, submission_id)? {
+                let remaining =
+                    deadline.map(|at| at.saturating_duration_since(tokio::time::Instant::now()));
+                return self.wait_for_execution_id(session_id, execution_id, remaining).await;
+            }
+            if let Some(item) = self.storage.inbox().item(submission_id, session_id)? {
+                if item.cancelled_at.is_some() {
+                    return Err(Error::msg(format!(
+                        "submission `{submission_id}` was cancelled before delivery"
+                    )));
+                }
+                if let Some(execution_id) = item.execution_id {
+                    let remaining = deadline
+                        .map(|at| at.saturating_duration_since(tokio::time::Instant::now()));
+                    return self.wait_for_execution_id(session_id, execution_id, remaining).await;
+                }
+            }
+            if let Some(failure) =
+                self.bus.execution_admission_failure(session_id, admission_failure_sequence)
+            {
+                return Err(Error::msg(format!(
+                    "could not persist `{}` before execution began for submission `{submission_id}`: {}",
+                    failure.event_kind, failure.error
+                )));
+            }
+            let received = if let Some(deadline) = deadline {
+                match tokio::time::timeout_at(deadline, events.recv()).await {
+                    Ok(received) => received,
+                    Err(_) => return Ok(None),
+                }
+            } else {
+                events.recv().await
+            };
+            match received {
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return Err(Error::msg(
+                        "submission outcome is unknown after event stream closed",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Resolves the exact execution that durably delivered a submission.
+    pub fn submission_execution_id(
+        &self,
+        session_id: &str,
+        submission_id: &str,
+    ) -> Result<Option<i64>> {
+        let mut cursor = 0;
+        loop {
+            let page = self.storage.log().read_after(session_id, cursor, 4096)?;
+            for event in &page.events {
+                if event.kind != "session.inbox.delivered" {
+                    continue;
+                }
+                let data: serde_json::Value = serde_json::from_str(&event.payload)?;
+                if data.get("inbox_id").and_then(serde_json::Value::as_str) == Some(submission_id)
+                    && let Some(execution_id) =
+                        data.get("execution_id").and_then(serde_json::Value::as_i64)
+                {
+                    return Ok(Some(execution_id));
+                }
+            }
+            if page.events.is_empty() {
+                break;
+            }
+            if page.cursor <= cursor {
+                return Err(Error::msg(format!(
+                    "event log did not advance while resolving submission `{submission_id}`"
+                )));
+            }
+            cursor = page.cursor;
+        }
+        Ok(self.storage.inbox().item(submission_id, session_id)?.and_then(|item| item.execution_id))
+    }
+
+    async fn wait_for_execution_id(
+        &self,
+        session_id: &str,
+        execution_id: i64,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Option<ExecutionOutcome>> {
+        let mut events = self.bus.subscribe();
+        let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
+        loop {
+            if let Some(outcome) = self.execution_outcome(session_id, execution_id)? {
+                return Ok(Some(outcome));
+            }
+            let received = if let Some(deadline) = deadline {
+                match tokio::time::timeout_at(deadline, events.recv()).await {
+                    Ok(received) => received,
+                    Err(_) => return Ok(None),
+                }
+            } else {
+                events.recv().await
+            };
+            match received {
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return Err(Error::msg(format!(
+                        "execution {execution_id} has no durable terminal outcome and event stream closed"
+                    )));
+                }
+            }
+        }
+    }
+
     /// Resolves the durable terminal state of one execution ID. A live-process
     /// persistence failure is reported as `OutcomeUnknown`; absence of a
     /// terminal event remains unresolved rather than being inferred from time.
@@ -1774,38 +1897,48 @@ impl SessionManager {
         let session_id = session.id.clone();
         tokio::spawn(async move {
             let actor = runtime.actor_with_context(session, Vec::new(), delegation_depth);
+            let active_execution_id = Arc::clone(&actor.active_execution_id);
             let result =
                 std::panic::AssertUnwindSafe(actor.run(rx, interrupted)).catch_unwind().await;
             if result.is_err() {
                 runtime.idle.set_running(false);
-                let claimed = runtime
-                    .services
-                    .storage
-                    .log()
-                    .execution_claims()
-                    .map(|claims| claims.iter().any(|claim| claim.session_id == session_id))
-                    .unwrap_or(true);
-                if claimed {
-                    let error = "session actor exited unexpectedly; external side effects may have occurred";
-                    let execution_id =
-                        runtime.services.storage.log().execution_claims().ok().and_then(|claims| {
-                            claims
-                                .into_iter()
-                                .find(|claim| claim.session_id == session_id)
-                                .map(|claim| claim.execution_id)
-                        });
-                    if let Err(persist_error) = runtime.services.bus.publish_checked(
-                        kind::SESSION_EXECUTION_FAILED,
-                        &session_id,
-                        serde_json::json!({"execution_id": execution_id, "outcome": "unknown", "error": error, "cause": "actor_exit"}),
-                    ) {
-                        tracing::error!(%persist_error, %session_id, "could not persist unexpected actor exit");
-                    }
-                }
+                let execution_id = active_execution_id.load(Ordering::SeqCst);
+                record_actor_panic(&runtime.services, &session_id, execution_id);
                 tracing::error!(%session_id, "session actor panicked and stopped");
             }
         });
         Ok(handle)
+    }
+}
+
+fn record_actor_panic(services: &SessionServices, session_id: &str, execution_id: i64) {
+    if execution_id <= 0 {
+        return;
+    }
+    let error = "session actor exited unexpectedly; external side effects may have occurred";
+    match services.storage.log().execution_claims() {
+        Ok(claims)
+            if claims.iter().any(|claim| {
+                claim.session_id == session_id && claim.execution_id == execution_id
+            }) =>
+        {
+            if let Err(persist_error) = services.bus.publish_checked(
+                kind::SESSION_EXECUTION_FAILED,
+                session_id,
+                serde_json::json!({
+                    "execution_id": execution_id,
+                    "outcome": "unknown",
+                    "error": error,
+                    "cause": "actor_exit",
+                }),
+            ) {
+                tracing::error!(%persist_error, %session_id, execution_id, "could not persist unexpected actor exit");
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::error!(%error, %session_id, execution_id, "could not verify actor execution ownership; preserving claim");
+        }
     }
 }
 
@@ -2209,6 +2342,7 @@ impl SessionRuntime {
             model,
             step: 0,
             execution_id: None,
+            active_execution_id: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             interrupted: Arc::new(AtomicBool::new(false)),
             // Depth is durable logical context. Ancestor flags are process-local
             // cancellation wiring and are reconstructed separately after restart.
@@ -2234,6 +2368,9 @@ pub struct SessionActor<'a> {
     pub step: u32,
     /// Durable execution currently owning inbox delivery for this actor.
     pub execution_id: Option<i64>,
+    /// Exact durable execution owned by this actor, retained independently of
+    /// the actor future's normal return path for panic supervision.
+    pub active_execution_id: Arc<std::sync::atomic::AtomicI64>,
     /// This session's own interrupt flag.
     pub interrupted: Arc<AtomicBool>,
     /// Ancestors' interrupt flags, inherited by a subagent. Read-only here: a
@@ -2328,6 +2465,7 @@ impl SessionActor<'_> {
             Some(&self.session.id),
             json!({
                 "inbox_id": item.id,
+                "execution_id": execution_id,
                 "kind": item.kind,
                 "delivery": item.delivery.as_str(),
             }),
@@ -2346,8 +2484,13 @@ impl SessionActor<'_> {
     /// Best-effort per item. A release that fails must not mask the failure that
     /// caused it, so it is logged rather than propagated.
     fn release_unapplied(&mut self, items: &[InboxItem]) {
+        let Some(execution_id) = self.execution_id else { return };
         for item in items {
-            match self.runtime.storage.inbox().release(&item.id, &self.session.id) {
+            match self.runtime.storage.inbox().release_for_execution(
+                &item.id,
+                &self.session.id,
+                execution_id,
+            ) {
                 Ok(true) => {
                     tracing::debug!(
                         target: "engine::session",
@@ -3111,6 +3254,241 @@ mod tests {
             .unwrap();
         assert_eq!(first + 1, second);
         assert_eq!(outcome, None);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn submission_receipts_follow_the_execution_that_delivered_each_item() {
+        let config = Arc::new(Config::default());
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::with_log(8, Arc::clone(storage.log()));
+        let permissions = Arc::new(crate::permission::Permissions::new(
+            &config,
+            "prj",
+            "",
+            crate::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let manager = SessionManager::new_without_workspace(
+            Arc::clone(&config),
+            Arc::clone(&storage),
+            bus.clone(),
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            permissions,
+            Arc::new(crate::identity::Identity::anonymous()),
+        );
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        storage
+            .inbox()
+            .admit(
+                "submission_a",
+                &session.id,
+                "prompt",
+                r#"{"text":"submission_a"}"#,
+                None,
+                Delivery::Queue,
+                1,
+            )
+            .unwrap();
+
+        let admission_failure_sequence = bus.persistence_failure_sequence();
+        let first = bus
+            .publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
+            .unwrap();
+        storage
+            .inbox()
+            .admit(
+                "submission_b",
+                &session.id,
+                "prompt",
+                r#"{"text":"submission_b"}"#,
+                None,
+                Delivery::Queue,
+                2,
+            )
+            .unwrap();
+        for id in ["submission_a", "submission_b"] {
+            assert!(storage.inbox().deliver_for_execution(id, &session.id, first, 2).unwrap());
+            bus.publish(
+                kind::SESSION_INBOX_DELIVERED,
+                Some(&session.id),
+                serde_json::json!({"inbox_id": id, "execution_id": first}),
+            );
+        }
+        bus.publish_checked(
+            kind::SESSION_EXECUTION_SUCCEEDED,
+            &session.id,
+            serde_json::json!({"execution_id": first, "outcome": "succeeded"}),
+        )
+        .unwrap();
+
+        storage
+            .inbox()
+            .admit(
+                "submission_c",
+                &session.id,
+                "prompt",
+                r#"{"text":"submission_c"}"#,
+                None,
+                Delivery::Queue,
+                3,
+            )
+            .unwrap();
+        let second = bus
+            .publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
+            .unwrap();
+        assert!(
+            storage.inbox().deliver_for_execution("submission_c", &session.id, second, 3).unwrap()
+        );
+        bus.publish(
+            kind::SESSION_INBOX_DELIVERED,
+            Some(&session.id),
+            serde_json::json!({"inbox_id": "submission_c", "execution_id": second}),
+        );
+        bus.publish_checked(
+            kind::SESSION_EXECUTION_FAILED,
+            &session.id,
+            serde_json::json!({"execution_id": second, "error": "second failed"}),
+        )
+        .unwrap();
+
+        assert!(
+            manager
+                .admit(
+                    &session.id,
+                    &PromptInput {
+                        id: Some("submission_a".to_owned()),
+                        text: "duplicate after completion".to_owned(),
+                        ..PromptInput::default()
+                    },
+                    Delivery::Queue,
+                )
+                .unwrap()
+                .is_none(),
+            "a finished submission ID remains a durable no-op"
+        );
+
+        assert_eq!(
+            manager.submission_execution_id(&session.id, "submission_a").unwrap(),
+            Some(first)
+        );
+        assert_eq!(
+            manager.submission_execution_id(&session.id, "submission_b").unwrap(),
+            Some(first)
+        );
+        assert_eq!(
+            manager.submission_execution_id(&session.id, "submission_c").unwrap(),
+            Some(second)
+        );
+        for id in ["submission_a", "submission_b"] {
+            assert_eq!(
+                manager
+                    .wait_for_submission(
+                        &session.id,
+                        id,
+                        admission_failure_sequence,
+                        Some(std::time::Duration::from_millis(5))
+                    )
+                    .await
+                    .unwrap(),
+                Some(ExecutionOutcome::Succeeded)
+            );
+        }
+        assert_eq!(
+            manager
+                .wait_for_submission(
+                    &session.id,
+                    "submission_c",
+                    admission_failure_sequence,
+                    Some(std::time::Duration::from_millis(5))
+                )
+                .await
+                .unwrap(),
+            Some(ExecutionOutcome::Failed("second failed".into()))
+        );
+        manager.shutdown().await;
+
+        let recovered_permissions = Arc::new(crate::permission::Permissions::new(
+            &config,
+            "prj",
+            "",
+            crate::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let recovered_manager = SessionManager::new_without_workspace(
+            Arc::clone(&config),
+            Arc::clone(&storage),
+            bus,
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            recovered_permissions,
+            Arc::new(crate::identity::Identity::anonymous()),
+        );
+        assert_eq!(
+            recovered_manager
+                .wait_for_submission(
+                    &session.id,
+                    "submission_a",
+                    admission_failure_sequence,
+                    Some(std::time::Duration::from_millis(5)),
+                )
+                .await
+                .unwrap(),
+            Some(ExecutionOutcome::Succeeded),
+            "the exact outcome remains available after manager restart"
+        );
+        recovered_manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stale_actor_panic_cannot_finish_a_replacement_execution() {
+        let config = Arc::new(Config::default());
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::with_log(16, Arc::clone(storage.log()));
+        let permissions = Arc::new(crate::permission::Permissions::new(
+            &config,
+            "prj",
+            "",
+            crate::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let manager = SessionManager::new_without_workspace(
+            config,
+            Arc::clone(&storage),
+            bus.clone(),
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            permissions,
+            Arc::new(crate::identity::Identity::anonymous()),
+        );
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        let pending = manager
+            .admit(&session.id, &PromptInput::new("recoverable prompt"), Delivery::Queue)
+            .unwrap()
+            .unwrap();
+        let first = bus
+            .publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
+            .unwrap();
+        let replacement = bus.resume_execution_claim(&session.id, first, &pending).unwrap();
+
+        record_actor_panic(&manager.services_snapshot(), &session.id, first);
+        let events = storage.log().read_after(&session.id, 0, 100).unwrap().events;
+        assert!(!events.iter().any(|event| {
+            if event.kind != kind::SESSION_EXECUTION_FAILED {
+                return false;
+            }
+            serde_json::from_str::<serde_json::Value>(&event.payload)
+                .ok()
+                .and_then(|payload| payload.get("execution_id").and_then(|id| id.as_i64()))
+                == Some(first)
+        }));
+        assert_eq!(storage.log().execution_claims().unwrap()[0].execution_id, replacement);
         manager.shutdown().await;
     }
 

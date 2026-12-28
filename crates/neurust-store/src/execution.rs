@@ -32,7 +32,7 @@ fn append_recovery_event(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         rusqlite::params![id, session_id, seq, kind, payload, created_at],
     )?;
-    if let Some(projection) = neurust_core::log::project(session_id, kind, payload)
+    if let Some(projection) = neurust_core::log::project(session_id, seq, kind, payload)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
     {
         crate::project::write_projection(connection, &projection)?;
@@ -323,10 +323,55 @@ mod tests {
     #[test]
     fn the_attempt_counter_climbs_per_execution() {
         let store = seeded();
-        for _ in 0..3 {
-            store.append("ses_1", "session.execution.started", "{}").unwrap();
+        let mut execution_id =
+            store.append("ses_1", "session.execution.started", "{}").unwrap().seq;
+        for index in 0..2 {
+            let input_id = format!("inbox-{index}");
+            store
+                .admit_inbox(
+                    &input_id,
+                    "ses_1",
+                    "prompt",
+                    "{}",
+                    None,
+                    neurust_core::log::Delivery::Queue,
+                    index,
+                )
+                .unwrap();
+            execution_id = store
+                .resume_execution_claim(
+                    "ses_1",
+                    execution_id,
+                    &input_id,
+                    &serde_json::json!({"recovered_from": execution_id}).to_string(),
+                )
+                .unwrap()
+                .expect("matching pending work can be resumed")
+                .seq;
         }
         assert_eq!(store.execution_claim_attempt("ses_1").unwrap(), Some(3));
+    }
+
+    #[test]
+    fn an_ordinary_start_cannot_replace_an_unresolved_claim() {
+        let store = seeded();
+        let first = store.append("ses_1", "session.execution.started", "{}").unwrap();
+        assert!(store.append("ses_1", "session.execution.started", "{}").is_err());
+        let claims = store.execution_claims().unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].execution_id, first.seq);
+    }
+
+    #[test]
+    fn projection_rebuild_preserves_an_unresolved_execution_claim() {
+        let store = seeded();
+        let started = store.append("ses_1", "session.execution.started", "{}").unwrap();
+
+        store.rebuild_projection("ses_1").unwrap();
+
+        let claims = store.execution_claims().unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].execution_id, started.seq);
     }
 
     /// A shutdown interrupt is the one terminal event that keeps the claim: it

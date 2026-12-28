@@ -95,8 +95,8 @@ impl Store {
                 rusqlite::params![id, aggregate_id, seq, kind, payload, created_at],
             )?;
             // Projection failure rolls the whole thing back.
-            let projection =
-                neurust_core::log::project(&aggregate_id, &kind, &payload).map_err(|err| {
+            let projection = neurust_core::log::project(&aggregate_id, seq, &kind, &payload)
+                .map_err(|err| {
                     rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
                         err.to_string(),
                     )))
@@ -124,21 +124,25 @@ impl Store {
         self.transaction(move |connection| {
             // Clear first, or folding would merge two histories.
             crate::project::clear_projection(connection, &aggregate_id)?;
+            connection
+                .execute("DELETE FROM execution_claim WHERE session_id = ?1", [&aggregate_id])?;
             let mut statement = connection.prepare(
-                "SELECT type, payload FROM event WHERE aggregate_id = ?1 ORDER BY seq ASC",
+                "SELECT seq, type, payload FROM event WHERE aggregate_id = ?1 ORDER BY seq ASC",
             )?;
             let rows = statement.query_map([&aggregate_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
             })?;
             let mut applied = 0usize;
             for row in rows {
-                let (kind, payload) = row?;
-                let Some(projection) = neurust_core::log::project(&aggregate_id, &kind, &payload)
-                    .map_err(|err| {
-                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
-                        err.to_string(),
-                    )))
-                })?
+                let (event_seq, kind, payload) = row?;
+                let Some(projection) =
+                    neurust_core::log::project(&aggregate_id, event_seq, &kind, &payload).map_err(
+                        |err| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(
+                                std::io::Error::other(err.to_string()),
+                            ))
+                        },
+                    )?
                 else {
                     continue;
                 };

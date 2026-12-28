@@ -546,6 +546,7 @@ async fn run_dispatched_child(
         actor.capability_restrictions.insert(crate::tool::ToolCapability::Delegation, false);
     }
     let token = Arc::clone(&actor.interrupted);
+    let cancellation = Arc::clone(&token);
     let mut events = bus.subscribe();
     let run_result = {
         let run = SessionRuntime::run_claimed_prompt(&mut actor, token, execution_id);
@@ -555,6 +556,12 @@ async fn run_dispatched_child(
                 result = &mut run => break result,
                 received = events.recv() => match received {
                     Ok(event) if event.session_id.as_deref() == Some(&child_id) => {
+                        if event.kind == crate::bus::kind::SESSION_EXECUTION_CANCEL_REQUESTED
+                            && event.data.get("execution_id").and_then(Value::as_i64)
+                                == Some(execution_id)
+                        {
+                            cancellation.store(true, Ordering::SeqCst);
+                        }
                         if let Some(progress) = delegation_progress(&event) {
                             bus.publish_ephemeral(
                                 crate::bus::kind::SESSION_DELEGATION_PROGRESS,

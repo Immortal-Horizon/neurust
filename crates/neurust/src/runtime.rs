@@ -89,7 +89,8 @@ pub enum RunOutcome {
 pub struct ExecutionHandle {
     runtime: Arc<AgentRuntime>,
     session_id: String,
-    wait_cursor: neurust_core::session::ExecutionWaitCursor,
+    submission_id: String,
+    admission_failure_sequence: u64,
 }
 
 impl std::fmt::Debug for ExecutionHandle {
@@ -207,15 +208,16 @@ impl AgentClient {
                 ..Default::default()
             })
             .await?;
-        let wait_cursor = self.runtime.sessions.execution_wait_cursor(&session.id)?;
-        self.runtime
-            .sessions
-            .prompt(&session.id, neurust_core::session::PromptInput::new(prompt))
-            .await?;
+        let admission_failure_sequence = self.runtime.bus.persistence_failure_sequence();
+        let submission_id = neurust_core::id::inbox();
+        let mut input = neurust_core::session::PromptInput::new(prompt);
+        input.id = Some(submission_id.clone());
+        self.runtime.sessions.prompt(&session.id, input).await?;
         Ok(ExecutionHandle {
             runtime: Arc::clone(&self.runtime),
             session_id: session.id,
-            wait_cursor,
+            submission_id,
+            admission_failure_sequence,
         })
     }
 
@@ -245,15 +247,28 @@ impl ExecutionHandle {
 
     /// Waits until durable execution state reaches a terminal event.
     pub async fn wait(&self) -> Result<String> {
-        wait_for_terminal(&self.runtime, &self.session_id, self.wait_cursor, None).await?;
+        wait_for_terminal(
+            &self.runtime,
+            &self.session_id,
+            &self.submission_id,
+            self.admission_failure_sequence,
+            None,
+        )
+        .await?;
         self.response_text()
     }
 
     /// Waits up to a caller-owned duration. `None` means only that this caller
     /// stopped waiting; the execution remains active or recoverable.
     pub async fn wait_for(&self, timeout: std::time::Duration) -> Result<Option<String>> {
-        if wait_for_terminal(&self.runtime, &self.session_id, self.wait_cursor, Some(timeout))
-            .await?
+        if wait_for_terminal(
+            &self.runtime,
+            &self.session_id,
+            &self.submission_id,
+            self.admission_failure_sequence,
+            Some(timeout),
+        )
+        .await?
         {
             Ok(Some(self.response_text()?))
         } else {
@@ -270,52 +285,33 @@ impl ExecutionHandle {
     /// Returns the current durable terminal state, or whether the session is
     /// currently executing/idle.
     pub fn status(&self) -> Result<ExecutionStatus> {
-        let mut cursor = self.wait_cursor.replay_after();
-        let mut execution_id = None;
-        loop {
-            let page = self.runtime.storage.log().read_after(&self.session_id, cursor, 4096)?;
-            if !page.events.is_empty()
-                && (page.cursor <= cursor
-                    || page.events.iter().any(|event| event.seq > page.cursor))
+        if let Some(execution_id) =
+            self.runtime.sessions.submission_execution_id(&self.session_id, &self.submission_id)?
+        {
+            if let Some(outcome) =
+                self.runtime.sessions.execution_outcome(&self.session_id, execution_id)?
             {
-                return Err(Error::msg("event log pagination did not make valid forward progress"));
+                return Ok(match outcome {
+                    neurust_core::session::ExecutionOutcome::Succeeded => {
+                        ExecutionStatus::Succeeded
+                    }
+                    neurust_core::session::ExecutionOutcome::Failed(error) => {
+                        ExecutionStatus::Failed(error)
+                    }
+                    neurust_core::session::ExecutionOutcome::Interrupted => {
+                        ExecutionStatus::Interrupted
+                    }
+                    neurust_core::session::ExecutionOutcome::OutcomeUnknown(error) => {
+                        ExecutionStatus::OutcomeUnknown(error)
+                    }
+                });
             }
-            cursor = page.cursor;
-            for event in page.events {
-                if event.kind == neurust_core::bus::kind::SESSION_EXECUTION_STARTED
-                    && execution_id.is_none()
-                {
-                    execution_id = Some(event.seq);
-                    continue;
-                }
-                if execution_id.is_none() {
-                    continue;
-                }
-                let data: serde_json::Value = serde_json::from_str(&event.payload)?;
-                if data.get("execution_id").and_then(serde_json::Value::as_i64) != execution_id {
-                    continue;
-                }
-                if let Some(status) = terminal_status(&event.kind, &event.payload)? {
-                    return Ok(status);
-                }
-            }
-            if cursor == self.runtime.storage.log().cursor(&self.session_id)? {
-                break;
-            }
+            return Ok(ExecutionStatus::Running);
         }
-        if let Some(failure) = execution_id.and_then(|execution_id| {
-            self.runtime.bus.execution_persistence_failure(&self.session_id, execution_id)
-        }) {
-            return Ok(ExecutionStatus::OutcomeUnknown(format!(
-                "could not persist `{}`: {}",
-                failure.event_kind, failure.error
-            )));
-        }
-        if execution_id.is_none()
-            && let Some(failure) = self
-                .runtime
-                .bus
-                .execution_admission_failure(&self.session_id, self.wait_cursor.failure_sequence())
+        if let Some(failure) = self
+            .runtime
+            .bus
+            .execution_admission_failure(&self.session_id, self.admission_failure_sequence)
         {
             return Ok(ExecutionStatus::Failed(format!(
                 "could not persist `{}` before execution began: {}",
@@ -363,11 +359,16 @@ impl ExecutionHandle {
 async fn wait_for_terminal(
     runtime: &AgentRuntime,
     session_id: &str,
-    cursor: neurust_core::session::ExecutionWaitCursor,
+    submission_id: &str,
+    admission_failure_sequence: u64,
     timeout: Option<std::time::Duration>,
 ) -> Result<bool> {
     use neurust_core::session::ExecutionOutcome;
-    match runtime.sessions.wait_for_execution(session_id, cursor, timeout).await? {
+    match runtime
+        .sessions
+        .wait_for_submission(session_id, submission_id, admission_failure_sequence, timeout)
+        .await?
+    {
         Some(ExecutionOutcome::Succeeded) => Ok(true),
         Some(ExecutionOutcome::Failed(error)) => Err(Error::msg(error)),
         Some(ExecutionOutcome::Interrupted) => Err(Error::msg("agent execution was interrupted")),
@@ -377,27 +378,6 @@ async fn wait_for_terminal(
         None => Ok(false),
     }
 }
-fn terminal_status(kind: &str, payload: &str) -> Result<Option<ExecutionStatus>> {
-    use neurust_core::bus::kind;
-    match kind {
-        kind::SESSION_EXECUTION_SUCCEEDED => Ok(Some(ExecutionStatus::Succeeded)),
-        kind::SESSION_EXECUTION_FAILED => {
-            let data: serde_json::Value = serde_json::from_str(payload)?;
-            let message = data
-                .get("error")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("agent turn did not succeed");
-            if data.get("outcome").and_then(serde_json::Value::as_str) == Some("unknown") {
-                Ok(Some(ExecutionStatus::OutcomeUnknown(message.to_owned())))
-            } else {
-                Ok(Some(ExecutionStatus::Failed(message.to_owned())))
-            }
-        }
-        kind::SESSION_EXECUTION_INTERRUPTED => Ok(Some(ExecutionStatus::Interrupted)),
-        _ => Ok(None),
-    }
-}
-
 impl RuntimeBuilder {
     /// Creates a workspaceless runtime builder.
     #[must_use]
@@ -834,7 +814,21 @@ mod tests {
     async fn durable_unknown_outcome_is_not_reported_as_failure_or_success() {
         let runtime = Arc::new(RuntimeBuilder::new(Arc::new(OfflineProvider)).build());
         let session = runtime.sessions.create(CreateOptions::default()).await.unwrap();
-        let cursor = runtime.sessions.execution_wait_cursor(&session.id).unwrap();
+        let admission_failure_sequence = runtime.bus.persistence_failure_sequence();
+        let submission_id = "unknown-outcome-submission".to_owned();
+        runtime
+            .storage
+            .inbox()
+            .admit(
+                &submission_id,
+                &session.id,
+                "prompt",
+                "{\"text\":\"test\"}",
+                None,
+                neurust_core::log::Delivery::Steer,
+                1,
+            )
+            .unwrap();
         let execution_id = runtime
             .bus
             .publish_checked(
@@ -843,6 +837,16 @@ mod tests {
                 serde_json::json!({}),
             )
             .unwrap();
+        runtime
+            .storage
+            .inbox()
+            .deliver_for_execution(&submission_id, &session.id, execution_id, 2)
+            .unwrap();
+        runtime.bus.publish(
+            neurust_core::bus::kind::SESSION_INBOX_DELIVERED,
+            Some(&session.id),
+            serde_json::json!({"inbox_id": submission_id, "execution_id": execution_id}),
+        );
         runtime
             .storage
             .log()
@@ -860,7 +864,12 @@ mod tests {
 
         let outcome = runtime
             .sessions
-            .wait_for_execution(&session.id, cursor, Some(std::time::Duration::from_secs(1)))
+            .wait_for_submission(
+                &session.id,
+                &submission_id,
+                admission_failure_sequence,
+                Some(std::time::Duration::from_secs(1)),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -869,7 +878,12 @@ mod tests {
                 "actor exited after a possible side effect".into()
             ))
         );
-        let handle = ExecutionHandle { runtime, session_id: session.id, wait_cursor: cursor };
+        let handle = ExecutionHandle {
+            runtime,
+            session_id: session.id,
+            submission_id,
+            admission_failure_sequence,
+        };
         assert_eq!(
             handle.status().unwrap(),
             ExecutionStatus::OutcomeUnknown("actor exited after a possible side effect".into())

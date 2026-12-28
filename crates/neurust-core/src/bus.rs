@@ -225,6 +225,17 @@ impl Bus {
             return Err(crate::error::Error::msg(error));
         };
         let payload = serde_json::to_value(&data)?;
+        if matches!(
+            kind,
+            kind::SESSION_EXECUTION_SUCCEEDED
+                | kind::SESSION_EXECUTION_FAILED
+                | kind::SESSION_EXECUTION_INTERRUPTED
+        ) && payload.get("execution_id").and_then(serde_json::Value::as_i64).is_none()
+        {
+            return Err(crate::error::Error::msg(format!(
+                "terminal event `{kind}` requires an execution_id"
+            )));
+        }
         let stored = match log.append(session_id, kind, &payload.to_string()) {
             Ok(stored) => stored,
             Err(error) => {

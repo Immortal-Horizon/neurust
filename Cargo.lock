@@ -955,6 +955,7 @@ dependencies = [
 name = "neurust-store"
 version = "2.0.0"
 dependencies = [
+ "futures-util",
  "neurust-core",
  "neurust-shell",
  "rand 0.9.5",
@@ -963,6 +964,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
 ]
 

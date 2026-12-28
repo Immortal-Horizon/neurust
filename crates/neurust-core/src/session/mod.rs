@@ -1437,21 +1437,25 @@ impl SessionManager {
         let mut events = self.bus.subscribe();
         let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
         loop {
-            if let Some(execution_id) = self.submission_execution_id(session_id, submission_id)? {
-                let remaining =
-                    deadline.map(|at| at.saturating_duration_since(tokio::time::Instant::now()));
-                return self.wait_for_execution_id(session_id, execution_id, remaining).await;
+            let item = self.storage.inbox().item(submission_id, session_id)?;
+            if item.as_ref().is_some_and(|item| item.cancelled_at.is_some()) {
+                return Err(Error::msg(format!(
+                    "submission `{submission_id}` was cancelled before delivery"
+                )));
             }
-            if let Some(item) = self.storage.inbox().item(submission_id, session_id)? {
-                if item.cancelled_at.is_some() {
-                    return Err(Error::msg(format!(
-                        "submission `{submission_id}` was cancelled before delivery"
-                    )));
-                }
-                if let Some(execution_id) = item.execution_id {
-                    let remaining = deadline
-                        .map(|at| at.saturating_duration_since(tokio::time::Instant::now()));
-                    return self.wait_for_execution_id(session_id, execution_id, remaining).await;
+            if let Some(execution_id) = item.as_ref().and_then(|item| item.execution_id)
+                && let Some(outcome) = self.execution_outcome(session_id, execution_id)?
+            {
+                // Delivery is provisional until the execution reaches a
+                // terminal state. A pre-consumption failure can release the
+                // item and a later execution can acquire it. Re-read the
+                // durable inbox row before accepting this execution's result.
+                let still_owned =
+                    self.storage.inbox().item(submission_id, session_id)?.is_some_and(|item| {
+                        item.cancelled_at.is_none() && item.execution_id == Some(execution_id)
+                    });
+                if still_owned {
+                    return Ok(Some(outcome));
                 }
             }
             if let Some(failure) =
@@ -1487,63 +1491,12 @@ impl SessionManager {
         session_id: &str,
         submission_id: &str,
     ) -> Result<Option<i64>> {
-        let mut cursor = 0;
-        loop {
-            let page = self.storage.log().read_after(session_id, cursor, 4096)?;
-            for event in &page.events {
-                if event.kind != "session.inbox.delivered" {
-                    continue;
-                }
-                let data: serde_json::Value = serde_json::from_str(&event.payload)?;
-                if data.get("inbox_id").and_then(serde_json::Value::as_str) == Some(submission_id)
-                    && let Some(execution_id) =
-                        data.get("execution_id").and_then(serde_json::Value::as_i64)
-                {
-                    return Ok(Some(execution_id));
-                }
-            }
-            if page.events.is_empty() {
-                break;
-            }
-            if page.cursor <= cursor {
-                return Err(Error::msg(format!(
-                    "event log did not advance while resolving submission `{submission_id}`"
-                )));
-            }
-            cursor = page.cursor;
-        }
-        Ok(self.storage.inbox().item(submission_id, session_id)?.and_then(|item| item.execution_id))
-    }
-
-    async fn wait_for_execution_id(
-        &self,
-        session_id: &str,
-        execution_id: i64,
-        timeout: Option<std::time::Duration>,
-    ) -> Result<Option<ExecutionOutcome>> {
-        let mut events = self.bus.subscribe();
-        let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
-        loop {
-            if let Some(outcome) = self.execution_outcome(session_id, execution_id)? {
-                return Ok(Some(outcome));
-            }
-            let received = if let Some(deadline) = deadline {
-                match tokio::time::timeout_at(deadline, events.recv()).await {
-                    Ok(received) => received,
-                    Err(_) => return Ok(None),
-                }
-            } else {
-                events.recv().await
-            };
-            match received {
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    return Err(Error::msg(format!(
-                        "execution {execution_id} has no durable terminal outcome and event stream closed"
-                    )));
-                }
-            }
-        }
+        Ok(self
+            .storage
+            .inbox()
+            .item(submission_id, session_id)?
+            .filter(|item| item.cancelled_at.is_none())
+            .and_then(|item| item.execution_id))
     }
 
     /// Resolves the durable terminal state of one execution ID. A live-process
@@ -3442,6 +3395,159 @@ mod tests {
             "the exact outcome remains available after manager restart"
         );
         recovered_manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn submission_wait_follows_a_released_item_to_its_redelivery() {
+        let config = Arc::new(Config::default());
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::with_log(16, Arc::clone(storage.log()));
+        let permissions = Arc::new(crate::permission::Permissions::new(
+            &config,
+            "prj",
+            "",
+            crate::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let manager = Arc::new(SessionManager::new_without_workspace(
+            config,
+            Arc::clone(&storage),
+            bus.clone(),
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            permissions,
+            Arc::new(crate::identity::Identity::anonymous()),
+        ));
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        let submission_id = "submission_redelivered";
+        storage
+            .inbox()
+            .admit(
+                submission_id,
+                &session.id,
+                "prompt",
+                r#"{"text":"only consume after redelivery"}"#,
+                None,
+                Delivery::Queue,
+                1,
+            )
+            .unwrap();
+        let admission_failure_sequence = bus.persistence_failure_sequence();
+
+        let first = bus
+            .publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
+            .unwrap();
+        assert!(
+            storage.inbox().deliver_for_execution(submission_id, &session.id, first, 2).unwrap()
+        );
+        bus.publish(
+            kind::SESSION_INBOX_DELIVERED,
+            Some(&session.id),
+            serde_json::json!({"inbox_id": submission_id, "execution_id": first}),
+        );
+        let waiting_manager = Arc::clone(&manager);
+        let waiting_session = session.id.clone();
+        let mut waiter = tokio::spawn(async move {
+            waiting_manager
+                .wait_for_submission(
+                    &waiting_session,
+                    submission_id,
+                    admission_failure_sequence,
+                    None,
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        assert!(storage.inbox().release_for_execution(submission_id, &session.id, first).unwrap());
+        bus.publish_checked(
+            kind::SESSION_EXECUTION_FAILED,
+            &session.id,
+            serde_json::json!({
+                "execution_id": first,
+                "outcome": "failed",
+                "error": "failed before prompt consumption",
+            }),
+        )
+        .unwrap();
+
+        let unrelated = bus
+            .publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
+            .unwrap();
+        bus.publish_checked(
+            kind::SESSION_EXECUTION_SUCCEEDED,
+            &session.id,
+            serde_json::json!({"execution_id": unrelated, "outcome": "succeeded"}),
+        )
+        .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut waiter).await.is_err(),
+            "neither the released execution nor an unrelated execution may satisfy the submission"
+        );
+
+        let replacement = bus
+            .publish_checked(kind::SESSION_EXECUTION_STARTED, &session.id, serde_json::json!({}))
+            .unwrap();
+        assert!(
+            storage
+                .inbox()
+                .deliver_for_execution(submission_id, &session.id, replacement, 3)
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .inbox()
+                .deliver_for_execution(submission_id, &session.id, replacement, 4)
+                .unwrap()
+        );
+        bus.publish(
+            kind::SESSION_INBOX_DELIVERED,
+            Some(&session.id),
+            serde_json::json!({"inbox_id": submission_id, "execution_id": replacement}),
+        );
+        bus.publish_checked(
+            kind::SESSION_EXECUTION_SUCCEEDED,
+            &session.id,
+            serde_json::json!({"execution_id": replacement, "outcome": "succeeded"}),
+        )
+        .unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut waiter)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Some(ExecutionOutcome::Succeeded)
+        );
+        assert_eq!(
+            manager.submission_execution_id(&session.id, submission_id).unwrap(),
+            Some(replacement)
+        );
+        let delivery_events = storage
+            .log()
+            .read_after(&session.id, 0, 100)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|event| event.kind == kind::SESSION_INBOX_DELIVERED)
+            .filter(|event| {
+                serde_json::from_str::<serde_json::Value>(&event.payload)
+                    .ok()
+                    .and_then(|payload| {
+                        payload
+                            .get("inbox_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .as_deref()
+                    == Some(submission_id)
+            })
+            .count();
+        assert_eq!(delivery_events, 2, "the one submission is delivered once per owning execution");
+        manager.shutdown().await;
     }
 
     #[tokio::test]

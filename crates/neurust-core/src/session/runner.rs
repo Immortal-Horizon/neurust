@@ -70,11 +70,15 @@ impl SessionRuntime {
         token: Arc<AtomicBool>,
         claimed_execution: Option<i64>,
     ) -> TurnResult {
-        actor.running = true;
-        actor.interrupted = Arc::clone(&token);
-        actor.execution_id = None;
-        actor.active_execution_id.store(0, Ordering::SeqCst);
-        token.store(false, Ordering::SeqCst);
+        {
+            let _control =
+                actor.execution_control.lock().unwrap_or_else(|error| error.into_inner());
+            actor.running = true;
+            actor.interrupted = Arc::clone(&token);
+            actor.execution_id = None;
+            actor.active_execution_id.store(0, Ordering::SeqCst);
+            token.store(false, Ordering::SeqCst);
+        }
         // The step budget belongs to this turn, not to the session's lifetime.
         actor.step = 0;
         actor.runtime.idle.set_running(true);
@@ -118,8 +122,12 @@ impl SessionRuntime {
                 }
             }
         };
-        actor.execution_id = Some(execution_id);
-        actor.active_execution_id.store(execution_id, Ordering::SeqCst);
+        {
+            let _control =
+                actor.execution_control.lock().unwrap_or_else(|error| error.into_inner());
+            actor.execution_id = Some(execution_id);
+            actor.active_execution_id.store(execution_id, Ordering::SeqCst);
+        }
 
         let mut failure: Option<String> = None;
         let mut interrupted = false;
@@ -329,6 +337,8 @@ impl SessionRuntime {
             tracing::error!(%error, %session_id, event, "could not persist terminal execution outcome");
         }
         if terminal_error.is_none() {
+            let _control =
+                actor.execution_control.lock().unwrap_or_else(|error| error.into_inner());
             actor.active_execution_id.store(0, Ordering::SeqCst);
         }
         actor.runtime.idle.set_running(false);

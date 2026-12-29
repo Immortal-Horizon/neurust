@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 pub const DEFAULT_MAX_STEPS: u32 = 100;
@@ -214,6 +214,8 @@ pub struct SessionHandle {
     /// turn is executing*. Sending `Command::Interrupt` alone is not enough:
     /// the actor only drains its command queue between turns.
     interrupted: Arc<AtomicBool>,
+    active_execution_id: Arc<AtomicI64>,
+    execution_control: Arc<std::sync::Mutex<()>>,
 }
 
 pub type LiveSessions = Arc<std::sync::Mutex<HashMap<String, SessionHandle>>>;
@@ -1213,6 +1215,23 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Interrupts only when `execution_id` is still the active execution in
+    /// this actor. The short control lock makes the identity check and stop
+    /// request atomic with the runner changing execution IDs between turns.
+    pub async fn interrupt_execution(&self, session_id: &str, execution_id: i64) -> Result<bool> {
+        let handle = self.actor(session_id).await?;
+        let _control = handle.execution_control.lock().unwrap_or_else(|error| error.into_inner());
+        if handle.active_execution_id.load(Ordering::SeqCst) != execution_id {
+            return Ok(false);
+        }
+        handle.interrupted.store(true, Ordering::SeqCst);
+        handle
+            .tx
+            .send(Command::Interrupt)
+            .map_err(|_| Error::msg("session is no longer running"))?;
+        Ok(true)
+    }
+
     /// Compacts the session's transcript, summarising the part that no longer fits.
     ///
     /// # Errors
@@ -1697,6 +1716,29 @@ impl SessionManager {
             recovery.execution_id,
             pending_input_id,
         )?;
+        self.start_recovered_execution(recovery, execution_id).await
+    }
+
+    /// Starts an execution whose durable recovery claim was transferred by the
+    /// host in a transaction that also checked host-owned authorization state.
+    ///
+    /// The host uses this when execution recovery must be fenced by another
+    /// durable lease (for example, a scheduled occurrence). A failed actor
+    /// start leaves the new execution claim durable for the next recovery pass.
+    pub async fn start_recovered_execution(
+        &self,
+        recovery: &Recovery,
+        execution_id: i64,
+    ) -> Result<()> {
+        if recovery.may_have_run_work {
+            return Err(Error::msg("cannot resume an execution whose input may already have run"));
+        }
+        if execution_id <= recovery.execution_id {
+            return Err(Error::msg("recovered execution ID must advance beyond its prior claim"));
+        }
+        if self.is_running(&recovery.session) {
+            return Err(Error::msg("recovery candidate is already executing"));
+        }
         let session = self.get(&recovery.session).await?;
         let handle = self.start_actor(session)?;
         handle
@@ -1800,6 +1842,8 @@ impl SessionManager {
         let delegation_depth = self.delegation_depth(&session)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let interrupted = Arc::new(AtomicBool::new(false));
+        let active_execution_id = Arc::new(AtomicI64::new(0));
+        let execution_control = Arc::new(std::sync::Mutex::new(()));
 
         let idle = self
             .idle
@@ -1810,8 +1854,13 @@ impl SessionManager {
             .clone();
         let configuration =
             self.configuration.read().unwrap_or_else(|error| error.into_inner()).clone();
-        let handle =
-            SessionHandle { id: session.id.clone(), tx, interrupted: Arc::clone(&interrupted) };
+        let handle = SessionHandle {
+            id: session.id.clone(),
+            tx,
+            interrupted: Arc::clone(&interrupted),
+            active_execution_id: Arc::clone(&active_execution_id),
+            execution_control: Arc::clone(&execution_control),
+        };
         // A std mutex is fine here: the lock is held only for a hash insert.
         {
             let mut live = self.live.lock().unwrap_or_else(|err| err.into_inner());
@@ -1849,7 +1898,9 @@ impl SessionManager {
         let runtime = SessionRuntime { services, idle, skills };
         let session_id = session.id.clone();
         tokio::spawn(async move {
-            let actor = runtime.actor_with_context(session, Vec::new(), delegation_depth);
+            let mut actor = runtime.actor_with_context(session, Vec::new(), delegation_depth);
+            actor.active_execution_id = Arc::clone(&active_execution_id);
+            actor.execution_control = Arc::clone(&execution_control);
             let active_execution_id = Arc::clone(&actor.active_execution_id);
             let result =
                 std::panic::AssertUnwindSafe(actor.run(rx, interrupted)).catch_unwind().await;
@@ -2295,7 +2346,8 @@ impl SessionRuntime {
             model,
             step: 0,
             execution_id: None,
-            active_execution_id: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            active_execution_id: Arc::new(AtomicI64::new(0)),
+            execution_control: Arc::new(std::sync::Mutex::new(())),
             interrupted: Arc::new(AtomicBool::new(false)),
             // Depth is durable logical context. Ancestor flags are process-local
             // cancellation wiring and are reconstructed separately after restart.
@@ -2324,6 +2376,9 @@ pub struct SessionActor<'a> {
     /// Exact durable execution owned by this actor, retained independently of
     /// the actor future's normal return path for panic supervision.
     pub active_execution_id: Arc<std::sync::atomic::AtomicI64>,
+    /// Serializes execution identity transitions with host-targeted
+    /// interruption requests.
+    pub execution_control: Arc<std::sync::Mutex<()>>,
     /// This session's own interrupt flag.
     pub interrupted: Arc<AtomicBool>,
     /// Ancestors' interrupt flags, inherited by a subagent. Read-only here: a
@@ -2617,6 +2672,48 @@ mod tests {
     use super::*;
     use crate::memory::Memory;
     use futures_util::future::BoxFuture;
+
+    #[tokio::test]
+    async fn targeted_interrupt_rejects_a_replaced_execution_id() {
+        let config = Config::default();
+        let memory = Arc::new(Memory::new());
+        let storage = crate::memory::storage(&memory);
+        let bus = Bus::new(16);
+        let permissions = Arc::new(crate::permission::Permissions::new(
+            &config,
+            "prj",
+            "",
+            crate::permission::Mode::DenyAll,
+            bus.clone(),
+            storage.permissions().clone(),
+        ));
+        let manager = SessionManager::new_without_workspace(
+            Arc::new(config),
+            Arc::clone(&storage),
+            bus,
+            test_provider_backend(),
+            Arc::new(crate::tool::ToolRegistry::new(Vec::new())),
+            permissions,
+            Arc::new(crate::identity::Identity::anonymous()),
+        );
+        let session = manager.create(CreateOptions::default()).await.unwrap();
+        let handle = manager
+            .live
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&session.id)
+            .cloned()
+            .expect("session actor started");
+        handle.active_execution_id.store(7, Ordering::SeqCst);
+        assert!(manager.interrupt_execution(&session.id, 7).await.unwrap());
+        assert!(handle.interrupted.load(Ordering::SeqCst));
+
+        handle.active_execution_id.store(8, Ordering::SeqCst);
+        handle.interrupted.store(false, Ordering::SeqCst);
+        assert!(!manager.interrupt_execution(&session.id, 7).await.unwrap());
+        assert!(!handle.interrupted.load(Ordering::SeqCst));
+        manager.shutdown().await;
+    }
 
     #[test]
     fn prompt_response_style_defaults_for_legacy_payloads_and_round_trips() {

@@ -425,25 +425,35 @@ impl Store {
         })
     }
 
-    /// Associates the session and its effective policy with a run only while
-    /// the caller still owns the current fencing token.
+    /// Associates the session and its effective policy only while the caller
+    /// owns an unexpired lease for the current fencing token.
     pub fn set_task_run_session(
         &self,
         claim: &Claim,
         session_id: &str,
         effective_policy_json: &str,
+        now: i64,
+        lease_seconds: i64,
     ) -> Result<bool> {
+        if lease_seconds <= 0 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "a positive lease is required".to_owned(),
+            )
+            .into());
+        }
         let fence = i64::try_from(claim.fence).map_err(|_| Error::Value { column: "fence" })?;
         let id = claim.run.id.clone();
         let owner = claim.owner.clone();
         let session_id = session_id.to_owned();
         let effective_policy_json = effective_policy_json.to_owned();
+        let expired_before = now.saturating_sub(lease_seconds.saturating_mul(1000));
         self.exec(move |connection| {
             Ok(connection.execute(
                 "UPDATE scheduled_task_run
                  SET session_id = ?4, effective_policy_json = ?5
-                 WHERE id = ?1 AND state = 'running' AND claim_owner = ?2 AND fence = ?3",
-                params![id, owner, fence, session_id, effective_policy_json],
+                 WHERE id = ?1 AND state = 'running' AND claim_owner = ?2 AND fence = ?3
+                   AND claimed_at > ?6",
+                params![id, owner, fence, session_id, effective_policy_json, expired_before],
             )? == 1)
         })
     }
@@ -537,13 +547,15 @@ impl Store {
         })
     }
 
-    /// Completes a run only when the caller still owns the current fence.
+    /// Completes a run only while the caller owns an unexpired lease for the
+    /// current fence.
     pub fn finish_task_run(
         &self,
         claim: &Claim,
         state: RunState,
         finished_at: i64,
         error: Option<&str>,
+        lease_seconds: i64,
     ) -> Result<bool> {
         if matches!(state, RunState::Queued | RunState::Running) {
             return Err(rusqlite::Error::InvalidParameterName(
@@ -551,34 +563,57 @@ impl Store {
             )
             .into());
         }
+        if lease_seconds <= 0 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "a positive lease is required".to_owned(),
+            )
+            .into());
+        }
         let fence = i64::try_from(claim.fence).map_err(|_| Error::Value { column: "fence" })?;
         let id = claim.run.id.clone();
         let owner = claim.owner.clone();
         let error = error.map(str::to_owned);
+        let expired_before = finished_at.saturating_sub(lease_seconds.saturating_mul(1000));
         self.exec(move |connection| {
             Ok(connection.execute(
                 "UPDATE scheduled_task_run SET state = ?4, finished_at = ?5, error = ?6
-             WHERE id = ?1 AND state = 'running' AND claim_owner = ?2 AND fence = ?3",
-                params![id, owner, fence, state.as_str(), finished_at, error],
+             WHERE id = ?1 AND state = 'running' AND claim_owner = ?2 AND fence = ?3
+               AND claimed_at > ?7",
+                params![id, owner, fence, state.as_str(), finished_at, error, expired_before],
             )? == 1)
         })
     }
 
     /// Releases an interrupted run back to the durable queue after its worker
-    /// has stopped, preserving the session, policy snapshot, and monotonically
-    /// increasing fence for recovery by the next daemon owner.
-    pub fn release_task_run_for_recovery(&self, claim: &Claim, reason: &str) -> Result<bool> {
+    /// has stopped and while its lease is still live, preserving the session,
+    /// policy snapshot, and monotonically increasing fence for recovery by the
+    /// next daemon owner.
+    pub fn release_task_run_for_recovery(
+        &self,
+        claim: &Claim,
+        reason: &str,
+        now: i64,
+        lease_seconds: i64,
+    ) -> Result<bool> {
+        if lease_seconds <= 0 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "a positive lease is required".to_owned(),
+            )
+            .into());
+        }
         let fence = i64::try_from(claim.fence).map_err(|_| Error::Value { column: "fence" })?;
         let id = claim.run.id.clone();
         let owner = claim.owner.clone();
         let reason = reason.to_owned();
+        let expired_before = now.saturating_sub(lease_seconds.saturating_mul(1000));
         self.transaction(move |connection| {
             Ok(connection.execute(
                 "UPDATE scheduled_task_run
                  SET state = 'queued', claim_owner = NULL, claimed_at = NULL,
                      finished_at = NULL, error = ?4
-                 WHERE id = ?1 AND state = 'running' AND claim_owner = ?2 AND fence = ?3",
-                params![id, owner, fence, reason],
+                 WHERE id = ?1 AND state = 'running' AND claim_owner = ?2 AND fence = ?3
+                   AND claimed_at > ?5",
+                params![id, owner, fence, reason, expired_before],
             )? == 1)
         })
     }
@@ -700,7 +735,7 @@ mod tests {
             store.claim_task_run("run_1", "scheduler", 100_000, 30).expect("claim").expect("owned");
         assert!(
             store
-                .finish_task_run(&claim, RunState::OutcomeUnknown, 100_001, Some("uncertain"))
+                .finish_task_run(&claim, RunState::OutcomeUnknown, 100_001, Some("uncertain"), 30)
                 .expect("terminal state")
         );
 
@@ -743,6 +778,11 @@ mod tests {
         assert!(
             store.claim_task_run("run_1", "worker-b", 120_000, 30).expect("live lease").is_none()
         );
+        assert!(
+            !store
+                .set_task_run_session(&first, "ses_expired", "{}", 130_000, 30)
+                .expect("expired link is denied before reclaim")
+        );
         let second = store
             .claim_task_run("run_1", "worker-b", 130_001, 30)
             .expect("expired lease")
@@ -750,17 +790,47 @@ mod tests {
         assert!(second.fence > first.fence);
         assert!(
             !store
-                .finish_task_run(&first, RunState::Succeeded, 130_002, None)
+                .finish_task_run(&first, RunState::Succeeded, 130_002, None, 30)
                 .expect("stale finish")
         );
         assert!(
             store
-                .finish_task_run(&second, RunState::Succeeded, 130_003, None)
+                .finish_task_run(&second, RunState::Succeeded, 130_003, None, 30)
                 .expect("current finish")
         );
         assert_eq!(
             store.task_run("run_1").expect("run").expect("exists").state,
             RunState::Succeeded
+        );
+    }
+
+    #[test]
+    fn expired_claim_cannot_finish_or_release_before_reclaim() {
+        let store = Store::memory().expect("a store");
+        store.activate_task_generation(1, vec![definition("daily")], 10).expect("activation");
+        store.record_task_occurrence(run("run_1"), Some(200)).expect("occurrence");
+        let claim =
+            store.claim_task_run("run_1", "worker-a", 100_000, 30).expect("claim").expect("owned");
+
+        assert!(
+            !store
+                .finish_task_run(&claim, RunState::Succeeded, 130_000, None, 30)
+                .expect("expired finish is denied")
+        );
+        assert!(
+            !store
+                .release_task_run_for_recovery(&claim, "worker stopped", 130_000, 30)
+                .expect("expired release is denied")
+        );
+
+        let replacement = store
+            .claim_task_run("run_1", "worker-b", 130_000, 30)
+            .expect("reclaim")
+            .expect("owned");
+        assert!(
+            store
+                .finish_task_run(&replacement, RunState::Succeeded, 130_001, None, 30)
+                .expect("current owner can finish")
         );
     }
 
@@ -800,12 +870,12 @@ mod tests {
             .expect("reclaimed");
         assert!(
             !store
-                .set_task_run_session(&first, "ses_stale", r#"{"default":"deny"}"#)
+                .set_task_run_session(&first, "ses_stale", r#"{"default":"deny"}"#, 130_002, 30)
                 .expect("stale link")
         );
         assert!(
             store
-                .set_task_run_session(&second, "ses_current", r#"{"default":"deny"}"#)
+                .set_task_run_session(&second, "ses_current", r#"{"default":"deny"}"#, 130_002, 30)
                 .expect("current link")
         );
         assert_eq!(
@@ -817,7 +887,7 @@ mod tests {
         assert_eq!(active[0].effective_policy_json.as_deref(), Some(r#"{"default":"deny"}"#));
 
         assert!(
-            store.finish_task_run(&second, RunState::Succeeded, 130_002, None).expect("finish")
+            store.finish_task_run(&second, RunState::Succeeded, 130_002, None, 30).expect("finish")
         );
         assert!(!store.task_has_active_run("daily").expect("overlap query"));
         assert!(store.active_task_runs().expect("no active tasks").is_empty());
@@ -830,11 +900,18 @@ mod tests {
         store.record_task_occurrence(run("run_1"), Some(200)).expect("occurrence");
         let claim =
             store.claim_task_run("run_1", "daemon-a", 100_000, 30).expect("claim").expect("owned");
-        assert!(store.set_task_run_session(&claim, "ses_recover", "policy").expect("link"));
+        assert!(
+            store.set_task_run_session(&claim, "ses_recover", "policy", 100_001, 30).expect("link")
+        );
 
         assert!(
             store
-                .release_task_run_for_recovery(&claim, "daemon stopped after terminating worker")
+                .release_task_run_for_recovery(
+                    &claim,
+                    "daemon stopped after terminating worker",
+                    100_002,
+                    30,
+                )
                 .expect("release claim")
         );
         let queued = store.task_run("run_1").expect("run").expect("exists");
@@ -859,12 +936,12 @@ mod tests {
 
         assert!(
             !store
-                .release_task_run_for_recovery(&first, "stale daemon shutdown")
+                .release_task_run_for_recovery(&first, "stale daemon shutdown", 130_002, 30)
                 .expect("stale release rejected")
         );
         assert_eq!(store.task_run("run_1").expect("run").unwrap().state, RunState::Running);
         assert!(
-            store.finish_task_run(&second, RunState::Succeeded, 130_002, None).expect("finish")
+            store.finish_task_run(&second, RunState::Succeeded, 130_002, None, 30).expect("finish")
         );
     }
 

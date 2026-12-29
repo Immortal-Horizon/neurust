@@ -52,6 +52,16 @@ fn append_recovery_event(
 /// The engine's type, because the engine asks for the claims.
 pub use neurust_core::log::{EventLog, ExecutionClaim};
 
+/// Inputs required to transfer a pending scheduled execution recovery claim.
+pub struct ScheduledExecutionRecovery<'a> {
+    pub session_id: &'a str,
+    pub lease_seconds: i64,
+    pub now: i64,
+    pub expected_execution_id: i64,
+    pub pending_input_id: &'a str,
+    pub payload: &'a str,
+}
+
 impl Store {
     /// Unreleased claims, oldest first.
     ///
@@ -93,42 +103,64 @@ impl Store {
         let pending_input_id = pending_input_id.to_owned();
         let payload = payload.to_owned();
         self.transaction(move |connection| {
-            let claim = connection
-                .query_row(
-                    "SELECT execution_id, claimed_at FROM execution_claim WHERE session_id = ?1",
-                    [&session_id],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                )
-                .optional()?;
-            let Some((current_execution_id, started_at)) = claim else { return Ok(None) };
-            if current_execution_id != expected_execution_id {
-                return Ok(None);
-            }
-            let pending: bool = connection.query_row(
+            resume_execution_claim_in_transaction(
+                connection,
+                &session_id,
+                expected_execution_id,
+                &pending_input_id,
+                &payload,
+            )
+        })
+    }
+
+    /// Transfers a scheduled execution claim only while the scheduler lease,
+    /// linked session, execution claim, and pending input still belong to the
+    /// same worker. The scheduler fence and Neurust recovery handoff are
+    /// checked and committed in one SQLite transaction.
+    pub fn resume_scheduled_execution_claim(
+        &self,
+        task_claim: &crate::scheduled_tasks::Claim,
+        recovery: ScheduledExecutionRecovery<'_>,
+    ) -> Result<Option<neurust_core::log::Event>> {
+        if recovery.lease_seconds <= 0 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "a positive lease is required".to_owned(),
+            )
+            .into());
+        }
+        let fence =
+            i64::try_from(task_claim.fence).map_err(|_| crate::Error::Value { column: "fence" })?;
+        let run_id = task_claim.run.id.clone();
+        let owner = task_claim.owner.clone();
+        let session_id = recovery.session_id.to_owned();
+        let pending_input_id = recovery.pending_input_id.to_owned();
+        let payload = recovery.payload.to_owned();
+        if pending_input_id != format!("inbox_{run_id}") {
+            return Ok(None);
+        }
+        let expected_execution_id = recovery.expected_execution_id;
+        let expired_before =
+            recovery.now.saturating_sub(recovery.lease_seconds.saturating_mul(1000));
+        self.transaction(move |connection| {
+            let owns_live_run: bool = connection.query_row(
                 "SELECT EXISTS(
-                    SELECT 1 FROM session_inbox
-                    WHERE id = ?1 AND session_id = ?2
-                      AND delivered_at IS NULL AND cancelled_at IS NULL
+                    SELECT 1 FROM scheduled_task_run
+                    WHERE id = ?1 AND state = 'running' AND claim_owner = ?2
+                      AND fence = ?3 AND session_id = ?4 AND claimed_at > ?5
                 )",
-                rusqlite::params![pending_input_id, session_id],
+                rusqlite::params![run_id, owner, fence, session_id, expired_before],
                 |row| row.get(0),
             )?;
-            let delivered: bool = connection.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM session_inbox
-                    WHERE session_id = ?1 AND (
-                        execution_id = ?2 OR
-                        (execution_id IS NULL AND delivered_at >= ?3)
-                    )
-                )",
-                rusqlite::params![session_id, expected_execution_id, started_at],
-                |row| row.get(0),
-            )?;
-            if !pending || delivered {
+            if !owns_live_run {
                 return Ok(None);
             }
-            append_recovery_event(connection, &session_id, "session.execution.started", &payload)
-                .map(Some)
+            resume_execution_claim_in_transaction(
+                connection,
+                &session_id,
+                expected_execution_id,
+                &pending_input_id,
+                &payload,
+            )
         })
     }
 
@@ -218,6 +250,50 @@ impl Store {
     }
 }
 
+fn resume_execution_claim_in_transaction(
+    connection: &rusqlite::Connection,
+    session_id: &str,
+    expected_execution_id: i64,
+    pending_input_id: &str,
+    payload: &str,
+) -> rusqlite::Result<Option<neurust_core::log::Event>> {
+    let claim = connection
+        .query_row(
+            "SELECT execution_id, claimed_at FROM execution_claim WHERE session_id = ?1",
+            [session_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let Some((current_execution_id, started_at)) = claim else { return Ok(None) };
+    if current_execution_id != expected_execution_id {
+        return Ok(None);
+    }
+    let pending: bool = connection.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM session_inbox
+            WHERE id = ?1 AND session_id = ?2
+              AND delivered_at IS NULL AND cancelled_at IS NULL
+        )",
+        rusqlite::params![pending_input_id, session_id],
+        |row| row.get(0),
+    )?;
+    let delivered: bool = connection.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM session_inbox
+            WHERE session_id = ?1 AND (
+                execution_id = ?2 OR
+                (execution_id IS NULL AND delivered_at >= ?3)
+            )
+        )",
+        rusqlite::params![session_id, expected_execution_id, started_at],
+        |row| row.get(0),
+    )?;
+    if !pending || delivered {
+        return Ok(None);
+    }
+    append_recovery_event(connection, session_id, "session.execution.started", payload).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +378,119 @@ mod tests {
             })
             .unwrap();
         store
+    }
+
+    #[test]
+    fn scheduled_recovery_transfer_requires_the_live_scheduler_fence_atomically() {
+        use crate::scheduled_tasks::{Definition, Run, RunState};
+
+        let store = seeded();
+        store
+            .activate_task_generation(
+                1,
+                vec![Definition {
+                    id: "task".into(),
+                    enabled: true,
+                    config_json: "{}".into(),
+                    next_fire_utc: None,
+                }],
+                1,
+            )
+            .unwrap();
+        store
+            .record_task_occurrence(
+                Run {
+                    id: "run_1".into(),
+                    task_id: "task".into(),
+                    generation: 1,
+                    occurrence_utc: 1,
+                    state: RunState::Queued,
+                    created_at: 1,
+                    session_id: None,
+                    effective_policy_json: None,
+                    error: None,
+                },
+                None,
+            )
+            .unwrap();
+        let first = store.claim_task_run("run_1", "worker-a", 100_000, 30).unwrap().unwrap();
+        assert!(store.set_task_run_session(&first, "ses_1", "{}", 100_001, 30).unwrap());
+        let previous_execution =
+            store.append("ses_1", "session.execution.started", "{}").unwrap().seq;
+        store
+            .admit_inbox(
+                "inbox_run_1",
+                "ses_1",
+                "prompt",
+                "{}",
+                None,
+                neurust_core::log::Delivery::Queue,
+                100_002,
+            )
+            .unwrap();
+
+        assert!(
+            store
+                .resume_scheduled_execution_claim(
+                    &first,
+                    ScheduledExecutionRecovery {
+                        session_id: "ses_1",
+                        lease_seconds: 30,
+                        now: 130_000,
+                        expected_execution_id: previous_execution,
+                        pending_input_id: "inbox_run_1",
+                        payload: &serde_json::json!({"recovered_from": previous_execution})
+                            .to_string(),
+                    },
+                )
+                .unwrap()
+                .is_none(),
+            "an expired scheduler lease must not transfer Neurust's claim"
+        );
+
+        let replacement = store.claim_task_run("run_1", "worker-b", 130_000, 30).unwrap().unwrap();
+        assert!(
+            store
+                .resume_scheduled_execution_claim(
+                    &first,
+                    ScheduledExecutionRecovery {
+                        session_id: "ses_1",
+                        lease_seconds: 30,
+                        now: 130_001,
+                        expected_execution_id: previous_execution,
+                        pending_input_id: "inbox_run_1",
+                        payload: &serde_json::json!({"recovered_from": previous_execution})
+                            .to_string(),
+                    },
+                )
+                .unwrap()
+                .is_none(),
+            "the old scheduler fence must not transfer the execution claim"
+        );
+        let resumed = store
+            .resume_scheduled_execution_claim(
+                &replacement,
+                ScheduledExecutionRecovery {
+                    session_id: "ses_1",
+                    lease_seconds: 30,
+                    now: 130_001,
+                    expected_execution_id: previous_execution,
+                    pending_input_id: "inbox_run_1",
+                    payload: &serde_json::json!({"recovered_from": previous_execution}).to_string(),
+                },
+            )
+            .unwrap()
+            .expect("the current scheduler owner can resume the undelivered input");
+        assert!(
+            !store
+                .deliver_inbox_for_execution("inbox_run_1", "ses_1", previous_execution, 130_002)
+                .unwrap()
+        );
+        assert!(
+            store
+                .deliver_inbox_for_execution("inbox_run_1", "ses_1", resumed.seq, 130_002)
+                .unwrap()
+        );
     }
 
     /// A claim is created by publishing `execution.started`, not by calling a

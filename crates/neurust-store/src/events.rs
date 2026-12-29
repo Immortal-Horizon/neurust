@@ -112,7 +112,11 @@ impl Store {
     ///
     /// This is the recovery path, and the proof that the projection is
     /// reconstructible: `project` is applied to every event in sequence order,
-    /// folding by id exactly as a live subscriber would.
+    /// folding by id exactly as a live subscriber would. Tool-part IDs are
+    /// scoped to their session and message during replay. This also repairs
+    /// legacy projections where a provider reused a call ID across messages or
+    /// sessions and the old projector consequently attached a later result to
+    /// the wrong transcript row.
     ///
     /// # Errors
     ///
@@ -135,7 +139,7 @@ impl Store {
             let mut applied = 0usize;
             for row in rows {
                 let (event_seq, kind, payload) = row?;
-                let Some(projection) =
+                let Some(mut projection) =
                     neurust_core::log::project(&aggregate_id, event_seq, &kind, &payload).map_err(
                         |err| {
                             rusqlite::Error::ToSqlConversionFailure(Box::new(
@@ -146,6 +150,7 @@ impl Store {
                 else {
                     continue;
                 };
+                scope_replayed_tool_part_ids(&mut projection);
                 crate::project::write_projection(connection, &projection)?;
                 applied += 1;
             }
@@ -330,11 +335,58 @@ impl Store {
     }
 }
 
+/// Gives replayed tool parts an identity that includes their owning message.
+///
+/// Older logs may contain provider call IDs in `Part::id`. Those IDs are only
+/// unique within a provider response, so replaying them verbatim can reproduce
+/// the collision that damaged the old projection. The event payload and
+/// provider-facing `tool_call_id` remain unchanged; only the local projection
+/// key is repaired.
+fn scope_replayed_tool_part_ids(projection: &mut neurust_core::log::Projection) {
+    use neurust_core::log::Projection;
+
+    fn scope(part: &mut serde_json::Value) {
+        let Some(object) = part.as_object_mut() else { return };
+        if object.get("kind").and_then(serde_json::Value::as_str) != Some("tool") {
+            return;
+        }
+        let Some(session_id) = object.get("session_id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let Some(message_id) = object.get("message_id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let Some(part_id) = object.get("id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+
+        // Length prefixes make the concatenation unambiguous even if a legacy
+        // identifier contains separators. The value is stable across rebuilds.
+        let scoped = format!(
+            "replayed_tool_{}:{}{}:{}{}:{}",
+            session_id.len(),
+            session_id,
+            message_id.len(),
+            message_id,
+            part_id.len(),
+            part_id,
+        );
+        object.insert("id".into(), serde_json::Value::String(scoped));
+    }
+
+    match projection {
+        Projection::MessageUpdated { parts, .. } => parts.iter_mut().for_each(scope),
+        Projection::MessagePartUpdated { part } => scope(part),
+        _ => {}
+    }
+}
+
 use rusqlite::OptionalExtension;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Message, Part, PartKind, Role, TokenUsage, ToolStatus};
 
     fn store() -> Store {
         Store::memory().unwrap()
@@ -420,6 +472,93 @@ mod tests {
     fn cursor_is_zero_for_an_unknown_aggregate() {
         let store = store();
         assert_eq!(store.event_cursor("ses_nothing").unwrap(), 0);
+    }
+
+    #[test]
+    fn rebuild_repairs_legacy_tool_part_id_collisions_across_transcripts() {
+        let store = store();
+        store
+            .exec(|connection| {
+                connection.execute(
+                    "INSERT INTO project (id, directory, created_at) VALUES ('prj_rebuild', '/w', 0)",
+                    [],
+                )?;
+                for id in ["ses_a", "ses_b"] {
+                    connection.execute(
+                        "INSERT INTO session (id, project_id, created_at, updated_at)
+                         VALUES (?1, 'prj_rebuild', 0, 0)",
+                        [id],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        for (session_id, message_id, output) in
+            [("ses_a", "msg_a", "alpha"), ("ses_b", "msg_b", "beta")]
+        {
+            let message = Message {
+                id: message_id.into(),
+                session_id: session_id.into(),
+                role: Role::Assistant,
+                created_at: 1,
+                completed_at: Some(2),
+                agent_id: None,
+                model_ref: None,
+                finish: Some("tool_calls".into()),
+                error: None,
+                tokens: TokenUsage::default(),
+                cost: 0.0,
+            };
+            let part = Part {
+                id: "provider_call_1".into(),
+                message_id: message_id.into(),
+                session_id: session_id.into(),
+                ordinal: 0,
+                kind: PartKind::Tool,
+                text: None,
+                tool_call_id: Some("provider_call_1".into()),
+                tool_name: Some("sample".into()),
+                tool_input: Some("{}".into()),
+                tool_output: Some(output.into()),
+                tool_error: None,
+                tool_status: Some(ToolStatus::Completed),
+                tool_metadata: None,
+                created_at: 1,
+                completed_at: Some(2),
+            };
+            let payload =
+                serde_json::json!({ "info": message, "parts": [part.clone()] }).to_string();
+            store
+                .append_event(session_id, neurust_core::bus::kind::MESSAGE_UPDATED, &payload)
+                .unwrap();
+            let update = Part { tool_output: Some(format!("{output} result")), ..part };
+            store
+                .append_event(
+                    session_id,
+                    neurust_core::bus::kind::MESSAGE_PART_UPDATED,
+                    &serde_json::to_string(&update).unwrap(),
+                )
+                .unwrap();
+        }
+
+        // Rebuild the two historical aggregates independently, as a user can
+        // do when repairing a known affected session. Both legacy IDs were the
+        // same; replay must preserve both results under distinct local IDs.
+        store.rebuild_projection("ses_a").unwrap();
+        store.rebuild_projection("ses_b").unwrap();
+
+        let alpha = store.parts("msg_a").unwrap();
+        let beta = store.parts("msg_b").unwrap();
+        assert_eq!(alpha[0].tool_output.as_deref(), Some("alpha result"));
+        assert_eq!(beta[0].tool_output.as_deref(), Some("beta result"));
+        assert_ne!(alpha[0].id, beta[0].id);
+        assert_eq!(alpha[0].tool_call_id.as_deref(), Some("provider_call_1"));
+        assert_eq!(beta[0].tool_call_id.as_deref(), Some("provider_call_1"));
+
+        // Replay is deterministic, not a one-time rewrite with generated IDs.
+        let first_id = alpha[0].id.clone();
+        store.rebuild_projection("ses_a").unwrap();
+        assert_eq!(store.parts("msg_a").unwrap()[0].id, first_id);
     }
 
     #[test]

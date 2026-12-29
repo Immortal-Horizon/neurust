@@ -519,14 +519,16 @@ pub fn upsert_part(connection: &Connection, part: &Part) -> rusqlite::Result<()>
         .map(serde_json::to_string)
         .transpose()
         .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
-    connection.execute(
+    let changed = connection.execute(
         "INSERT INTO part (id, message_id, session_id, ordinal, type, text, tool_call_id, tool_name, tool_input, tool_output, tool_error, tool_status, tool_metadata, created_at, completed_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(id) DO UPDATE SET
              text = excluded.text, tool_input = excluded.tool_input,
              tool_output = excluded.tool_output, tool_error = excluded.tool_error,
              tool_status = excluded.tool_status, tool_metadata = excluded.tool_metadata,
-             completed_at = excluded.completed_at",
+             completed_at = excluded.completed_at
+         WHERE part.message_id = excluded.message_id
+           AND part.session_id = excluded.session_id",
         params![
             part.id,
             part.message_id,
@@ -545,6 +547,12 @@ pub fn upsert_part(connection: &Connection, part: &Part) -> rusqlite::Result<()>
             part.completed_at,
         ],
     )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+            Some("part ID is already owned by another message or session".into()),
+        ));
+    }
     Ok(())
 }
 

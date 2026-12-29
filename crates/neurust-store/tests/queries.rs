@@ -270,6 +270,43 @@ fn transcript_pages_are_oldest_first_and_do_not_overlap() {
 }
 
 #[test]
+fn repeated_provider_call_ids_are_isolated_in_sqlite() {
+    use neurust_core::{bus::Bus, session::stream::StreamCollector};
+    use std::sync::Arc;
+
+    let store = Arc::new(store());
+    let bus = Bus::with_log(16, store.clone());
+    let project = store.ensure_project("/repo").unwrap();
+    for id in ["ses_1", "ses_2"] {
+        store.create_session(&session(id, &project)).unwrap();
+    }
+    let cases =
+        [("ses_1", "msg_a", "alpha"), ("ses_1", "msg_b", "beta"), ("ses_2", "msg_c", "gamma")];
+    for (sid, mid, output) in cases {
+        store.insert_message(&message(mid, sid, Role::Assistant)).unwrap();
+        let mut collector = StreamCollector::new(mid.into(), sid.into(), bus.clone());
+        collector.tool_start(0, "gemini_0".into(), "read".into());
+        collector.tool_delta(0, "{}");
+        collector.tool_end(0);
+        let call = &collector.tool_calls()[0];
+        let worker = collector.clone();
+        worker.tool_started(call, 0);
+        worker.finish_tool(call, 0, ToolStatus::Completed, Some(output.into()), None, None);
+    }
+    // Verify all owners after the last call, not just the most recent output.
+    for (sid, mid, output) in cases {
+        let parts = store.parts(mid).unwrap();
+        assert_eq!(parts.len(), 1);
+        let part = &parts[0];
+        assert_eq!(part.session_id, sid);
+        assert_eq!(part.message_id, mid);
+        assert_eq!(part.tool_call_id.as_deref(), Some("gemini_0"));
+        assert_eq!(part.tool_status, Some(ToolStatus::Completed));
+        assert_eq!(part.tool_output.as_deref(), Some(output));
+    }
+}
+
+#[test]
 fn parts_are_upserted_by_id() {
     let store = store();
     let project = store.ensure_project("/repo").unwrap();
@@ -288,6 +325,28 @@ fn parts_are_upserted_by_id() {
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].text.as_deref(), Some("Hello world"));
     assert!(parts[0].completed_at.is_some());
+}
+
+#[test]
+fn part_id_cannot_update_another_message_or_session() {
+    let store = store();
+    let project = store.ensure_project("/repo").unwrap();
+    store.create_session(&session("ses_1", &project)).unwrap();
+    store.create_session(&session("ses_2", &project)).unwrap();
+    store.insert_message(&message("msg_1", "ses_1", Role::Assistant)).unwrap();
+    store.insert_message(&message("msg_2", "ses_2", Role::Assistant)).unwrap();
+
+    let original = text_part("prt_shared", "msg_1", 0, "private to session one");
+    store.insert_part(&original).unwrap();
+
+    let conflicting = text_part("prt_shared", "msg_2", 0, "session two data");
+    assert!(store.insert_part(&conflicting).is_err());
+
+    let first = store.parts("msg_1").unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].session_id, "ses_1");
+    assert_eq!(first[0].text.as_deref(), Some("private to session one"));
+    assert!(store.parts("msg_2").unwrap().is_empty());
 }
 
 #[test]

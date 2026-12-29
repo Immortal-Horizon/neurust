@@ -34,6 +34,9 @@ pub struct StreamCollector {
     reasoning_announced: bool,
     ordinal: u32,
     tools: Vec<ToolCall>,
+    // Wire call IDs are local to a provider response, not durable primary keys.
+    // Keep one storage ID per full call ID across retries and execution clones.
+    tool_part_ids: Arc<Mutex<HashMap<String, String>>>,
     /// Maps a provider block index to the position of that tool in `tools`.
     /// The two differ whenever a step streams text alongside tool calls, which
     /// is the common case (Anthropic emits `tool_use` at index 1 after text at 0).
@@ -59,6 +62,7 @@ impl StreamCollector {
             reasoning_announced: false,
             ordinal: 0,
             tools: Vec::new(),
+            tool_part_ids: Arc::new(Mutex::new(HashMap::new())),
             positions: HashMap::new(),
             buffered: HashMap::new(),
             last_publish: std::time::Instant::now(),
@@ -246,8 +250,15 @@ impl StreamCollector {
         metadata: Option<Value>,
     ) -> Part {
         let now = crate::time::now_ms_i64();
+        let id = self
+            .tool_part_ids
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(call.id.clone())
+            .or_insert_with(crate::id::part)
+            .clone();
         Part {
-            id: format!("prt_{}", crate::id::bare(&call.id)),
+            id,
             message_id: self.message_id.clone(),
             session_id: self.session_id.clone(),
             ordinal: 2 + ordinal,
@@ -379,6 +390,20 @@ mod tests {
         let calls = c.tool_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].input["path"], serde_json::json!("a.rs"));
+    }
+
+    #[test]
+    fn tool_part_identity_survives_retry_without_stripping_provider_prefixes() {
+        let mut c = collector();
+        c.tool_start(0, "gemini_0".into(), "read".into());
+        let first = c.tool_part(&c.tools[0], 0, ToolStatus::Pending, None, None, None);
+        c.reset_attempt();
+        c.tool_start(0, "gemini_0".into(), "read".into());
+        c.tool_start(1, "call_0".into(), "read".into());
+        let retry = c.tool_part(&c.tools[0], 0, ToolStatus::Running, None, None, None);
+        let other = c.tool_part(&c.tools[1], 1, ToolStatus::Running, None, None, None);
+        assert_eq!(first.id, retry.id);
+        assert_ne!(first.id, other.id);
     }
 
     /// Malformed argument JSON degrades to an empty object instead of panicking.

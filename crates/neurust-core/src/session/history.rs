@@ -80,6 +80,17 @@ pub fn wire_messages(history: &[MessageWithParts], tool_limit: usize) -> Vec<Wir
                 }
             }
             StoreRole::Assistant => {
+                // A partial provider attempt can leave pending/running tool
+                // parts in the durable transcript. Do not serialize a partial
+                // assistant tool batch as if it had a complete result.
+                if entry.parts.iter().any(|part| {
+                    part.kind == PartKind::Tool
+                        && part.tool_name.as_deref() != Some("attachment")
+                        && part.tool_output.is_none()
+                        && part.tool_error.is_none()
+                }) {
+                    continue;
+                }
                 let mut content = Vec::new();
                 let mut tool_results = Vec::new();
                 for part in &entry.parts {
@@ -137,6 +148,47 @@ pub fn wire_messages(history: &[MessageWithParts], tool_limit: usize) -> Vec<Wir
         }
     }
     out
+}
+
+#[cfg(test)]
+mod incomplete_tool_tests {
+    use super::*;
+    use crate::model::{Message, Part, TokenUsage};
+
+    #[test]
+    fn pending_tool_parts_from_an_incomplete_attempt_are_not_sent_as_successful_results() {
+        let message = Message {
+            id: "msg_partial".into(),
+            session_id: "ses_test".into(),
+            role: StoreRole::Assistant,
+            created_at: 1,
+            completed_at: None,
+            agent_id: None,
+            model_ref: None,
+            finish: None,
+            error: None,
+            tokens: TokenUsage::default(),
+            cost: 0.0,
+        };
+        let part = Part {
+            id: "prt_partial".into(),
+            message_id: "msg_partial".into(),
+            session_id: "ses_test".into(),
+            ordinal: 0,
+            kind: PartKind::Tool,
+            text: None,
+            tool_call_id: Some("provider_call".into()),
+            tool_name: Some("read".into()),
+            tool_input: Some("{}".into()),
+            tool_output: None,
+            tool_error: None,
+            tool_status: Some(crate::model::ToolStatus::Running),
+            tool_metadata: None,
+            created_at: 1,
+            completed_at: None,
+        };
+        assert!(wire_messages(&[MessageWithParts { message, parts: vec![part] }], 100).is_empty());
+    }
 }
 
 /// Marks cacheable prefixes in a conversation.

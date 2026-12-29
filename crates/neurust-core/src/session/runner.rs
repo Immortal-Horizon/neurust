@@ -573,10 +573,18 @@ impl SessionActor<'_> {
     /// request.
     ///
     /// Owned, because callers hold it across an await.
-    fn request_history(&self, session_id: &str) -> Result<Vec<crate::model::MessageWithParts>> {
+    fn request_history(
+        &self,
+        session_id: &str,
+        exclude_message_id: Option<&str>,
+    ) -> Result<Vec<crate::model::MessageWithParts>> {
         let page = self.runtime.config().limits.resolved().history_page_size;
         let stored = self.runtime.storage.transcript().messages_with_parts(session_id, page)?;
-        Ok(super::compact::window(&stored).to_vec())
+        Ok(super::compact::window(&stored)
+            .iter()
+            .filter(|entry| Some(entry.message.id.as_str()) != exclude_message_id)
+            .cloned()
+            .collect())
     }
 
     /// One logical model call plus the tools it requested.
@@ -598,7 +606,7 @@ impl SessionActor<'_> {
             )));
         }
 
-        let history = self.request_history(&session_id)?;
+        let history = self.request_history(&session_id, None)?;
         let context_limit = self
             .runtime
             .providers()
@@ -690,7 +698,7 @@ impl SessionActor<'_> {
             // rebuilt the request from the raw page would put back exactly the
             // history the summary replaced, undoing compaction on any transient
             // provider error.
-            let attempt_history = self.request_history(&session_id)?;
+            let attempt_history = self.request_history(&session_id, Some(&assistant_id))?;
             let request =
                 self.build_request(&agent, &attempt_history, force_no_tools, &permissions).await?;
 
@@ -736,7 +744,7 @@ impl SessionActor<'_> {
             }
         }
 
-        if stream_interrupted {
+        if stream_interrupted || self.stop_requested() {
             // The same shape as an interrupt caught anywhere else in the step:
             // flush what streamed, publish no failure, and let the turn end as an
             // interruption.
@@ -754,10 +762,63 @@ impl SessionActor<'_> {
             return Err(Error::msg(error));
         }
 
+        let terminal_finish = finish.ok_or_else(|| {
+            let error = "provider stream ended without a terminal finish reason";
+            self.runtime.bus.publish(
+                kind::STEP_FAILED,
+                Some(&session_id),
+                json!({"assistantMessageID": assistant_id, "error": error, "sessionID": session_id}),
+            );
+            Error::msg(error)
+        })?;
+
+        // A tool call is executable only when the provider completed the
+        // response as a tool handoff. Never run partial calls from a failed,
+        // filtered, or truncated response.
+        match terminal_finish {
+            FinishReason::Stop | FinishReason::ToolCalls => {}
+            FinishReason::Length => {
+                let error = "provider response was truncated at its output limit";
+                self.runtime.bus.publish(
+                    kind::STEP_FAILED,
+                    Some(&session_id),
+                    json!({"assistantMessageID": assistant_id, "error": error, "sessionID": session_id}),
+                );
+                return Err(Error::msg(error));
+            }
+            FinishReason::ContentFilter => {
+                let error = "provider filtered the response";
+                self.runtime.bus.publish(
+                    kind::STEP_FAILED,
+                    Some(&session_id),
+                    json!({"assistantMessageID": assistant_id, "error": error, "sessionID": session_id}),
+                );
+                return Err(Error::msg(error));
+            }
+            FinishReason::Error => {
+                let error = "provider reported a failed response";
+                self.runtime.bus.publish(
+                    kind::STEP_FAILED,
+                    Some(&session_id),
+                    json!({"assistantMessageID": assistant_id, "error": error, "sessionID": session_id}),
+                );
+                return Err(Error::msg(error));
+            }
+            FinishReason::Other => {
+                let error = "provider returned an unsupported terminal finish reason";
+                self.runtime.bus.publish(
+                    kind::STEP_FAILED,
+                    Some(&session_id),
+                    json!({"assistantMessageID": assistant_id, "error": error, "sessionID": session_id}),
+                );
+                return Err(Error::msg(error));
+            }
+        }
+
         collector.flush();
         let tool_calls = collector.tool_calls();
         let interrupted = self.stop_requested();
-        if !interrupted && !tool_calls.is_empty() {
+        if !interrupted && terminal_finish == FinishReason::ToolCalls && !tool_calls.is_empty() {
             self.execute_tools(
                 &tool_calls,
                 &permissions,
@@ -778,7 +839,7 @@ impl SessionActor<'_> {
         let step_finish = if interrupted {
             "interrupted".to_string()
         } else {
-            finish.unwrap_or(FinishReason::Stop).as_str().to_string()
+            terminal_finish.as_str().to_string()
         };
         let step_cost = cost_of(self.runtime.providers().catalog(), &self.model, tokens);
 
@@ -810,7 +871,7 @@ impl SessionActor<'_> {
         if interrupted {
             return Ok(Outcome::Interrupted);
         }
-        if finish == Some(FinishReason::ToolCalls) && !tool_calls.is_empty() {
+        if terminal_finish == FinishReason::ToolCalls && !tool_calls.is_empty() {
             return Ok(Outcome::Continue);
         }
         Ok(Outcome::Done)
@@ -1001,6 +1062,7 @@ impl SessionActor<'_> {
         let mut stream = self.runtime.providers().stream(&self.model, request).await?;
         let mut usage = Usage::default();
         let mut finish = None;
+        let mut saw_finish = false;
         while let Some(event) = futures_util::StreamExt::next(&mut stream).await {
             if self.stop_requested() {
                 break;
@@ -1015,14 +1077,19 @@ impl SessionActor<'_> {
                 StreamEvent::ToolCallDelta { index, json } => collector.tool_delta(index, &json),
                 StreamEvent::ToolCallEnd { index } => collector.tool_end(index),
                 StreamEvent::StepFinish { usage: stepped, finish: stepped_finish } => {
+                    saw_finish = true;
                     if let Some(stepped) = stepped {
                         usage = stepped;
                     }
-                    if stepped_finish.is_some() {
-                        finish = stepped_finish;
-                    }
+                    finish = stepped_finish;
                 }
             }
+        }
+        if !self.stop_requested() && !saw_finish {
+            return Err(Error::provider("stream", "provider stream ended before its terminal event"));
+        }
+        if !self.stop_requested() && finish.is_none() {
+            return Err(Error::msg("provider terminal event omitted its finish reason"));
         }
         Ok((usage, finish))
     }

@@ -35,7 +35,10 @@ pub const BASE_BACKOFF: Duration = Duration::from_millis(500);
 pub fn is_retryable(err: &Error) -> bool {
     match err.status() {
         Some(status) => is_retryable_status(status),
-        None => matches!(err, Error::Provider { .. }),
+        None => {
+            matches!(err, Error::Provider { retryable: Some(true), .. })
+                || matches!(err, Error::Provider { retryable: None, .. })
+        }
     }
 }
 
@@ -145,6 +148,14 @@ mod tests {
     #[test]
     fn a_statusless_provider_failure_is_retryable() {
         assert!(is_retryable(&Error::provider("test", "stream closed")));
+    }
+
+    #[test]
+    fn explicitly_terminal_provider_failures_are_not_retried() {
+        let error = Error::from(
+            neurust_protocol::ProviderError::new("test", "response rejected").non_retryable(),
+        );
+        assert!(!is_retryable(&error));
     }
 
     /// Everything that is not a provider failure is ours, not theirs.

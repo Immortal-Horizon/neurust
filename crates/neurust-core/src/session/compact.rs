@@ -7,7 +7,7 @@ use crate::bus::kind;
 use crate::error::Result;
 use crate::model::{Message, Part, PartKind, Role as StoreRole, TokenUsage};
 use crate::provider::{
-    ChatRequest, FinishReason, Role, StreamEvent, SystemBlock, Usage, WireContent, WireMessage,
+    ChatRequest, FinishReason, Role, StreamEvent, SystemBlock, WireContent, WireMessage,
 };
 use serde_json::json;
 use std::fmt::Write;
@@ -320,45 +320,54 @@ async fn summarize(
     model: &crate::catalog::ModelRef,
     request: ChatRequest,
 ) -> Result<String> {
-    let mut stream = runtime.providers().stream(model, &request).await?;
-    let mut summary = String::new();
-    let mut usage = Usage::default();
-    let mut finish = None;
-    while let Some(event) = futures_util::StreamExt::next(&mut stream).await {
-        match event? {
-            StreamEvent::TextDelta(text) => summary.push_str(&text),
-            StreamEvent::ReasoningDelta(_) => {}
-            StreamEvent::StepFinish { usage: stepped, finish: stepped_finish } => {
-                if let Some(stepped) = stepped {
-                    usage = stepped;
-                }
-                finish = stepped_finish;
-            }
-            _ => {}
-        }
-    }
+    let summary = collect_summary(runtime.providers().stream(model, &request).await?).await?;
     if summary.trim().is_empty() {
         return Err(crate::Error::msg("compaction produced an empty summary"));
     }
     // A second attempt usually recovers when the model answers with filler.
-    if summary.trim().len() < SUMMARY_MIN_OUTPUT && finish == Some(FinishReason::Stop) {
+    if summary.trim().len() < SUMMARY_MIN_OUTPUT {
         let mut retry = request.clone();
         retry.messages.push(WireMessage::user(
             "The summary is too short. Expand it using the required headings.",
         ));
-        let mut stream = runtime.providers().stream(model, &retry).await?;
-        let mut extra = String::new();
-        while let Some(event) = futures_util::StreamExt::next(&mut stream).await {
-            if let StreamEvent::TextDelta(text) = event? {
-                extra.push_str(&text);
-            }
-        }
+        let extra = collect_summary(runtime.providers().stream(model, &retry).await?).await?;
         if extra.trim().len() > summary.trim().len() {
-            summary = extra;
+            return Ok(extra.trim().to_string());
         }
     }
-    let _ = usage;
     Ok(summary.trim().to_string())
+}
+
+async fn collect_summary(mut stream: crate::provider::ProviderStream) -> Result<String> {
+    let mut summary = String::new();
+    let mut finish = None;
+    while let Some(event) = futures_util::StreamExt::next(&mut stream).await {
+        match event? {
+            StreamEvent::TextDelta(text) => summary.push_str(&text),
+            StreamEvent::StepFinish { finish: stepped_finish, .. } => finish = stepped_finish,
+            StreamEvent::ToolCallStart { .. }
+            | StreamEvent::ToolCallDelta { .. }
+            | StreamEvent::ToolCallEnd { .. } => {
+                return Err(crate::Error::msg("compaction provider requested a tool call"));
+            }
+            StreamEvent::StepStart | StreamEvent::ReasoningDelta(_) => {}
+        }
+    }
+    match finish {
+        Some(FinishReason::Stop) => Ok(summary),
+        Some(FinishReason::Length) => Err(crate::Error::msg("compaction response was truncated")),
+        Some(FinishReason::ContentFilter) => {
+            Err(crate::Error::msg("compaction response was filtered"))
+        }
+        Some(FinishReason::Error) => Err(crate::Error::msg("compaction provider reported failure")),
+        Some(FinishReason::ToolCalls) => {
+            Err(crate::Error::msg("compaction provider requested a tool call"))
+        }
+        Some(FinishReason::Other) => {
+            Err(crate::Error::msg("compaction provider returned an unsupported finish reason"))
+        }
+        None => Err(crate::Error::msg("compaction stream ended without a terminal finish reason")),
+    }
 }
 
 /// Arc is re-exported for callers building requests.

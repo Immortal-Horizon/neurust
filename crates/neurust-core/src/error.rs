@@ -45,6 +45,8 @@ pub enum Error {
         status: Option<u16>,
         /// Server-requested wait, parsed from `Retry-After`.
         retry_after_ms: Option<u64>,
+        /// Provider-level retry guidance when no HTTP status is available.
+        retryable: Option<bool>,
     },
 
     #[error("model {model} is not available")]
@@ -78,6 +80,7 @@ impl Error {
             message: message.into(),
             status: None,
             retry_after_ms: None,
+            retryable: None,
         }
     }
 
@@ -93,6 +96,7 @@ impl Error {
             message: message.into(),
             status: Some(status),
             retry_after_ms,
+            retryable: None,
         }
     }
 
@@ -129,6 +133,7 @@ impl From<neurust_protocol::ProviderError> for Error {
             message: error.message,
             status: error.status,
             retry_after_ms: error.retry_after_ms,
+            retryable: error.retryable,
         }
     }
 }

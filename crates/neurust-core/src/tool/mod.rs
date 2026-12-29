@@ -416,7 +416,7 @@ pub trait ToolPolicy: Send + Sync {
         _ctx: &ToolContext,
         _input: &Value,
     ) -> NetworkAccess {
-        NetworkAccess::Unrestricted
+        NetworkAccess::None
     }
     fn egress_policy_scope(&self) -> EgressPolicyScope {
         EgressPolicyScope::Call
@@ -1223,6 +1223,38 @@ mod tests {
             registration.network_access(&context, &serde_json::json!({})),
             NetworkAccess::None
         ));
+    }
+
+    #[test]
+    fn a_custom_policy_that_omits_network_access_is_network_denied() {
+        struct DummyTool;
+        impl Tool for DummyTool {
+            fn name(&self) -> &'static str {
+                "dummy"
+            }
+            fn description(&self) -> &'static str {
+                "dummy"
+            }
+            fn schema(&self) -> Value {
+                serde_json::json!({"type":"object"})
+            }
+            fn execute<'a>(
+                &'a self,
+                _ctx: &'a ToolContext,
+                _input: Value,
+            ) -> BoxFuture<'a, Result<ToolOutput>> {
+                Box::pin(async { Ok(ToolOutput::default()) })
+            }
+        }
+        struct CustomPolicy;
+        impl ToolPolicy for CustomPolicy {}
+        let registration =
+            ToolRegistration::new(Arc::new(DummyTool)).with_policy(Arc::new(CustomPolicy));
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            registration.network_access(&context(dir.path()), &serde_json::json!({})),
+            NetworkAccess::None
+        );
     }
 
     #[test]

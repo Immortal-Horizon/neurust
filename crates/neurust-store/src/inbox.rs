@@ -386,7 +386,11 @@ impl Store {
     /// answer within its deadline.
     pub fn release_inbox(&self, id: &str, session_id: &str) -> Result<bool> {
         let sql = "UPDATE session_inbox SET delivered_at = NULL, execution_id = NULL
-                   WHERE id = ?1 AND session_id = ?2 AND delivered_at IS NOT NULL AND cancelled_at IS NULL";
+                   WHERE id = ?1 AND session_id = ?2 AND execution_id IS NULL
+                     AND delivered_at IS NOT NULL AND cancelled_at IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM execution_claim WHERE session_id = ?2
+                     )";
         let id = id.to_string();
         let session_id = session_id.to_string();
         self.exec(move |connection| connection.execute(sql, rusqlite::params![id, session_id]))
@@ -402,13 +406,19 @@ impl Store {
         session_id: &str,
         execution_id: i64,
     ) -> Result<bool> {
-        let sql = "UPDATE session_inbox SET delivered_at = NULL, execution_id = NULL
-                   WHERE id = ?1 AND session_id = ?2 AND execution_id = ?3
-                     AND delivered_at IS NOT NULL AND cancelled_at IS NULL";
         let id = id.to_owned();
         let session_id = session_id.to_owned();
-        self.exec(move |connection| {
-            connection.execute(sql, rusqlite::params![id, session_id, execution_id])
+        self.transaction(move |connection| {
+            connection.execute(
+                "UPDATE session_inbox SET delivered_at = NULL, execution_id = NULL
+                 WHERE id = ?1 AND session_id = ?2 AND execution_id = ?3
+                   AND delivered_at IS NOT NULL AND cancelled_at IS NULL
+                   AND EXISTS (
+                       SELECT 1 FROM execution_claim
+                       WHERE session_id = ?2 AND execution_id = ?3
+                   )",
+                rusqlite::params![id, session_id, execution_id],
+            )
         })
         .map(|updated| updated > 0)
     }
@@ -907,5 +917,28 @@ mod tests {
         assert!(!store.release_inbox_for_execution("owned", &session_id, first).unwrap());
         assert!(store.release_inbox_for_execution("owned", &session_id, second).unwrap());
         assert_eq!(store.pending_inbox_count(&session_id).unwrap(), 1);
+    }
+
+    #[test]
+    fn execution_release_requires_the_execution_claim_to_remain_active() {
+        let store = Store::memory().unwrap();
+        let session_id = session(&store);
+        let execution_id =
+            store.append(&session_id, "session.execution.started", "{}").unwrap().seq;
+        admit(&store, &session_id, "finished", Delivery::Queue);
+        assert!(
+            store.deliver_inbox_for_execution("finished", &session_id, execution_id, 10).unwrap()
+        );
+        store
+            .append(
+                &session_id,
+                "session.execution.succeeded",
+                &serde_json::json!({"execution_id": execution_id}).to_string(),
+            )
+            .unwrap();
+
+        assert!(!store.release_inbox_for_execution("finished", &session_id, execution_id).unwrap());
+        assert!(!store.release_inbox("finished", &session_id).unwrap());
+        assert_eq!(store.pending_inbox_count(&session_id).unwrap(), 0);
     }
 }

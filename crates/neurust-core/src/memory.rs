@@ -760,6 +760,14 @@ impl Inbox for Memory {
     }
 
     fn release_for_execution(&self, id: &str, session_id: &str, execution_id: i64) -> Result<bool> {
+        let _recovery_guard = lock(&self.recovery_lock);
+        if !self
+            .execution_claims()?
+            .iter()
+            .any(|claim| claim.session_id == session_id && claim.execution_id == execution_id)
+        {
+            return Ok(false);
+        }
         let mut items = lock(&self.inbox);
         let Some((_, item)) =
             items.iter_mut().find(|(session, item)| session == session_id && item.id == id)
@@ -995,7 +1003,7 @@ pub fn storage(memory: &std::sync::Arc<Memory>) -> Arc<crate::log::Storage> {
 #[cfg(test)]
 mod execution_claim_tests {
     use super::Memory;
-    use crate::log::EventLog;
+    use crate::log::{Delivery, EventLog, Inbox};
 
     #[test]
     fn shutdown_interruption_preserves_a_claim_like_sqlite() {
@@ -1006,5 +1014,25 @@ mod execution_claim_tests {
 
         memory.append("ses_1", "session.execution.interrupted", r#"{"cause":"user"}"#).unwrap();
         assert!(memory.execution_claims().unwrap().is_empty());
+    }
+
+    #[test]
+    fn inbox_release_requires_a_live_execution_claim() {
+        let memory = Memory::new();
+        let execution_id = memory.append("ses_1", "session.execution.started", "{}").unwrap().seq;
+        memory.admit("inb_1", "ses_1", "prompt", "{}", None, Delivery::Queue, 1).unwrap();
+        assert!(memory.deliver_for_execution("inb_1", "ses_1", execution_id, 2).unwrap());
+        memory
+            .append(
+                "ses_1",
+                "session.execution.succeeded",
+                &serde_json::json!({"execution_id": execution_id}).to_string(),
+            )
+            .unwrap();
+
+        assert!(!memory.release_for_execution("inb_1", "ses_1", execution_id).unwrap());
+        assert!(
+            memory.item("inb_1", "ses_1").unwrap().is_some_and(|item| item.delivered_at.is_some())
+        );
     }
 }

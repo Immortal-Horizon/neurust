@@ -41,7 +41,7 @@ impl CompletionClient {
     /// tool call is rejected because this client has no tool execution loop.
     pub async fn complete(&self, prompt: impl Into<String>) -> Result<String> {
         let request = ChatRequest {
-            model: self.model.to_string_ref(),
+            model: self.model.model.clone(),
             messages: vec![WireMessage {
                 role: Role::User,
                 content: vec![neurust_protocol::provider::WireContent::Text(prompt.into())],
@@ -95,11 +95,13 @@ mod tests {
 
         fn stream<'a>(
             &'a self,
-            _model: &'a ModelRef,
+            model: &'a ModelRef,
             request: &'a ChatRequest,
         ) -> futures_util::future::BoxFuture<'a, Result<ProviderStream>> {
             Box::pin(async move {
                 assert_eq!(request.messages.len(), 1);
+                assert_eq!(request.model, "vendor/model");
+                assert_eq!(model.provider, "gateway");
                 assert_eq!(request.max_tokens, 17);
                 let events = futures_util::stream::iter([
                     Ok(StreamEvent::TextDelta("hello ".into())),
@@ -113,7 +115,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_shot_client_collects_text_without_session_infrastructure() {
-        let model = ModelRef::parse("local/test").unwrap();
+        let model = ModelRef::parse("gateway/vendor/model#high").unwrap();
         let client = CompletionClient::new(Arc::new(FixedBackend), model).with_max_tokens(17);
         assert_eq!(client.complete("hi").await.unwrap(), "hello there");
     }

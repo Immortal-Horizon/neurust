@@ -77,6 +77,27 @@
         <p><code>CompletionClient</code> is a provider-level text helper. It does not run sessions, persist transcripts, or execute tool calls. Use <code>AgentBuilder</code> or <code>RuntimeBuilder</code> for agent lifecycle.</p>
         <h2 id="testing">Test provider behavior</h2>
         <p>Test request translation, partial SSE frames, finish reasons, usage, retryable versus permanent statuses, redaction, malformed JSON, and tool argument decoding. Keep dialect fixtures in the adapter layer so provider tests do not require SQLite or workspace discovery.</p>
+        <h2 id="compatibility">Provider compatibility matrix</h2>
+        <p>This matrix records the contracts covered by the repository's offline fixtures. “Shared” means the engine enforces the behavior for every dialect after translation. It is not a guarantee that every provider account, model, or endpoint supports every feature; live interoperability still depends on provider behavior.</p>
+        <div class="table-wrap" role="region" tabindex="0" aria-label="Provider compatibility matrix">
+          <table class="cols-2">
+            <thead><tr><th>Contract</th><th>Current coverage and semantics</th></tr></thead>
+            <tbody>
+              <tr><td>Text streaming</td><td>Anthropic, Gemini, OpenAI Chat Completions, and OpenAI Responses translate text deltas in offline fixtures.</td></tr>
+              <tr><td>One tool call</td><td>All four dialects translate calls. Gemini and Responses also have offline fixtures that continue through the runtime and return the model's final text.</td></tr>
+              <tr><td>Parallel calls</td><td>OpenAI Chat Completions and Responses have distinct-index fixtures. Gemini serializes multiple results with their matching function names; Gemini runtime coverage currently exercises one call per round.</td></tr>
+              <tr><td>Multiple tool rounds</td><td>Gemini and Responses have a complete offline runtime round-trip. Chat Completions and Anthropic have adapter translation coverage, but no dedicated multi-round runtime fixture yet.</td></tr>
+              <tr><td>Reasoning</td><td>Anthropic thinking, Gemini thoughts, and OpenAI-compatible reasoning deltas have fixture coverage. Responses summary/reasoning events are translated; model-specific availability varies.</td></tr>
+              <tr><td>Usage</td><td>Adapters map their reported usage fields. Missing provider usage remains zero; estimates and cost depend on the host catalog.</td></tr>
+              <tr><td>Cancellation</td><td>The shared runtime stops consuming a provider stream when interrupted. There is no dialect-specific remote cancellation guarantee; dropping a stream may not stop server-side generation.</td></tr>
+              <tr><td>Failures</td><td>HTTP and stream failures remain errors. Responses terminal failures preserve provider text and are marked non-retryable; other stream failures use status-based retry policy.</td></tr>
+              <tr><td>Truncation</td><td>Length finish reasons are preserved. The runtime and one-shot client return an explicit error for truncated results and do not treat them as complete answers.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Keep this matrix synchronized with fixture and runtime tests. When an adapter's behavior changes, update both its dialect tests and the end-to-end coverage statement.</p>
+        <h2 id="stability">API stability tiers</h2>
+        <p>The API tiers in the <a href="development.html#api-levels">development guide</a> describe the intended support boundary. Stable application APIs and stable extension contracts are the recommended surfaces for Neurust 2.x consumers. Advanced engine and dialect helpers remain public for specialized hosts, but carry no additional compatibility promise beyond the crate's published SemVer contract.</p>
       </article>
     </div>
   </main>

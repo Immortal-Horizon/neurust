@@ -198,6 +198,12 @@ window.neurustTopics = [
     "Application Extension Advanced AgentBuilder RuntimeBuilder API stability"
   ],
   [
+    "Provider compatibility matrix",
+    "Providers",
+    "guide/providers.html#compatibility",
+    "Gemini Responses Chat Completions Anthropic text streaming parallel tool rounds reasoning usage cancellation failure truncation"
+  ],
+  [
     "Durable execution handle",
     "Sessions",
     "guide/sessions.html#execution-handle",

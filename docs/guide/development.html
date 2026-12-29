@@ -84,7 +84,7 @@ cargo doc --workspace --no-deps</code></pre>
             </tbody>
           </table>
         </div>
-        <p>The facade's high-level types are the recommended application entry points. Crate-specific and low-level APIs are intentionally exposed for composition; using them opts an application into understanding their lifecycle and authority contracts.</p>
+        <p>The facade's high-level types are the recommended application entry points. Stable application APIs and extension contracts are the intended surfaces for Neurust 2.x consumers; prefer additive evolution and deprecation before removal where practical. Advanced engine APIs remain exposed for composition, but specialized hosts must understand their lifecycle and authority contracts and should expect coordinated migration when adopting a later major release. See the <a href="providers.html#compatibility">provider compatibility matrix</a> for fixture-backed dialect behavior and its limits.</p>
         <p>Tool registrations may declare semantic <code>ToolCapability::Delegation</code>. This labels behavior for host and engine policy; declaring it does not grant permission, create a worker, or bypass the tool's normal admission checks. Hosts should use the semantic contract rather than infer delegation from a model-facing tool name.</p>
         <h2 id="review">Architecture review questions</h2>
         <ul>

@@ -624,9 +624,7 @@ mod tests {
 
     #[test]
     fn failed_response_preserves_provider_detail_and_is_not_retried() {
-        let fixture = concat!(
-            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"account is not permitted\"}}}\n\n",
-        );
+        let fixture = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"account is not permitted\"}}}\n\n";
         let failure = events(fixture)
             .into_iter()
             .find_map(Result::err)

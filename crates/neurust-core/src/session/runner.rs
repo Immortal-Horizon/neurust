@@ -1086,7 +1086,10 @@ impl SessionActor<'_> {
             }
         }
         if !self.stop_requested() && !saw_finish {
-            return Err(Error::provider("stream", "provider stream ended before its terminal event"));
+            return Err(Error::provider(
+                "stream",
+                "provider stream ended before its terminal event",
+            ));
         }
         if !self.stop_requested() && finish.is_none() {
             return Err(Error::msg("provider terminal event omitted its finish reason"));

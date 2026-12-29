@@ -41,7 +41,7 @@ impl Request {
             body.insert("systemInstruction".into(), json!({"parts": parts}));
         }
 
-        let contents: Vec<Value> = request.messages.iter().filter_map(contents_entry).collect();
+        let contents: Vec<Value> = contents_entries(&request.messages);
         body.insert("contents".into(), Value::Array(contents));
 
         if !request.tools.is_empty() {
@@ -146,7 +146,23 @@ impl Request {
     }
 }
 
-fn contents_entry(message: &WireMessage) -> Option<Value> {
+fn contents_entries(messages: &[WireMessage]) -> Vec<Value> {
+    let mut function_names = HashMap::new();
+    let mut entries = Vec::new();
+    for message in messages {
+        for content in &message.content {
+            if let WireContent::ToolUse { id, name, .. } = content {
+                function_names.insert(id.as_str(), name.as_str());
+            }
+        }
+        if let Some(entry) = contents_entry(message, &function_names) {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+fn contents_entry(message: &WireMessage, function_names: &HashMap<&str, &str>) -> Option<Value> {
     let role = match message.role {
         crate::provider::Role::User => "user",
         crate::provider::Role::Assistant => "model",
@@ -161,31 +177,21 @@ fn contents_entry(message: &WireMessage) -> Option<Value> {
             WireContent::ToolUse { id: _, name, input } => {
                 parts.push(json!({"functionCall": {"name": name, "args": input}}));
             }
-            WireContent::ToolResult { tool_use_id: _, content, is_error } => {
+            WireContent::ToolResult { tool_use_id, content, is_error } => {
+                let name = function_names.get(tool_use_id.as_str())?;
                 // Gemini function responses carry a structured response object.
                 let response =
                     if *is_error { json!({"error": content}) } else { json!({"result": content}) };
-                parts.push(json!({"functionResponse": {"response": response}}));
+                parts.push(json!({"functionResponse": {"name": name, "response": response}}));
             }
         }
     }
     if parts.is_empty() {
         return None;
     }
-    let tool_name = message
-        .content
-        .iter()
-        .find_map(|content| match content {
-            WireContent::ToolUse { name, .. } => Some(name.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
     let mut entry = Map::new();
     entry.insert("role".into(), json!(role));
     entry.insert("parts".into(), Value::Array(parts));
-    if !tool_name.is_empty() {
-        entry.insert("toolName".into(), json!(tool_name));
-    }
     Some(Value::Object(entry))
 }
 
@@ -308,6 +314,9 @@ impl<S> Translator<S> {
             return;
         }
         self.done = true;
+        if self.finish == Some(FinishReason::Stop) && !self.active_calls.is_empty() {
+            self.finish = Some(FinishReason::ToolCalls);
+        }
         self.pending.push(Ok(StreamEvent::StepFinish { usage: self.usage, finish: self.finish }));
     }
 }
@@ -401,6 +410,65 @@ mod tests {
             StreamEvent::ToolCallDelta { index: 0, json: "{\"path\":\"a.rs\"}".into() }
         );
         assert_eq!(events[2], StreamEvent::ToolCallEnd { index: 0 });
+        assert!(matches!(
+            events.last(),
+            Some(StreamEvent::StepFinish { finish: Some(FinishReason::ToolCalls), .. })
+        ));
+    }
+
+    #[test]
+    fn serializes_function_responses_with_the_matching_name_and_error() {
+        let request = ChatRequest {
+            messages: vec![
+                WireMessage {
+                    role: crate::provider::Role::Assistant,
+                    content: vec![
+                        WireContent::ToolUse {
+                            id: "call_a".into(),
+                            name: "lookup".into(),
+                            input: json!({"key":"a"}),
+                        },
+                        WireContent::ToolUse {
+                            id: "call_b".into(),
+                            name: "lookup".into(),
+                            input: json!({"key":"b"}),
+                        },
+                    ],
+                    cache_last: false,
+                },
+                WireMessage {
+                    role: crate::provider::Role::User,
+                    content: vec![
+                        WireContent::ToolResult {
+                            tool_use_id: "call_a".into(),
+                            content: "value-a".into(),
+                            is_error: false,
+                        },
+                        WireContent::ToolResult {
+                            tool_use_id: "call_b".into(),
+                            content: "missing".into(),
+                            is_error: true,
+                        },
+                    ],
+                    cache_last: false,
+                },
+            ],
+            ..ChatRequest::default()
+        };
+        let body = Request {
+            client: reqwest::Client::new(),
+            base_url: BASE_URL.into(),
+            api_key: None,
+            headers: HashMap::new(),
+            timeout: std::time::Duration::from_secs(1),
+        }
+        .body(&request);
+        let parts = body.pointer("/contents/1/parts").unwrap().as_array().unwrap();
+        assert_eq!(parts[0]["functionResponse"]["name"], "lookup");
+        assert_eq!(parts[0]["functionResponse"]["response"]["result"], "value-a");
+        assert_eq!(parts[1]["functionResponse"]["name"], "lookup");
+        assert_eq!(parts[1]["functionResponse"]["response"]["error"], "missing");
+        assert!(body.pointer("/contents/0/toolName").is_none());
     }
 
     #[test]

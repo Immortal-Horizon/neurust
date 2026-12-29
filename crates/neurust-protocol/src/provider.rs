@@ -19,6 +19,9 @@ pub struct ProviderError {
     pub status: Option<u16>,
     pub retry_after_ms: Option<u64>,
     pub model_unavailable: Option<String>,
+    /// Explicit retry guidance for provider-level terminal failures. `None`
+    /// preserves the transport default (retry unclassified stream failures).
+    pub retryable: Option<bool>,
 }
 
 impl ProviderError {
@@ -30,6 +33,7 @@ impl ProviderError {
             status: None,
             retry_after_ms: None,
             model_unavailable: None,
+            retryable: None,
         }
     }
 
@@ -46,6 +50,7 @@ impl ProviderError {
             status: Some(status),
             retry_after_ms,
             model_unavailable: None,
+            retryable: None,
         }
     }
 
@@ -58,7 +63,14 @@ impl ProviderError {
             status: None,
             retry_after_ms: None,
             model_unavailable: Some(model),
+            retryable: Some(false),
         }
+    }
+
+    #[must_use]
+    pub fn non_retryable(mut self) -> Self {
+        self.retryable = Some(false);
+        self
     }
 }
 

@@ -666,6 +666,345 @@ mod tests {
     use neurust_core::provider::{ChatRequest, ProviderError, ProviderStream};
     use neurust_core::session::CreateOptions;
 
+    #[derive(Clone, Copy, Debug)]
+    enum RoundTripDialect {
+        Gemini,
+        Responses,
+    }
+
+    struct ToolRoundTripProvider {
+        dialect: RoundTripDialect,
+        requests: std::sync::Mutex<Vec<ChatRequest>>,
+    }
+
+    impl ToolRoundTripProvider {
+        fn translated(&self, fixture: &str) -> ProviderStream {
+            let events = neurust_providers::provider::parse_fixture(fixture)
+                .into_iter()
+                .map(Ok::<_, ProviderError>);
+            match self.dialect {
+                RoundTripDialect::Gemini => {
+                    Box::pin(neurust_providers::provider::gemini::Translator::new(
+                        futures_util::stream::iter(events),
+                    ))
+                }
+                RoundTripDialect::Responses => {
+                    Box::pin(neurust_providers::provider::responses::Translator::new(
+                        futures_util::stream::iter(events),
+                    ))
+                }
+            }
+        }
+    }
+
+    impl ProviderBackend for ToolRoundTripProvider {
+        fn catalog(&self) -> &Catalog {
+            Catalog::bundled()
+        }
+
+        fn default_model(
+            &self,
+            _config: &neurust_core::provider::ProviderSettings,
+        ) -> Option<neurust_core::ModelRef> {
+            None
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _model: &'a neurust_core::ModelRef,
+            request: &'a ChatRequest,
+        ) -> futures_util::future::BoxFuture<'a, std::result::Result<ProviderStream, ProviderError>>
+        {
+            Box::pin(async move {
+                let turn = {
+                    let mut requests = self.requests.lock().unwrap();
+                    requests.push(request.clone());
+                    requests.len()
+                };
+                match (self.dialect, turn) {
+                    (RoundTripDialect::Gemini, 1) => Ok(self.translated(
+                        r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{"key":"item"}}}]},"finishReason":"STOP"}]}
+
+"#,
+                    )),
+                    (RoundTripDialect::Responses, 1) => Ok(self.translated(concat!(
+                        r#"event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup"}}
+
+"#,
+                        r#"event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"key\":\"item\"}"}
+
+"#,
+                        r#"event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"lookup"}}
+
+"#,
+                        r#"event: response.completed
+data: {"type":"response.completed","response":{"status":"completed"}}
+
+"#,
+                    ))),
+                    (dialect, 2) => {
+                        assert!(request.messages.iter().any(|message| message.content.iter().any(
+                            |content| matches!(content,
+                                neurust_core::provider::WireContent::ToolResult { content, is_error: false, .. }
+                                if content.contains("round-trip-value"))
+                        )), "the second {dialect:?} request omitted the tool result");
+                        let fixture = match dialect {
+                            RoundTripDialect::Gemini => {
+                                r#"data: {"candidates":[{"content":{"parts":[{"text":"final answer"}]},"finishReason":"STOP"}]}
+
+"#
+                            }
+                            RoundTripDialect::Responses => concat!(
+                                r#"event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"final answer"}
+
+"#,
+                                r#"event: response.completed
+data: {"type":"response.completed","response":{"status":"completed"}}
+
+"#,
+                            ),
+                        };
+                        Ok(self.translated(fixture))
+                    }
+                    (_, _) => Err(ProviderError::new("fixture", "unexpected provider round")),
+                }
+            })
+        }
+    }
+
+    struct LookupTool;
+
+    impl neurust_core::tool::Tool for LookupTool {
+        fn name(&self) -> &'static str {
+            "lookup"
+        }
+        fn description(&self) -> &'static str {
+            "Return the fixture value."
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        fn execute<'a>(
+            &'a self,
+            _context: &'a neurust_core::tool::ToolContext,
+            _input: serde_json::Value,
+        ) -> futures_util::future::BoxFuture<'a, neurust_core::Result<neurust_core::tool::ToolOutput>>
+        {
+            Box::pin(async {
+                Ok(neurust_core::tool::ToolOutput {
+                    text: "round-trip-value".into(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_and_responses_complete_a_full_tool_round_trip_offline() {
+        for dialect in [RoundTripDialect::Gemini, RoundTripDialect::Responses] {
+            let provider = Arc::new(ToolRoundTripProvider {
+                dialect,
+                requests: std::sync::Mutex::new(Vec::new()),
+            });
+            let mut config = Config::default();
+            config.agent.insert(
+                "assistant".into(),
+                neurust_core::config::AgentConfig {
+                    tools: [("lookup".to_string(), true)].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
+            let client = AgentBuilder::new(
+                provider.clone(),
+                neurust_core::ModelRef::parse("openai/gpt-4.1").unwrap(),
+            )
+            .with_config(Arc::new(config))
+            .with_permission_mode(neurust_core::permission::Mode::AutoAccept)
+            .tool(Arc::new(neurust_core::tool::ToolRegistration::new(Arc::new(LookupTool))))
+            .build();
+
+            assert_eq!(client.run("look up item").await.unwrap(), "final answer");
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2, "{dialect:?} did not continue after its tool call");
+            assert!(requests[1].messages.iter().any(|message| message.content.iter().any(
+                |content| matches!(content,
+                    neurust_core::provider::WireContent::ToolResult { content, .. }
+                    if content.contains("round-trip-value"))
+            )));
+        }
+    }
+
+    struct FailedToolHandoffProvider(Option<neurust_core::provider::FinishReason>);
+
+    impl ProviderBackend for FailedToolHandoffProvider {
+        fn catalog(&self) -> &Catalog {
+            Catalog::bundled()
+        }
+        fn default_model(
+            &self,
+            _settings: &neurust_core::provider::ProviderSettings,
+        ) -> Option<neurust_core::ModelRef> {
+            None
+        }
+        fn stream<'a>(
+            &'a self,
+            _model: &'a neurust_core::ModelRef,
+            _request: &'a ChatRequest,
+        ) -> futures_util::future::BoxFuture<'a, std::result::Result<ProviderStream, ProviderError>>
+        {
+            let finish = self.0;
+            Box::pin(async move {
+                let mut events = vec![
+                    Ok(neurust_core::provider::StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: "call_1".into(),
+                        name: "lookup".into(),
+                    }),
+                    Ok(neurust_core::provider::StreamEvent::ToolCallDelta {
+                        index: 0,
+                        json: "{}".into(),
+                    }),
+                    Ok(neurust_core::provider::StreamEvent::ToolCallEnd { index: 0 }),
+                ];
+                if let Some(finish) = finish {
+                    events.push(Ok(neurust_core::provider::StreamEvent::StepFinish {
+                        usage: None,
+                        finish: Some(finish),
+                    }));
+                }
+                Ok(Box::pin(futures_util::stream::iter(events)) as ProviderStream)
+            })
+        }
+    }
+
+    struct SideEffectTool(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl neurust_core::tool::Tool for SideEffectTool {
+        fn name(&self) -> &'static str {
+            "lookup"
+        }
+        fn description(&self) -> &'static str {
+            "Count executions."
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        fn execute<'a>(
+            &'a self,
+            _context: &'a neurust_core::tool::ToolContext,
+            _input: serde_json::Value,
+        ) -> futures_util::future::BoxFuture<'a, neurust_core::Result<neurust_core::tool::ToolOutput>>
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(neurust_core::tool::ToolOutput::default()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_failure_and_eof_never_execute_collected_tools() {
+        for finish in [
+            Some(neurust_core::provider::FinishReason::Length),
+            Some(neurust_core::provider::FinishReason::ContentFilter),
+            Some(neurust_core::provider::FinishReason::Error),
+            None,
+        ] {
+            let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut config = Config::default();
+            config.retry.max_attempts = 1;
+            config.agent.insert(
+                "assistant".into(),
+                neurust_core::config::AgentConfig {
+                    tools: [("lookup".to_string(), true)].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
+            let client = AgentBuilder::new(
+                Arc::new(FailedToolHandoffProvider(finish)),
+                neurust_core::ModelRef::parse("openai/gpt-4.1").unwrap(),
+            )
+            .with_config(Arc::new(config))
+            .with_permission_mode(neurust_core::permission::Mode::AutoAccept)
+            .tool(Arc::new(neurust_core::tool::ToolRegistration::new(Arc::new(SideEffectTool(
+                Arc::clone(&executions),
+            )))))
+            .build();
+            assert!(client.run("trigger an invalid handoff").await.is_err());
+            assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    struct RetryHistoryProvider {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ProviderBackend for RetryHistoryProvider {
+        fn catalog(&self) -> &Catalog {
+            Catalog::bundled()
+        }
+        fn default_model(
+            &self,
+            _settings: &neurust_core::provider::ProviderSettings,
+        ) -> Option<neurust_core::ModelRef> {
+            None
+        }
+        fn stream<'a>(
+            &'a self,
+            _model: &'a neurust_core::ModelRef,
+            request: &'a ChatRequest,
+        ) -> futures_util::future::BoxFuture<'a, std::result::Result<ProviderStream, ProviderError>>
+        {
+            let attempt = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if attempt == 0 {
+                    Ok(Box::pin(futures_util::stream::iter([
+                        Ok(neurust_core::provider::StreamEvent::TextDelta(
+                            "partial-from-failed-attempt".into(),
+                        )),
+                        Err(ProviderError::with_status("fixture", 500, "temporary", None)),
+                    ])) as ProviderStream)
+                } else {
+                    assert!(
+                        request.messages.iter().all(|message| {
+                            message.content.iter().all(|content| {
+                                !matches!(content, neurust_core::provider::WireContent::Text(text)
+                            if text.contains("partial-from-failed-attempt"))
+                            })
+                        }),
+                        "retry request included its own failed assistant output"
+                    );
+                    Ok(Box::pin(futures_util::stream::iter([
+                        Ok(neurust_core::provider::StreamEvent::TextDelta("recovered".into())),
+                        Ok(neurust_core::provider::StreamEvent::StepFinish {
+                            usage: None,
+                            finish: Some(neurust_core::provider::FinishReason::Stop),
+                        }),
+                    ])) as ProviderStream)
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_rebuilds_history_without_partial_output_from_its_previous_attempt() {
+        let provider =
+            Arc::new(RetryHistoryProvider { calls: std::sync::atomic::AtomicUsize::new(0) });
+        let mut config = Config::default();
+        config.retry.max_attempts = 2;
+        config.retry.base_backoff_ms = 0;
+        let client = AgentBuilder::new(
+            provider.clone(),
+            neurust_core::ModelRef::parse("openai/gpt-4.1").unwrap(),
+        )
+        .with_config(Arc::new(config))
+        .build();
+        assert_eq!(client.run("retry this").await.unwrap(), "recovered");
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     struct OfflineProvider;
 
     fn client_with_storeless_bus() -> AgentClient {

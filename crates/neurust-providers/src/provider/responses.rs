@@ -410,9 +410,26 @@ impl<S> Translator<S> {
                 let status =
                     value.pointer("/response/status").and_then(Value::as_str).unwrap_or("");
                 self.finish = match status {
+                    "completed" if !self.by_call_id.is_empty() => Some(FinishReason::ToolCalls),
                     "completed" => Some(FinishReason::Stop),
                     "incomplete" => Some(FinishReason::Length),
-                    "failed" => Some(FinishReason::Error),
+                    "failed" => {
+                        let message = value
+                            .pointer("/response/error/message")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                value
+                                    .pointer("/response/incomplete_details/reason")
+                                    .and_then(Value::as_str)
+                            })
+                            .unwrap_or("OpenAI Responses request failed");
+                        self.pending.push(Err(crate::provider::ProviderError::new(
+                            "openai",
+                            message.to_string(),
+                        )
+                        .non_retryable()));
+                        None
+                    }
                     _ => self.finish,
                 };
                 self.flush();
@@ -588,7 +605,7 @@ mod tests {
         match events.last().unwrap() {
             StreamEvent::StepFinish { usage, finish } => {
                 assert_eq!(usage.map(|u| u.input), Some(9));
-                assert_eq!(*finish, Some(FinishReason::Stop));
+                assert_eq!(*finish, Some(FinishReason::ToolCalls));
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -603,6 +620,19 @@ mod tests {
         let events: Vec<StreamEvent> = events(fixture).into_iter().map(ok).collect();
         assert_eq!(events[0], StreamEvent::StepStart);
         assert_eq!(events[1], StreamEvent::TextDelta("Hello".into()));
+    }
+
+    #[test]
+    fn failed_response_preserves_provider_detail_and_is_not_retried() {
+        let fixture = concat!(
+            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"account is not permitted\"}}}\n\n",
+        );
+        let failure = events(fixture)
+            .into_iter()
+            .find_map(Result::err)
+            .expect("failed provider response must remain an error");
+        assert!(failure.to_string().contains("account is not permitted"));
+        assert_eq!(failure.retryable, Some(false));
     }
 
     #[test]

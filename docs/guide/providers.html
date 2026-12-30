@@ -79,6 +79,7 @@
         <p>Test request translation, partial SSE frames, finish reasons, usage, retryable versus permanent statuses, redaction, malformed JSON, and tool argument decoding. Keep dialect fixtures in the adapter layer so provider tests do not require SQLite or workspace discovery.</p>
         <h2 id="compatibility">Provider compatibility matrix</h2>
         <p>This matrix records the contracts covered by the repository's offline fixtures. “Shared” means the engine enforces the behavior for every dialect after translation. It is not a guarantee that every provider account, model, or endpoint supports every feature; live interoperability still depends on provider behavior.</p>
+        <p><strong>Gemini signed continuations are not supported.</strong> The adapter does not retain a response part's <code>thoughtSignature</code> and replay it on that same part in the next request. Do not rely on tool calling with models that require those signatures, including Gemini 3. The unsigned offline fixture below tests the runtime handoff only. See <a href="https://ai.google.dev/gemini-api/docs/thought-signatures">Google's thought signature requirements</a>.</p>
         <div class="table-wrap" role="region" tabindex="0" aria-label="Provider compatibility matrix">
           <table class="cols-2">
             <thead><tr><th>Contract</th><th>Current coverage and semantics</th></tr></thead>
@@ -86,7 +87,7 @@
               <tr><td>Text streaming</td><td>Anthropic, Gemini, OpenAI Chat Completions, and OpenAI Responses translate text deltas in offline fixtures.</td></tr>
               <tr><td>One tool call</td><td>All four dialects translate calls. Gemini and Responses also have offline fixtures that continue through the runtime and return the model's final text.</td></tr>
               <tr><td>Parallel calls</td><td>OpenAI Chat Completions and Responses have distinct-index fixtures. Gemini serializes multiple results with their matching function names; Gemini runtime coverage currently exercises one call per round.</td></tr>
-              <tr><td>Multiple tool rounds</td><td>Gemini and Responses have a complete offline runtime round-trip. Chat Completions and Anthropic have adapter translation coverage, but no dedicated multi-round runtime fixture yet.</td></tr>
+              <tr><td>Multiple tool rounds</td><td>Gemini (unsigned) and Responses each have a single offline tool round followed by final text, not a sequence of tool rounds. Chat Completions and Anthropic have adapter translation coverage, but no dedicated multi-round runtime fixture yet.</td></tr>
               <tr><td>Reasoning</td><td>Anthropic thinking, Gemini thoughts, and OpenAI-compatible reasoning deltas have fixture coverage. Responses summary/reasoning events are translated; model-specific availability varies.</td></tr>
               <tr><td>Usage</td><td>Adapters map their reported usage fields. Missing provider usage remains zero; estimates and cost depend on the host catalog.</td></tr>
               <tr><td>Cancellation</td><td>The shared runtime stops consuming a provider stream when interrupted. There is no dialect-specific remote cancellation guarantee; dropping a stream may not stop server-side generation.</td></tr>

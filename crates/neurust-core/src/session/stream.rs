@@ -153,9 +153,8 @@ impl StreamCollector {
     /// half-finished text, and the transcript records the model saying every
     /// word twice.
     ///
-    /// Part ids deliberately survive, so the retry **replaces** the partial row
-    /// instead of leaving a second text part behind. Re-announcing is driven by
-    /// `text_announced` / `reasoning_announced`, which is cleared here.
+    /// Part ids deliberately survive for stable identity. The retry event
+    /// clears the old rows; only parts announced again may be flushed.
     pub fn reset_attempt(&mut self) {
         self.text.clear();
         self.reasoning.clear();
@@ -189,11 +188,11 @@ impl StreamCollector {
 
     /// Writes the final text and reasoning parts.
     pub fn flush(&self) {
-        if self.text_part_id.is_some() {
+        if self.text_announced {
             let part = self.text_part();
             self.publish_part(&part);
         }
-        if self.reasoning_part_id.is_some() {
+        if self.reasoning_announced {
             let part = self.reasoning_part();
             self.publish_part(&part);
         }
@@ -390,6 +389,22 @@ mod tests {
         let calls = c.tool_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].input["path"], serde_json::json!("a.rs"));
+    }
+
+    #[test]
+    fn retry_reset_prevents_flush_from_recreating_abandoned_parts() {
+        let mut c = collector();
+        c.text_delta("abandoned");
+        c.reasoning_delta("old thought");
+        c.tool_start(0, "old".into(), "lookup".into());
+        c.reset_attempt();
+        let mut events = c.bus.subscribe();
+        c.flush();
+        assert!(c.tool_calls().is_empty());
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
     }
 
     #[test]

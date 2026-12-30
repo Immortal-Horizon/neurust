@@ -120,7 +120,28 @@ impl Memory {
     fn messages_of(&self, session_id: &str) -> Vec<MessageWithParts> {
         let mut messages: Vec<Message> = Vec::new();
         let mut parts: HashMap<String, Vec<Part>> = HashMap::new();
-        for event in self.events_of(session_id) {
+        let events = self.events_of(session_id);
+        // Walk backwards first: an undo restores the prefix before its revert.
+        // Skip that interval, not earlier reverts or subsequent messages. This
+        // avoids recursively rebuilding the same prefix for every undo.
+        let mut visible = Vec::new();
+        let mut end = events.len();
+        while end > 0 {
+            end -= 1;
+            let event = &events[end];
+            if event.kind == crate::bus::kind::SESSION_REVERT_UNDONE {
+                if let Ok(Some(Projection::SessionRevertUndone { undoing, .. })) =
+                    crate::log::project(session_id, event.seq, &event.kind, &event.payload)
+                    && let Ok(index) = events[..end].binary_search_by_key(&undoing, |e| e.seq)
+                    && events[index].kind == crate::bus::kind::SESSION_REVERTED
+                {
+                    end = index;
+                }
+                continue;
+            }
+            visible.push(event);
+        }
+        for event in visible.into_iter().rev() {
             let Some(projection) =
                 crate::log::project(session_id, event.seq, &event.kind, &event.payload)
                     .ok()
@@ -150,6 +171,16 @@ impl Memory {
                         }
                     }
                 }
+                Projection::RetryScheduled { session_id, message_id } => {
+                    if messages.iter().any(|message| {
+                        message.id == message_id
+                            && message.session_id == session_id
+                            && message.role == crate::model::Role::Assistant
+                            && message.completed_at.is_none()
+                    }) {
+                        parts.remove(&message_id);
+                    }
+                }
                 Projection::StepEnded { message_id, finish, cost, tokens, .. } => {
                     if let Some(message) =
                         messages.iter_mut().find(|message| message.id == message_id)
@@ -171,9 +202,15 @@ impl Memory {
                 Projection::SessionReverted { at, .. } => {
                     // The boundary is the first message to delete.
                     if let Some(at) = at {
-                        if let Some(index) = messages.iter().position(|message| message.id == at) {
-                            messages.truncate(index);
-                            parts.retain(|id, _| !messages.iter().any(|message| message.id == *id));
+                        if let Some(boundary) = messages.iter().find(|message| message.id == at) {
+                            let cutoff = boundary.created_at;
+                            messages.retain(|message| {
+                                let keep = (message.created_at, &message.id) < (cutoff, &at);
+                                if !keep {
+                                    parts.remove(&message.id);
+                                }
+                                keep
+                            });
                         }
                     } else {
                         messages.clear();
@@ -186,10 +223,12 @@ impl Memory {
                 Projection::SessionUpdated { .. } | Projection::SessionRevertUndone { .. } => {}
             }
         }
+        messages.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
         messages
             .into_iter()
             .map(|message| {
-                let parts = parts.remove(&message.id).unwrap_or_default();
+                let mut parts = parts.remove(&message.id).unwrap_or_default();
+                parts.sort_by_key(|part| part.ordinal);
                 MessageWithParts { message, parts }
             })
             .collect()
@@ -267,17 +306,32 @@ impl EventLog for Memory {
     }
 
     fn undoable_revert(&self, session_id: &str) -> Result<Option<UndoableRevert>> {
+        use crate::bus::kind;
         let events = self.events_of(session_id);
-        let index =
-            events.iter().rposition(|event| event.kind == crate::bus::kind::SESSION_REVERTED);
-        let Some(index) = index else { return Ok(None) };
-        let event = &events[index];
+        let Some(event) = events.iter().rev().find(|event| {
+            matches!(
+                event.kind.as_str(),
+                kind::SESSION_REVERTED | kind::SESSION_REVERT_UNDONE | kind::MESSAGE_UPDATED
+            )
+        }) else {
+            return Ok(None);
+        };
+        if event.kind != kind::SESSION_REVERTED {
+            return Ok(None);
+        }
         let payload: Value = serde_json::from_str(&event.payload).unwrap_or(Value::Null);
+        let count = |key: &str| {
+            payload
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or_default()
+        };
         Ok(Some(UndoableRevert {
             from: payload.get("at").and_then(Value::as_str).map(str::to_string),
             seq: event.seq,
-            removed_messages: 0,
-            removed_parts: 0,
+            removed_messages: count("removedMessages"),
+            removed_parts: count("removedParts"),
         }))
     }
 

@@ -66,6 +66,17 @@ pub fn write_projection(connection: &Connection, projection: &Projection) -> rus
                 *tokens,
             )
         }
+        Projection::RetryScheduled { session_id, message_id } => {
+            // No tool work starts until a successful handoff. Discard the
+            // abandoned attempt's rows, not the event log or the message.
+            connection.execute(
+                "DELETE FROM part WHERE session_id = ?1 AND message_id = ?2
+                   AND EXISTS (SELECT 1 FROM message WHERE session_id = ?1 AND id = ?2
+                               AND role = 'assistant' AND completed_at IS NULL)",
+                params![session_id, message_id],
+            )?;
+            Ok(())
+        }
         Projection::StepFailed { message_id, error } => {
             project_step_failed(connection, message_id, error)
         }
@@ -211,8 +222,7 @@ fn project_revert_undone(
     if undoing <= 0 {
         return Ok(());
     }
-    crate::project::clear_projection(connection, session_id)?;
-    zero_session_usage(connection, session_id)?;
+    clear_transcript(connection, session_id)?;
 
     // Replaying the prefix can reach an earlier `session.revert.undone`, which
     // replays a strictly shorter prefix. Terminates; bounded by how many reverts
@@ -226,11 +236,14 @@ fn project_revert_undone(
     let mut applied = 0usize;
     for row in rows {
         let (event_seq, kind, payload) = row?;
-        let Some(projection) = neurust_core::log::project(session_id, event_seq, &kind, &payload)
-            .map_err(|err| json_err_message(err.to_string()))?
+        let Some(mut projection) =
+            neurust_core::log::project(session_id, event_seq, &kind, &payload)
+                .map_err(|err| json_err_message(err.to_string()))?
         else {
             continue;
         };
+        // A prefix rebuild needs the same legacy ID repair as a full rebuild.
+        crate::events::scope_replayed_tool_part_ids(&mut projection);
         write_projection(connection, &projection)?;
         applied += 1;
     }
@@ -238,11 +251,9 @@ fn project_revert_undone(
     Ok(())
 }
 
-/// Empties a session's transcript without touching its usage.
-///
-/// Only valid when there is nothing left to bill for; callers that remove part
-/// of a session recompute the totals from what survives.
-fn clear_transcript(connection: &Connection, session_id: &str) -> rusqlite::Result<()> {
+/// Clears a transcript and its usage before a full revert or replay.
+/// Partial reverts instead recompute the totals from surviving messages.
+pub(crate) fn clear_transcript(connection: &Connection, session_id: &str) -> rusqlite::Result<()> {
     crate::project::clear_projection(connection, session_id)?;
     zero_session_usage(connection, session_id)
 }

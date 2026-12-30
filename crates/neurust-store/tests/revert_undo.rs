@@ -31,6 +31,69 @@ fn ids(store: &Store) -> Vec<String> {
     store.transcript("ses_1", None, 100).unwrap().into_iter().map(|e| e.message.id).collect()
 }
 
+#[test]
+fn retry_discards_only_the_open_assistant_attempt_in_memory_and_sqlite() {
+    use neurust_core::bus::kind;
+    use neurust_core::log::{EventLog, Transcript};
+    use neurust_core::memory::Memory;
+
+    fn check(db: &(impl EventLog + Transcript)) {
+        let append = |kind: &str, payload: serde_json::Value| {
+            db.append("ses_1", kind, &payload.to_string()).unwrap();
+        };
+        for (id, role, completed) in
+            [("a", "user", None), ("b", "assistant", Some(2)), ("c", "assistant", None)]
+        {
+            append(
+                kind::MESSAGE_UPDATED,
+                json!({
+                    "info": {"id": id, "session_id": "ses_1", "role": role,
+                             "created_at": 1, "completed_at": completed},
+                    "parts": [{"id": format!("text_{id}"), "message_id": id, "session_id": "ses_1",
+                               "ordinal": 0, "kind": "text", "text": "original", "created_at": 1}]
+                }),
+            );
+        }
+        let part = |id: &str, kind: &str, ordinal: u32| {
+            json!({"id": id, "message_id": "c", "session_id": "ses_1", "ordinal": ordinal,
+                   "kind": kind, "created_at": 1})
+        };
+        append(kind::MESSAGE_PART_UPDATED, part("thought", "reasoning", 1));
+        let mut old = part("tool_old", "tool", 2);
+        old["tool_call_id"] = json!("old");
+        old["tool_status"] = json!("pending");
+        append(kind::MESSAGE_PART_UPDATED, old);
+        append(kind::RETRY_SCHEDULED, json!({}));
+        assert_eq!(db.transcript_counts("ses_1").unwrap(), (3, 5));
+        for id in ["a", "b", "c", "c"] {
+            append(kind::RETRY_SCHEDULED, json!({"assistantMessageID": id}));
+        }
+        assert_eq!(db.transcript_counts("ses_1").unwrap(), (3, 2));
+        let mut new = part("tool_new", "tool", 2);
+        new["tool_call_id"] = json!("new");
+        new["tool_output"] = json!("success");
+        new["tool_status"] = json!("completed");
+        append(kind::MESSAGE_PART_UPDATED, new);
+        let verify = || {
+            let rows = db.messages_with_parts("ses_1", 10).unwrap();
+            assert_eq!(rows.len(), 3);
+            for row in &rows[..2] {
+                assert_eq!(row.parts[0].text.as_deref(), Some("original"));
+            }
+            assert_eq!(rows[2].parts.len(), 1);
+            assert_eq!(rows[2].parts[0].tool_call_id.as_deref(), Some("new"));
+            assert_eq!(rows[2].parts[0].tool_output.as_deref(), Some("success"));
+        };
+        verify();
+        let before = db.cursor("ses_1").unwrap();
+        db.rebuild("ses_1").unwrap();
+        assert_eq!(db.cursor("ses_1").unwrap(), before);
+        verify();
+    }
+    check(&Memory::new());
+    check(&store());
+}
+
 /// One user prompt and one answered assistant step.
 fn turn(store: &Store, index: u32) {
     let at = now_ms() + index as i64;
@@ -152,6 +215,54 @@ fn an_undo_puts_the_messages_and_the_bill_back() {
 }
 
 #[test]
+fn undo_scopes_reused_legacy_tool_ids_exactly_like_full_rebuild() {
+    let store = store();
+    // Model a legacy log, bypassing today's live collector and projector.
+    // Both the inline and standalone forms carry the same old local part ID.
+    for (id, output) in [("first", "alpha"), ("second", "beta")] {
+        let info = json!({"id": id, "session_id": "ses_1", "role": "assistant", "created_at": 1});
+        let part = json!({
+            "id": "prt_0", "message_id": id, "session_id": "ses_1", "ordinal": 2,
+            "kind": "tool", "tool_name": "lookup", "tool_call_id": "gemini_0",
+            "tool_status": "completed", "tool_output": output, "created_at": 1
+        });
+        if id == "first" {
+            store
+                .append_event(
+                    "ses_1",
+                    "message.updated",
+                    &json!({"info": info, "parts": [part]}).to_string(),
+                )
+                .unwrap();
+        } else {
+            store
+                .append_event("ses_1", "message.updated", &json!({"info": info}).to_string())
+                .unwrap();
+            store.append_event("ses_1", "message.part.updated", &part.to_string()).unwrap();
+        }
+    }
+    let check = || {
+        let mut keys = Vec::new();
+        for (id, output) in [("first", "alpha"), ("second", "beta")] {
+            let parts = store.parts(id).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].tool_call_id.as_deref(), Some("gemini_0"));
+            assert_eq!(parts[0].tool_output.as_deref(), Some(output));
+            keys.push(parts[0].id.clone());
+        }
+        assert_ne!(keys[0], keys[1]);
+        keys
+    };
+    store.rebuild_projection("ses_1").unwrap();
+    let rebuilt = check();
+    revert(&store, None);
+    undo(&store);
+    assert_eq!(check(), rebuilt);
+    store.rebuild_projection("ses_1").unwrap();
+    assert_eq!(check(), rebuilt);
+}
+
+#[test]
 fn undo_replays_each_execution_claim_with_its_own_event_sequence() {
     let store = store();
     turn(&store, 0);
@@ -232,6 +343,75 @@ fn a_revert_can_only_be_undone_once() {
     let undoable = store.undoable_revert("ses_1").unwrap();
     assert!(undoable.is_none());
     assert_eq!(ids(&store), restored);
+}
+
+#[test]
+fn memory_and_sqlite_agree_on_revert_boundaries_parts_and_undo_windows() {
+    use neurust_core::bus::kind;
+    use neurust_core::log::{EventLog, Transcript};
+    use neurust_core::memory::Memory;
+
+    fn check(db: &(impl EventLog + Transcript)) {
+        let append = |kind: &str, payload: serde_json::Value| {
+            db.append("ses_1", kind, &payload.to_string()).unwrap().seq
+        };
+        let add = |id: &str| {
+            let part = |n: u32| {
+                json!({"id": format!("{id}_{n}"), "message_id": id, "session_id": "ses_1",
+                       "ordinal": n, "kind": "text", "text": id, "created_at": 1})
+            };
+            append(
+                kind::MESSAGE_UPDATED,
+                json!({"info": {"id": id, "session_id": "ses_1", "role": "user", "created_at": 1},
+                       "parts": [part(1), part(0)]}),
+            );
+        };
+        let verify = |expected: &[&str]| {
+            let rows = db.messages_with_parts("ses_1", 10).unwrap();
+            assert_eq!(rows.len(), expected.len());
+            for (row, &id) in rows.iter().zip(expected) {
+                assert_eq!(row.message.id, id);
+                assert_eq!(row.parts.len(), 2);
+                assert_eq!(row.parts[0].id, format!("{id}_0"));
+                assert_eq!(row.parts[1].id, format!("{id}_1"));
+            }
+        };
+        for id in ["c", "a", "b"] {
+            add(id);
+        }
+        verify(&["a", "b", "c"]);
+        let seq = append(
+            kind::SESSION_REVERTED,
+            json!({"at": "b", "removedMessages": 2, "removedParts": 4}),
+        );
+        verify(&["a"]);
+        let undoable = db.undoable_revert("ses_1").unwrap().unwrap();
+        assert_eq!(undoable.seq, seq);
+        assert_eq!(undoable.from.as_deref(), Some("b"));
+        assert_eq!((undoable.removed_messages, undoable.removed_parts), (2, 4));
+        append(kind::SESSION_REVERT_UNDONE, json!({"undoing": seq}));
+        assert!(db.undoable_revert("ses_1").unwrap().is_none());
+        verify(&["a", "b", "c"]);
+        append(kind::SESSION_REVERTED, json!({"at": "c"}));
+        let full = append(kind::SESSION_REVERTED, json!({"at": null}));
+        verify(&[]);
+        append(kind::SESSION_REVERT_UNDONE, json!({"undoing": full}));
+        verify(&["a", "b"]);
+        db.rebuild("ses_1").unwrap();
+        verify(&["a", "b"]);
+        append(kind::SESSION_REVERTED, json!({"at": "b"}));
+        add("d");
+        assert!(db.undoable_revert("ses_1").unwrap().is_none());
+        verify(&["a", "d"]);
+        // A reused message ID must not resurrect parts from the removed row.
+        append(
+            kind::MESSAGE_UPDATED,
+            json!({"info": {"id": "b", "session_id": "ses_1", "role": "user", "created_at": 2}}),
+        );
+        assert_eq!(db.transcript_counts("ses_1").unwrap(), (3, 4));
+    }
+    check(&Memory::new());
+    check(&store());
 }
 
 /// Two reverts in a row: undo takes back the most recent one, which leaves the

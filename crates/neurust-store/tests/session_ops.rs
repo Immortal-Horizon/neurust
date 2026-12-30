@@ -130,7 +130,7 @@ fn publish_turn(store: &Store, index: u32, prompt: &str, answer: &str, input: u6
                 "sessionID": "ses_1",
                 "finish": "stop",
                 "cost": cost,
-                "tokens": {"input": input, "output": input * 2, "reasoning": 0, "cacheRead": 1},
+                "tokens": {"input": input, "output": input * 2, "reasoning": index + 1, "cacheRead": 1},
             })
             .to_string(),
         )
@@ -148,6 +148,41 @@ fn message_ids(store: &Store) -> Vec<String> {
 
 fn title(store: &Store) -> Option<String> {
     store.session("ses_1").unwrap().unwrap().title
+}
+
+#[test]
+fn full_rebuild_does_not_accumulate_usage_or_touch_other_sessions() {
+    let store = store();
+    store
+        .exec(|connection| {
+            connection.execute(
+                "INSERT INTO session (id, project_id, created_at, updated_at, tokens_input, cost)
+                 VALUES ('ses_2', 'prj_1', 0, 0, 73, 0.75)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    publish_turn(&store, 0, "one", "first", 10, 0.25);
+    publish_turn(&store, 1, "two", "second", 20, 0.50);
+    let ids = message_ids(&store);
+    let verify = || {
+        let session = store.session("ses_1").unwrap().unwrap();
+        assert_eq!(session.tokens.input, 30);
+        assert_eq!(session.tokens.output, 60);
+        assert_eq!(session.tokens.reasoning, 3);
+        assert_eq!(session.tokens.cache_read, 2);
+        assert!((session.cost - 0.75).abs() < 1e-9);
+        assert_eq!(message_ids(&store), ids);
+        let other = store.session("ses_2").unwrap().unwrap();
+        assert_eq!(other.tokens.input, 73);
+        assert!((other.cost - 0.75).abs() < 1e-9);
+    };
+    verify();
+    for _ in 0..2 {
+        store.rebuild_projection("ses_1").unwrap();
+        verify();
+    }
 }
 
 /// The named message goes too.

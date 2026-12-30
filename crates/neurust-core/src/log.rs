@@ -1177,6 +1177,13 @@ pub enum Projection {
         /// The sequence of the revert being undone.
         undoing: i64,
     },
+    /// A provider attempt was abandoned before any tools ran.
+    RetryScheduled {
+        /// The aggregate that owns the step.
+        session_id: String,
+        /// The still-open assistant message reused for the next attempt.
+        message_id: String,
+    },
     /// A step finished.
     StepEnded {
         /// The message it produced.
@@ -1330,6 +1337,18 @@ pub fn project(
             session_id: session_id.to_string(),
             undoing: value.get("undoing").and_then(Value::as_i64).unwrap_or_default(),
         },
+        kind::RETRY_SCHEDULED => {
+            let Some(id) = value.get("assistantMessageID").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            if id.is_empty() {
+                return Ok(None);
+            }
+            Projection::RetryScheduled {
+                session_id: session_id.to_string(),
+                message_id: id.to_string(),
+            }
+        }
         kind::STEP_ENDED => Projection::StepEnded {
             message_id: value
                 .get("assistantMessageID")
@@ -1372,7 +1391,7 @@ pub fn project(
 
 /// The kinds that are folded into the read model.
 ///
-/// Eleven of the thirty-nine. The rest are logged and not projected: they are
+/// Other kinds are logged and not projected: they are
 /// facts that matter for replay and recovery rather than rows anybody queries.
 const FOLDED: &[&str] = &[
     crate::bus::kind::MESSAGE_UPDATED,
@@ -1380,6 +1399,7 @@ const FOLDED: &[&str] = &[
     crate::bus::kind::SESSION_UPDATED,
     crate::bus::kind::SESSION_REVERTED,
     crate::bus::kind::SESSION_REVERT_UNDONE,
+    crate::bus::kind::RETRY_SCHEDULED,
     crate::bus::kind::STEP_ENDED,
     crate::bus::kind::STEP_FAILED,
     crate::bus::kind::SESSION_EXECUTION_STARTED,

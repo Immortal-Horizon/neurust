@@ -126,8 +126,9 @@ impl Store {
     pub fn rebuild_projection(&self, aggregate_id: &str) -> Result<usize> {
         let aggregate_id = aggregate_id.to_string();
         self.transaction(move |connection| {
-            // Clear first, or folding would merge two histories.
-            crate::project::clear_projection(connection, &aggregate_id)?;
+            // Step-ended events add to the session bill. Reset it along with
+            // the transcript before folding the log, in the same transaction.
+            crate::project::clear_transcript(connection, &aggregate_id)?;
             connection
                 .execute("DELETE FROM execution_claim WHERE session_id = ?1", [&aggregate_id])?;
             let mut statement = connection.prepare(
@@ -342,7 +343,7 @@ impl Store {
 /// the collision that damaged the old projection. The event payload and
 /// provider-facing `tool_call_id` remain unchanged; only the local projection
 /// key is repaired.
-fn scope_replayed_tool_part_ids(projection: &mut neurust_core::log::Projection) {
+pub(crate) fn scope_replayed_tool_part_ids(projection: &mut neurust_core::log::Projection) {
     use neurust_core::log::Projection;
 
     fn scope(part: &mut serde_json::Value) {

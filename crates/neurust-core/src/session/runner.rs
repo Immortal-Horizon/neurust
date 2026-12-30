@@ -693,7 +693,6 @@ impl SessionActor<'_> {
             // history. Re-reading matters because a steer may have been delivered
             // during a backoff wait, and the model must see it on this attempt
             // rather than one that already failed.
-            collector.reset_attempt();
             // Re-read through the same window the step decision used. A retry that
             // rebuilt the request from the raw page would put back exactly the
             // history the summary replaced, undoing compaction on any transient
@@ -726,9 +725,11 @@ impl SessionActor<'_> {
                         &err,
                         attempt,
                     );
-                    self.runtime.bus.publish(
+                    // Do not start a replacement attempt unless replay will
+                    // also discard the failed attempt's projected parts.
+                    let boundary = self.runtime.bus.publish_checked(
                         kind::RETRY_SCHEDULED,
-                        Some(&session_id),
+                        &session_id,
                         json!({
                             "assistantMessageID": assistant_id,
                             "step": step,
@@ -739,6 +740,12 @@ impl SessionActor<'_> {
                             "error": err.to_string(),
                         }),
                     );
+                    if let Err(error) = boundary {
+                        stream_error = Some(format!("could not record retry boundary: {error}"));
+                        break;
+                    }
+                    // An interrupt during backoff must not flush abandoned parts.
+                    collector.reset_attempt();
                     tokio::time::sleep(delay).await;
                 }
             }

@@ -666,17 +666,20 @@ mod tests {
     use neurust_core::provider::{ChatRequest, ProviderError, ProviderStream};
     use neurust_core::session::CreateOptions;
 
+    #[cfg(feature = "providers")]
     #[derive(Clone, Copy, Debug)]
     enum RoundTripDialect {
         Gemini,
         Responses,
     }
 
+    #[cfg(feature = "providers")]
     struct ToolRoundTripProvider {
         dialect: RoundTripDialect,
         requests: std::sync::Mutex<Vec<ChatRequest>>,
     }
 
+    #[cfg(feature = "providers")]
     impl ToolRoundTripProvider {
         fn translated(&self, fixture: &str) -> ProviderStream {
             let events = neurust_providers::provider::parse_fixture(fixture)
@@ -697,6 +700,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "providers")]
     impl ProviderBackend for ToolRoundTripProvider {
         fn catalog(&self) -> &Catalog {
             Catalog::bundled()
@@ -776,8 +780,10 @@ data: {"type":"response.completed","response":{"status":"completed"}}
         }
     }
 
+    #[cfg(feature = "providers")]
     struct LookupTool;
 
+    #[cfg(feature = "providers")]
     impl neurust_core::tool::Tool for LookupTool {
         fn name(&self) -> &'static str {
             "lookup"
@@ -803,6 +809,7 @@ data: {"type":"response.completed","response":{"status":"completed"}}
         }
     }
 
+    #[cfg(feature = "providers")]
     #[tokio::test]
     async fn gemini_and_responses_complete_a_full_tool_round_trip_offline() {
         for dialect in [RoundTripDialect::Gemini, RoundTripDialect::Responses] {
@@ -900,7 +907,12 @@ data: {"type":"response.completed","response":{"status":"completed"}}
         ) -> futures_util::future::BoxFuture<'a, neurust_core::Result<neurust_core::tool::ToolOutput>>
         {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async { Ok(neurust_core::tool::ToolOutput::default()) })
+            Box::pin(async {
+                Ok(neurust_core::tool::ToolOutput {
+                    text: "lookup-ran-once".into(),
+                    ..Default::default()
+                })
+            })
         }
     }
 
@@ -935,6 +947,109 @@ data: {"type":"response.completed","response":{"status":"completed"}}
             assert!(client.run("trigger an invalid handoff").await.is_err());
             assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
+    }
+
+    struct RetryHandoff(std::sync::atomic::AtomicUsize);
+
+    impl ProviderBackend for RetryHandoff {
+        fn catalog(&self) -> &Catalog {
+            Catalog::bundled()
+        }
+
+        fn default_model(
+            &self,
+            _settings: &neurust_core::provider::ProviderSettings,
+        ) -> Option<neurust_core::ModelRef> {
+            None
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _model: &'a neurust_core::ModelRef,
+            request: &'a ChatRequest,
+        ) -> futures_util::future::BoxFuture<'a, std::result::Result<ProviderStream, ProviderError>>
+        {
+            use neurust_core::provider::{FinishReason, StreamEvent, WireContent};
+            let attempt = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                let call = |id: &str| StreamEvent::ToolCallStart {
+                    index: 0,
+                    id: id.into(),
+                    name: "lookup".into(),
+                };
+                let finish = |reason| StreamEvent::StepFinish { usage: None, finish: Some(reason) };
+                let mut calls = Vec::new();
+                let mut results = Vec::new();
+                for part in request.messages.iter().flat_map(|msg| &msg.content) {
+                    match part {
+                        WireContent::ToolUse { id, .. } => calls.push(id.as_str()),
+                        WireContent::ToolResult { tool_use_id, content, is_error } => {
+                            assert!(!*is_error && content.contains("lookup-ran-once"));
+                            results.push(tool_use_id.as_str());
+                        }
+                        WireContent::Text(text) => assert!(!text.contains("abandoned-text")),
+                        _ => {}
+                    }
+                }
+                let events = match attempt {
+                    0 => vec![
+                        Ok(StreamEvent::TextDelta("abandoned-text".into())),
+                        Ok(StreamEvent::ReasoningDelta("abandoned-reasoning".into())),
+                        Ok(call("old-id")),
+                        Err(ProviderError::with_status("fixture", 500, "temporary", None)),
+                    ],
+                    1 => {
+                        assert!(calls.is_empty() && results.is_empty());
+                        vec![
+                            Ok(call("new-id")),
+                            Ok(StreamEvent::ToolCallDelta { index: 0, json: "{}".into() }),
+                            Ok(StreamEvent::ToolCallEnd { index: 0 }),
+                            Ok(finish(FinishReason::ToolCalls)),
+                        ]
+                    }
+                    2 => {
+                        assert_eq!(calls, ["new-id"]);
+                        assert_eq!(results, ["new-id"]);
+                        vec![
+                            Ok(StreamEvent::TextDelta("done".into())),
+                            Ok(finish(FinishReason::Stop)),
+                        ]
+                    }
+                    _ => return Err(ProviderError::new("fixture", "extra request")),
+                };
+                Ok(Box::pin(futures_util::stream::iter(events)) as ProviderStream)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_retry_preserves_completed_tool_results_when_call_ids_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let provider = Arc::new(RetryHandoff(AtomicUsize::new(0)));
+        let executions = Arc::new(AtomicUsize::new(0));
+        let mut config = Config::default();
+        config.retry.max_attempts = 2;
+        config.retry.base_backoff_ms = 0;
+        config.agent.insert(
+            "assistant".into(),
+            neurust_core::config::AgentConfig {
+                tools: [("lookup".to_string(), true)].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        let client = AgentBuilder::new(
+            provider.clone(),
+            neurust_core::ModelRef::parse("openai/gpt-4.1").unwrap(),
+        )
+        .with_config(Arc::new(config))
+        .with_permission_mode(neurust_core::permission::Mode::AutoAccept)
+        .tool(Arc::new(neurust_core::tool::ToolRegistration::new(Arc::new(SideEffectTool(
+            Arc::clone(&executions),
+        )))))
+        .build();
+        assert_eq!(client.run("look up item").await.unwrap(), "done");
+        assert_eq!(provider.0.load(Ordering::SeqCst), 3);
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
     }
 
     struct RetryHistoryProvider {
@@ -1003,6 +1118,50 @@ data: {"type":"response.completed","response":{"status":"completed"}}
         .build();
         assert_eq!(client.run("retry this").await.unwrap(), "recovered");
         assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_retry_backoff_does_not_restore_abandoned_parts() {
+        use neurust_core::bus::kind;
+        use std::time::Duration;
+
+        let provider =
+            Arc::new(RetryHistoryProvider { calls: std::sync::atomic::AtomicUsize::new(0) });
+        let mut config = Config::default();
+        config.retry.max_attempts = 2;
+        config.retry.base_backoff_ms = 500;
+        let client = AgentBuilder::new(
+            provider.clone(),
+            neurust_core::ModelRef::parse("openai/gpt-4.1").unwrap(),
+        )
+        .with_config(Arc::new(config))
+        .build();
+        let mut events = client.runtime.bus.subscribe();
+        let handle = client.start("retry this").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if events.recv().await.unwrap().kind == kind::RETRY_SCHEDULED {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("provider retry should be scheduled");
+
+        handle.cancel().await.unwrap();
+        assert!(handle.wait().await.is_err());
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let transcript = client
+            .runtime
+            .storage
+            .transcript()
+            .messages_with_parts(handle.session_id(), 10)
+            .unwrap();
+        let assistant = transcript
+            .iter()
+            .find(|message| message.message.role == Role::Assistant)
+            .expect("interrupted step remains in the transcript");
+        assert!(assistant.parts.is_empty(), "abandoned stream parts were restored");
     }
 
     struct OfflineProvider;

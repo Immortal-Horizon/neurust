@@ -6,6 +6,8 @@
 //! any internal flag, because a flag nobody reads is the thing this change is
 //! about.
 
+#![cfg(feature = "providers")]
+
 use neurust::prompt::{self, Environment};
 use neurust::provider::{ChatRequest, Role, SystemBlock, WireContent, WireMessage, anthropic};
 

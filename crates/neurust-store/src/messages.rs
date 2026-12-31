@@ -4,7 +4,7 @@ use crate::model::{Message, MessageWithParts, Part, PartKind, Role, TokenUsage, 
 use crate::store::Result;
 use rusqlite::{OptionalExtension, Row};
 
-const MESSAGE_COLUMNS: &str = "id, session_id, role, created_at, completed_at, agent_id, model_ref, finish, error, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost";
+const MESSAGE_COLUMNS: &str = "id, session_id, role, created_at, completed_at, agent_id, model_ref, finish, error, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, cost";
 const PART_COLUMNS: &str = "id, message_id, session_id, ordinal, type, text, tool_call_id, tool_name, tool_input, tool_output, tool_error, tool_status, tool_metadata, created_at, completed_at";
 
 pub fn row_to_message(row: &Row<'_>) -> rusqlite::Result<Message> {
@@ -27,7 +27,7 @@ pub fn row_to_message(row: &Row<'_>) -> rusqlite::Result<Message> {
             output: row.get("tokens_output")?,
             reasoning: row.get("tokens_reasoning")?,
             cache_read: row.get("tokens_cache_read")?,
-            cache_write: 0,
+            cache_write: row.get("tokens_cache_write")?,
         },
         cost: row.get("cost")?,
     })

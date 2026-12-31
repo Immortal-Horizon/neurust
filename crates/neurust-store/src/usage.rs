@@ -32,6 +32,7 @@ pub struct UsageRow {
     pub output: u64,
     pub reasoning: u64,
     pub cache_read: u64,
+    pub cache_write: u64,
     pub cost: f64,
 }
 
@@ -42,7 +43,7 @@ impl UsageRow {
             output: self.output,
             reasoning: self.reasoning,
             cache_read: self.cache_read,
-            cache_write: 0,
+            cache_write: self.cache_write,
         }
     }
 }
@@ -61,6 +62,7 @@ pub struct UsageReport {
     pub output: u64,
     pub reasoning: u64,
     pub cache_read: u64,
+    pub cache_write: u64,
     pub cost: f64,
     /// Per model, most expensive first.
     pub by_model: Vec<UsageRow>,
@@ -76,7 +78,7 @@ impl UsageReport {
             output: self.output,
             reasoning: self.reasoning,
             cache_read: self.cache_read,
-            cache_write: 0,
+            cache_write: self.cache_write,
         }
     }
 
@@ -129,7 +131,7 @@ impl Store {
                 let sql = format!(
                     "SELECT {select} AS bucket, count(*),
                             sum(m.tokens_input), sum(m.tokens_output), sum(m.tokens_reasoning),
-                            sum(m.tokens_cache_read), sum(m.cost)
+                            sum(m.tokens_cache_read), sum(m.tokens_cache_write), sum(m.cost)
                      FROM message m
                      JOIN session s ON s.id = m.session_id
                      WHERE m.role = 'assistant' AND m.created_at >= ?1 AND m.created_at <= ?2
@@ -146,7 +148,8 @@ impl Store {
                         output: row.get::<_, i64>(3)?.max(0) as u64,
                         reasoning: row.get::<_, i64>(4)?.max(0) as u64,
                         cache_read: row.get::<_, i64>(5)?.max(0) as u64,
-                        cost: row.get::<_, f64>(6)?,
+                        cache_write: row.get::<_, i64>(6)?.max(0) as u64,
+                        cost: row.get::<_, f64>(7)?,
                     })
                 })?;
                 let mut out = Vec::new();
@@ -175,6 +178,7 @@ impl Store {
             sum.output += tokens.output;
             sum.reasoning += tokens.reasoning;
             sum.cache_read += tokens.cache_read;
+            sum.cache_write += tokens.cache_write;
             sum
         });
 
@@ -200,6 +204,7 @@ impl Store {
             output: totals.output,
             reasoning: totals.reasoning,
             cache_read: totals.cache_read,
+            cache_write: totals.cache_write,
             cost: totals.cost,
             by_model,
             by_day,
@@ -220,29 +225,36 @@ impl Store {
     pub fn rolled_up_totals(&self, project_id: Option<&str>) -> Result<(TokenUsage, f64)> {
         let project = project_id.map(str::to_string);
         self.exec(move |connection| {
-            let (input, output, reasoning, cache_read, cost): (i64, i64, i64, i64, f64) =
-                connection.query_row(
-                    "SELECT sum(tokens_input), sum(tokens_output), sum(tokens_reasoning),
-                            sum(tokens_cache_read), sum(cost)
+            let (input, output, reasoning, cache_read, cache_write, cost): (
+                i64,
+                i64,
+                i64,
+                i64,
+                i64,
+                f64,
+            ) = connection.query_row(
+                "SELECT sum(tokens_input), sum(tokens_output), sum(tokens_reasoning),
+                            sum(tokens_cache_read), sum(tokens_cache_write), sum(cost)
                      FROM session WHERE (?1 IS NULL OR project_id = ?1)",
-                    rusqlite::params![project],
-                    |row| {
-                        Ok((
-                            row.get::<_, Option<i64>>(0)?.unwrap_or(0),
-                            row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                            row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                            row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                            row.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
-                        ))
-                    },
-                )?;
+                rusqlite::params![project],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                        row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                        row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                        row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                        row.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
+                    ))
+                },
+            )?;
             Ok((
                 TokenUsage {
                     input: input.max(0) as u64,
                     output: output.max(0) as u64,
                     reasoning: reasoning.max(0) as u64,
                     cache_read: cache_read.max(0) as u64,
-                    cache_write: 0,
+                    cache_write: cache_write.max(0) as u64,
                 },
                 cost,
             ))

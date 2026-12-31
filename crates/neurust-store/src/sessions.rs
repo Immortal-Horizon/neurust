@@ -4,7 +4,7 @@ use crate::model::{Project, Session, TokenUsage};
 use crate::store::{Result, Store, now_ms};
 use rusqlite::OptionalExtension;
 
-const SESSION_COLUMNS: &str = "id, parent_id, project_id, title, agent_id, model_ref, permission_mode, policy_generation, pinned, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost";
+const SESSION_COLUMNS: &str = "id, parent_id, project_id, title, agent_id, model_ref, permission_mode, policy_generation, pinned, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, cost";
 
 pub fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
@@ -29,7 +29,7 @@ pub fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
             output: row.get("tokens_output")?,
             reasoning: row.get("tokens_reasoning")?,
             cache_read: row.get("tokens_cache_read")?,
-            cache_write: 0,
+            cache_write: row.get("tokens_cache_write")?,
         },
         cost: row.get("cost")?,
     })
@@ -236,8 +236,8 @@ impl Store {
         let session = session.clone();
         self.exec(move |connection| {
             connection.execute(
-                "INSERT INTO session (id, parent_id, forked_from, project_id, title, agent_id, model_ref, permission_mode, policy_generation, pinned, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                "INSERT INTO session (id, parent_id, forked_from, project_id, title, agent_id, model_ref, permission_mode, policy_generation, pinned, created_at, updated_at, archived_at, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, cost)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 rusqlite::params![
                     session.id,
                     session.parent_id,
@@ -256,6 +256,7 @@ impl Store {
                     session.tokens.output,
                     session.tokens.reasoning,
                     session.tokens.cache_read,
+                    session.tokens.cache_write,
                     session.cost,
                 ],
             )?;

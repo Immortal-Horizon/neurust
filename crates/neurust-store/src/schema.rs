@@ -144,7 +144,13 @@ SET execution_id = COALESCE((
 ), 0);
 "##;
 
-pub const VERSION: u32 = 16;
+/// Persists provider cache-write counters alongside the existing usage fields.
+const MIGRATIONS_V17: &str = r##"
+ALTER TABLE session ADD COLUMN tokens_cache_write INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE message ADD COLUMN tokens_cache_write INTEGER NOT NULL DEFAULT 0;
+"##;
+
+pub const VERSION: u32 = 17;
 
 /// The initial schema. Frozen at version 1: never edit this again.
 const BASE: &str = r#"
@@ -360,6 +366,7 @@ const STEPS: &[&str] = &[
     MIGRATIONS_V14,
     MIGRATIONS_V15,
     MIGRATIONS_V16,
+    MIGRATIONS_V17,
 ];
 
 /// Applies every migration that has not run yet, in order, each in its own

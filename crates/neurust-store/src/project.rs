@@ -261,7 +261,7 @@ pub(crate) fn clear_transcript(connection: &Connection, session_id: &str) -> rus
 fn zero_session_usage(connection: &Connection, session_id: &str) -> rusqlite::Result<()> {
     connection.execute(
         "UPDATE session SET tokens_input = 0, tokens_output = 0, tokens_reasoning = 0,
-             tokens_cache_read = 0, cost = 0
+             tokens_cache_read = 0, tokens_cache_write = 0, cost = 0
          WHERE id = ?1",
         [session_id],
     )?;
@@ -281,6 +281,7 @@ fn recompute_session_usage(connection: &Connection, session_id: &str) -> rusqlit
              tokens_output = coalesce((SELECT sum(tokens_output) FROM message WHERE session_id = ?1 AND role = 'assistant'), 0),
              tokens_reasoning = coalesce((SELECT sum(tokens_reasoning) FROM message WHERE session_id = ?1 AND role = 'assistant'), 0),
              tokens_cache_read = coalesce((SELECT sum(tokens_cache_read) FROM message WHERE session_id = ?1 AND role = 'assistant'), 0),
+             tokens_cache_write = coalesce((SELECT sum(tokens_cache_write) FROM message WHERE session_id = ?1 AND role = 'assistant'), 0),
              cost = coalesce((SELECT sum(cost) FROM message WHERE session_id = ?1 AND role = 'assistant'), 0.0),
              updated_at = ?2
          WHERE id = ?1",
@@ -440,7 +441,7 @@ fn project_step_ended(
 ) -> rusqlite::Result<()> {
     connection.execute(
         "UPDATE message SET completed_at = ?2, finish = ?3, cost = ?4,
-             tokens_input = ?5, tokens_output = ?6, tokens_reasoning = ?7, tokens_cache_read = ?8
+             tokens_input = ?5, tokens_output = ?6, tokens_reasoning = ?7, tokens_cache_read = ?8, tokens_cache_write = ?9
          WHERE id = ?1",
         params![
             message_id,
@@ -451,6 +452,7 @@ fn project_step_ended(
             usage.output,
             usage.reasoning,
             usage.cache_read,
+            usage.cache_write,
         ],
     )?;
 
@@ -460,7 +462,7 @@ fn project_step_ended(
     connection.execute(
         "UPDATE session SET updated_at = ?2, cost = cost + ?3,
              tokens_input = tokens_input + ?4, tokens_output = tokens_output + ?5,
-             tokens_reasoning = tokens_reasoning + ?6, tokens_cache_read = tokens_cache_read + ?7
+             tokens_reasoning = tokens_reasoning + ?6, tokens_cache_read = tokens_cache_read + ?7, tokens_cache_write = tokens_cache_write + ?8
          WHERE id = ?1",
         params![
             session_id,
@@ -470,6 +472,7 @@ fn project_step_ended(
             usage.output,
             usage.reasoning,
             usage.cache_read,
+            usage.cache_write,
         ],
     )?;
     Ok(())
@@ -490,14 +493,14 @@ fn project_step_failed(
 /// Inserts a message, or updates it if it already exists.
 pub fn upsert_message(connection: &Connection, message: &Message) -> rusqlite::Result<()> {
     connection.execute(
-        "INSERT INTO message (id, session_id, role, created_at, completed_at, agent_id, model_ref, finish, error, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        "INSERT INTO message (id, session_id, role, created_at, completed_at, agent_id, model_ref, finish, error, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, cost)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(id) DO UPDATE SET
              completed_at = excluded.completed_at, agent_id = excluded.agent_id,
              model_ref = excluded.model_ref, finish = excluded.finish, error = excluded.error,
              tokens_input = excluded.tokens_input, tokens_output = excluded.tokens_output,
              tokens_reasoning = excluded.tokens_reasoning,
-             tokens_cache_read = excluded.tokens_cache_read, cost = excluded.cost",
+             tokens_cache_read = excluded.tokens_cache_read, tokens_cache_write = excluded.tokens_cache_write, cost = excluded.cost",
         params![
             message.id,
             message.session_id,
@@ -512,6 +515,7 @@ pub fn upsert_message(connection: &Connection, message: &Message) -> rusqlite::R
             message.tokens.output,
             message.tokens.reasoning,
             message.tokens.cache_read,
+            message.tokens.cache_write,
             message.cost,
         ],
     )?;

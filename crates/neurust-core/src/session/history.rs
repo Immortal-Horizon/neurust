@@ -114,7 +114,12 @@ pub fn wire_messages(history: &[MessageWithParts], tool_limit: usize) -> Vec<Wir
                                 .as_deref()
                                 .and_then(|raw| serde_json::from_str(raw).ok())
                                 .unwrap_or(serde_json::Value::Object(Default::default()));
-                            content.push(WireContent::ToolUse { id: call_id.clone(), name, input });
+                            content.push(WireContent::ToolUse {
+                                id: call_id.clone(),
+                                name,
+                                input,
+                                metadata: part.tool_metadata.clone(),
+                            });
                             let (text, is_error) = match (&part.tool_error, &part.tool_output) {
                                 (Some(error), _) => (error.clone(), true),
                                 (None, Some(output)) => (output.clone(), false),

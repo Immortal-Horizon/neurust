@@ -152,7 +152,7 @@ fn message_payload(message: &WireMessage) -> Vec<Value> {
                 .content
                 .iter()
                 .filter_map(|content| match content {
-                    WireContent::ToolUse { id, name, input } => Some(json!({
+                    WireContent::ToolUse { id, name, input, .. } => Some(json!({
                         "id": id,
                         "type": "function",
                         "function": {"name": name, "arguments": input.to_string()},
@@ -257,7 +257,12 @@ pub struct Translator<S> {
     finish: Option<FinishReason>,
     started: bool,
     done: bool,
+    failed: bool,
     tool_indices: std::collections::BTreeSet<usize>,
+    tool_argument_indices: std::collections::BTreeSet<usize>,
+    tool_ids: std::collections::BTreeMap<usize, String>,
+    tool_names: std::collections::BTreeMap<usize, String>,
+    started_tool_indices: std::collections::BTreeSet<usize>,
 }
 
 impl<S> Translator<S> {
@@ -269,11 +274,19 @@ impl<S> Translator<S> {
             finish: None,
             started: false,
             done: false,
+            failed: false,
             tool_indices: std::collections::BTreeSet::new(),
+            tool_argument_indices: std::collections::BTreeSet::new(),
+            tool_ids: std::collections::BTreeMap::new(),
+            tool_names: std::collections::BTreeMap::new(),
+            started_tool_indices: std::collections::BTreeSet::new(),
         }
     }
 
     fn translate(&mut self, event: Result<SseEvent>) {
+        if self.failed {
+            return;
+        }
         let event = match event {
             Ok(event) => event,
             Err(err) => {
@@ -331,13 +344,43 @@ impl<S> Translator<S> {
                     .and_then(|function| function.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                if !id.is_empty() || !name.is_empty() {
-                    let id = if id.is_empty() { format!("call_{index}") } else { id.to_string() };
+                if !id.is_empty()
+                    && self.tool_ids.get(&index).is_some_and(|existing| existing != id)
+                {
+                    self.failed = true;
+                    self.pending.push(Err(crate::provider::ProviderError::new(
+                        "openai",
+                        "Chat Completions changed a tool call id for one stream index",
+                    )));
+                    return;
+                }
+                if !name.is_empty()
+                    && self.tool_names.get(&index).is_some_and(|existing| existing != name)
+                {
+                    self.failed = true;
+                    self.pending.push(Err(crate::provider::ProviderError::new(
+                        "openai",
+                        "Chat Completions changed a tool name for one stream index",
+                    )));
+                    return;
+                }
+                if !id.is_empty() {
+                    self.tool_ids.insert(index, id.to_string());
+                }
+                if !name.is_empty() {
+                    self.tool_names.insert(index, name.to_string());
+                }
+                if !self.started_tool_indices.contains(&index)
+                    && self.tool_ids.contains_key(&index)
+                    && self.tool_names.contains_key(&index)
+                {
                     self.pending.push(Ok(StreamEvent::ToolCallStart {
                         index,
-                        id,
-                        name: name.to_string(),
+                        id: self.tool_ids.get(&index).cloned().unwrap_or_default(),
+                        name: self.tool_names.get(&index).cloned().unwrap_or_default(),
+                        metadata: None,
                     }));
+                    self.started_tool_indices.insert(index);
                     self.tool_indices.insert(index);
                 }
                 if let Some(arguments) = function
@@ -349,23 +392,57 @@ impl<S> Translator<S> {
                         index,
                         json: arguments.to_string(),
                     }));
+                    self.tool_argument_indices.insert(index);
                 }
             }
         }
-        if self.finish.is_some() {
-            self.flush();
-        }
+        // OpenAI Chat Completions may send usage in a separate empty-choice
+        // chunk after the finish reason. Finalize only on [DONE] or clean EOF.
     }
 
     fn flush(&mut self) {
-        if self.done {
+        if self.done || self.failed {
             return;
         }
         self.done = true;
+        if self.tool_ids.keys().any(|index| !self.tool_names.contains_key(index))
+            || self.tool_names.keys().any(|index| !self.tool_ids.contains_key(index))
+        {
+            self.failed = true;
+            self.pending.push(Err(crate::provider::ProviderError::new(
+                "openai",
+                "Chat Completions ended with an incomplete tool identity",
+            )));
+            return;
+        }
         // OpenAI only signals tool-call completion implicitly, so close every
         // call that was started before reporting the finish.
         for index in self.tool_indices.iter() {
+            if !self.tool_argument_indices.contains(index) {
+                self.pending
+                    .push(Ok(StreamEvent::ToolCallDelta { index: *index, json: "{}".to_string() }));
+            }
             self.pending.push(Ok(StreamEvent::ToolCallEnd { index: *index }));
+        }
+        for (index, name) in &self.tool_names {
+            if !self.started_tool_indices.contains(index) {
+                let Some(id) = self.tool_ids.get(index) else { continue };
+                self.pending.push(Ok(StreamEvent::ToolCallStart {
+                    index: *index,
+                    id: id.clone(),
+                    name: name.clone(),
+                    metadata: None,
+                }));
+                self.started_tool_indices.insert(*index);
+                self.tool_indices.insert(*index);
+                if !self.tool_argument_indices.contains(index) {
+                    self.pending.push(Ok(StreamEvent::ToolCallDelta {
+                        index: *index,
+                        json: "{}".to_string(),
+                    }));
+                }
+                self.pending.push(Ok(StreamEvent::ToolCallEnd { index: *index }));
+            }
         }
         self.pending.push(Ok(StreamEvent::StepFinish { usage: self.usage, finish: self.finish }));
     }
@@ -411,6 +488,7 @@ pub fn openai_usage(value: &Value) -> Option<Usage> {
             .and_then(Value::as_u64)
             .unwrap_or(0),
         cache_write: 0,
+        input_includes_cache: true,
     })
 }
 
@@ -468,7 +546,12 @@ mod tests {
             .collect();
         assert_eq!(
             events[0],
-            StreamEvent::ToolCallStart { index: 0, id: "call_1".into(), name: "read".into() }
+            StreamEvent::ToolCallStart {
+                index: 0,
+                id: "call_1".into(),
+                name: "read".into(),
+                metadata: None,
+            }
         );
         assert_eq!(events[1], StreamEvent::ToolCallDelta { index: 0, json: "{\"path\"".into() });
         assert_eq!(events[2], StreamEvent::ToolCallDelta { index: 0, json: ":\"a.rs\"}".into() });
@@ -527,6 +610,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "read".into(),
                     input: serde_json::json!({"path": "a.rs"}),
+                    metadata: None,
                 },
             ],
         };

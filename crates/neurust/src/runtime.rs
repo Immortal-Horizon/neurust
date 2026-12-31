@@ -870,6 +870,7 @@ data: {"type":"response.completed","response":{"status":"completed"}}
                         index: 0,
                         id: "call_1".into(),
                         name: "lookup".into(),
+                        metadata: None,
                     }),
                     Ok(neurust_core::provider::StreamEvent::ToolCallDelta {
                         index: 0,
@@ -976,6 +977,7 @@ data: {"type":"response.completed","response":{"status":"completed"}}
                     index: 0,
                     id: id.into(),
                     name: "lookup".into(),
+                    metadata: None,
                 };
                 let finish = |reason| StreamEvent::StepFinish { usage: None, finish: Some(reason) };
                 let mut calls = Vec::new();

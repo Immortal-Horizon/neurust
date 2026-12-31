@@ -33,7 +33,7 @@ impl Request {
     pub fn body(&self, request: &ChatRequest) -> Value {
         let mut body = Map::new();
         body.insert("model".into(), json!(request.model));
-        body.insert("max_tokens".into(), json!(request.max_tokens.max(1024)));
+        body.insert("max_tokens".into(), json!(request.max_tokens));
         body.insert("stream".into(), json!(true));
 
         if !request.system.is_empty() {
@@ -166,7 +166,7 @@ pub fn content_block(content: &WireContent) -> Option<Value> {
             "type": "image",
             "source": {"type": "base64", "media_type": media_type, "data": data},
         })),
-        WireContent::ToolUse { id, name, input } => Some(json!({
+        WireContent::ToolUse { id, name, input, .. } => Some(json!({
             "type": "tool_use",
             "id": id,
             "name": name,
@@ -228,6 +228,7 @@ pub fn usage_from(value: Option<&Value>) -> Option<Usage> {
         cache_read: value.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0),
         cache_write: value.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0),
         reasoning: 0,
+        input_includes_cache: false,
     })
 }
 
@@ -240,11 +241,20 @@ pub struct Translator<S> {
     pending: Vec<Result<StreamEvent>>,
     usage: Usage,
     open_tools: Vec<usize>,
+    initial_inputs: HashMap<usize, Value>,
+    streamed_inputs: std::collections::HashSet<usize>,
 }
 
 impl<S> Translator<S> {
     pub fn new(inner: S) -> Self {
-        Translator { inner, pending: Vec::new(), usage: Usage::default(), open_tools: Vec::new() }
+        Translator {
+            inner,
+            pending: Vec::new(),
+            usage: Usage::default(),
+            open_tools: Vec::new(),
+            initial_inputs: HashMap::new(),
+            streamed_inputs: std::collections::HashSet::new(),
+        }
     }
 
     fn translate(&mut self, event: Result<SseEvent>) {
@@ -272,10 +282,14 @@ impl<S> Translator<S> {
                     let Some(name) = block.get("name").and_then(Value::as_str) else { return };
                     let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                     self.open_tools.push(index);
+                    if let Some(input) = block.get("input") {
+                        self.initial_inputs.insert(index, input.clone());
+                    }
                     self.pending.push(Ok(StreamEvent::ToolCallStart {
                         index,
                         id: id.to_string(),
                         name: name.to_string(),
+                        metadata: None,
                     }));
                 }
             }
@@ -300,6 +314,16 @@ impl<S> Translator<S> {
                         if let Some(json) = delta.get("partial_json").and_then(Value::as_str) {
                             let index =
                                 value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            if let Some(initial) = self.initial_inputs.get(&index)
+                                && !initial.as_object().is_some_and(|object| object.is_empty())
+                            {
+                                self.pending.push(Err(crate::provider::ProviderError::new(
+                                    "anthropic",
+                                    "tool input contained both initial and streamed arguments",
+                                )));
+                                return;
+                            }
+                            self.streamed_inputs.insert(index);
                             self.pending.push(Ok(StreamEvent::ToolCallDelta {
                                 index,
                                 json: json.to_string(),
@@ -313,6 +337,22 @@ impl<S> Translator<S> {
                 if let Some(index) = value.get("index").and_then(Value::as_u64).map(|v| v as usize)
                     && self.open_tools.contains(&index)
                 {
+                    self.open_tools.retain(|open| *open != index);
+                    if !self.streamed_inputs.contains(&index)
+                        && let Some(input) = self.initial_inputs.remove(&index)
+                    {
+                        if !input.is_object() {
+                            self.pending.push(Err(crate::provider::ProviderError::new(
+                                "anthropic",
+                                "initial tool input must be a JSON object",
+                            )));
+                            return;
+                        }
+                        self.pending.push(Ok(StreamEvent::ToolCallDelta {
+                            index,
+                            json: input.to_string(),
+                        }));
+                    }
                     self.pending.push(Ok(StreamEvent::ToolCallEnd { index }));
                 }
             }
@@ -412,7 +452,12 @@ mod tests {
         let events: Vec<StreamEvent> = events(fixture).into_iter().map(ok).collect();
         assert_eq!(
             events[0],
-            StreamEvent::ToolCallStart { index: 1, id: "toolu_1".into(), name: "read".into() }
+            StreamEvent::ToolCallStart {
+                index: 1,
+                id: "toolu_1".into(),
+                name: "read".into(),
+                metadata: None,
+            }
         );
         assert_eq!(events[1], StreamEvent::ToolCallDelta { index: 1, json: "{\"pa".into() });
         assert_eq!(
@@ -558,6 +603,7 @@ mod tests {
                         id: "call_1".into(),
                         name: "read".into(),
                         input: serde_json::json!({}),
+                        metadata: None,
                     },
                 ],
                 cache_last: true,

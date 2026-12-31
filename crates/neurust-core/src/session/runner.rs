@@ -446,7 +446,8 @@ impl SessionActor<'_> {
         name: &str,
         input: Value,
     ) -> Result<crate::model::Part> {
-        let agent = self.current_agent();
+        let tools = self.runtime.tools.scope();
+        let agent = self.current_agent_with_tools(&tools);
         let message_id = crate::id::message();
         let call_id = format!("call_{}", crate::id::ascending());
         let raw_input = serde_json::to_string(&input)?;
@@ -455,6 +456,7 @@ impl SessionActor<'_> {
             name: name.to_owned(),
             input,
             raw_input,
+            metadata: None,
         };
         let message = Message {
             id: message_id.clone(),
@@ -597,7 +599,8 @@ impl SessionActor<'_> {
         self.step += 1;
         let step = self.step;
         let session_id = self.session.id.clone();
-        let agent = self.current_agent();
+        let tools = self.runtime.tools.scope();
+        let agent = self.current_agent_with_tools(&tools);
 
         let limit = agent.steps.unwrap_or(self.runtime.config().limits.resolved().max_steps);
         if step > limit {
@@ -677,6 +680,7 @@ impl SessionActor<'_> {
         let mut usage = Usage::default();
         let mut finish = None;
         let mut stream_error = None;
+        let mut request_for_validation = None;
         // Tracked separately from `stream_error`: being stopped is not a failure.
         // Writing it into `stream_error` would publish `step.failed` and end the
         // turn as `SESSION_EXECUTION_FAILED`, telling a user who pressed Esc that
@@ -698,13 +702,15 @@ impl SessionActor<'_> {
             // history the summary replaced, undoing compaction on any transient
             // provider error.
             let attempt_history = self.request_history(&session_id, Some(&assistant_id))?;
-            let request =
-                self.build_request(&agent, &attempt_history, force_no_tools, &permissions).await?;
+            let request = self
+                .build_request(&agent, &attempt_history, force_no_tools, &permissions, &tools)
+                .await?;
 
             match self.stream_step(&request, &mut collector).await {
                 Ok((streamed, streamed_finish)) => {
                     usage = streamed;
                     finish = streamed_finish;
+                    request_for_validation = Some(request);
                     break;
                 }
                 Err(err) => {
@@ -761,6 +767,7 @@ impl SessionActor<'_> {
 
         if let Some(error) = stream_error {
             // `step.failed` projects the message's terminal error state.
+            collector.abandon_pending_tools(&error);
             self.runtime.bus.publish(
                 kind::STEP_FAILED,
                 Some(&session_id),
@@ -823,7 +830,39 @@ impl SessionActor<'_> {
         }
 
         collector.flush();
-        let tool_calls = collector.tool_calls();
+        let tool_calls = match collector.checked_tool_calls() {
+            Ok(calls) => calls,
+            Err(error) => {
+                collector.abandon_pending_tools("provider tool handoff was rejected");
+                self.runtime.bus.publish(
+                    kind::STEP_FAILED,
+                    Some(&session_id),
+                    json!({"assistantMessageID": assistant_id, "error": error.to_string(), "sessionID": session_id}),
+                );
+                return Err(error);
+            }
+        };
+        let request_for_validation = request_for_validation
+            .as_ref()
+            .ok_or_else(|| Error::msg("provider stream completed without a request snapshot"))?;
+        if terminal_finish == FinishReason::ToolCalls && tool_calls.is_empty() {
+            collector
+                .abandon_pending_tools("provider tool-call finish contained no completed calls");
+            return Err(Error::provider("stream", "tool-call finish contained no completed calls"));
+        }
+        if terminal_finish == FinishReason::Stop && !tool_calls.is_empty() {
+            collector.abandon_pending_tools("stop finish contained tool calls");
+            return Err(Error::provider("stream", "stop finish contained tool calls"));
+        }
+        if let Err(error) = validate_tool_admission(request_for_validation, &tool_calls, &tools) {
+            collector.abandon_pending_tools("provider tool handoff was not admitted");
+            self.runtime.bus.publish(
+                kind::STEP_FAILED,
+                Some(&session_id),
+                json!({"assistantMessageID": assistant_id, "error": error.to_string(), "sessionID": session_id}),
+            );
+            return Err(error);
+        }
         let interrupted = self.stop_requested();
         if !interrupted && terminal_finish == FinishReason::ToolCalls && !tool_calls.is_empty() {
             self.execute_tools(
@@ -831,6 +870,7 @@ impl SessionActor<'_> {
                 &permissions,
                 &agent,
                 &collector,
+                &tools,
                 self.session.policy_generation,
             )
             .await;
@@ -841,14 +881,19 @@ impl SessionActor<'_> {
             output: usage.output,
             reasoning: usage.reasoning,
             cache_read: usage.cache_read,
-            cache_write: 0,
+            cache_write: usage.cache_write,
         };
         let step_finish = if interrupted {
             "interrupted".to_string()
         } else {
             terminal_finish.as_str().to_string()
         };
-        let step_cost = cost_of(self.runtime.providers().catalog(), &self.model, tokens);
+        let step_cost = cost_of_with_usage(
+            self.runtime.providers().catalog(),
+            &self.model,
+            tokens,
+            usage.input_includes_cache,
+        );
 
         // The in-memory session is kept in step for display and the next turn;
         // the durable totals are rolled up by the projector.
@@ -869,6 +914,7 @@ impl SessionActor<'_> {
                     "output": tokens.output,
                     "reasoning": tokens.reasoning,
                     "cacheRead": tokens.cache_read,
+                    "cacheWrite": tokens.cache_write,
                 },
                 "cost": step_cost,
                 "durationMs": elapsed,
@@ -891,6 +937,7 @@ impl SessionActor<'_> {
         history: &[crate::model::MessageWithParts],
         force_no_tools: bool,
         permissions: &SessionPermissions,
+        tools: &crate::registry::ToolSet,
     ) -> Result<ChatRequest> {
         // Configured extras first, then what the tree says. Paths beneath the
         // workspace or client-supplied asset roots are ordinary instruction
@@ -956,7 +1003,7 @@ impl SessionActor<'_> {
             model: self.model.model.clone(),
             system: Vec::new(),
             messages: history::wire_messages(history, TOOL_HISTORY_LIMIT),
-            tools: if force_no_tools { Vec::new() } else { self.runtime.tools.definitions(agent) },
+            tools: if force_no_tools { Vec::new() } else { tools.definitions(agent) },
             tool_choice: if force_no_tools { ToolChoice::None } else { ToolChoice::Auto },
             max_tokens: self.max_output_tokens(),
             temperature: agent.temperature.map(|value| value as f32),
@@ -984,7 +1031,7 @@ impl SessionActor<'_> {
             instructions: &instructions,
             agents: &crate::agent::load(&config),
         };
-        let guidance = self.runtime.tools.guidance(agent);
+        let guidance = tools.guidance(agent);
         let skills = self.runtime.skills();
         let host_prompt_instructions = match self.response_style.system_instruction() {
             Some(instruction) if !self.runtime.host_prompt_instructions.is_empty() => {
@@ -1043,7 +1090,7 @@ impl SessionActor<'_> {
             .min(limits.max_output_tokens as u64) as u32
     }
 
-    fn current_agent(&self) -> Agent {
+    fn current_agent_with_tools(&self, tools: &crate::registry::ToolSet) -> Agent {
         let agents = crate::agent::load(&self.runtime.config());
         let mut agent = crate::agent::get(&agents, &self.agent_id)
             .cloned()
@@ -1052,11 +1099,7 @@ impl SessionActor<'_> {
         // This actor's own switches win over the agent's: the subagent depth
         // bound lives here, and it has to beat a subagent profile that leaves
         // every tool enabled.
-        apply_capability_restrictions(
-            &mut agent,
-            &self.runtime.services.tools,
-            &self.capability_restrictions,
-        );
+        apply_capability_restrictions(&mut agent, tools, &self.capability_restrictions);
         agent
     }
 
@@ -1074,16 +1117,26 @@ impl SessionActor<'_> {
             if self.stop_requested() {
                 break;
             }
-            match event? {
+            let event = event?;
+            if saw_finish {
+                return Err(Error::provider(
+                    "stream",
+                    "provider emitted data after terminal event",
+                ));
+            }
+            match event {
                 StreamEvent::StepStart => {}
                 StreamEvent::TextDelta(text) => collector.text_delta(&text),
                 StreamEvent::ReasoningDelta(text) => collector.reasoning_delta(&text),
-                StreamEvent::ToolCallStart { index, id, name } => {
-                    collector.tool_start(index, id, name)
+                StreamEvent::ToolCallStart { index, id, name, metadata } => {
+                    collector.tool_start_with_metadata(index, id, name, metadata)
                 }
                 StreamEvent::ToolCallDelta { index, json } => collector.tool_delta(index, &json),
                 StreamEvent::ToolCallEnd { index } => collector.tool_end(index),
                 StreamEvent::StepFinish { usage: stepped, finish: stepped_finish } => {
+                    if saw_finish {
+                        return Err(Error::provider("stream", "duplicate terminal event"));
+                    }
                     saw_finish = true;
                     if let Some(stepped) = stepped {
                         usage = stepped;
@@ -1111,6 +1164,7 @@ impl SessionActor<'_> {
         permissions: &SessionPermissions,
         agent: &Agent,
         collector: &StreamCollector,
+        tools: &crate::registry::ToolSet,
         policy_generation: u64,
     ) {
         let mut futures = Vec::new();
@@ -1125,7 +1179,7 @@ impl SessionActor<'_> {
             futures.push(run_tool(
                 self.runtime,
                 ToolCallSite {
-                    tool: self.runtime.tools.get(&call.name),
+                    tool: tools.get(&call.name),
                     call: call.clone(),
                     ordinal: ordinal as u32,
                 },
@@ -1195,7 +1249,7 @@ impl SessionActor<'_> {
 
 fn apply_capability_restrictions(
     agent: &mut crate::agent::Agent,
-    tools: &crate::tool::ToolRegistry,
+    tools: &crate::registry::ToolSet,
     restrictions: &std::collections::HashMap<crate::tool::ToolCapability, bool>,
 ) {
     for registration in tools.list() {
@@ -1205,6 +1259,44 @@ fn apply_capability_restrictions(
             }
         }
     }
+}
+
+/// Validates provider tool calls against the exact request that admitted them.
+/// The live registry is only used to confirm the captured registration still
+/// exists; dispatch receives the same immutable `ToolSet` snapshot.
+fn validate_tool_admission(
+    request: &ChatRequest,
+    calls: &[super::stream::ToolCall],
+    tools: &crate::registry::ToolSet,
+) -> Result<()> {
+    let advertised: std::collections::HashSet<&str> =
+        request.tools.iter().map(|tool| tool.name.as_str()).collect();
+    if calls.is_empty() {
+        if request.tool_choice == ToolChoice::Required {
+            return Err(Error::provider("stream", "provider returned no required tool call"));
+        }
+        return Ok(());
+    }
+    if request.tools.is_empty() || request.tool_choice == ToolChoice::None {
+        return Err(Error::provider(
+            "stream",
+            "provider returned a tool call when the request offered no tools",
+        ));
+    }
+    for call in calls {
+        if !advertised.contains(call.name.as_str()) {
+            return Err(Error::provider("stream", "provider returned an unadvertised tool"));
+        }
+        if tools.get(&call.name).is_none() {
+            return Err(Error::provider("stream", "advertised tool registration disappeared"));
+        }
+        if let ToolChoice::Tool(selected) = &request.tool_choice
+            && selected != &call.name
+        {
+            return Err(Error::provider("stream", "provider returned a different selected tool"));
+        }
+    }
+    Ok(())
 }
 
 /// Which tool call is being run, and where in the step it sits.
@@ -1856,13 +1948,32 @@ fn object_or_default(value: Value) -> serde_json::Map<String, Value> {
 /// USD cost of one step, from catalog pricing.
 #[must_use]
 pub fn cost_of(catalog: &crate::catalog::Catalog, model: &ModelRef, usage: TokenUsage) -> f64 {
+    cost_of_with_usage(catalog, model, usage, false)
+}
+
+/// USD cost using the provider's original usage counters. Some providers
+/// include cache reads in their gross input count; derive the uncached portion
+/// for billing without changing the public token totals.
+#[must_use]
+pub fn cost_of_with_usage(
+    catalog: &crate::catalog::Catalog,
+    model: &ModelRef,
+    usage: TokenUsage,
+    input_includes_cache: bool,
+) -> f64 {
     let Some(entry) = catalog.model(&model.provider, &model.model) else { return 0.0 };
     let Some(cost) = entry.cost else { return 0.0 };
     let million = 1_000_000.0;
-    let input = usage.input as f64 * cost.input.unwrap_or(0.0) / million;
+    let billable_input = if input_includes_cache {
+        usage.input.saturating_sub(usage.cache_read)
+    } else {
+        usage.input
+    };
+    let input = billable_input as f64 * cost.input.unwrap_or(0.0) / million;
     let output = usage.output as f64 * cost.output.unwrap_or(0.0) / million;
     let cache = usage.cache_read as f64 * cost.cache_read.unwrap_or(0.0) / million;
-    input + output + cache
+    let cache_write = usage.cache_write as f64 * cost.cache_write.unwrap_or(0.0) / million;
+    input + output + cache + cache_write
 }
 
 #[cfg(test)]
@@ -1932,10 +2043,11 @@ mod tool_capability_tests {
 
     #[test]
     fn depth_restrictions_follow_declared_capability_not_tool_name() {
-        let tools = ToolRegistry::new(vec![Arc::new(
+        let registry = ToolRegistry::new(vec![Arc::new(
             ToolRegistration::new(Arc::new(CustomDelegator))
                 .with_capability(ToolCapability::Delegation),
         )]);
+        let tools = registry.scope();
         let mut agent = crate::agent::Agent::fallback();
         agent.tools.insert("consult_expert".into(), true);
         apply_capability_restrictions(

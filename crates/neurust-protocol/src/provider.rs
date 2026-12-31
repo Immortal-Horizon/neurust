@@ -214,9 +214,23 @@ pub enum Role {
 #[derive(Clone, Debug)]
 pub enum WireContent {
     Text(String),
-    Image { media_type: String, data: String },
-    ToolUse { id: String, name: String, input: Value },
-    ToolResult { tool_use_id: String, content: String, is_error: bool },
+    Image {
+        media_type: String,
+        data: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+        /// Opaque provider continuation metadata. Adapters may consume this
+        /// only for their own provider; other dialects ignore it.
+        metadata: Option<Value>,
+    },
+    ToolResult {
+        tool_use_id: String,
+        content: String,
+        is_error: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -286,6 +300,9 @@ pub struct Usage {
     pub cache_read: u64,
     pub cache_write: u64,
     pub reasoning: u64,
+    /// Whether `input` includes the separately reported `cache_read` tokens.
+    /// Providers with exclusive billing categories leave this false.
+    pub input_includes_cache: bool,
 }
 
 impl Usage {
@@ -329,7 +346,7 @@ pub enum StreamEvent {
     StepStart,
     TextDelta(String),
     ReasoningDelta(String),
-    ToolCallStart { index: usize, id: String, name: String },
+    ToolCallStart { index: usize, id: String, name: String, metadata: Option<Value> },
     ToolCallDelta { index: usize, json: String },
     ToolCallEnd { index: usize },
     StepFinish { usage: Option<Usage>, finish: Option<FinishReason> },

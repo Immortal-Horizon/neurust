@@ -63,11 +63,17 @@ impl Request {
                 ToolChoice::Tool(_) => "ANY",
                 ToolChoice::Auto => "AUTO",
             };
-            body.insert("toolConfig".into(), json!({"functionCallingConfig": {"mode": mode}}));
+            let mut calling = json!({"mode": mode});
+            if let ToolChoice::Tool(name) = &request.tool_choice
+                && request.tools.iter().any(|tool| tool.name == *name)
+            {
+                calling["allowedFunctionNames"] = json!([name]);
+            }
+            body.insert("toolConfig".into(), json!({"functionCallingConfig": calling}));
         }
 
         let mut config = Map::new();
-        config.insert("maxOutputTokens".into(), json!(request.max_tokens.max(1024)));
+        config.insert("maxOutputTokens".into(), json!(request.max_tokens));
         if let Some(temperature) = request.temperature {
             config.insert("temperature".into(), json!(temperature));
         }
@@ -174,8 +180,14 @@ fn contents_entry(message: &WireMessage, function_names: &HashMap<&str, &str>) -
             WireContent::Image { media_type, data } => {
                 parts.push(json!({"inlineData": {"mimeType": media_type, "data": data}}));
             }
-            WireContent::ToolUse { id: _, name, input } => {
-                parts.push(json!({"functionCall": {"name": name, "args": input}}));
+            WireContent::ToolUse { id: _, name, input, metadata } => {
+                let mut function_call = json!({"name": name, "args": input});
+                if let Some(signature) =
+                    metadata.as_ref().and_then(|value| value.get("thoughtSignature"))
+                {
+                    function_call["thoughtSignature"] = signature.clone();
+                }
+                parts.push(json!({"functionCall": function_call}));
             }
             WireContent::ToolResult { tool_use_id, content, is_error } => {
                 let name = function_names.get(tool_use_id.as_str())?;
@@ -214,7 +226,7 @@ pub struct Translator<S> {
     usage: Option<Usage>,
     finish: Option<FinishReason>,
     started: bool,
-    active_calls: HashMap<String, usize>,
+    active_calls: Vec<usize>,
     next_index: usize,
     done: bool,
 }
@@ -227,7 +239,7 @@ impl<S> Translator<S> {
             usage: None,
             finish: None,
             started: false,
-            active_calls: HashMap::new(),
+            active_calls: Vec::new(),
             next_index: 0,
             done: false,
         }
@@ -281,32 +293,27 @@ impl<S> Translator<S> {
                 if let Some(call) = part.get("functionCall") {
                     let name =
                         call.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-                    let args = call.get("args").cloned().unwrap_or(Value::Null);
-                    let key =
-                        format!("{name}:{}", serde_json::to_string(&args).unwrap_or_default());
-                    let index = match self.active_calls.get(&key) {
-                        Some(index) => *index,
-                        None => {
-                            let index = self.next_index;
-                            self.next_index += 1;
-                            self.active_calls.insert(key, index);
-                            self.pending.push(Ok(StreamEvent::ToolCallStart {
-                                index,
-                                id: format!("gemini_{index}"),
-                                name,
-                            }));
-                            index
-                        }
-                    };
+                    let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let index = self.next_index;
+                    self.next_index += 1;
+                    self.active_calls.push(index);
+                    self.pending.push(Ok(StreamEvent::ToolCallStart {
+                        index,
+                        id: format!("gemini_{index}"),
+                        name,
+                        metadata: call
+                            .get("thoughtSignature")
+                            .cloned()
+                            .map(|signature| json!({"thoughtSignature": signature})),
+                    }));
                     let json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
                     self.pending.push(Ok(StreamEvent::ToolCallDelta { index, json }));
                     self.pending.push(Ok(StreamEvent::ToolCallEnd { index }));
                 }
             }
         }
-        if self.finish.is_some() {
-            self.flush();
-        }
+        // Usage metadata can trail the candidate carrying the finish reason;
+        // normalize the terminal event only at clean EOF.
     }
 
     fn flush(&mut self) {
@@ -353,6 +360,7 @@ pub fn gemini_usage(value: &Value) -> Option<Usage> {
         reasoning: value.get("thoughtsTokenCount").and_then(Value::as_u64).unwrap_or(0),
         cache_read: value.get("cachedContentTokenCount").and_then(Value::as_u64).unwrap_or(0),
         cache_write: 0,
+        input_includes_cache: true,
     })
 }
 
@@ -403,7 +411,12 @@ mod tests {
             .collect();
         assert_eq!(
             events[0],
-            StreamEvent::ToolCallStart { index: 0, id: "gemini_0".into(), name: "read".into() }
+            StreamEvent::ToolCallStart {
+                index: 0,
+                id: "gemini_0".into(),
+                name: "read".into(),
+                metadata: None,
+            }
         );
         assert_eq!(
             events[1],
@@ -427,11 +440,13 @@ mod tests {
                             id: "call_a".into(),
                             name: "lookup".into(),
                             input: json!({"key":"a"}),
+                            metadata: None,
                         },
                         WireContent::ToolUse {
                             id: "call_b".into(),
                             name: "lookup".into(),
                             input: json!({"key":"b"}),
+                            metadata: None,
                         },
                     ],
                     cache_last: false,

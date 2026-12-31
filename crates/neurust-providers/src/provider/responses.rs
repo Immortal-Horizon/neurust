@@ -102,7 +102,7 @@ impl Request {
         }
 
         if profile == ProviderRequestProfile::Standard {
-            body.insert("max_output_tokens".into(), json!(request.max_tokens.max(1024)));
+            body.insert("max_output_tokens".into(), json!(request.max_tokens));
             if let Some(temperature) = request.temperature {
                 body.insert("temperature".into(), json!(temperature));
             }
@@ -234,7 +234,7 @@ fn input_items(message: &WireMessage) -> Vec<(&'static str, Vec<(String, Value)>
                     ],
                 ));
             }
-            WireContent::ToolUse { id, name, input } => items.push((
+            WireContent::ToolUse { id, name, input, .. } => items.push((
                 "function_call",
                 vec![
                     ("call_id".to_string(), json!(id)),
@@ -289,7 +289,9 @@ pub struct Translator<S> {
     usage: Option<Usage>,
     finish: Option<FinishReason>,
     by_call_id: HashMap<String, usize>,
+    by_item_id: HashMap<String, usize>,
     by_output_index: HashMap<u64, usize>,
+    arguments: HashMap<usize, String>,
     next_index: usize,
     done: bool,
     started: bool,
@@ -303,7 +305,9 @@ impl<S> Translator<S> {
             usage: None,
             finish: None,
             by_call_id: HashMap::new(),
+            by_item_id: HashMap::new(),
             by_output_index: HashMap::new(),
+            arguments: HashMap::new(),
             next_index: 0,
             done: false,
             started: false,
@@ -311,13 +315,20 @@ impl<S> Translator<S> {
     }
 
     fn tool_index(&mut self, call_id: &str, output_index: Option<u64>) -> usize {
-        if let Some(index) = self.by_call_id.get(call_id) {
-            return *index;
-        }
-        if let Some(output_index) = output_index
-            && let Some(index) = self.by_output_index.get(&output_index)
-        {
-            return *index;
+        let call_index = self.by_call_id.get(call_id).copied();
+        let item_index = self.by_item_id.get(call_id).copied();
+        let output = output_index.and_then(|value| self.by_output_index.get(&value).copied());
+        if let Some(index) = call_index.or(item_index).or(output) {
+            if call_index.zip(output).is_some_and(|(left, right)| left != right)
+                || item_index.zip(output).is_some_and(|(left, right)| left != right)
+                || call_index.zip(item_index).is_some_and(|(left, right)| left != right)
+            {
+                self.pending.push(Err(crate::provider::ProviderError::new(
+                    "openai",
+                    "Responses stream used contradictory tool identities",
+                )));
+            }
+            return index;
         }
         let index = self.next_index;
         self.next_index += 1;
@@ -370,10 +381,14 @@ impl<S> Translator<S> {
                 if item.get("type").and_then(Value::as_str) == Some("function_call") {
                     self.ensure_started();
                     let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default();
+                    let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
                     let name =
                         item.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
                     let output_index = value.get("output_index").and_then(Value::as_u64);
                     let index = self.tool_index(call_id, output_index);
+                    if !item_id.is_empty() {
+                        self.by_item_id.insert(item_id.to_string(), index);
+                    }
                     self.pending.push(Ok(StreamEvent::ToolCallStart {
                         index,
                         id: if call_id.is_empty() {
@@ -382,6 +397,7 @@ impl<S> Translator<S> {
                             call_id.to_string()
                         },
                         name,
+                        metadata: None,
                     }));
                 }
             }
@@ -390,6 +406,7 @@ impl<S> Translator<S> {
                     let call_id = value.get("item_id").and_then(Value::as_str).unwrap_or_default();
                     let output_index = value.get("output_index").and_then(Value::as_u64);
                     let index = self.tool_index(call_id, output_index);
+                    self.arguments.entry(index).or_default().push_str(json);
                     self.pending
                         .push(Ok(StreamEvent::ToolCallDelta { index, json: json.to_string() }));
                 }
@@ -398,8 +415,30 @@ impl<S> Translator<S> {
                 let Some(item) = value.pointer("/item") else { return };
                 if item.get("type").and_then(Value::as_str) == Some("function_call") {
                     let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default();
+                    let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
                     let output_index = value.get("output_index").and_then(Value::as_u64);
-                    let index = self.tool_index(call_id, output_index);
+                    let index = if !item_id.is_empty() {
+                        self.tool_index(item_id, output_index)
+                    } else {
+                        self.tool_index(call_id, output_index)
+                    };
+                    if let Some(final_arguments) = item.get("arguments").and_then(Value::as_str) {
+                        let accumulated = self.arguments.entry(index).or_default().clone();
+                        if accumulated.is_empty() {
+                            self.pending.push(Ok(StreamEvent::ToolCallDelta {
+                                index,
+                                json: final_arguments.to_string(),
+                            }));
+                        } else if accumulated != final_arguments {
+                            self.pending.push(Err(crate::provider::ProviderError::new(
+                                "openai",
+                                "Responses stream supplied contradictory tool arguments",
+                            )));
+                        }
+                    } else if !self.arguments.contains_key(&index) {
+                        self.pending
+                            .push(Ok(StreamEvent::ToolCallDelta { index, json: "{}".to_string() }));
+                    }
                     self.pending.push(Ok(StreamEvent::ToolCallEnd { index }));
                 }
             }
@@ -410,7 +449,7 @@ impl<S> Translator<S> {
                 let status =
                     value.pointer("/response/status").and_then(Value::as_str).unwrap_or("");
                 self.finish = match status {
-                    "completed" if !self.by_call_id.is_empty() => Some(FinishReason::ToolCalls),
+                    "completed" if self.next_index > 0 => Some(FinishReason::ToolCalls),
                     "completed" => Some(FinishReason::Stop),
                     "incomplete" => Some(FinishReason::Length),
                     "failed" => {
@@ -493,6 +532,7 @@ pub fn responses_usage(value: &Value) -> Option<Usage> {
             .and_then(Value::as_u64)
             .unwrap_or(0),
         cache_write: 0,
+        input_includes_cache: true,
     })
 }
 
@@ -597,7 +637,12 @@ mod tests {
             .collect();
         assert_eq!(
             events[0],
-            StreamEvent::ToolCallStart { index: 0, id: "call_1".into(), name: "read".into() }
+            StreamEvent::ToolCallStart {
+                index: 0,
+                id: "call_1".into(),
+                name: "read".into(),
+                metadata: None,
+            }
         );
         assert_eq!(events[1], StreamEvent::ToolCallDelta { index: 0, json: "{\"path\"".into() });
         assert_eq!(events[2], StreamEvent::ToolCallDelta { index: 0, json: ":\"a.rs\"}".into() });

@@ -10,9 +10,18 @@ use std::sync::{Arc, Mutex};
 pub struct ToolCall {
     pub id: String,
     pub name: String,
-    /// Parsed input; empty when the model streamed invalid JSON.
+    /// Parsed input after strict validation.
     pub input: Value,
     pub raw_input: String,
+    /// Opaque provider continuation metadata. Providers that do not need it
+    /// leave this unset; the core preserves it without interpreting it.
+    pub metadata: Option<Value>,
+}
+
+#[derive(Clone, Debug)]
+struct ToolCallState {
+    call: ToolCall,
+    completed: bool,
 }
 
 /// Accumulates text, reasoning and tool-call fragments as they stream.
@@ -33,7 +42,7 @@ pub struct StreamCollector {
     reasoning_part_id: Option<String>,
     reasoning_announced: bool,
     ordinal: u32,
-    tools: Vec<ToolCall>,
+    tools: Vec<ToolCallState>,
     // Wire call IDs are local to a provider response, not durable primary keys.
     // Keep one storage ID per full call ID across retries and execution clones.
     tool_part_ids: Arc<Mutex<HashMap<String, String>>>,
@@ -43,6 +52,7 @@ pub struct StreamCollector {
     positions: HashMap<usize, usize>,
     /// Deltas that arrived before their block was announced.
     buffered: HashMap<usize, String>,
+    protocol_error: Option<String>,
     last_publish: std::time::Instant,
     completed_tools: Arc<Mutex<HashMap<String, crate::model::Part>>>,
 }
@@ -65,6 +75,7 @@ impl StreamCollector {
             tool_part_ids: Arc::new(Mutex::new(HashMap::new())),
             positions: HashMap::new(),
             buffered: HashMap::new(),
+            protocol_error: None,
             last_publish: std::time::Instant::now(),
             completed_tools: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -102,20 +113,40 @@ impl StreamCollector {
     }
 
     pub fn tool_start(&mut self, index: usize, id: String, name: String) {
-        if let Some(existing) = self.positions.get(&index) {
-            // A re-announced block updates the call in place rather than duplicating it.
-            self.tools[*existing].name = name;
+        self.tool_start_with_metadata(index, id, name, None);
+    }
+
+    pub fn tool_start_with_metadata(
+        &mut self,
+        index: usize,
+        id: String,
+        name: String,
+        metadata: Option<Value>,
+    ) {
+        if id.trim().is_empty() || name.trim().is_empty() {
+            self.violate("tool call identity is incomplete");
             return;
         }
-        if self.tools.iter().any(|tool| tool.id == id) {
+        if let Some(existing) = self.positions.get(&index).copied() {
+            let state = &self.tools[existing];
+            if state.call.id != id || state.call.name != name || state.completed {
+                self.violate("tool block was reassigned or re-announced after completion");
+            }
+            return;
+        }
+        if self.tools.iter().any(|tool| tool.call.id == id) {
+            self.violate("provider call id was assigned to multiple blocks");
             return;
         }
         self.positions.insert(index, self.tools.len());
-        self.tools.push(ToolCall { id, name, input: Value::Null, raw_input: String::new() });
+        self.tools.push(ToolCallState {
+            call: ToolCall { id, name, input: Value::Null, raw_input: String::new(), metadata },
+            completed: false,
+        });
         self.drain_buffered(index);
         // Tool ordinals follow the order they were announced.
         let part = self.tool_part(
-            &self.tools[self.tools.len() - 1],
+            &self.tools[self.tools.len() - 1].call,
             self.ordinal,
             ToolStatus::Pending,
             None,
@@ -128,7 +159,13 @@ impl StreamCollector {
 
     pub fn tool_delta(&mut self, index: usize, json: &str) {
         match self.positions.get(&index) {
-            Some(&position) => self.tools[position].raw_input.push_str(json),
+            Some(&position) => {
+                if self.tools[position].completed {
+                    self.violate("tool arguments arrived after completion");
+                } else {
+                    self.tools[position].call.raw_input.push_str(json);
+                }
+            }
             // A delta before its `tool_use` block: buffer under the provider index
             // so it is picked up when the block opens.
             None => self.buffered.entry(index).or_default().push_str(json),
@@ -140,11 +177,27 @@ impl StreamCollector {
         if let Some(buffered) = self.buffered.remove(&index)
             && let Some(&position) = self.positions.get(&index)
         {
-            self.tools[position].raw_input.push_str(&buffered);
+            self.tools[position].call.raw_input.push_str(&buffered);
         }
     }
 
-    pub fn tool_end(&mut self, _index: usize) {}
+    pub fn tool_end(&mut self, index: usize) {
+        let Some(position) = self.positions.get(&index).copied() else {
+            self.violate("tool completion referenced an unknown block");
+            return;
+        };
+        if self.tools[position].completed {
+            self.violate("tool block completed more than once");
+        } else {
+            self.tools[position].completed = true;
+        }
+    }
+
+    fn violate(&mut self, message: &str) {
+        if self.protocol_error.is_none() {
+            self.protocol_error = Some(message.to_owned());
+        }
+    }
 
     /// Discards everything accumulated so far, for a fresh physical attempt.
     ///
@@ -163,6 +216,7 @@ impl StreamCollector {
         self.tools.clear();
         self.positions.clear();
         self.buffered.clear();
+        self.protocol_error = None;
         self.ordinal = 0;
         self.last_publish = std::time::Instant::now();
     }
@@ -170,20 +224,49 @@ impl StreamCollector {
     /// Tool calls in announcement order, with their inputs parsed.
     #[must_use]
     pub fn tool_calls(&self) -> Vec<ToolCall> {
-        self.tools
-            .iter()
-            .map(|tool| {
-                let input = serde_json::from_str(&tool.raw_input).unwrap_or_else(|_| {
-                    // Some providers stream arguments piecemeal; recover what we can.
-                    let mut raw = tool.raw_input.trim().to_string();
-                    if !raw.starts_with('{') {
-                        raw = format!("{{{}", raw);
-                    }
-                    serde_json::from_str(&raw).unwrap_or(Value::Object(Default::default()))
-                });
-                ToolCall { input, ..tool.clone() }
-            })
-            .collect()
+        self.checked_tool_calls().unwrap_or_default()
+    }
+
+    /// Returns only complete, unambiguous tool calls. Invalid provider output
+    /// is rejected before the runner schedules any tool future.
+    pub fn checked_tool_calls(&self) -> crate::error::Result<Vec<ToolCall>> {
+        if let Some(error) = &self.protocol_error {
+            return Err(crate::error::Error::provider("stream", error.clone()));
+        }
+        if !self.buffered.is_empty() {
+            return Err(crate::error::Error::provider(
+                "stream",
+                "tool arguments arrived without a corresponding tool block",
+            ));
+        }
+        let mut calls = Vec::with_capacity(self.tools.len());
+        for state in &self.tools {
+            if !state.completed {
+                return Err(crate::error::Error::provider(
+                    "stream",
+                    "provider ended before completing a tool call",
+                ));
+            }
+            if state.call.raw_input.trim().is_empty() {
+                return Err(crate::error::Error::provider(
+                    "stream",
+                    "tool call arguments were empty",
+                ));
+            }
+            let input: Value = serde_json::from_str(&state.call.raw_input).map_err(|_| {
+                crate::error::Error::provider("stream", "tool call arguments were malformed")
+            })?;
+            if !input.is_object() {
+                return Err(crate::error::Error::provider(
+                    "stream",
+                    "tool call arguments must be a JSON object",
+                ));
+            }
+            let mut call = state.call.clone();
+            call.input = input;
+            calls.push(call);
+        }
+        Ok(calls)
     }
 
     /// Writes the final text and reasoning parts.
@@ -269,9 +352,12 @@ impl StreamCollector {
             tool_output: output,
             tool_error: error,
             tool_status: Some(status),
-            tool_metadata: metadata,
+            tool_metadata: metadata.or_else(|| call.metadata.clone()),
             created_at: now,
-            completed_at: Some(now),
+            completed_at: match status {
+                ToolStatus::Pending | ToolStatus::Running => None,
+                ToolStatus::Completed | ToolStatus::Error => Some(now),
+            },
         }
     }
 
@@ -327,6 +413,23 @@ impl StreamCollector {
     #[must_use]
     pub fn completed_tool(&self, call_id: &str) -> Option<Part> {
         self.completed_tools.lock().unwrap_or_else(|error| error.into_inner()).get(call_id).cloned()
+    }
+
+    /// Resolves provider-announced calls that never reached execution after a
+    /// terminal stream failure. They remain visibly terminal and are never
+    /// serialized as successful tool results.
+    pub fn abandon_pending_tools(&self, reason: &str) {
+        for (ordinal, state) in self.tools.iter().enumerate() {
+            let part = self.tool_part(
+                &state.call,
+                ordinal as u32,
+                ToolStatus::Error,
+                None,
+                Some(reason.to_owned()),
+                Some(json!({"abandoned": true})),
+            );
+            self.publish_part(&part);
+        }
     }
 
     fn publish_part(&self, part: &Part) {
@@ -385,6 +488,7 @@ mod tests {
         c.tool_delta(3, "{\"pa");
         c.tool_start(3, "toolu_1".into(), "read".into());
         c.tool_delta(3, "th\":\"a.rs\"}");
+        c.tool_end(3);
 
         let calls = c.tool_calls();
         assert_eq!(calls.len(), 1);
@@ -411,22 +515,63 @@ mod tests {
     fn tool_part_identity_survives_retry_without_stripping_provider_prefixes() {
         let mut c = collector();
         c.tool_start(0, "gemini_0".into(), "read".into());
-        let first = c.tool_part(&c.tools[0], 0, ToolStatus::Pending, None, None, None);
+        let first = c.tool_part(&c.tools[0].call, 0, ToolStatus::Pending, None, None, None);
         c.reset_attempt();
         c.tool_start(0, "gemini_0".into(), "read".into());
         c.tool_start(1, "call_0".into(), "read".into());
-        let retry = c.tool_part(&c.tools[0], 0, ToolStatus::Running, None, None, None);
-        let other = c.tool_part(&c.tools[1], 1, ToolStatus::Running, None, None, None);
+        let retry = c.tool_part(&c.tools[0].call, 0, ToolStatus::Running, None, None, None);
+        let other = c.tool_part(&c.tools[1].call, 1, ToolStatus::Running, None, None, None);
         assert_eq!(first.id, retry.id);
         assert_ne!(first.id, other.id);
     }
 
-    /// Malformed argument JSON degrades to an empty object instead of panicking.
+    /// Malformed argument JSON is rejected before execution.
     #[test]
-    fn malformed_arguments_degrade_to_an_empty_object() {
+    fn malformed_arguments_are_rejected() {
         let mut c = collector();
         c.tool_start(0, "toolu_1".into(), "read".into());
         c.tool_delta(0, "{\"path\": ");
-        assert_eq!(c.tool_calls()[0].input, serde_json::json!({}));
+        c.tool_end(0);
+        assert!(c.checked_tool_calls().is_err());
+    }
+
+    #[test]
+    fn explicit_empty_object_is_valid_zero_argument_input() {
+        let mut c = collector();
+        c.tool_start(0, "toolu_1".into(), "ping".into());
+        c.tool_delta(0, "{}");
+        c.tool_end(0);
+        let calls = c.checked_tool_calls().unwrap();
+        assert_eq!(calls[0].input, serde_json::json!({}));
+    }
+
+    #[test]
+    fn incomplete_and_conflicting_calls_are_rejected() {
+        let mut c = collector();
+        c.tool_start(0, "call_1".into(), "read".into());
+        c.tool_delta(0, "{}");
+        assert!(c.checked_tool_calls().is_err());
+
+        c.tool_end(0);
+        c.tool_start(0, "call_2".into(), "write".into());
+        assert!(c.checked_tool_calls().is_err());
+    }
+
+    #[test]
+    fn duplicate_call_id_at_another_index_is_rejected() {
+        let mut c = collector();
+        c.tool_start(0, "call_1".into(), "read".into());
+        c.tool_start(1, "call_1".into(), "read".into());
+        assert!(c.checked_tool_calls().is_err());
+    }
+
+    #[test]
+    fn pending_and_running_parts_have_no_completion_timestamp() {
+        let mut c = collector();
+        c.tool_start(0, "call_1".into(), "read".into());
+        let pending = c.tool_part(&c.tools[0].call, 0, ToolStatus::Pending, None, None, None);
+        let running = c.tool_part(&c.tools[0].call, 0, ToolStatus::Running, None, None, None);
+        assert!(pending.completed_at.is_none());
+        assert!(running.completed_at.is_none());
     }
 }

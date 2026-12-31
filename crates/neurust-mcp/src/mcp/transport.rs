@@ -438,6 +438,27 @@ impl HttpTransport {
         )
     }
 
+    /// Builds a direct-network HTTP transport with host-managed authorization.
+    /// The host OS owns network policy; Neurust only supplies the optional
+    /// authorization header provider for each request.
+    pub fn new_with_authorization(
+        url: String,
+        headers: HashMap<String, String>,
+        timeout: Duration,
+        authorization_provider: Option<Arc<dyn HttpAuthorizationProvider>>,
+    ) -> Self {
+        Self {
+            client: client_with_timeout(timeout),
+            description: url.clone(),
+            url,
+            timeout,
+            headers,
+            session: Mutex::new(None),
+            egress_authorizer: None,
+            authorization_provider,
+        }
+    }
+
     pub fn new_with_egress_and_authorization(
         url: String,
         headers: HashMap<String, String>,
@@ -466,13 +487,14 @@ impl HttpTransport {
         context: Option<&CallContext>,
     ) -> Result<Value, String> {
         let client = if let Some(context) = context {
-            let authorizer = self
-                .egress_authorizer
-                .as_ref()
-                .ok_or_else(|| "remote MCP transport has no daemon egress broker".to_owned())?;
-            let destination = http_destination(&self.url)?;
-            let addresses = authorizer.authorize(context, &destination).await?;
-            client_with_pinned_addresses(self.timeout, &destination, &addresses)?
+            if let Some(authorizer) = &self.egress_authorizer {
+                let destination = http_destination(&self.url)?;
+                let addresses = authorizer.authorize(context, &destination).await?;
+                client_with_pinned_addresses(self.timeout, &destination, &addresses)?
+            } else {
+                let _ = context;
+                self.client.clone()
+            }
         } else {
             self.client.clone()
         };
@@ -763,6 +785,31 @@ pub fn transport_for_http_with_egress_and_authorization(
             authorization_provider,
         )?;
         Ok(Box::new(transport) as Box<dyn Transport>)
+    }))
+}
+
+/// Builds a direct-network HTTP MCP transport with optional host-managed
+/// authorization. No destination broker or address pinning is involved.
+pub fn transport_for_http_with_authorization(
+    config: &crate::config::McpServerConfig,
+    default_timeout: Duration,
+    authorization_provider: Option<Arc<dyn HttpAuthorizationProvider>>,
+) -> Result<TransportFuture, String> {
+    let Some(url) = &config.server_url else {
+        return Err("direct HTTP MCP requires a server URL".to_owned());
+    };
+    let headers = neurust_core::credential::build_headers(&config.headers, |name| {
+        std::env::var(name).ok()
+    })
+    .map_err(|unresolved| unresolved.to_string())?;
+    let url = url.clone();
+    Ok(Box::pin(async move {
+        Ok(Box::new(HttpTransport::new_with_authorization(
+            url,
+            headers,
+            default_timeout,
+            authorization_provider,
+        )) as Box<dyn Transport>)
     }))
 }
 

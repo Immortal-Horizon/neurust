@@ -783,7 +783,20 @@ pub const STABLE_NESTED_KEYS: &[(&str, &[&str])] = &[
     ("websearch", &["provider", "providers", "consent"]),
     (
         "sandbox",
-        &["network", "read_write", "image", "language", "timeout_ms", "memory_mb", "cpus", "pids"],
+        &[
+            "mode",
+            "backend",
+            "toolchains",
+            "grants",
+            "network",
+            "read_write",
+            "image",
+            "language",
+            "timeout_ms",
+            "memory_mb",
+            "cpus",
+            "pids",
+        ],
     ),
     ("tools", &["webfetch_timeout_ms"]),
     (

@@ -445,6 +445,19 @@ impl AgentConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SandboxConfig {
+    /// Host-owned sandbox mode. Neurust preserves this value but does not
+    /// interpret it; a host such as Zij resolves the actual backend.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Host-owned backend selection, preserved for the embedding application.
+    #[serde(default)]
+    pub backend: Option<String>,
+    /// Host-owned toolchain layer names.
+    #[serde(default)]
+    pub toolchains: Vec<String>,
+    /// Host-owned topical grants. The host validates their shape and policy.
+    #[serde(default)]
+    pub grants: Vec<toml::Value>,
     /// Allow the container network. Off by default and gated on its own
     /// permission; a setting here is a default, not a grant.
     pub network: bool,
@@ -487,6 +500,10 @@ impl SandboxConfig {
 impl Default for SandboxConfig {
     fn default() -> Self {
         SandboxConfig {
+            mode: None,
+            backend: None,
+            toolchains: Vec::new(),
+            grants: Vec::new(),
             network: false,
             read_write: false,
             image: "alpine:3.20".to_string(),
